@@ -141,7 +141,7 @@ def test_plugin_api_and_core_schema_match_snapshot() -> None:
     assert int(schema.ZIPSR_STATE_SCHEMA_VERSION) == schema_spec["state_schema_version"]
     assert list(schema.REQUIRED_META_KEYS) == schema_spec["required_meta_keys"]
     assert len(schema_spec["required_meta_keys"]) == 9
-    assert len(schema_spec["conditional_meta_keys"]) == 6
+    assert len(schema_spec["conditional_meta_keys"]) == 7
     assert list(schema.SUPPORTED_MODES) == schema_spec["supported_modes"]
     assert {k: str(v) for k, v in sorted(schema.STATE_KEY_EXPECTED_DTYPES.items())} == (
         schema_spec["state_key_expected_dtypes"]
@@ -156,6 +156,7 @@ def test_plugin_api_and_core_schema_match_snapshot() -> None:
         m_nf4_sr=False,
         emb_state_fp32=False,
         m_codebook="dyn4",
+        cautious_max_scale=4.0,
     )
     for key in schema_spec["conditional_meta_keys"]:
         if key != "param_shapes":

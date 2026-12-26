@@ -45,6 +45,7 @@ from .backend import (
     advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
     extract_and_validate_4bit_state,
+    normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
     triton,
@@ -355,7 +356,7 @@ def launch_zipsr_delta_epilogue_step(
     num_warps: int | None = None, num_stages: int | None = None, maxnreg: int | None = None,
     waves_per_eu: int | None = None, lr_scale: torch.Tensor | None = None,
     use_triton: bool = True, capturable: bool = False, reset_buffers: bool = True,
-    allow_sharded_dtensor: bool = False,
+    allow_sharded_dtensor: bool = False, cautious_max_scale: float | None = None,
 ) -> str:  # fmt: skip
     """Execute one BF16 ZipSR step emitting sparse dirty/XOR entries without snapshotting `W_old`."""
     _validate_delta_common(weight_mode, delta_mode, m_codebook)
@@ -377,7 +378,7 @@ def launch_zipsr_delta_epilogue_step(
         st_cpu = {**state, "m_q": m_q, "m_scale": m_sc, "v_q": v_q, "v_scale": v_sc}
         st_cpu["step"] = step_t if step_t is not None else (0 if is_first_step is True else ((int(step_counter) - 1) if step_counter is not None else st_cpu.get("step", 0)))  # fmt: skip
         w_old = p_plain.detach().clone()
-        step_quant_cpu_or_eager(p_plain, g_plain, st_cpu, lr=lr, b1=beta1, b2=beta2, eps=eps, wd=weight_decay, base_seed=base_seed, capturable=capturable, use_cautious=use_cautious, eff_mode=weight_mode, state_format="packed", block_size=ADAMW4BIT_BLOCK_SIZE, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr, eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale, m_codebook=m_codebook)  # fmt: skip
+        step_quant_cpu_or_eager(p_plain, g_plain, st_cpu, lr=lr, b1=beta1, b2=beta2, eps=eps, wd=weight_decay, base_seed=base_seed, capturable=capturable, use_cautious=use_cautious, eff_mode=weight_mode, state_format="packed", block_size=ADAMW4BIT_BLOCK_SIZE, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr, eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale, m_codebook=m_codebook, cautious_max_scale=cautious_max_scale)  # fmt: skip
         state["step"] = st_cpu.get("step", state.get("step", 0))
         _cpu_emit_into_slice(w_old, p_plain.detach(), delta_buffers.idx_i32, delta_buffers.val_u16, delta_buffers.cursor_i32, delta_buffers.overflow_i32, cap, delta_mode=int(delta_mode))  # fmt: skip
         return "cpu_ref"
@@ -410,7 +411,8 @@ def launch_zipsr_delta_epilogue_step(
         HAS_LR_SCALE=(adv.lr_sc_dev is not None), LUT_CACHE_MOD=cache_mod, EPILOGUE=EPILOGUE_DIRTY_XOR_DELTA,
         M_CODEBOOK=m_cb_id, delta_idx_ptr=delta_buffers.idx_i32, delta_val_ptr=delta_buffers.val_u16,
         delta_cursor_ptr=delta_buffers.cursor_i32, delta_ovf_ptr=delta_buffers.overflow_i32,
-        delta_max_entries=cap, DELTA_MODE=int(delta_mode), **lkw,
+        delta_max_entries=cap, DELTA_MODE=int(delta_mode),
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkw,
     )  # fmt: skip
     return "triton"
 
@@ -425,7 +427,7 @@ def launch_zipsr_multitensor_delta_epilogue_step(
     delta_mode: int = DELTA_MODE_OVERWRITE_U16, blocks_per_program: int | None = None,
     num_warps: int | None = None, num_stages: int | None = None, maxnreg: int | None = None,
     waves_per_eu: int | None = None, use_triton: bool = True, capturable: bool = False,
-    reset_buffers: bool = True, allow_sharded_dtensor: bool = False,
+    reset_buffers: bool = True, allow_sharded_dtensor: bool = False, cautious_max_scale: float | None = None,
 ) -> str:  # fmt: skip
     """Batched multi-tensor `EPILOGUE=4` step over one contiguous `MultiTensorDeltaBuffers` slab."""
     _validate_delta_common(weight_mode, delta_mode, m_codebook)
@@ -454,7 +456,7 @@ def launch_zipsr_multitensor_delta_epilogue_step(
             if k_pl is not None:
                 st_cpu["kahan_i8"] = k_pl
             w_old = p_pl.detach().clone()
-            step_quant_cpu_or_eager(p_pl, g_pl, st_cpu, lr=lr, b1=beta1, b2=beta2, eps=eps, wd=float(e["wd"]), base_seed=int(e["seed"]), capturable=False, use_cautious=use_cautious, eff_mode=weight_mode, state_format="packed", block_size=ADAMW4BIT_BLOCK_SIZE, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr, eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, m_codebook=m_codebook)  # fmt: skip
+            step_quant_cpu_or_eager(p_pl, g_pl, st_cpu, lr=lr, b1=beta1, b2=beta2, eps=eps, wd=float(e["wd"]), base_seed=int(e["seed"]), capturable=False, use_cautious=use_cautious, eff_mode=weight_mode, state_format="packed", block_size=ADAMW4BIT_BLOCK_SIZE, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr, eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, m_codebook=m_codebook, cautious_max_scale=cautious_max_scale)  # fmt: skip
             off = delta_buffers.slab_offsets_host[t_idx]
             cap = delta_buffers.caps_host[t_idx]
             _cpu_emit_into_slice(w_old, p_pl.detach(), delta_buffers.idx_slab_i32[off : off + cap], delta_buffers.val_slab_u16[off : off + cap], delta_buffers.cursors_i32[t_idx], delta_buffers.overflows_i32[t_idx], cap, delta_mode=int(delta_mode))  # fmt: skip
@@ -512,7 +514,7 @@ def launch_zipsr_multitensor_delta_epilogue_step(
         delta_idx_slab_ptr=delta_buffers.idx_slab_i32, delta_val_slab_ptr=delta_buffers.val_slab_u16,
         delta_cursors_ptr=delta_buffers.cursors_i32, delta_ovfs_ptr=delta_buffers.overflows_i32,
         delta_slab_offs_ptr=delta_buffers.slab_offsets_i64, delta_caps_ptr=delta_buffers.caps_i64,
-        DELTA_MODE=int(delta_mode), **lkw,
+        DELTA_MODE=int(delta_mode), CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkw,
     )  # fmt: skip
     return "triton"
 
@@ -598,6 +600,7 @@ def step_target_ema_eager(
     eco_ef_gain: float = 0.5,
     eco_ef_cap: float = 0.25,
     lr_scale: torch.Tensor | None = None,
+    cautious_max_scale: float | None = None,
 ) -> torch.Tensor | None:
     """Exact CPU/eager reference for Student ZipSR step + Target-Encoder EMA epilogue."""
     validate_target_ema_mode(target_mode)
@@ -637,6 +640,7 @@ def step_target_ema_eager(
         state_format=str(state_format), block_size=int(block_size),
         philox_rounds=int(philox_rounds), m_nf4_sr=bool(m_nf4_sr),
         eco_ef_gain=float(eco_ef_gain), eco_ef_cap=float(eco_ef_cap), lr_scale=eff_lr_scale,
+        cautious_max_scale=cautious_max_scale,
     )  # fmt: skip
 
     tau_t = (
@@ -725,6 +729,7 @@ def launch_zipsr_target_ema_step(
     num_stages: int | None = None,
     use_triton: bool = True,
     lr_scale: torch.Tensor | None = None,
+    cautious_max_scale: float | None = None,
 ) -> tuple[str, torch.Tensor | None]:
     """Launch fused single-pass Target-EMA epilogue shell (or CPU/eager fallback)."""
     check_epilogue_supported(EPILOGUE_TARGET_EMA)
@@ -777,6 +782,7 @@ def launch_zipsr_target_ema_step(
             use_cautious=use_cautious, weight_mode=weight_mode, state_format=state_format,
             block_size=block_size, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr,
             eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale,
+            cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
         return "cpu_ref_target_ema", tk_out
 
@@ -823,7 +829,8 @@ def launch_zipsr_target_ema_step(
         PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=use_captured,
         HAS_LR_PTR=has_lr_ptr, HAS_LR_SCALE=has_lr_scale, CAPTURED_STEP=use_captured,
         LUT_CACHE_MOD=prof.lut_cache_mod, EPILOGUE=EPILOGUE_TARGET_EMA,
-        TARGET_MODE=t_mode_int, **lk,
+        TARGET_MODE=t_mode_int,
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lk,
     )  # fmt: skip
     return "triton_target_ema", tgt_kahan
 

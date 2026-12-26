@@ -29,6 +29,7 @@ from ..core.primitives import (  # fmt: skip
     has_non_dim0_shard,
     is_dtensor,
     is_shard_placement,
+    is_triton_device,
     to_signed_i64,
     unwrap_local,
     wrap_like_dtensor,
@@ -42,8 +43,11 @@ from ..core.step_cpu import detect_active_expert_mask, init_moe3d_expert_state
 from ..grouping import split_zipsr_named_params, split_zipsr_param_groups
 from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from .backend import (
+    TRITON_ZIPSR_AVAILABLE,
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_SR_NOECO,
+    validate_triton_kernel_dtypes,
+    warn_triton_dtype_fallback_once,
 )
 from .plugin_api import (
     ENV_KERNEL_BACKEND,
@@ -97,6 +101,7 @@ def _opt_kernel_kw(optimizer: Any) -> dict[str, Any]:
         "philox_rounds": optimizer.philox_rounds,
         "num_warps": optimizer.triton_num_warps,
         "num_stages": optimizer.triton_num_stages,
+        "cautious_max_scale": getattr(optimizer, "cautious_max_scale", None),
     }
 
 
@@ -539,6 +544,19 @@ def init_param_state(
     return st
 
 
+def _should_use_moe3d_triton(optimizer: Any, p_local: torch.Tensor, g_local: torch.Tensor) -> bool:
+    if not (optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"):
+        return False
+    if (
+        TRITON_ZIPSR_AVAILABLE
+        and is_triton_device(p_local.device)
+        and not validate_triton_kernel_dtypes(p_local, g_local, strict=False)
+    ):
+        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=4)
+        return False
+    return True
+
+
 def run_moe3d_step(
     optimizer: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor,
     group: dict[str, Any], st: dict[str, Any], p_idx: int, global_p_idx: int, *,
@@ -579,7 +597,7 @@ def run_moe3d_step(
         active_expert_mask=active_mask, lr_scale=lr_scale,
         blocks_per_program=optimizer.blocks_per_program, maxnreg=optimizer.triton_maxnreg,
         waves_per_eu=optimizer.triton_waves_per_eu,
-        use_triton=bool(optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"),
+        use_triton=_should_use_moe3d_triton(optimizer, p_local, g_local),
         capturable=use_cap, monitor_row=mon_row, monitor_cnt=mon_cnt,
         cold_wd_policy=getattr(optimizer, "cold_wd_policy", "lazy_exact"), **kkw,
     )  # fmt: skip

@@ -59,6 +59,7 @@ def apply_cautious_block128(
     g: torch.Tensor,
     *,
     block_size: int = ADAMW4BIT_BLOCK_SIZE,
+    cautious_max_scale: float | None = None,
 ) -> torch.Tensor:
     """Apply block-128 cautious sign-agreement masking with density rescaling."""
     n_blk = upd.numel() // block_size
@@ -66,7 +67,10 @@ def apply_cautious_block128(
     g_2d = g.view(n_blk, block_size)
     cm = ((m_2d * g_2d) > 0.0).to(dtype=torch.float32)
     act = torch.clamp(cm.sum(dim=1, keepdim=True), min=1.0)
-    scaled = upd.view(n_blk, block_size) * cm * (float(block_size) / act)
+    scale = float(block_size) / act
+    if cautious_max_scale is not None:
+        scale = torch.clamp(scale, max=float(cautious_max_scale))
+    scaled = upd.view(n_blk, block_size) * cm * scale
     return scaled.reshape(-1)
 
 
@@ -196,6 +200,7 @@ def step_fp32_state_param(
     eco_ef_cap: float,
     base_seed: int = 0,
     lr_scale: torch.Tensor | None = None,
+    cautious_max_scale: float | None = None,
 ) -> None:
     """Execute one AdamW step for an FP32-state parameter."""
     m = unwrap_local(st["exp_avg"])
@@ -285,7 +290,11 @@ def step_fp32_state_param(
     upd = (m / (bc1 if not isinstance(bc1, torch.Tensor) else torch.clamp(bc1, min=1e-30))) / den
     if use_cautious and upd.numel() >= block_size and upd.numel() % block_size == 0:
         upd = apply_cautious_block128(
-            upd.reshape(-1), m.reshape(-1), g_f32.reshape(-1), block_size=block_size
+            upd.reshape(-1),
+            m.reshape(-1),
+            g_f32.reshape(-1),
+            block_size=block_size,
+            cautious_max_scale=cautious_max_scale,
         ).view_as(upd)
 
     decay: float | torch.Tensor = 1.0 - lr_t * wd
@@ -347,6 +356,7 @@ def step_quant_cpu_or_eager(
     eco_ef_cap: float,
     lr_scale: torch.Tensor | None = None,
     m_codebook: str = "nf4",
+    cautious_max_scale: float | None = None,
 ) -> None:
     """Execute one quantized 4-bit ZipSR-AdamW step using PyTorch CPU/eager ops."""
     if str(m_codebook) == "dyn_signed" and m_nf4_sr:
@@ -469,7 +479,9 @@ def step_quant_cpu_or_eager(
     upd = (m_new * inv_bc1) * inv_den
 
     if use_cautious:
-        upd = apply_cautious_block128(upd, m_new, g_flat, block_size=block_size)
+        upd = apply_cautious_block128(
+            upd, m_new, g_flat, block_size=block_size, cautious_max_scale=cautious_max_scale
+        )
 
     pair_offs = torch.arange(numel // 2, device=dev, dtype=torch.int64)
     r0, r1, r2, r3 = philox4x32(

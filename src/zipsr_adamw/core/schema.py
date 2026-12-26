@@ -123,6 +123,7 @@ def build_state_meta(
     cautious_2d_only: bool, m_nf4_sr: bool, emb_state_fp32: bool,
     triton_kernel_version: str = "v3", expert_chunked_3d: bool = False,
     ema_world_size: int | None = None, emb_state_mode: str = "4bit", m_codebook: str = "nf4",
+    cautious_max_scale: float | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Construct canonical Schema v2 `zipsr_meta` header."""
     ws = (int(dist.get_world_size()) if (dist.is_available() and dist.is_initialized()) else 1) if ema_world_size is None else int(ema_world_size)  # fmt: skip
@@ -134,6 +135,7 @@ def build_state_meta(
         "emb_state_mode": str(emb_state_mode), "triton_kernel_version": str(triton_kernel_version),
         "expert_chunked_3d": bool(expert_chunked_3d), "ema_world_size": ws,
         **({"m_codebook": str(m_codebook)} if str(m_codebook) != "nf4" else {}),
+        **({"cautious_max_scale": float(cautious_max_scale)} if cautious_max_scale is not None else {}),
     }  # fmt: skip
 
 
@@ -170,6 +172,12 @@ def validate_state_meta(
                 f"checkpoint={meta['emb_state_mode']!r} vs optimizer={expected['emb_state_mode']!r}"
             )
     validate_m_codebook_meta(meta, expected)
+    if meta.get("cautious_max_scale") != expected.get("cautious_max_scale"):
+        raise ValueError(
+            "Checkpoint zipsr_meta mismatch on 'cautious_max_scale': "
+            f"checkpoint={meta.get('cautious_max_scale')!r} "
+            f"vs optimizer={expected.get('cautious_max_scale')!r}"
+        )
 
 
 def validate_state_tensor_dtypes(state_map: dict[Any, dict[str, Any]]) -> None:

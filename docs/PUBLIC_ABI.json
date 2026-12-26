@@ -7,7 +7,8 @@
       "expert_chunked_3d",
       "ema_world_size",
       "m_codebook",
-      "param_shapes"
+      "param_shapes",
+      "cautious_max_scale"
     ],
     "module": "zipsr_adamw.core.schema",
     "required_meta_keys": [
@@ -1036,6 +1037,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "kernel_backend"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cautious_max_scale"
         }
       ]
     },

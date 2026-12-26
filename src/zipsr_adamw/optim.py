@@ -190,6 +190,7 @@ class ZipSRAdamW(Optimizer):
         lazy_expert_step: bool = _UNSET,
         cold_wd_policy: str = _UNSET,
         kernel_backend: str | ZipSRKernelBackend | None = None,
+        cautious_max_scale: float | None = _UNSET,
     ) -> None:  # fmt: skip
         if warn_non_multiple not in ("summary", "once", "per_param", "silent"):
             raise ValueError(f"Invalid warn_non_multiple={warn_non_multiple!r}")
@@ -210,6 +211,7 @@ class ZipSRAdamW(Optimizer):
                 "capturable": capturable, "expert_chunked_3d": expert_chunked_3d,
                 "lazy_expert_step": lazy_expert_step, "cold_wd_policy": cold_wd_policy,
                 "kernel_backend": kernel_backend if kernel_backend is not None else _UNSET,
+                "cautious_max_scale": cautious_max_scale,
             },
             unset_token=_UNSET, lr=lr, resolve_legacy_preset=resolve_preset,
         )  # fmt: skip
@@ -218,6 +220,7 @@ class ZipSRAdamW(Optimizer):
         self.mode, self.weight_mode = p_cfg.mode, _MODE_TO_INT[p_cfg.mode]
         self.block_size, self.min_numel = p_cfg.block_size, p_cfg.min_numel
         self.use_cautious, self.cautious_2d_only = p_cfg.use_cautious, p_cfg.cautious_2d_only
+        self.cautious_max_scale: float | None = p_cfg.cautious_max_scale
         self.exempt_cautious_param_ids = set(exempt_cautious_param_ids) if exempt_cautious_param_ids is not None else set()  # fmt: skip
         self.m_nf4_sr = p_cfg.m_nf4_sr
         self.m_codebook = validate_m_codebook(p_cfg.m_codebook, m_nf4_sr=self.m_nf4_sr)
@@ -253,6 +256,7 @@ class ZipSRAdamW(Optimizer):
         self._odd_dim_fp32_fallback_map: dict[int, tuple[str, int]] = {}
         self._odd_dim_summary_emitted: bool = False
         self._state_format_requested: str = state_format
+        self._warned_dtype_fallback: bool = False
         self._warned_dtype_fallback_ids: set[int] = set()
         self._warned_non_contig_ids: set[int] = set()
         self._warned_tp_moe3d_ids: set[int] = set()
@@ -333,6 +337,7 @@ class ZipSRAdamW(Optimizer):
             m_codebook=self.m_codebook, emb_state_fp32=self.emb_state_fp32,
             emb_state_mode=self.emb_state_mode, triton_kernel_version=self.triton_kernel_version,
             expert_chunked_3d=self.expert_chunked_3d,
+            cautious_max_scale=self.cautious_max_scale,
         )  # fmt: skip
 
     def _validate_meta(self, meta: dict[str, Any]) -> None:
@@ -559,7 +564,8 @@ class ZipSRAdamW(Optimizer):
         step_fp32_state_param(
             p_local, g_local, st, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd, capturable=capturable,
             use_cautious=use_cautious, block_size=self.block_size, base_seed=base_seed,
-            lr_scale=lr_scale, **self._policy_kw(p_local, group),
+            lr_scale=lr_scale, cautious_max_scale=self.cautious_max_scale,
+            **self._policy_kw(p_local, group),
         )  # fmt: skip
 
     def _step_quant_cpu_or_eager(
@@ -572,7 +578,8 @@ class ZipSRAdamW(Optimizer):
             p_local, g_local, st, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd, base_seed=base_seed,
             capturable=capturable, use_cautious=use_cautious, state_format=self.state_format,
             block_size=self.block_size, m_nf4_sr=self.m_nf4_sr, m_codebook=self.m_codebook,
-            lr_scale=lr_scale, **self._policy_kw(p_local, group),
+            lr_scale=lr_scale, cautious_max_scale=self.cautious_max_scale,
+            **self._policy_kw(p_local, group),
         )  # fmt: skip
 
     def _flush_fp32_foreach_bucket(self, items: list[dict[str, Any]]) -> None:

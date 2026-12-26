@@ -28,7 +28,11 @@ from ..core.runtime_hooks import (
 )
 from ..core.state_subclass import is_zipsr_state_4bit
 from ..quant import FP32_MAX
-from .backend import advance_step_and_validate_lr, resolve_backend_profile
+from .backend import (
+    advance_step_and_validate_lr,
+    resolve_backend_profile,
+    warn_triton_dtype_fallback_once,
+)
 from .plugin_api import (
     filter_opt_kwargs,
 )
@@ -215,13 +219,7 @@ def try_launch_triton_single(
         and g_local.is_contiguous()
     )
     if can_triton and not validate_dtypes_fn(p_local, g_local, strict=False):
-        if id(p) not in optimizer._warned_dtype_fallback_ids:
-            optimizer._warned_dtype_fallback_ids.add(id(p))
-            warnings.warn(
-                f"Falling back to PyTorch eager path for unsupported Triton dtypes param={p_local.dtype}, grad={g_local.dtype}.",
-                UserWarning,
-                stacklevel=3,
-            )
+        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=4)
         can_triton = False
     if not can_triton:
         return False

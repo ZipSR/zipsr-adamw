@@ -253,6 +253,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
                 "SWIZZLE_32_4_4": False,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_single = triton.compile(
@@ -315,6 +316,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "CAPTURED_SCALARS": False,
                 "UNIFORM_CTAS_PER_TENSOR": 0,
                 "DELTA_MODE": 0,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_mt = triton.compile(src_mt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -366,6 +368,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "CAPTURED_TENSORS": True,
                 "EPILOGUE": EPILOGUE_NONE,
                 "M_CODEBOOK": 0,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_moe = triton.compile(src_moe, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -509,6 +512,7 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
                 "SWIZZLE_32_4_4": False,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_ep = triton.compile(src_ep, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -571,6 +575,7 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "CAPTURED_STEP": True,
                 "COL_TRANSPOSED": True,
                 "SWIZZLE_32_4_4": False,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_dual = triton.compile(
@@ -645,6 +650,7 @@ def test_offline_compile_mxfp8_dual_col_not_transposed() -> None:
                 "CAPTURED_STEP": True,
                 "COL_TRANSPOSED": False,
                 "SWIZZLE_32_4_4": False,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_dual = triton.compile(
@@ -743,6 +749,7 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
                 "SWIZZLE_32_4_4": False,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp = triton.compile(src_tgt, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -844,6 +851,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "M_CODEBOOK": 0,
                     "DELTA_MODE": 0,
                     "SWIZZLE_32_4_4": False,
+                    "CAUTIOUS_MAX_SCALE": 0.0,
                 },
             )
         elif shell_name == "multitensor":
@@ -901,6 +909,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "CAPTURED_SCALARS": False,
                     "UNIFORM_CTAS_PER_TENSOR": 0,
                     "DELTA_MODE": 0,
+                    "CAUTIOUS_MAX_SCALE": 0.0,
                 },
             )
         else:
@@ -949,6 +958,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(
                     "CAPTURED_TENSORS": True,
                     "EPILOGUE": epilogue,
                     "M_CODEBOOK": 0,
+                    "CAUTIOUS_MAX_SCALE": 0.0,
                 },
             )
         comp = triton.compile(src, target=target, options={"num_warps": 4, "num_stages": 1})
@@ -1137,6 +1147,7 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
             "CAPTURED_SCALARS": True,
             "UNIFORM_CTAS_PER_TENSOR": 0,
             "DELTA_MODE": 1,
+            "CAUTIOUS_MAX_SCALE": 0.0,
         }
         if not is_hip:
             src = ASTSource(
@@ -1287,6 +1298,7 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
                 "M_CODEBOOK": 0,
                 "DELTA_MODE": 0,
                 "SWIZZLE_32_4_4": False,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_s = triton.compile(src_s, target=target, options={"num_warps": 2, "num_stages": 1})
@@ -1313,6 +1325,7 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
                 "CAPTURED_SCALARS": True,
                 "UNIFORM_CTAS_PER_TENSOR": 0,
                 "DELTA_MODE": 0,
+                "CAUTIOUS_MAX_SCALE": 0.0,
             },
         )
         comp_m = triton.compile(src_m, target=target, options={"num_warps": 2, "num_stages": 1})
