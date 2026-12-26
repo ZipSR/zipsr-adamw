@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from .runtime.presets import build_zipsr_preset as build_zipsr_preset
     from .runtime.presets import enable_fast_full_ft as enable_fast_full_ft
 
-__version__ = "0.2.8.6"
+__version__ = "0.2.8.7"
 
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "HostAnchorW0": (".anchor", "HostAnchorW0"),

@@ -29,7 +29,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 # Or RLVR preset (row-FP32 v + INT8 m embeddings): build_zipsr_adamw(model, preset="rlvr", lr=5e-6)
 ```
 
-> **Typed Config & `profile=` API (`v0.2.8.6`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
+> **Typed Config & `profile=` API (`v0.2.8.7`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`, including opt-in `cautious_max_scale=4.0` for sparse/RL/noisy fine-tuning). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
 
 > **ROCm / Intel XPU**: On ROCm, keep the Triton wheel bundled with ROCm PyTorch (upstream MIOpen BF16 `Conv1d` limitations apply outside ZipSR's optimizer kernels). On Intel XPU (`torch>=2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
 
@@ -41,7 +41,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 
 ## Benchmarks
 
-Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1` through `v0.2.8.6`; defaults unchanged with `DEFAULT_PHILOX_ROUNDS=7` and `cold_wd_policy="lazy_exact"`):
+Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1` through `v0.2.8.7`; defaults unchanged with `DEFAULT_PHILOX_ROUNDS=7` and `cold_wd_policy="lazy_exact"`):
 
 | Optimizer | 2D Persistent `B/p` | A100 1.5B (VRAM / Step) | A100 3.5B (VRAM / Step) | OLMoE 6.92B (A100) | RX 7800 XT ROCm 6.4 (`124M`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -70,7 +70,13 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 </details>
 
-## Latest Release (`v0.2.8.6`)
+## Latest Release (`v0.2.8.7`)
+
+`v0.2.8.7` completes the Linux engineering standard refactor (`docs/PUBLIC_ABI.json`, `a2o-checkpatch` ratchet `608`, unified `kernels/` and `sync/` trees, quarantined `staging/`, standalone zero-`torch` `tools/zipsr_calc`, `core_total_loc = 15,662 / 16,000`, `core_non_kernels_loc = 7,432 / 8,000`), adds reversible `WeightBranchTable` + `rollback(k)` + Layer-1 GPU signed-ULP delta coalescing (`sync/signed_delta_coalesce.py`) and in-place dirty-block MXFP8/NVFP4 incremental requantization (`sync/dirty_requant.py`), wires opt-in `cautious_max_scale` end-to-end across Dense / MoE3D / plugins / `ExpertPagedZipSR` / `DualPagedMoEHandle` / `build_zipsr_adamw` / `presets`, unifies single-instance `float16` fallback warnings with caller-accurate `stacklevel` across all four paths plus `_NULLABLE_UNSET_KEYS` conflict checks, and closes clean-room 3-perspective red-team gates (`100%` Apache-2.0 headers, `0` errors in dual `mypy` across `104` files, `0` Medium/High `Bandit`, `[tool.coverage]` PR `diff-cover` `82.50%`).
+
+See [`RELEASE_NOTES_v0.2.8.7.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/RELEASE_NOTES_v0.2.8.7.md) and [`CHANGELOG.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md).
+
+### Previous Release (`v0.2.8.6`)
 
 `v0.2.8.6` consolidates Wave B r2 (IEEE-754 `rint` + FTZ-safe `E8M0` `RCEIL`, `ZipSRTailSwitchCallback`, `Qwen3.5-0.8B` Phase 2A `10/10` parity sync), adaptive NVMe FDP `io_alignment_bytes` (capped at `4 MiB`), opt-in `NonFiniteGradGuard` (`dist.all_reduce(MAX)` sync + `(device, dtype)` bucketing), Blackwell `sm_100` env overrides & `D >= 2048` MXFP8 warning, abelian mod-65536 reversible RL deltas (`ZDR1`/`ZDR2`) + `zipsr-calc rl-fleet` v2, `CTRL-EPLB` `SliceGuardTable` (`zdr_layout_v3`, `12/12` TLC TLA+ checks), `ZeroDiff-Muon` `EPILOGUE=4`, and clean-room 3-perspective Red-Team hardening (`647 passed, 3 skipped, 0 failed`; `core_total_loc = 11,919 / 13,000`, `core_non_kernels_loc = 7,999 / 8,000`, `ema_engine_loc = 650`).
 
