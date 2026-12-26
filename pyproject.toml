@@ -82,6 +82,7 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
     "safetensors>=0.4",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 bench = [
     "transformers>=4.40",
