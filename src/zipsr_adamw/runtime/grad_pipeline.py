@@ -27,11 +27,11 @@ import torch.nn as nn
 from ..controller import ZipsrEmb32StepController
 from ..core.primitives import unwrap_local
 from ..core.runtime_hooks import ParamStepStats, StepContext
-from ..distributed.mesh_ddp import DDPTransientFP32GradController
 from ..distributed.fsdp2_controller import (
     FSDP2StepInBackwardController,
     ZeroSyncInBackwardClipper,
 )
+from ..distributed.mesh_ddp import DDPTransientFP32GradController
 
 AccumMode = Literal["native", "transient_fp32", "step_in_backward"]
 DistMode = Literal["single", "ddp", "fsdp2"]

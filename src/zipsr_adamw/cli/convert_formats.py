@@ -19,6 +19,14 @@ import argparse
 import math
 from typing import TYPE_CHECKING, Any
 
+from . import convert_io as _io
+from .convert_io import (
+    _CLI_DEFAULT_BLOCK_SIZE,
+    _KNOWN_BUFFER_LEAF_NAMES,
+    _dedup_tied_weights,
+    _extract_step_int,
+)
+
 if TYPE_CHECKING:
     import torch
     import torch.distributed as dist
@@ -68,17 +76,6 @@ else:
 
 def _ensure_torch() -> None:
     _io._ensure_torch_into(globals())
-
-
-from . import convert_io as _io
-from .convert_io import (
-    _KNOWN_BUFFER_LEAF_NAMES,
-    _dedup_tied_weights,
-    _extract_step_int,
-)
-from .convert_io import (
-    _CLI_DEFAULT_BLOCK_SIZE,
-)
 
 
 def _quantize_dyn4_sqrt_rtn_block(

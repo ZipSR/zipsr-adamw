@@ -24,6 +24,35 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import convert_io as _io
+from .convert_formats import (
+    _build_zipsr_meta,
+    _convert_pair_to_zipsr,
+    _dequantize_bnb_state_pair,
+    _dequantize_torchao_tensor,
+    _dequantize_zipsr_state_entry,
+    _filter_dedup_model_params,
+    _fold_kahan_residual,
+    _infer_param_metadata,
+    _match_model_names_to_flat_order,
+    _tensor_nbytes,
+)
+from .convert_io import (
+    _CLI_DEFAULT_BLOCK_SIZE,
+    _CLI_DEFAULT_MIN_NUMEL,
+    _CLI_DEFAULT_PHILOX_ROUNDS,
+    _CLI_SUPPORTED_MODES,
+    FORBIDDEN_HF_KEY_SUBSTRINGS,
+    _atomic_torch_save,
+    _atomic_write_text,
+    _dedup_tied_weights,
+    _extract_step_int,
+    _load_obj,
+    _parse_size_bytes,
+    _reject_symlink,
+    _save_obj,
+)
+
 if TYPE_CHECKING:
     import torch
     import torch.distributed as dist
@@ -73,36 +102,6 @@ else:
 
 def _ensure_torch() -> None:
     _io._ensure_torch_into(globals())
-
-
-from . import convert_io as _io
-from .convert_formats import (
-    _build_zipsr_meta,
-    _convert_pair_to_zipsr,
-    _dequantize_bnb_state_pair,
-    _dequantize_torchao_tensor,
-    _dequantize_zipsr_state_entry,
-    _filter_dedup_model_params,
-    _fold_kahan_residual,
-    _infer_param_metadata,
-    _match_model_names_to_flat_order,
-    _tensor_nbytes,
-)
-from .convert_io import (
-    _CLI_DEFAULT_BLOCK_SIZE,
-    _CLI_DEFAULT_MIN_NUMEL,
-    _CLI_DEFAULT_PHILOX_ROUNDS,
-    _CLI_SUPPORTED_MODES,
-    FORBIDDEN_HF_KEY_SUBSTRINGS,
-    _atomic_torch_save,
-    _atomic_write_text,
-    _dedup_tied_weights,
-    _extract_step_int,
-    _load_obj,
-    _parse_size_bytes,
-    _reject_symlink,
-    _save_obj,
-)
 
 
 def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:

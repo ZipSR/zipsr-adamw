@@ -53,7 +53,7 @@ from zipsr_adamw.integrations import (
     ZipSRTitanConfig,
     make_zipsr_factory,
 )
-from zipsr_adamw.integrations.torchtitan import match_titan_param_group
+from zipsr_adamw.integrations.trainers import match_titan_param_group
 from zipsr_adamw.kernels import triton_v3
 from zipsr_adamw.quant import philox4x32
 

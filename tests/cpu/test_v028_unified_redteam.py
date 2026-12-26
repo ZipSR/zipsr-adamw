@@ -10,13 +10,14 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
+from tests._helpers.backend_conformance import verify_backend_conformance
 
 from zipsr_adamw import ExpertPagedZipSR, LayerPagedZipSR, ZipSRAdamW
 from zipsr_adamw.cli.convert import _dequantize_zipsr_state_entry
 from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
-from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig, ZipSRTitanOptimizer
+from zipsr_adamw.integrations.trainers import ZipSRTitanConfig, ZipSRTitanOptimizer
 from zipsr_adamw.kernels.backend import (
     DYN_SIGNED_LEVELS_TUPLE,
     WEIGHT_MODE_BF16_SR_NOECO,
@@ -60,7 +61,6 @@ from zipsr_adamw.sync.delta_math import (
 from zipsr_adamw.sync.ring import (
     VersionedDeltaRing,
 )
-from tests._helpers.backend_conformance import verify_backend_conformance
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -218,7 +218,7 @@ def test_rt2_pager_lifecycle_and_rt1_moe3d_plumbing() -> None:
 
     # RT1-P0-4: expert_pager forwards m_codebook='dyn_signed' to launch_zipsr_moe3d_step.
     seen_cb: list[str] = []
-    from zipsr_adamw.distributed import expert_pager as ep_mod
+    from zipsr_adamw.staging.moe_pager import expert_pager_step as ep_mod
 
     orig_launch = ep_mod.launch_zipsr_moe3d_step
 
@@ -245,7 +245,9 @@ def test_rt2_pager_lifecycle_and_rt1_moe3d_plumbing() -> None:
     assert seen_cb == ["dyn_signed"]
 
     # RT2-P0-4: _fetch_active_weight_slice records h_slot.event / d_slot.event in source.
-    hook_src = (REPO_ROOT / "src/zipsr_adamw/distributed/moe_weight_hooks.py").read_text("utf-8")
+    hook_src = (REPO_ROOT / "src/zipsr_adamw/staging/moe_pager/moe_weight_ops.py").read_text(
+        "utf-8"
+    )
     assert hook_src.count("h_slot.event = ev") >= 2 and hook_src.count("d_slot.event = ev") >= 2
 
 

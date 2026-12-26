@@ -36,7 +36,7 @@ from zipsr_adamw.core.runtime_hooks import (
 )
 from zipsr_adamw.distributed.mesh_ddp import DDPTransientFP32GradController
 from zipsr_adamw.distributed.replica_patrol import HSDPReplicaHashPatrol
-from zipsr_adamw.integrations.verl import tag_verl_model_for_zipsr
+from zipsr_adamw.integrations.rlvr import tag_verl_model_for_zipsr
 from zipsr_adamw.monitor import ZipSRMonitor
 from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.runtime.ema import HostPolyakEMA

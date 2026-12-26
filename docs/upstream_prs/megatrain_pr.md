@@ -31,7 +31,7 @@ MegaTrain solves single-GPU VRAM exhaustion by streaming layers from CPU DRAM wh
 ## Proposed Upstream Seams (Zero Hard Dependency)
 
 1. **`infinity/optimizer.py` (`ParameterState` / optimizer builder)**:
-   - Add optional `optimizer_type: "zipsr_host"` branch lazily importing `zipsr_adamw.integrations.megatrain.attach_zipsr_to_megatrain` (raising a clear `ImportError("pip install zipsr-adamw")` only when selected).
+   - Add optional `optimizer_type: "zipsr_host"` branch lazily importing `zipsr_adamw.staging.adapters.megatrain.attach_zipsr_to_megatrain` (raising a clear `ImportError("pip install zipsr-adamw")` only when selected).
    - Preserves `Emb32` / `LN32` / Cautious-exempt tensors in FP32 while demoting eligible 2D trunk master weights (`numel >= 4096`, `numel % 128 == 0`) to `4096`-byte aligned masterless BF16 slabs (`2.0 B/p`) paired with block-128 NF4/Dyn4 4-bit states (`1.0625 B/p`).
 2. **`infinity/model/cpu_master.py` (`CPUMasterModel`)**:
    - Reuses existing `CPUMasterModel.get_parameters()` (falling back to `.parameters()`), `cpu_layers` FQN discovery, and `_sync_params_to_gpu()`.
@@ -44,7 +44,7 @@ MegaTrain solves single-GPU VRAM exhaustion by streaming layers from CPU DRAM wh
 ## Minimal Integration Snippet
 
 ```python
-from zipsr_adamw.integrations.megatrain import attach_zipsr_to_megatrain
+from zipsr_adamw.staging.adapters.megatrain import attach_zipsr_to_megatrain
 
 # Drop-in replacement for DeepSpeedCPUAdam / torch.optim.AdamW on CPUMasterModel
 optimizer = attach_zipsr_to_megatrain(

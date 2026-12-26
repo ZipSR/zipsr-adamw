@@ -22,11 +22,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from ..core.primitives import unwrap_local
-from ..runtime.builder import ZipSRBundle
-from ..runtime.ema import HostPolyakEMA
-from ..runtime.presets import build_zipsr_preset
-from .accelerate import AccelerateZipSRBridge
+from ...core.primitives import unwrap_local
+from ...integrations.trainers import AccelerateZipSRBridge
+from ...runtime.builder import ZipSRBundle
+from ...runtime.ema import HostPolyakEMA
+from ...runtime.presets import build_zipsr_preset
 
 
 class DiffusersHostEMAAdapter:

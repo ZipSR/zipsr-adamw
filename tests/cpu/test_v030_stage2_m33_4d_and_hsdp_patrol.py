@@ -29,24 +29,24 @@ import torch.nn as nn
 
 import zipsr_adamw
 from zipsr_adamw.controller import ZipsrEmb32StepController
-from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.distributed.mesh_ddp import (
     build_zipsr_mp_policy_kwargs,
     clip_grad_norm_4d_mesh,
     deduplicated_mesh_axes,
     make_zipsr_fsdp2_mp_policy,
 )
-from zipsr_adamw.staging.moe_pager.moe_weight_hooks import _offsets_to_topk_index_weights
 from zipsr_adamw.distributed.replica_patrol import compute_tensor_fnv64_xor_ref
 from zipsr_adamw.grouping import is_moe_grouped_tensor
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig, ZipSRTitanOptimizer
+from zipsr_adamw.integrations.trainers import ZipSRTitanConfig, ZipSRTitanOptimizer
 from zipsr_adamw.kernels.triton_moe3d import (
     init_moe3d_expert_state,
     step_moe3d_cpu_ref,
     view_moe_experts_2d,
 )
 from zipsr_adamw.optim import ZipSRAdamW
+from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
+from zipsr_adamw.staging.moe_pager.moe_weight_hooks import _offsets_to_topk_index_weights
 from zipsr_adamw.sync.bridges import (
     default_moe_weight_mapper,
 )

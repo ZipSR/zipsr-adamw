@@ -36,7 +36,7 @@ from zipsr_adamw import (
     ZipSRAdamW,
     build_zipsr_adamw,
 )
-from zipsr_adamw.integrations.verl import ZipSRVerlAdamW, tag_verl_model_for_zipsr
+from zipsr_adamw.integrations.rlvr import ZipSRVerlAdamW, tag_verl_model_for_zipsr
 from zipsr_adamw.kernels import WEIGHT_MODE_BF16_SR_NOECO
 
 _SRC_DIR = str(Path(__file__).resolve().parents[2] / "src")

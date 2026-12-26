@@ -30,8 +30,8 @@ import torch.nn as nn
 import zipsr_adamw
 import zipsr_adamw.distributed as zdist
 from zipsr_adamw.core import primitives as _device
-from zipsr_adamw.distributed.pager import CPUOffloadZipSR
 from zipsr_adamw.distributed.fsdp2_controller import FSDP2StepInBackwardController
+from zipsr_adamw.distributed.pager import CPUOffloadZipSR
 from zipsr_adamw.integrations import (
     ZipSRTrainerMixin,
     ZipSRTRLConfig,
@@ -41,7 +41,7 @@ from zipsr_adamw.integrations import (
     resolve_base_and_lm_head,
     tag_verl_model_for_zipsr,
 )
-from zipsr_adamw.integrations import trl as zipsr_trl
+from zipsr_adamw.integrations import rlvr as zipsr_trl
 from zipsr_adamw.kernels import triton_v3
 from zipsr_adamw.losses.chunked_ce import chunked_per_token_logps_and_entropy
 from zipsr_adamw.optim import ZipSRAdamW

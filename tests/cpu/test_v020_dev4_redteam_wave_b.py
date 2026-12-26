@@ -41,10 +41,9 @@ from zipsr_adamw import (
     validate_or_rescale_ema_norm_for_world_size,
 )
 from zipsr_adamw.grouping import split_zipsr_named_params, split_zipsr_param_groups
-from zipsr_adamw.integrations.axolotl import ZipSRAxolotlPlugin
-from zipsr_adamw.integrations.hf_trainer import make_zipsr_factory
-from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig
+from zipsr_adamw.integrations.trainers import ZipSRTitanConfig, make_zipsr_factory
 from zipsr_adamw.kernels.triton_moe3d import detect_active_expert_mask
+from zipsr_adamw.staging.adapters.axolotl import ZipSRAxolotlPlugin
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_DIR = str(_REPO_ROOT / "src")

@@ -17,9 +17,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from ..core.runtime_hooks import get_expert_pager_cls
-from ..distributed.pager import CPUOffloadZipSR
-from .hf_trainer import ZipSROptimizerFactory, compute_chunked_ce_loss
+from ...core.runtime_hooks import get_expert_pager_cls
+from ...distributed.pager import CPUOffloadZipSR
+from ...integrations.trainers import ZipSROptimizerFactory, compute_chunked_ce_loss
 
 
 def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:

@@ -28,7 +28,7 @@ from torch.utils.checkpoint import checkpoint
 
 import zipsr_adamw
 from zipsr_adamw.distributed import LayerPagedZipSR, estimate_megatrain_vs_zipsr_host_ram
-from zipsr_adamw.integrations import ZipSRHostOptimizer, attach_zipsr_to_megatrain
+from zipsr_adamw.staging.adapters import ZipSRHostOptimizer, attach_zipsr_to_megatrain
 
 
 class _ToyBlock(nn.Module):
@@ -469,7 +469,7 @@ def test_zero_eager_infinity_or_megatrain_imports() -> None:
         "assert loaded_bare == ['zipsr_adamw'], loaded_bare\n"
         "assert 'infinity' not in sys.modules and 'megatrain' not in sys.modules\n"
         "from zipsr_adamw.distributed import LayerPagedZipSR, estimate_megatrain_vs_zipsr_host_ram\n"
-        "from zipsr_adamw.integrations import ZipSRHostOptimizer, attach_zipsr_to_megatrain\n"
+        "from zipsr_adamw.staging.adapters import ZipSRHostOptimizer, attach_zipsr_to_megatrain\n"
         "assert 'infinity' not in sys.modules and 'megatrain' not in sys.modules\n"
         "print('ZERO_MEGATRAIN_COUPLING_OK')\n"
     )

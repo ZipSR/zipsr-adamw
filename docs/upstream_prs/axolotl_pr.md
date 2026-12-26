@@ -43,7 +43,7 @@ Follows the optional-dependency pattern validated in `axolotl #4370` (`2026-12-1
 ```yaml
 optimizer: adamw_torch
 plugins:
-  - zipsr_adamw.integrations.axolotl.ZipSRAxolotlPlugin
+  - zipsr_adamw.staging.adapters.axolotl.ZipSRAxolotlPlugin
 
 zipsr_weight_mode: bf16_sr_noeco
 zipsr_use_cautious: true

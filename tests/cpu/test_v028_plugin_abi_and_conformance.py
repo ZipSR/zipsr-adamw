@@ -20,6 +20,7 @@ from typing import Any
 from unittest.mock import patch
 
 import torch
+from tests._helpers.backend_conformance import verify_backend_conformance
 
 from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_SR_NOECO
@@ -39,7 +40,6 @@ from zipsr_adamw.sync.delta_math import (
     SparseTensorDelta,
     compress_delta_zstd1,
 )
-from tests._helpers.backend_conformance import verify_backend_conformance
 
 
 class _RefPlugin:

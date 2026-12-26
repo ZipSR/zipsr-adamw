@@ -224,8 +224,8 @@ def test_fp32_state_decision_cache_temp_view_guard_and_invariants() -> None:
     assert opt._should_use_fp32_state(p_temp, grp) is False
     assert id(p_temp) not in opt._fp32_state_decision_cache
 
-    lp_src = (SRC_ROOT / "distributed" / "layer_pager.py").read_text(encoding="utf-8")
-    mt_src = (SRC_ROOT / "integrations" / "megatrain.py").read_text(encoding="utf-8")
+    lp_src = (SRC_ROOT / "distributed" / "layer_pager_hooks.py").read_text(encoding="utf-8")
+    mt_src = (SRC_ROOT / "staging" / "adapters" / "megatrain.py").read_text(encoding="utf-8")
     assert "_fp32_state_decision_cache.pop(id(d_w), None)" in lp_src
     assert "_fp32_state_decision_cache.pop(id(d_w), None)" in mt_src
 

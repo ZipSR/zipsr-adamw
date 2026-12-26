@@ -26,7 +26,7 @@ Per live `huggingface/trl` `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.
 
 We would like permission to contribute a lightweight, zero-hard-dependency integration guide / optional recipe pointing `trl` users to **`zipsr-adamw`** (`v0.2.5`, Apache-2.0, `torch>=2.4` only, `arXiv:2612.32866`) for memory-constrained full-parameter `SFTTrainer` and `GRPOTrainer` workloads.
 
-We are **not** requesting changes to core `trl/trainer/sft_trainer.py` or `trl/trainer/grpo_trainer.py` runtime loops unless maintainers prefer an optional hook; `ZipSRSFTTrainer`, `ZipSRGRPOTrainer`, and `chunked_per_token_logps_and_entropy` already live cleanly inside `zipsr_adamw.integrations.trl` and follow standard HF `Trainer` optimizer contracts (`optimizers=(opt, None)` or custom `create_optimizer`).
+We are **not** requesting changes to core `trl/trainer/sft_trainer.py` or `trl/trainer/grpo_trainer.py` runtime loops unless maintainers prefer an optional hook; `ZipSRSFTTrainer`, `ZipSRGRPOTrainer`, and `chunked_per_token_logps_and_entropy` already live cleanly inside `zipsr_adamw.integrations.rlvr` and follow standard HF `Trainer` optimizer contracts (`optimizers=(opt, None)` or custom `create_optimizer`).
 
 ### Why This Helps `trl` (`SFTTrainer` & `GRPOTrainer`) Users
 

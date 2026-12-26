@@ -24,9 +24,10 @@ import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW, build_zipsr_adamw
 from zipsr_adamw.core.grouping_policy import normalize_emb_state_mode
-from zipsr_adamw.integrations.trl import ZipSRTRLConfig, _create_zipsr_optimizer_for_trainer
-from zipsr_adamw.integrations.verl import (
+from zipsr_adamw.integrations.rlvr import (
+    ZipSRTRLConfig,
     ZipSRVerlAdamW,
+    _create_zipsr_optimizer_for_trainer,
     build_verl_tier0_config,
     tag_verl_model_for_zipsr,
 )

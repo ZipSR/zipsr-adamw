@@ -46,7 +46,6 @@ from zipsr_adamw import (
 )
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
 from zipsr_adamw.distributed.fsdp2_controller import FSDP2StepInBackwardController
-from zipsr_adamw.staging.moe_pager.moe_weight_hooks import ExpertLRUCache
 from zipsr_adamw.distributed.replica_patrol import HSDPReplicaHashPatrol
 from zipsr_adamw.kernels import dispatch as step_dispatch
 from zipsr_adamw.losses import (
@@ -61,6 +60,7 @@ from zipsr_adamw.runtime.fp8_cache import (
     attach_torchao_fp8_epilogue,
     make_precomputed_fp8_weight_cls,
 )
+from zipsr_adamw.staging.moe_pager.moe_weight_hooks import ExpertLRUCache
 
 
 def _free_port() -> int:

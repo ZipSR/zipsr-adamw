@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.integrations.llamafactory import (
+from zipsr_adamw.staging.adapters.llamafactory import (
     build_llamafactory_zipsr_optimizer,
     register_llamafactory_v1_plugin,
     unfreeze_llamafactory_stage,
@@ -159,7 +159,7 @@ def test_llamafactory_zero_eager_import() -> None:
     probe = (
         "import sys;"
         f"sys.path[:0] = [{str(REPO_ROOT / 'src')!r}];"
-        "import zipsr_adamw.integrations.llamafactory as lf;"
+        "import zipsr_adamw.staging.adapters.llamafactory as lf;"
         "assert 'llamafactory' not in sys.modules;"
         "assert callable(lf.register_llamafactory_v1_plugin);"
         "print('LF_LAZY_OK')"

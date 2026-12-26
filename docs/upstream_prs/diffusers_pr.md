@@ -51,7 +51,7 @@ Add `"zipsr_adamw"` as an optional lazy choice under `--optimizer` (zero hard de
 ## Questions for Maintainers (Discussion-First)
 
 1. Would you prefer `"zipsr_adamw"` in `examples/dreambooth/train_dreambooth_flux.py` alongside a short row in `docs/source/en/training/overview.md`, or documentation-only first?
-2. Should `zipsr_adamw.integrations.diffusers` helper docs remain purely external while keeping `train_dreambooth_flux.py` minimal?
+2. Should `zipsr_adamw.staging.adapters.diffusers` helper docs remain purely external while keeping `train_dreambooth_flux.py` minimal?
 
 ## Verification Checklist (Post-Discussion Approval)
 

@@ -35,7 +35,9 @@ _RUNTIME_TOP_LEVEL_FILES = frozenset(
 
 _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "core": frozenset({"core"}),
-    "staging": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations", "cli", "staging"}),
+    "staging": frozenset(
+        {"core", "kernels", "losses", "sync", "runtime", "integrations", "cli", "staging"}
+    ),
     "kernels": frozenset({"core", "kernels"}),
     "losses": frozenset({"core", "kernels", "losses"}),
     "sync": frozenset({"core", "kernels", "sync"}),
@@ -269,7 +271,7 @@ def _const_str_bindings(tree: ast.AST) -> dict[str, str]:
 
 def test_ast_zero_zipsr_attr_writes_and_zero_method_type() -> None:
     violations: list[str] = []
-    allowed_owned = {("integrations/trl.py", "_zipsr_cfg")}
+    allowed_owned = {("integrations/rlvr.py", "_zipsr_cfg")}
 
     for path in _iter_python_files(SRC_ROOT):
         rel = path.relative_to(SRC_ROOT).as_posix()
