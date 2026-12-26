@@ -22,8 +22,8 @@ from typing import Any
 
 import torch.nn as nn
 
-from ..runtime.builder import unfreeze_module_for_zipsr
-from .hf_trainer import ZipSROptimizerFactory, ZipSRTrainerMixin
+from ...integrations.trainers import ZipSROptimizerFactory, ZipSRTrainerMixin
+from ...runtime.builder import unfreeze_module_for_zipsr
 
 _VISION_TOWER_PREFIXES: tuple[str, ...] = ("visual", "vision_tower", "vision_model")
 _MM_PROJECTOR_PREFIXES: tuple[str, ...] = (

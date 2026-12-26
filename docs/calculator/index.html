@@ -2584,7 +2584,7 @@
         var useCpuOff = isOff || isDual || isStates;
         var useExpPaged = isDual || isStates;
         var trlLines = [
-          "from zipsr_adamw.integrations.trl import ZipSRSFTTrainer, ZipSRTRLConfig",
+          "from zipsr_adamw.integrations.rlvr import ZipSRSFTTrainer, ZipSRTRLConfig",
           "from trl import SFTConfig",
           "",
           "args = SFTConfig(",
@@ -2609,7 +2609,7 @@
           "# Works on unpatched Axolotl today via plugin hook (post-PR adds optimizer: zipsr_adamw_4bit)",
           "optimizer: adamw_torch",
           "plugins:",
-          "  - zipsr_adamw.integrations.axolotl.ZipSRAxolotlPlugin",
+          "  - zipsr_adamw.staging.adapters.axolotl.ZipSRAxolotlPlugin",
           "",
           "gradient_checkpointing: " + ymlBool(gradCkpt),
           "micro_batch_size: " + bs,
@@ -2639,7 +2639,7 @@
           "    ppo_micro_batch_size_per_gpu: " + bs,
           "    optim:",
           "      _target_: verl.workers.config.FSDPOptimizerConfig",
-          "      optimizer_impl: zipsr_adamw.integrations.verl",
+          "      optimizer_impl: zipsr_adamw.integrations.rlvr",
           "      optimizer: ZipSRVerlAdamW",
           "      lr: 1e-6",
           "      override_optimizer_config:",

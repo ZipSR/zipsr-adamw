@@ -44,7 +44,7 @@ from zipsr_adamw.integrations import (
     ZipSRTitanOptimizer,
     make_zipsr_factory,
 )
-from zipsr_adamw.integrations.torchtitan import match_titan_param_group
+from zipsr_adamw.integrations.trainers import match_titan_param_group
 
 
 def test_zipsr_state_4bit_ops_slice_hash_and_weights_only(tmp_path: Path) -> None:

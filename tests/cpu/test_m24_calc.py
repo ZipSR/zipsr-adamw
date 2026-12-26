@@ -102,14 +102,14 @@ def test_full_grid_and_config_contracts() -> None:
 
                 verl_cfg = res["configs"]["verl"]
                 assert "_target_: verl.workers.config.FSDPOptimizerConfig" in verl_cfg
-                assert "optimizer_impl: zipsr_adamw.integrations.verl" in verl_cfg
+                assert "optimizer_impl: zipsr_adamw.integrations.rlvr" in verl_cfg
                 assert "optimizer: ZipSRVerlAdamW" in verl_cfg
                 assert "override_optimizer_config:" in verl_cfg
-                assert "_target_: zipsr_adamw.integrations.verl.ZipSRVerlAdamW" not in verl_cfg
+                assert "_target_: zipsr_adamw.integrations.rlvr.ZipSRVerlAdamW" not in verl_cfg
 
                 ax_cfg = res["configs"]["axolotl"]
                 assert "optimizer: adamw_torch" in ax_cfg
-                assert "zipsr_adamw.integrations.axolotl.ZipSRAxolotlPlugin" in ax_cfg
+                assert "zipsr_adamw.staging.adapters.axolotl.ZipSRAxolotlPlugin" in ax_cfg
 
 
 def test_qwen3_30b_bf16_cold_weight_default_and_ram_gate() -> None:
@@ -226,9 +226,9 @@ def test_upstream_pr_docs_live_main_compliance() -> None:
 
     verl_txt = (UPSTREAM_DIR / "verl_v1_pr.md").read_text(encoding="utf-8")
     assert "FSDPOptimizerConfig" in verl_txt
-    assert "optimizer_impl: zipsr_adamw.integrations.verl" in verl_txt
+    assert "optimizer_impl: zipsr_adamw.integrations.rlvr" in verl_txt
     assert "autogen-trainer-cfg" in verl_txt
-    assert "_target_: zipsr_adamw.integrations.verl.ZipSRVerlAdamW" not in verl_txt
+    assert "_target_: zipsr_adamw.integrations.rlvr.ZipSRVerlAdamW" not in verl_txt
 
 
 def test_all_8_models_all_4_generated_tabs_instantiate_live() -> None:
@@ -236,9 +236,12 @@ def test_all_8_models_all_4_generated_tabs_instantiate_live() -> None:
     import torch
     import torch.nn as nn
 
-    from zipsr_adamw.integrations.axolotl import ZipSRAxolotlPlugin
-    from zipsr_adamw.integrations.trl import ZipSRTRLConfig
-    from zipsr_adamw.integrations.verl import ZipSRVerlAdamW, tag_verl_model_for_zipsr
+    from zipsr_adamw.integrations.rlvr import (
+        ZipSRTRLConfig,
+        ZipSRVerlAdamW,
+        tag_verl_model_for_zipsr,
+    )
+    from zipsr_adamw.staging.adapters.axolotl import ZipSRAxolotlPlugin
 
     class _DenseStub(nn.Module):
         def __init__(self) -> None:

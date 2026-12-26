@@ -25,7 +25,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from zipsr_adamw.integrations import (
-    ZipSRAxolotlPlugin,
     ZipSRTrainerMixin,
     ZipSRTRLConfig,
     ZipSRVerlAdamW,
@@ -33,12 +32,15 @@ from zipsr_adamw.integrations import (
     compute_chunked_ce_loss,
     make_zipsr_grpo_trainer_cls,
     make_zipsr_sft_trainer_cls,
-    patch_llamafactory_custom_trainer,
     resolve_base_and_lm_head,
     tag_verl_model_for_zipsr,
     verl_chunked_logps_entropy,
 )
 from zipsr_adamw.losses import chunked_per_token_logps_and_entropy
+from zipsr_adamw.staging.adapters import (
+    ZipSRAxolotlPlugin,
+    patch_llamafactory_custom_trainer,
+)
 
 
 class _MiniCausalLM(nn.Module):

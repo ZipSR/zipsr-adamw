@@ -54,7 +54,7 @@ _FLOAT_KEYS_KEY = "_zipsr_float_keys"
 
 def tag_lerobot_policy_for_zipsr(policy: nn.Module) -> int:
     """Stage non-persistent ZipSR safety tags for every parameter of `policy`."""
-    from .verl import tag_verl_model_for_zipsr
+    from .rlvr import tag_verl_model_for_zipsr
 
     return tag_verl_model_for_zipsr(policy)
 

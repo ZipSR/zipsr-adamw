@@ -28,13 +28,8 @@ import torch.nn as nn
 from zipsr_adamw.controller import ZipsrEmb32StepController
 from zipsr_adamw.core.step_cpu import step_moe3d_cpu_ref
 from zipsr_adamw.distributed.pager import CPUOffloadZipSR
-from zipsr_adamw.staging.fdp_storage import (
-    ZipSRIOUringFDPStorageReader,
-    ZipSRIOUringFDPStorageWriter,
-)
-from zipsr_adamw.staging.fdp_storage.iouring_fdp import validate_io_alignment
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.integrations.tail_switch import ZipSRTailSwitchCallback, _unwrap_zipsr_optimizer
+from zipsr_adamw.integrations.trainers import ZipSRTailSwitchCallback, _unwrap_zipsr_optimizer
 from zipsr_adamw.kernels.backend import (
     _BACKEND_PROFILE_CACHE,
     resolve_backend_profile,
@@ -52,6 +47,11 @@ from zipsr_adamw.kernels.muon_int8 import (
 )
 from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.runtime.grad_pipeline import attach_nonfinite_grad_guard
+from zipsr_adamw.staging.fdp_storage import (
+    ZipSRIOUringFDPStorageReader,
+    ZipSRIOUringFDPStorageWriter,
+)
+from zipsr_adamw.staging.fdp_storage.iouring_fdp import validate_io_alignment
 from zipsr_adamw.sync.bridges import (
     apply_vllm_sparse_patch,
     build_vllm_sparse_patch_payload,
@@ -500,9 +500,10 @@ def test_rt2_p2_7_fdp_alignment_cap_and_fd_leak_guard(tmp_path: Path) -> None:
     planner = MagicMock()
     with (
         patch(
-            "zipsr_adamw.staging.fdp_storage.AlignedBuffer", side_effect=OSError("ENOMEM")
+            "zipsr_adamw.staging.fdp_storage.dcp_fdp_reader.AlignedBuffer",
+            side_effect=OSError("ENOMEM"),
         ),
-        patch("zipsr_adamw.staging.fdp_storage.os.close", side_effect=track_close),
+        patch("zipsr_adamw.staging.fdp_storage.dcp_fdp_reader.os.close", side_effect=track_close),
     ):
         with pytest.raises(OSError, match="ENOMEM"):
             reader.read_data(plan, planner)

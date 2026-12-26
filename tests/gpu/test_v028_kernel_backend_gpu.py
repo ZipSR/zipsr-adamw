@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tests._helpers.backend_conformance import verify_backend_conformance
 
 from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, WEIGHT_MODE_BF16_SR_NOECO
 from zipsr_adamw.kernels.epilogue_delta_ema import (
@@ -21,7 +22,6 @@ from zipsr_adamw.sync.delta_math import (
     SparseTensorDelta,
     apply_xor_delta_inplace,
 )
-from tests._helpers.backend_conformance import verify_backend_conformance
 
 pytestmark = [
     pytest.mark.gpu,

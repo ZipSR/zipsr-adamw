@@ -28,18 +28,20 @@ import torch.nn as nn
 import zipsr_adamw
 from zipsr_adamw import PRESET_CONFIGS, build_zipsr_preset
 from zipsr_adamw.integrations import (
-    DiffusersHostEMAAdapter,
     LeRobotHostEMA,
     ZipSRLeRobotOptimizer,
+    tag_lerobot_policy_for_zipsr,
+)
+from zipsr_adamw.integrations.lerobot import _build_lerobot_optimizer_from_params
+from zipsr_adamw.staging.adapters import (
+    DiffusersHostEMAAdapter,
     ZipSRMultimodalOptimizerCallback,
     build_diffusers_zipsr_bundle,
     build_llamafactory_zipsr_optimizer,
-    tag_lerobot_policy_for_zipsr,
     unfreeze_llamafactory_stage,
 )
-from zipsr_adamw.integrations.lerobot import _build_lerobot_optimizer_from_params
-from zipsr_adamw.integrations.llamafactory import register_llamafactory_v1_plugin
-from zipsr_adamw.integrations.ms_swift import register_ms_swift_optimizer
+from zipsr_adamw.staging.adapters.llamafactory import register_llamafactory_v1_plugin
+from zipsr_adamw.staging.adapters.ms_swift import register_ms_swift_optimizer
 
 
 class _MiniVLA(nn.Module):

@@ -258,7 +258,7 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
     env["PYTHONPATH"] = os.pathsep.join([str(stub_dir), src_dir])
     code = (
         "import sys; "
-        "import zipsr_adamw, zipsr_adamw.integrations, zipsr_adamw.integrations.axolotl; "
+        "import zipsr_adamw, zipsr_adamw.integrations, zipsr_adamw.staging.adapters.axolotl; "
         "assert 'axolotl' not in sys.modules; "
         "assert 'torchao' not in sys.modules; "
         "print('LAZY_OK', len(zipsr_adamw.__all__))"

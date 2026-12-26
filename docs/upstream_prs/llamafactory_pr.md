@@ -31,7 +31,7 @@ Matches live `OptimizerPlugin` dict-like `PluginConfig` contract (`optim_config.
 @OptimizerPlugin("zipsr_adamw").register()
 def build_zipsr_adamw_plugin(model: HFModel, optim_config: PluginConfig):
     try:
-        from zipsr_adamw.integrations.llamafactory import build_llamafactory_zipsr_optimizer
+        from zipsr_adamw.staging.adapters.llamafactory import build_llamafactory_zipsr_optimizer
     except ImportError as exc:
         raise ImportError("optimizer='zipsr_adamw' requires `pip install zipsr-adamw`.") from exc
 

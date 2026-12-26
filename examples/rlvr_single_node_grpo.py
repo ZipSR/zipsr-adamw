@@ -16,7 +16,7 @@
 10-line live recipe (requires `trl` + `vllm` installed):
     from transformers import TrainerCallback
     from trl import GRPOConfig
-    from zipsr_adamw.integrations.trl import ZipSRGRPOTrainer, ZipSRTRLConfig
+    from zipsr_adamw.integrations.rlvr import ZipSRGRPOTrainer, ZipSRTRLConfig
     from zipsr_adamw.sync.rlvr import ZipSRWeightSync
 
     cfg = GRPOConfig(output_dir="./out", bf16=True, beta=0.01, use_vllm=True, vllm_mode="colocate")

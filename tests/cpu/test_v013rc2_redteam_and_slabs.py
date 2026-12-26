@@ -49,11 +49,11 @@ from zipsr_adamw import (
     validate_or_rescale_ema_norm_for_world_size,
 )
 from zipsr_adamw.distributed.pager import SLAB_ALIGNMENT_BYTES, _AlignedSlabPool
-from zipsr_adamw.integrations.axolotl import ZipSRAxolotlPlugin
-from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig, match_titan_param_group
-from zipsr_adamw.integrations.verl import ZipSRVerlAdamW, tag_verl_model_for_zipsr
+from zipsr_adamw.integrations.rlvr import ZipSRVerlAdamW, tag_verl_model_for_zipsr
+from zipsr_adamw.integrations.trainers import ZipSRTitanConfig, match_titan_param_group
 from zipsr_adamw.kernels.triton_moe3d import init_moe3d_expert_state
 from zipsr_adamw.kernels.triton_v3 import WEIGHT_MODE_BF16_INT8_KAHAN
+from zipsr_adamw.staging.adapters.axolotl import ZipSRAxolotlPlugin
 
 _PKG_ROOT = Path(__file__).resolve().parents[2]
 
@@ -679,6 +679,6 @@ def test_rt13_14_15_16_integrations_and_exports() -> None:
     with patch(
         "torch.accelerator.current_accelerator", return_value=type("_A", (), {"type": "xpu"})()
     ):
-        from zipsr_adamw.integrations.torchtitan import _check_supported_accelerator
+        from zipsr_adamw.integrations.trainers import _check_supported_accelerator
 
         _check_supported_accelerator()

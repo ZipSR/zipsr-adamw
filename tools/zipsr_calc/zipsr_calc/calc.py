@@ -498,7 +498,7 @@ def _build_snippets(
         '    page_mode="weights_and_states", hot_cache_experts=0,\n' if is_dual_moe else ""
     )
     trl_snippet = (
-        "from zipsr_adamw.integrations.trl import ZipSRSFTTrainer, ZipSRTRLConfig\n"
+        "from zipsr_adamw.integrations.rlvr import ZipSRSFTTrainer, ZipSRTRLConfig\n"
         "from trl import SFTConfig\n"
         "\n"
         "args = SFTConfig(\n"
@@ -524,7 +524,7 @@ def _build_snippets(
         "# Works on unpatched Axolotl today via plugin hook (post-PR adds optimizer: zipsr_adamw_4bit)\n"
         "optimizer: adamw_torch\n"
         "plugins:\n"
-        "  - zipsr_adamw.integrations.axolotl.ZipSRAxolotlPlugin\n"
+        "  - zipsr_adamw.staging.adapters.axolotl.ZipSRAxolotlPlugin\n"
         "\n"
         f"gradient_checkpointing: {str(grad_ckpt).lower()}\n"
         f"micro_batch_size: {bs}\n"
@@ -569,7 +569,7 @@ def _build_snippets(
             f"    ppo_micro_batch_size_per_gpu: {bs}",
             "    optim:",
             "      _target_: verl.workers.config.FSDPOptimizerConfig",
-            "      optimizer_impl: zipsr_adamw.integrations.verl",
+            "      optimizer_impl: zipsr_adamw.integrations.rlvr",
             "      optimizer: ZipSRVerlAdamW",
             "      lr: 1e-6",
             "      override_optimizer_config:",

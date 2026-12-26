@@ -25,7 +25,6 @@ import torch.nn.functional as F
 
 from zipsr_adamw import HostPolyakEMA, ZipSRAdamW
 from zipsr_adamw.cli.convert import main as convert_main
-from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
@@ -36,6 +35,7 @@ from zipsr_adamw.kernels.muon_int8 import (
     launch_muon_int8_prepare,
 )
 from zipsr_adamw.losses import chunked_per_token_logps_and_entropy
+from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.sync.bridges import (
     _sr_cast_fp32_to_bf16_triton_kernel,
     sr_cast_fp32_to_bf16,
