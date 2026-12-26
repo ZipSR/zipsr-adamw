@@ -8,8 +8,8 @@ import pytest
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.runtime.ema import HostPolyakEMA
 from zipsr_adamw.runtime import host_dma
+from zipsr_adamw.runtime.ema import HostPolyakEMA
 
 
 def test_tail_uniform_poly_suffix_and_inv_lr_exact_online_equivalence() -> None:

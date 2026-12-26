@@ -134,7 +134,7 @@ def test_p0_02_capturable_triton_no_float_sync_on_0d_tensors() -> None:
             )
 
     shells_src = (
-        Path(__file__).resolve().parents[2] / "src/zipsr_adamw/core/kernels/shells.py"
+        Path(__file__).resolve().parents[2] / "src/zipsr_adamw/kernels/shells.py"
     ).read_text(encoding="utf-8")
     assert "tl.load(lr_ptr)" in shells_src
     assert "tl.load(step_ptr)" in shells_src

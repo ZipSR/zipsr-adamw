@@ -16,11 +16,9 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import struct
-import warnings
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import torch

@@ -48,8 +48,10 @@ from zipsr_adamw.kernels import backend
 from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.runtime import NonFiniteGradGuard, attach_nonfinite_grad_guard
 from zipsr_adamw.runtime.fp8_cache import (
-    attach_te_fp8_epilogue,
     attach_torchao_fp8_epilogue,
+)
+from zipsr_adamw.runtime.fp8_te import (
+    attach_te_fp8_epilogue,
 )
 
 
@@ -648,7 +650,7 @@ def test_skip_step_short_circuits_subsequent_plugin_on_step_pre() -> None:
 
 
 def test_nonfinite_grad_guard_sparse_csr_and_float8_and_dynamic_capturable() -> None:
-    from zipsr_adamw.runtime.grad_guard import _grads_all_finite, _zero_grads_inplace
+    from zipsr_adamw.runtime.grad_pipeline import _grads_all_finite, _zero_grads_inplace
 
     # sparse_csr finite vs NaN + zeroing.
     csr_ok = torch.tensor([[1.0, 0.0], [0.0, 2.0]], dtype=torch.float32).to_sparse_csr()

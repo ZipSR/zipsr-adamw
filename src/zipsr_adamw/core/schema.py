@@ -25,7 +25,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from .primitives import unwrap_local
 from ..quant import (
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_RTN_ECO050,
@@ -33,7 +32,7 @@ from ..quant import (
     WEIGHT_MODE_FP32_MASTER,
     validate_m_codebook_meta,
 )
-from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
+from .primitives import unwrap_local
 from .runtime_hooks import get_logical_shape
 from .state_subclass import ZipSRState4Bit
 from .step_cpu import moe_expert_state_geometry

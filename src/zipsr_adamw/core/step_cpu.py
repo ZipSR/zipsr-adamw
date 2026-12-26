@@ -16,35 +16,32 @@
 from __future__ import annotations
 
 import math
-from typing import Any, cast
+from typing import Any
 
 import torch
 
-from .primitives import unwrap_local
-from ..quant import (
-    WEIGHT_MODE_BF16_INT8_KAHAN,
-    WEIGHT_MODE_BF16_RTN_ECO050,
-    WEIGHT_MODE_BF16_SR_NOECO,
-    WEIGHT_MODE_FP32_MASTER,
-    m_codebook_levels,
-    quantize_m_rtn_codes,
-    quantize_m_sr_codes,
-)
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DYN4_LEVELS_TUPLE,
     FP32_MAX,
     GUARDED_ABSMAX_EPS,
+    WEIGHT_MODE_BF16_INT8_KAHAN,
+    WEIGHT_MODE_BF16_RTN_ECO050,
+    WEIGHT_MODE_BF16_SR_NOECO,
+    WEIGHT_MODE_FP32_MASTER,
     bf16_half_ulp_f32,
     dequantize_table_block128,
     dyn4_sr_prob_and_quant_nodiv,
     fp32_to_bf16_sr_u16,
+    m_codebook_levels,
     make_codebook_tensor,
     pack_kahan_i8_rtn,
     pack_uint4,
     philox4x32,
+    quantize_m_rtn_codes,
+    quantize_m_sr_codes,
 )
-from .primitives import to_signed_i64
+from .primitives import unwrap_local
 
 
 def is_zero_lr(lr: float | torch.Tensor) -> bool:
@@ -620,8 +617,8 @@ from .step_moe_cpu import (  # noqa: E402, F401
     _step_moe3d_cpu_ref_capturable,
     compute_step_log_decay,
     derive_expert_seed,
-    flush_fp32_foreach_bucket,
     detect_active_expert_mask,
+    flush_fp32_foreach_bucket,
     flush_lazy_expert_decay_state,
     init_moe3d_expert_state,
     moe_expert_state_geometry,

@@ -26,8 +26,8 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.runtime.ema import HostPolyakEMA
 from zipsr_adamw.integrations import ZipSRTailSwitchCallback
+from zipsr_adamw.runtime.ema import HostPolyakEMA
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

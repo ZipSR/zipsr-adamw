@@ -25,10 +25,6 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
-from .core.primitives import get_device_module, is_accelerator_tensor, is_triton_device
-from .core.primitives import has_non_dim0_shard, wrap_like_dtensor
-from .core.primitives import is_dtensor as _is_dtensor
-from .core.primitives import unwrap_local as _unwrap_local
 from .core.config import (
     KernelConfig,
     MoEConfig,
@@ -37,6 +33,18 @@ from .core.config import (
     resolve_optimizer_configs,
 )
 from .core.grouping_policy import resolve_preset
+from .core.primitives import (
+    compute_ddp_sr_step_seed,
+    derive_hsdp_sr_seed,
+    extract_dtensor_shard_coord,
+    get_device_module,
+    has_non_dim0_shard,
+    is_accelerator_tensor,
+    is_triton_device,
+    wrap_like_dtensor,
+)
+from .core.primitives import is_dtensor as _is_dtensor
+from .core.primitives import unwrap_local as _unwrap_local
 from .core.runtime_hooks import (
     StepContext,
     StepControllerProtocol,
@@ -44,9 +52,9 @@ from .core.runtime_hooks import (
     active_monitor_step,
     begin_opt_monitor,
     finish_opt_monitor,
+    get_param_name,
     record_optimizer_step_stats,
 )
-from .core.runtime_hooks import get_param_name
 from .core.schema import (
     MODE_TO_INT as _MODE_TO_INT,
 )
@@ -84,6 +92,7 @@ from .core.step_cpu import (
 from .core.step_cpu import (
     is_zero_lr as _is_zero_lr,
 )
+from .kernels.backend import validate_m_codebook
 from .kernels.dispatch import (
     _is_cuda_capturing,
     apply_target_ema_fp32_param,
@@ -105,7 +114,6 @@ from .kernels.dispatch import (
     try_launch_triton_single,
     validate_add_param_group_dtensor,
 )
-from .kernels.backend import validate_m_codebook
 from .kernels.plugin_api import ZipSRKernelBackend
 from .kernels.triton_v3 import (
     TRITON_ZIPSR_AVAILABLE,
@@ -116,7 +124,6 @@ from .kernels.triton_v3 import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
-from .core.primitives import compute_ddp_sr_step_seed, derive_hsdp_sr_seed, extract_dtensor_shard_coord
 
 __all__ = [
     "SUPPORTED_MODES", "ZIPSRSynthAdamW", "ZIPSR_STATE_SCHEMA_VERSION", "ZipSRAdamW",

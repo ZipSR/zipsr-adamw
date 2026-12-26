@@ -15,21 +15,11 @@ from zipsr_adamw import ExpertPagedZipSR, LayerPagedZipSR, ZipSRAdamW
 from zipsr_adamw.cli.convert import _dequantize_zipsr_state_entry
 from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
-from zipsr_adamw.sync.checkpoint_delta import (
-    export_delta,
-)
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
-from zipsr_adamw.fast_full_ft import FastFullFTBundle
 from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig, ZipSRTitanOptimizer
 from zipsr_adamw.kernels.backend import (
     DYN_SIGNED_LEVELS_TUPLE,
-    NF4_LEVELS_TUPLE,
     WEIGHT_MODE_BF16_SR_NOECO,
-)
-from zipsr_adamw.kernels.plugin_api import (
-    register_kernel_backend,
-    resolve_kernel_backend,
-    unregister_kernel_backend,
 )
 from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16,
@@ -37,10 +27,27 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     allocate_delta_buffers,
     launch_zipsr_delta_epilogue_step,
 )
+from zipsr_adamw.kernels.plugin_api import (
+    register_kernel_backend,
+    resolve_kernel_backend,
+    unregister_kernel_backend,
+)
+from zipsr_adamw.quant import NF4_LEVELS_TUPLE
+from zipsr_adamw.runtime.fp8_cache import (
+    attach_torchao_fp8_epilogue,
+)
+from zipsr_adamw.runtime.fp8_te import (
+    attach_te_fp8_epilogue,
+)
+from zipsr_adamw.runtime.presets import FastFullFTBundle
+from zipsr_adamw.runtime.target_ema import attach_target_encoder_ema_epilogue
 from zipsr_adamw.sync.bridges import (
     apply_vllm_sparse_patch,
     build_vllm_sparse_patch_payload,
     sglang_zipsr_sparse_weight_loader,
+)
+from zipsr_adamw.sync.checkpoint_delta import (
+    export_delta,
 )
 from zipsr_adamw.sync.delta_math import (
     AnchorFullSyncRequired,
@@ -53,8 +60,6 @@ from zipsr_adamw.sync.delta_math import (
 from zipsr_adamw.sync.ring import (
     VersionedDeltaRing,
 )
-from zipsr_adamw.runtime.fp8_cache import attach_te_fp8_epilogue, attach_torchao_fp8_epilogue
-from zipsr_adamw.runtime.target_ema import attach_target_encoder_ema_epilogue
 from zipsr_adamw.testing.backend_conformance import verify_backend_conformance
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

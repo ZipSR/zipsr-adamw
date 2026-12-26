@@ -29,7 +29,6 @@ _RUNTIME_TOP_LEVEL_FILES = frozenset(
     {
         "anchor.py",
         "controller.py",
-        "fast_full_ft.py",
         "monitor.py",
     }
 )

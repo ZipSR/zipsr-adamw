@@ -8,7 +8,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from zipsr_adamw.kernels.shells import zipsr_single_shell_kernel
 from zipsr_adamw.kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
     WEIGHT_MODE_BF16_INT8_KAHAN,
@@ -23,6 +22,7 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     allocate_delta_buffers,
     launch_zipsr_delta_epilogue_step,
 )
+from zipsr_adamw.kernels.shells import zipsr_single_shell_kernel
 from zipsr_adamw.sync.delta_math import (
     SparseTensorDelta,
     apply_xor_delta_inplace,

@@ -27,6 +27,20 @@ from __future__ import annotations
 
 import pytest
 
+from zipsr_adamw.distributed.replica_patrol import triton_bf16_fnv64_hash_kernel
+from zipsr_adamw.kernels.backend import scan_kernel_spills
+from zipsr_adamw.kernels.emb_rowv import _emb_row_v_fp32_m_int8_kernel
+from zipsr_adamw.kernels.epilogue_delta_ema import (
+    zipsr_adamw_4bit_target_ema_v3_kernel,
+)
+from zipsr_adamw.kernels.epilogue_fp8 import (
+    zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
+    zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
+)
+from zipsr_adamw.kernels.muon_int8 import (
+    _muon_bf16_sr_writeback_kernel,
+    _muon_int8_momentum_prepare_kernel,
+)
 from zipsr_adamw.kernels.shells import (
     EPILOGUE_DIRTY_XOR_DELTA,
     EPILOGUE_FP8_MXFP8,
@@ -39,28 +53,14 @@ from zipsr_adamw.kernels.shells import (
     zipsr_mxfp8_dual_shell_kernel,
     zipsr_single_shell_kernel,
 )
-from zipsr_adamw.distributed.replica_patrol import triton_bf16_fnv64_hash_kernel
-from zipsr_adamw.kernels.muon_int8 import (
-    _muon_bf16_sr_writeback_kernel,
-    _muon_int8_momentum_prepare_kernel,
-)
-from zipsr_adamw.sync.bridges import (
-    _sr_cast_fp32_to_bf16_triton_kernel,
-)
-from zipsr_adamw.kernels.backend import scan_kernel_spills
 from zipsr_adamw.kernels.triton_moe3d import zipsr_adamw_4bit_moe3d_v3_kernel
 from zipsr_adamw.kernels.triton_v3 import (
     TRITON_ZIPSR_AVAILABLE,
     zipsr_adamw_4bit_multitensor_v3_kernel,
     zipsr_adamw_4bit_single_v3_kernel,
 )
-from zipsr_adamw.kernels.emb_rowv import _emb_row_v_fp32_m_int8_kernel
-from zipsr_adamw.kernels.epilogue_fp8 import (
-    zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
-    zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
-)
-from zipsr_adamw.kernels.epilogue_delta_ema import (
-    zipsr_adamw_4bit_target_ema_v3_kernel,
+from zipsr_adamw.sync.bridges import (
+    _sr_cast_fp32_to_bf16_triton_kernel,
 )
 
 

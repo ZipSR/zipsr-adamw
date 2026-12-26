@@ -29,8 +29,7 @@ import torch.nn as nn
 
 from ...core.primitives import get_device_module, is_accelerator_tensor
 from ...core.primitives import unwrap_local as _unwrap_local
-from ...core.runtime_hooks import ParamStepStats, StepContext
-from ...core.runtime_hooks import get_host_weight
+from ...core.runtime_hooks import ParamStepStats, StepContext, get_host_weight
 from ...grouping import _DIRECT_EMBED_PARAM_TOKENS, _name_matches_patterns
 from ..host_dma import create_device_event, create_device_stream, safe_pin_memory
 from .aggregators import (

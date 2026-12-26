@@ -25,11 +25,11 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
+from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.shells import (
     _zipsr_mt_cap_prep_kernel,
     zipsr_multitensor_shell_kernel,
 )
-from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 
 pytestmark = [
     pytest.mark.gpu,

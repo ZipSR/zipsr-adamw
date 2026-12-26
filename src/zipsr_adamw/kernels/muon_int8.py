@@ -27,6 +27,8 @@ import math
 
 import torch
 
+from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, to_signed_i64
+from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
     _triton_jit,
@@ -34,19 +36,16 @@ from .backend import (
     triton,
     triton_launch_kwargs,
 )
-from .triton_v3 import (
-    _fp32_to_bf16_sr_u16_triton,
-    _philox4x32_scalar_hi,
-)
-from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
-from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16
 from .epilogue_delta_ema import (
     DELTA_MODE_MONO_TRIT_1ULP,
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
     DeltaBuffers,
 )
-from ..core.primitives import to_signed_i64
+from .triton_v3 import (
+    _fp32_to_bf16_sr_u16_triton,
+    _philox4x32_scalar_hi,
+)
 
 MUON_INT8_BLOCK_SIZE: int = 128
 _I32_MAX: int = (1 << 31) - 1

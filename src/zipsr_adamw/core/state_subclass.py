@@ -24,11 +24,10 @@ import hashlib
 import math
 import pickle
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any, TypeGuard
 
 import torch
-from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
@@ -379,6 +378,8 @@ if hasattr(torch.serialization, "add_safe_globals"):
 
 from .state_ops import (  # noqa: E402
     _op_c10d_forward as _op_c10d_forward,
+)
+from .state_ops import (  # noqa: E402
     _register_builtin_ops as _register_builtin_ops,
 )
 

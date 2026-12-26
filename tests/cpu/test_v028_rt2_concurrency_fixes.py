@@ -28,10 +28,10 @@ from zipsr_adamw.distributed.async_dcp import (
     AsyncSaveHandle,
     AsyncZipSRCheckpointAdapter,
     _DoubleBufferedSlabPool,
-    _PreStagedAsyncStager,
     _SlabSlot,
 )
 from zipsr_adamw.distributed.cpu_offload import CPUOffloadZipSR
+from zipsr_adamw.distributed.dcp_shrink import _PreStagedAsyncStager
 from zipsr_adamw.runtime.ema import HostPolyakEMA
 
 

@@ -37,6 +37,7 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
+from ...core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
 from ...core.primitives import unwrap_local as _unwrap_local
 from ...core.runtime_hooks import get_param_name
 from ...grouping import (
@@ -46,14 +47,13 @@ from ...grouping import (
     promote_embeddings_and_norms_to_fp32,
     split_zipsr_param_groups,
 )
-from ...optim import ZipSRAdamW
-from ...quant import DEFAULT_PHILOX_ROUNDS
-from ...core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
 from ...kernels.muon_int8 import (
     MUON_INT8_BLOCK_SIZE,
     launch_muon_bf16_sr_writeback,
     launch_muon_int8_prepare,
 )
+from ...optim import ZipSRAdamW
+from ...quant import DEFAULT_PHILOX_ROUNDS
 
 _VALID_MUON_MOMENTUM_MODES: tuple[str, ...] = ("fp32", "int8_block128")
 _VALID_MUON_WEIGHT_MODES: tuple[str, ...] = ("fp32", "bf16_sr")

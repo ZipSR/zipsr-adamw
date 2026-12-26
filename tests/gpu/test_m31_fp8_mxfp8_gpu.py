@@ -22,12 +22,6 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.runtime.fp8_cache import (
-    _default_torchao_predicate,
-    attach_te_fp8_epilogue,
-    attach_torchao_fp8_epilogue,
-    make_precomputed_fp8_weight_cls,
-)
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN
 from zipsr_adamw.kernels.epilogue_fp8 import (
@@ -39,6 +33,14 @@ from zipsr_adamw.kernels.epilogue_fp8 import (
     quantize_mxfp8_ue8m0_rowwise_ref,
     zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
     zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
+)
+from zipsr_adamw.runtime.fp8_cache import (
+    _default_torchao_predicate,
+    attach_torchao_fp8_epilogue,
+    make_precomputed_fp8_weight_cls,
+)
+from zipsr_adamw.runtime.fp8_te import (
+    attach_te_fp8_epilogue,
 )
 
 pytestmark = [

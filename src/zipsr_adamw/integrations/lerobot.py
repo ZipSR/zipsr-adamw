@@ -34,7 +34,6 @@ import torch
 import torch.nn as nn
 
 from ..core.runtime_hooks import get_staged_param_tags
-from ..runtime.ema import HostPolyakEMA
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     _build_groups_from_named_params,
@@ -44,6 +43,7 @@ from ..grouping import (
 )
 from ..optim import ZipSRAdamW
 from ..runtime.builder import build_zipsr_adamw, unfreeze_module_for_zipsr
+from ..runtime.ema import HostPolyakEMA
 
 _REGISTERED_LEROBOT_CLS: type[Any] | None = None
 _META_JSON_KEY = "_zipsr_meta_json"

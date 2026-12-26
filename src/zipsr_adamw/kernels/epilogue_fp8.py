@@ -24,6 +24,21 @@ from typing import Any
 
 import torch
 
+from ..core.primitives import to_signed_i64
+from ..core.runtime_hooks import register_fp8_epilogue_launcher
+from ..core.step_cpu import step_quant_cpu_or_eager
+from ..quant import ADAMW4BIT_BLOCK_SIZE
+from .backend import (
+    TRITON_ZIPSR_AVAILABLE,
+    advance_step_and_validate_lr,
+    build_zipsr_v3_l1_tables,
+    extract_and_validate_4bit_state,
+    prepare_triton_launch_env,
+    resolve_backend_profile,
+    triton,
+    triton_launch_kwargs,
+    validate_triton_kernel_dtypes,
+)
 from .shells import (
     check_epilogue_supported,
 )
@@ -40,21 +55,6 @@ from .step_device import (
     FP8_SUBMODE_MXFP8_ROWWISE,
     _f32_to_e8m0_rceil_triton,
 )
-from ..core.runtime_hooks import register_fp8_epilogue_launcher
-from ..core.step_cpu import step_quant_cpu_or_eager
-from .backend import (
-    TRITON_ZIPSR_AVAILABLE,
-    advance_step_and_validate_lr,
-    build_zipsr_v3_l1_tables,
-    extract_and_validate_4bit_state,
-    prepare_triton_launch_env,
-    resolve_backend_profile,
-    triton,
-    triton_launch_kwargs,
-    validate_triton_kernel_dtypes,
-)
-from ..quant import ADAMW4BIT_BLOCK_SIZE
-from ..core.primitives import to_signed_i64
 
 SUPPORTED_FP8_EPILOGUE_MODES: tuple[str, ...] = (
     "mxfp8_ue8m0_rowwise",

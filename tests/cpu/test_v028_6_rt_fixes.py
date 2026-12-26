@@ -34,18 +34,24 @@ from zipsr_adamw.distributed.dcp_fdp_writer import (
 )
 from zipsr_adamw.distributed.iouring_fdp import validate_io_alignment
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.kernels.muon_int8 import (
-    decode_e8m0_to_f32,
-    encode_f32_to_e8m0,
-    launch_muon_int8_prepare,
-)
 from zipsr_adamw.integrations.tail_switch import ZipSRTailSwitchCallback, _unwrap_zipsr_optimizer
 from zipsr_adamw.kernels.backend import (
     _BACKEND_PROFILE_CACHE,
     resolve_backend_profile,
     triton_launch_kwargs,
 )
+from zipsr_adamw.kernels.epilogue_delta_ema import (
+    DELTA_MODE_MONO_TRIT_1ULP,
+    DeltaBuffers,
+    advance_step_and_validate_lr,
+)
+from zipsr_adamw.kernels.muon_int8 import (
+    decode_e8m0_to_f32,
+    encode_f32_to_e8m0,
+    launch_muon_int8_prepare,
+)
 from zipsr_adamw.optim import ZipSRAdamW
+from zipsr_adamw.runtime.grad_pipeline import attach_nonfinite_grad_guard
 from zipsr_adamw.sync.bridges import (
     apply_vllm_sparse_patch,
     build_vllm_sparse_patch_payload,
@@ -64,12 +70,6 @@ from zipsr_adamw.sync.delta_math import (
 )
 from zipsr_adamw.sync.ring import (
     SliceGuardTable,
-)
-from zipsr_adamw.runtime.grad_guard import attach_nonfinite_grad_guard
-from zipsr_adamw.kernels.epilogue_delta_ema import (
-    DELTA_MODE_MONO_TRIT_1ULP,
-    DeltaBuffers,
-    advance_step_and_validate_lr,
 )
 
 

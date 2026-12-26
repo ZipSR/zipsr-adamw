@@ -29,8 +29,8 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ExpertPagedZipSR, HostPolyakEMA, ZipSRAdamW
-from zipsr_adamw.runtime.ema import _materialize_dtensor, _unwrap_local
 from zipsr_adamw.grouping import split_zipsr_named_params, split_zipsr_param_groups
+from zipsr_adamw.runtime.ema import _materialize_dtensor, _unwrap_local
 
 _SRC_DIR = str(Path(__file__).resolve().parents[2] / "src")
 

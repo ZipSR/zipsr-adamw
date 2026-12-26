@@ -16,14 +16,14 @@
 from __future__ import annotations
 
 from ...core.primitives import unwrap_local as _unwrap_local
-from .aggregators import ShadowAggregator, _MAX_SCRATCH_F32_ELEMS
+from .aggregators import _MAX_SCRATCH_F32_ELEMS, ShadowAggregator
 from .dcp import _HostEMADCPStateful, _materialize_dtensor
 from .engine import HostPolyakEMA
-from .multi_ema import HostEDM2MultiEMA
 from .schedules import (
     EDM2_MAX_SIGMA_REL,
     DecaySchedule,
     EMAMode,
+    HostEDM2MultiEMA,
     SWAWeightMode,
     edm2_exp_to_std,
     edm2_std_to_exp,
