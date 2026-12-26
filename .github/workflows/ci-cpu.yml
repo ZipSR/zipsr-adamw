@@ -56,6 +56,9 @@ jobs:
       - name: Verify GitHub Actions SHA pinning
         run: .venv-lint/bin/python -B scripts/check_github_actions_pins.py .github/workflows/*.yml
 
+      - name: A2O checkpatch ratchet gate
+        run: python3 -B scripts/a2o_checkpatch.py --ratchet
+
   cpu-tests:
     name: cpu-tests (${{ matrix.name }})
     runs-on: ubuntu-latest

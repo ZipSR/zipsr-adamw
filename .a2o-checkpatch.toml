@@ -1,0 +1,63 @@
+# A2O Labs checkpatch configuration for zipsr-adamw.
+# Pure-stdlib static architecture and code-hygiene gate (`scripts/a2o_checkpatch.py`).
+
+package_root = "src/zipsr_adamw"
+tests_root = "tests"
+public_abi_snapshot = "docs/PUBLIC_ABI.json"
+staging_dir = "staging"
+generated_allowlist = []
+
+[layers]
+# Unidirectional dependency DAG: layer 0 <- layer 1 <- layer 2 <- layer 3 <- __init__.py
+# Layer 0: core algorithms, state schema, primitives
+layer0_dirs = ["core"]
+layer0_files = [
+    "_device.py",
+    "_dtensor.py",
+    "grouping.py",
+    "optim.py",
+    "quant.py",
+    "seed.py",
+]
+
+# Layer 1: single canonical device kernels tree
+layer1_dirs = ["kernels"]
+layer1_files = []
+
+# Layer 2: runtime orchestration, sync/delta, distributed, losses
+layer2_dirs = ["runtime", "sync", "distributed", "losses", "delta"]
+layer2_files = [
+    "anchor.py",
+    "controller.py",
+    "ema.py",
+    "fast_full_ft.py",
+    "monitor.py",
+    "presets.py",
+]
+
+# Layer 3: framework integrations, CLI entrypoints, testing helpers
+layer3_dirs = ["integrations", "cli", "testing"]
+layer3_files = []
+
+[compat_exceptions]
+# Top-level __init__.py `_COMPAT_EXPORTS` string table may resolve `.staging.*` lazily until v0.3.0.
+allow_init_compat_staging_until = "v0.3.0"
+
+[thresholds]
+core_soft_loc = 400
+core_hard_loc = 600
+noncore_soft_loc = 600
+noncore_hard_loc = 800
+max_tokens_per_line = 14.0
+shim_max_logical_loc = 60
+namespace_init_max_logical_loc = 40
+max_nesting = 3
+triton_max_nesting = 4
+fn_soft_loc = 60
+fn_hard_loc = 100
+fn_soft_locals = 10
+fn_hard_locals = 15
+triton_fn_soft_loc = 150
+triton_fn_hard_loc = 240
+max_elif_chain = 4
+fossil_test_regex = '^test_(v\d+|m\d{2}|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|pathA|redteam)'

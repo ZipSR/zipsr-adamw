@@ -1,0 +1,1990 @@
+{
+  "baseline_commit": "cbf1c20",
+  "core_schema": {
+    "conditional_meta_keys": [
+      "emb_state_mode",
+      "triton_kernel_version",
+      "expert_chunked_3d",
+      "ema_world_size",
+      "m_codebook",
+      "param_shapes"
+    ],
+    "module": "zipsr_adamw.core.schema",
+    "required_meta_keys": [
+      "schema_version",
+      "mode",
+      "block_size",
+      "philox_rounds",
+      "use_l1_lut",
+      "use_cautious",
+      "cautious_2d_only",
+      "m_nf4_sr",
+      "emb_state_fp32"
+    ],
+    "state_key_expected_dtypes": {
+      "ema_grad_norm": "torch.float32",
+      "ema_norm_step": "torch.int64",
+      "exp_avg": "torch.float32",
+      "exp_avg_sq": "torch.float32",
+      "expert_log_decay_acc": "torch.float32",
+      "expert_steps": "torch.int64",
+      "kahan_i8": "torch.int8",
+      "m_q": "torch.uint8",
+      "m_q_i8": "torch.int8",
+      "m_scale": "torch.float32",
+      "m_scale_i8": "torch.float32",
+      "v_q": "torch.uint8",
+      "v_row": "torch.float32",
+      "v_scale": "torch.float32"
+    },
+    "state_schema_version": 2,
+    "supported_modes": [
+      "fp32_master",
+      "bf16_sr_noeco",
+      "bf16_int8_kahan",
+      "bf16_rtn_eco050"
+    ]
+  },
+  "external_pr_locks": {
+    "huggingface_lerobot_pr_5829": {
+      "grouping_function": {
+        "module": "zipsr_adamw.grouping",
+        "name": "split_zipsr_named_params",
+        "params": [
+          {
+            "default_canonical": null,
+            "has_default": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "named_parameters"
+          },
+          {
+            "default_canonical": null,
+            "has_default": false,
+            "kind": "KEYWORD_ONLY",
+            "name": "lr"
+          },
+          {
+            "default_canonical": "0.1",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "weight_decay"
+          },
+          {
+            "default_canonical": "(0.9, 0.999)",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "betas"
+          },
+          {
+            "default_canonical": "1e-08",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "eps"
+          },
+          {
+            "default_canonical": "True",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "promote_embeddings"
+          },
+          {
+            "default_canonical": "True",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "promote_norms"
+          },
+          {
+            "default_canonical": "False",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "emb_state_fp32"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "emb_state_mode"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "exempt_cautious_patterns"
+          },
+          {
+            "default_canonical": "True",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "no_decay_1d"
+          },
+          {
+            "default_canonical": "128",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "block_size"
+          },
+          {
+            "default_canonical": "65536",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "conv_fp32_max_numel"
+          },
+          {
+            "default_canonical": "1048576",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "adaln_fp32_max_numel"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "lr_rules"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "param_overrides"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "param_module_map"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "conv_ids"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "adaln_ids"
+          },
+          {
+            "default_canonical": "False",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "promote_ssm_conv_fp32"
+          },
+          {
+            "default_canonical": "None",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "profile"
+          }
+        ]
+      },
+      "lerobot_module": {
+        "all_exports": [
+          "LeRobotHostEMA",
+          "ZipSRLeRobotOptimizer",
+          "build_lerobot_zipsr_bundle",
+          "register_lerobot_zipsr_optimizer",
+          "tag_lerobot_policy_for_zipsr",
+          "unfreeze_lerobot_stage"
+        ],
+        "module": "zipsr_adamw.integrations.lerobot",
+        "optimizer_init_params": [
+          {
+            "default_canonical": null,
+            "has_default": false,
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "name": "params"
+          },
+          {
+            "default_canonical": "True",
+            "has_default": true,
+            "kind": "KEYWORD_ONLY",
+            "name": "safetensors_compat"
+          },
+          {
+            "default_canonical": null,
+            "has_default": false,
+            "kind": "VAR_KEYWORD",
+            "name": "kwargs"
+          }
+        ],
+        "required_exports": [
+          "LeRobotHostEMA",
+          "ZipSRLeRobotOptimizer",
+          "register_lerobot_zipsr_optimizer",
+          "tag_lerobot_policy_for_zipsr"
+        ]
+      }
+    }
+  },
+  "plugin_api": {
+    "entry_point_group": "zipsr_adamw.kernel_backends",
+    "env_kernel_backend": "ZIPSR_KERNEL_BACKEND",
+    "frozen_exports": [
+      "ENTRY_POINT_GROUP",
+      "ENV_KERNEL_BACKEND",
+      "STATE_LAYOUT_CONTRACT",
+      "SUPPORTED_SCALAR_ABIS",
+      "TritonZipSRKernelBackend",
+      "ZipSRFlatArenaKernelBackend",
+      "ZipSRKernelBackend",
+      "ZipSRMultiTensorKernelBackend",
+      "discover_kernel_backends",
+      "get_backend_v2_capabilities"
+    ],
+    "module": "zipsr_adamw.kernels.plugin_api",
+    "state_layout_contract": {
+      "block_size": 128,
+      "nibble_order": "lo_even_hi_odd",
+      "v_scale_domain": "v"
+    },
+    "supported_scalar_abis": [
+      "plugin_0d",
+      "sleek"
+    ]
+  },
+  "schema_version": 1,
+  "serialization_invariants": {
+    "ZipSRState4Bit_module": "zipsr_adamw.core.state_subclass"
+  },
+  "top_level_all": [
+    "HostAnchorW0",
+    "HostPolyakEMA",
+    "LayerPagedZipSR",
+    "MuonWithZipSRAux",
+    "ZipSRAdamW",
+    "ZipSRBundle",
+    "ZipSRMonitor",
+    "ZipSRState4Bit",
+    "__version__",
+    "build_zipsr_adamw",
+    "build_zipsr_preset",
+    "chunked_linear_cross_entropy",
+    "enable_fast_full_ft",
+    "split_zipsr_param_groups"
+  ],
+  "top_level_exports": {
+    "HostAnchorW0": {
+      "defining_module": "zipsr_adamw.anchor",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": "'bf16'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "storage_dtype"
+        },
+        {
+          "default_canonical": "0.01",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "anchor_decay"
+        },
+        {
+          "default_canonical": "16",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "pull_every"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "anchor_2d_only"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "pin_anchor"
+        },
+        {
+          "default_canonical": "64.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "staging_chunk_mb"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "exclude_patterns"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sr_seed"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "skip_cold_experts"
+        }
+      ]
+    },
+    "HostPolyakEMA": {
+      "defining_module": "zipsr_adamw.runtime.ema.engine",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": "0.999",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "decay"
+        },
+        {
+          "default_canonical": "'ema'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mode"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "update_every"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "update_interval"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "warmup_steps"
+        },
+        {
+          "default_canonical": "16",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "window_size"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "pin_shadow"
+        },
+        {
+          "default_canonical": "64",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "staging_chunk_mb"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "async_cpu_thread"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "include_buffers"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "trainable_only"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "restore_row_rms"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sigma_rel"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "gamma"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "decay_schedule"
+        },
+        {
+          "default_canonical": "1.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "inv_gamma"
+        },
+        {
+          "default_canonical": "0.75",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "power"
+        },
+        {
+          "default_canonical": "0.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "min_decay"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "update_after_step"
+        },
+        {
+          "default_canonical": "'uniform'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "swa_weight_mode"
+        }
+      ]
+    },
+    "LayerPagedZipSR": {
+      "defining_module": "zipsr_adamw.distributed.layer_pager",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "layers"
+        },
+        {
+          "default_canonical": "0.0001",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lr"
+        },
+        {
+          "default_canonical": "(0.9, 0.95)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "0.1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "'bf16_sr_noeco'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mode"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "pin_memory"
+        },
+        {
+          "default_canonical": "2",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "prefetch_depth"
+        },
+        {
+          "default_canonical": "4096",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "min_numel"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "demote_to_bf16"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "auto_checkpoint"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_fp32"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_mode"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_dtypes"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "VAR_KEYWORD",
+          "name": "optimizer_kwargs"
+        }
+      ]
+    },
+    "MuonWithZipSRAux": {
+      "defining_module": "zipsr_adamw.integrations.muon",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": "0.02",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_lr"
+        },
+        {
+          "default_canonical": "0.0003",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_lr"
+        },
+        {
+          "default_canonical": "0.1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_weight_decay"
+        },
+        {
+          "default_canonical": "(0.9, 0.95)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "momentum"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "nesterov"
+        },
+        {
+          "default_canonical": "5",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ns_steps"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "adjust_lr"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_momentum_mode"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_weight_mode"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_scale_dtype"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_adjust_lr_mode"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "global_seed"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "philox_rounds"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_embeddings"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_norms"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_dtypes"
+        },
+        {
+          "default_canonical": "('lm_head', 'embed_tokens', 'embeddings', 'embed_tokens_per_layer', 'ngram_embedding', 'position_embedding_table', 'wte', 'wpe', 'tok_embeddings', 'word_embeddings', 'position_embeddings', 'per_layer_input_gate', 'block_inject_weight', 'input_mix_weight_down', 'input_mix_weight_up', 'index_qk_proj', 'o_norm', 'g_norm', 'router', 'mlp.gate', 'gate', 'shared_expert_gate', 'conv', 'conv1d', 'q_conv1d', 'k_conv1d', 'v_conv1d', 'short_conv', 'dconv', 'causal_conv', 'a_log', 'dt_bias', 'in_proj_a', 'in_proj_b', 'a_proj', 'b_proj')",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "exempt_patterns"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_fp32"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cautious_2d_only"
+        },
+        {
+          "default_canonical": "'bf16_sr_noeco'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mode"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_triton"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cautious"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_optimizer"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_optimizer_factory"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_kwargs"
+        }
+      ]
+    },
+    "ZipSRAdamW": {
+      "defining_module": "zipsr_adamw.optim",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "params"
+        },
+        {
+          "default_canonical": "0.001",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "lr"
+        },
+        {
+          "default_canonical": "(0.9, 0.999)",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "profile"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "precision"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "kernel"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "moe"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "quiet_startup_summary"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mode"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "block_size"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "min_numel"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cautious"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cautious_2d_only"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "exempt_cautious_param_ids"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "m_nf4_sr"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "m_codebook"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_fp32"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_mode"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "preset"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eco_ef_gain"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eco_ef_cap"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "philox_rounds"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_triton"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_l1_lut"
+        },
+        {
+          "default_canonical": "'v3'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_kernel_version"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_num_warps"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_num_stages"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_maxnreg"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_waves_per_eu"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "blocks_per_program"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mt_max_numel"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mt_cache_max_entries"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_hw_bf16_sr"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "capturable"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "global_seed"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sharded_optimizer"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "rank"
+        },
+        {
+          "default_canonical": "'packed'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "state_format"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "step_controller"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "monitor"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "warn_untagged_params"
+        },
+        {
+          "default_canonical": "'summary'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "warn_non_multiple"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "expert_chunked_3d"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lazy_expert_step"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cold_wd_policy"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "kernel_backend"
+        }
+      ]
+    },
+    "ZipSRBundle": {
+      "defining_module": "zipsr_adamw.runtime.builder",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "optimizer"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "controller"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "ddp_controller"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "emb_param_ids"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "norm_param_ids"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "ema"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "target_ema_handle"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "anchor"
+        },
+        {
+          "default_canonical": "<FACTORY>",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "grouping_summary"
+        }
+      ]
+    },
+    "ZipSRMonitor": {
+      "defining_module": "zipsr_adamw.monitor",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": "'cpu'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "device"
+        },
+        {
+          "default_canonical": "256",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ring_capacity"
+        },
+        {
+          "default_canonical": "50",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "flush_every"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "enabled"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sinks"
+        }
+      ]
+    },
+    "ZipSRState4Bit": {
+      "defining_module": "zipsr_adamw.core.state_subclass",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "codes"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "scale"
+        },
+        {
+          "default_canonical": "'nf4'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "kind"
+        },
+        {
+          "default_canonical": "()",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "shape"
+        },
+        {
+          "default_canonical": "128",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "block_size"
+        },
+        {
+          "default_canonical": "torch.float32",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "dtype"
+        }
+      ]
+    },
+    "__version__": {
+      "defining_module": "zipsr_adamw",
+      "kind": "constant",
+      "params": []
+    },
+    "build_zipsr_adamw": {
+      "defining_module": "zipsr_adamw.runtime.builder",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": "0.001",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lr"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "(0.9, 0.999)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "profile"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "precision"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "kernel"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "moe"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mode"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cautious"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cautious_2d_only"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "exempt_cautious_patterns"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_embeddings"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_norms"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cast_2d_to_bf16"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "m_nf4_sr"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "m_codebook"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_fp32"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_mode"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "preset"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eco_ef_gain"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eco_ef_cap"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_triton"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_l1_lut"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_num_warps"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_num_stages"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_maxnreg"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "triton_waves_per_eu"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "blocks_per_program"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mt_max_numel"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "capturable"
+        },
+        {
+          "default_canonical": "1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "grad_accum"
+        },
+        {
+          "default_canonical": "'auto'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_transient_fp32_grad"
+        },
+        {
+          "default_canonical": "5",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "transient_fp32_min_grad_accum"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "scale_grads_by_inv_ga"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "step_in_backward"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "max_grad_norm"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "per_param_clip_norm"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lagged_global_clip"
+        },
+        {
+          "default_canonical": "0.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lagged_clip_ema_beta"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_ddp_transient_hook"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ddp_async_comm"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "process_group"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "scaler"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "global_seed"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sharded_optimizer"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "rank"
+        },
+        {
+          "default_canonical": "'packed'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "state_format"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "create_step_controller"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "expert_chunked_3d"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lazy_expert_step"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cold_wd_policy"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "monitor"
+        },
+        {
+          "default_canonical": "65536",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "conv_fp32_max_numel"
+        },
+        {
+          "default_canonical": "1048576",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "adaln_fp32_max_numel"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_ssm_conv_fp32"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lr_rules"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "param_overrides"
+        },
+        {
+          "default_canonical": "'summary'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "warn_non_multiple"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "log_grouping_summary"
+        },
+        {
+          "default_canonical": "0.15",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_warn_threshold"
+        }
+      ]
+    },
+    "build_zipsr_preset": {
+      "defining_module": "zipsr_adamw.runtime.presets",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "preset"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "target_encoder"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "enable_ema"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ema_kwargs"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "target_ema_kwargs"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "enable_anchor"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "anchor_kwargs"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "VAR_KEYWORD",
+          "name": "overrides"
+        }
+      ]
+    },
+    "chunked_linear_cross_entropy": {
+      "defining_module": "zipsr_adamw.losses.chunked_ce",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "hidden"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "lm_head"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "labels"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "bias"
+        },
+        {
+          "default_canonical": "-100",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ignore_index"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "shift_labels"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "n_items"
+        },
+        {
+          "default_canonical": "0.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "label_smoothing"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "logit_softcapping"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "logit_scale_multiply"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "logit_scale_divide"
+        },
+        {
+          "default_canonical": "0.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "z_loss"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "z_loss_weight"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "chunk_size"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "chunk_tokens"
+        },
+        {
+          "default_canonical": "32.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "target_mb"
+        },
+        {
+          "default_canonical": "'mean'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "reduction"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fsdp2_unshard"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "_precomputed_zero_anchor"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "_skip_zero_anchor"
+        }
+      ]
+    },
+    "enable_fast_full_ft": {
+      "defining_module": "zipsr_adamw.fast_full_ft",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": "1e-05",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lr"
+        },
+        {
+          "default_canonical": "'sft_low_forget'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "preset"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_liger"
+        },
+        {
+          "default_canonical": "'zipsr'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lm_head_backend"
+        },
+        {
+          "default_canonical": "'auto'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "packing"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "step_in_backward"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "activation_offload"
+        },
+        {
+          "default_canonical": "65536",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "activation_offload_min_bytes"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "pin_memory"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "anchor_decay"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_ema"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "consumer_vram_gb"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "gradient_checkpointing"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ema_kwargs"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "anchor_kwargs"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "VAR_KEYWORD",
+          "name": "kwargs"
+        }
+      ]
+    },
+    "split_zipsr_param_groups": {
+      "defining_module": "zipsr_adamw.grouping",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "KEYWORD_ONLY",
+          "name": "lr"
+        },
+        {
+          "default_canonical": "0.1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "(0.9, 0.999)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_embeddings"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_norms"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_dtypes"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_fp32"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_mode"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "exempt_cautious_patterns"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "no_decay_1d"
+        },
+        {
+          "default_canonical": "128",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "block_size"
+        },
+        {
+          "default_canonical": "65536",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "conv_fp32_max_numel"
+        },
+        {
+          "default_canonical": "1048576",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "adaln_fp32_max_numel"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "lr_rules"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "param_overrides"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_ssm_conv_fp32"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "profile"
+        },
+        {
+          "default_canonical": "0.05",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "max_fp32_non_emb_2d_ratio"
+        },
+        {
+          "default_canonical": "'warn'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_guard_action"
+        }
+      ]
+    }
+  }
+}
