@@ -243,6 +243,7 @@ def _moe3d_expert_step_math(
     philox_rounds: int,
     nz_lr_t: torch.Tensor | None = None,
     catchup_f: float | torch.Tensor = 1.0,
+    cautious_max_scale: float | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None
 ]:
@@ -263,7 +264,8 @@ def _moe3d_expert_step_math(
         cm = ((m_b * g_b) > 0.0).to(dtype=torch.float32) * v_b
         act = torch.clamp(cm.sum(dim=1, keepdim=True), min=1.0)
         v_cnt = torch.clamp(v_b.sum(dim=1, keepdim=True), min=1.0)
-        upd = (upd.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE) * cm * (v_cnt / act)).reshape(-1)
+        c_scale = torch.clamp(v_cnt / act, max=float(cautious_max_scale)) if cautious_max_scale is not None else (v_cnt / act)  # fmt: skip
+        upd = (upd.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE) * cm * c_scale).reshape(-1)
 
     r0, r1, r2, r3 = philox4x32(e_seed, pair_offs, step_counter=step_arg, n_rounds=philox_rounds)
     is_cap = isinstance(lr_f, torch.Tensor)
@@ -384,7 +386,7 @@ def _step_moe3d_cpu_ref_capturable(
     eps: float, weight_decay: float, eco_ef_gain: float, eco_ef_cap: float, base_seed: int,
     weight_mode: int, use_cautious: bool, m_stochastic: bool, m_codebook: str = "nf4",
     lazy_expert_step: bool, active_expert_mask: torch.Tensor | None,
-    lr_scale: torch.Tensor | float | None, philox_rounds: int, cold_wd_policy: str = "lazy_exact",
+    lr_scale: torch.Tensor | float | None, philox_rounds: int, cold_wd_policy: str = "lazy_exact", cautious_max_scale: float | None = None,
 ) -> torch.Tensor:  # fmt: skip
     """Zero-`.item()` pure-tensor reference matching `CAPTURED_TENSORS=True` MoE3D semantics."""
     # fmt: off
@@ -396,7 +398,7 @@ def _step_moe3d_cpu_ref_capturable(
         m_codebook=m_codebook, lazy_expert_step=lazy_expert_step,
         active_expert_mask=active_expert_mask, expert_id_map=None, lr_scale=lr_scale,
         sparse_pg_indexing=False, philox_rounds=philox_rounds, use_cap=True,
-        cold_wd_policy=cold_wd_policy,
+        cold_wd_policy=cold_wd_policy, cautious_max_scale=cautious_max_scale,
     ))
     # fmt: on
 
@@ -408,7 +410,7 @@ def _run_moe3d_cpu_ref(
     weight_mode: int, use_cautious: bool, m_stochastic: bool, m_codebook: str,
     lazy_expert_step: bool, active_expert_mask: torch.Tensor | None,
     expert_id_map: torch.Tensor | None, lr_scale: torch.Tensor | float | None,
-    sparse_pg_indexing: bool, philox_rounds: int, use_cap: bool, cold_wd_policy: str,
+    sparse_pg_indexing: bool, philox_rounds: int, use_cap: bool, cold_wd_policy: str, cautious_max_scale: float | None = None,
 ) -> int | torch.Tensor:  # fmt: skip
     eff_policy = validate_cold_wd_policy(cold_wd_policy)
     dev = p_2d.device
@@ -520,7 +522,7 @@ def _run_moe3d_cpu_ref(
             inv_sqrt_bc2=inv_sbc2, beta1=float(beta1), beta2=float(beta2), eps=float(eps),
             weight_decay=float(weight_decay), eco_ef_gain=float(eco_ef_gain), eco_ef_cap=float(eco_ef_cap),
             weight_mode=weight_mode, use_cautious=use_cautious, m_stochastic=m_stochastic,
-            m_codebook=m_codebook, philox_rounds=philox_rounds, nz_lr_t=nz_lr, catchup_f=catchup_e,
+            m_codebook=m_codebook, philox_rounds=philox_rounds, nz_lr_t=nz_lr, catchup_f=catchup_e, cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
         if use_cap:
             assert skip_kahan is not None
@@ -572,7 +574,7 @@ def step_moe3d_cpu_ref(
     m_stochastic: bool = False, m_codebook: str = "nf4", lazy_expert_step: bool = True,
     active_expert_mask: torch.Tensor | None = None, expert_id_map: torch.Tensor | None = None,
     lr_scale: torch.Tensor | float | None = None, sparse_pg_indexing: bool = False,
-    philox_rounds: int = 7, capturable: bool = False, cold_wd_policy: str = "lazy_exact",
+    philox_rounds: int = 7, capturable: bool = False, cold_wd_policy: str = "lazy_exact", cautious_max_scale: float | None = None,
 ) -> int | torch.Tensor:  # fmt: skip
     """Single CPU source of truth matching `zipsr_moe3d_shell_kernel` (`0` drift on cold experts)."""
     p_2d, num_experts, expert_numel = view_moe_experts_2d(param)
@@ -594,7 +596,7 @@ def step_moe3d_cpu_ref(
         m_codebook=m_codebook, lazy_expert_step=lazy_expert_step,
         active_expert_mask=active_expert_mask, expert_id_map=expert_id_map, lr_scale=lr_scale,
         sparse_pg_indexing=sparse_pg_indexing, philox_rounds=philox_rounds, use_cap=use_cap,
-        cold_wd_policy=cold_wd_policy,
+        cold_wd_policy=cold_wd_policy, cautious_max_scale=cautious_max_scale,
     )
     # fmt: on
 
@@ -676,7 +678,3 @@ def flush_fp32_foreach_bucket(items: list[dict[str, Any]], *, philox_rounds: int
         for p, n in zip(ps, sizes, strict=True):
             p.copy_(w_out_cat[pos : pos + n].view_as(p))
             pos += n
-
-
-_EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
-VALID_COLD_WD_POLICIES: tuple[str, ...] = ("lazy_exact", "skip")

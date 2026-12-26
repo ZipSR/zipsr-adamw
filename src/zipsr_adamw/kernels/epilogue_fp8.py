@@ -33,6 +33,7 @@ from .backend import (
     advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
     extract_and_validate_4bit_state,
+    normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
     triton,
@@ -330,6 +331,7 @@ def step_fp8_epilogue_cpu_ref(
     lr_scale: torch.Tensor | None = None,
     col_transposed: bool = True,
     swizzle_32_4_4: bool = False,
+    cautious_max_scale: float | None = None,
 ) -> None:
     """Reference CPU/eager ZipSR step + post-SR FP8/MXFP8 epilogue buffer update.
 
@@ -355,6 +357,7 @@ def step_fp8_epilogue_cpu_ref(
         state_format=str(state_format), block_size=int(block_size),
         philox_rounds=int(philox_rounds), m_nf4_sr=bool(m_nf4_sr),
         eco_ef_gain=float(eco_ef_gain), eco_ef_cap=float(eco_ef_cap), lr_scale=lr_scale,
+        cautious_max_scale=cautious_max_scale,
     )  # fmt: skip
     new_step_raw = st.get("step", 0)
     new_step_val = (
@@ -419,6 +422,7 @@ def launch_zipsr_fp8_epilogue_step(
     lr_scale: torch.Tensor | None = None,
     col_transposed: bool = True,
     swizzle_32_4_4: bool = False,
+    cautious_max_scale: float | None = None,
 ) -> str:
     """Launch fused single-pass FP8/MXFP8 epilogue shell (or CPU/eager fallback).
 
@@ -474,6 +478,7 @@ def launch_zipsr_fp8_epilogue_step(
             block_size=block_size, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr,
             eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale,
             col_transposed=bool(col_transposed), swizzle_32_4_4=bool(swizzle_32_4_4),
+            cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
         return "cpu_ref_fp8_epilogue"
 
@@ -517,6 +522,7 @@ def launch_zipsr_fp8_epilogue_step(
             LUT_CACHE_MOD=prof.lut_cache_mod, lr_scale_ptr=lr_scale_ptr,
             HAS_LR_SCALE=has_lr_scale, step_ptr=step_ptr, CAPTURED_STEP=captured_step,
             COL_TRANSPOSED=bool(col_transposed), SWIZZLE_32_4_4=bool(swizzle_32_4_4),
+            CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
             **lk,
         )  # fmt: skip
         return "triton_fp8_epilogue"
@@ -548,7 +554,8 @@ def launch_zipsr_fp8_epilogue_step(
         HAS_LR_SCALE=has_lr_scale, CAPTURED_STEP=captured_step,
         LUT_CACHE_MOD=prof.lut_cache_mod, EPILOGUE=EPILOGUE_FP8_MXFP8,
         FP8_SUBMODE=_MODE_TO_EPILOGUE_INT[mode], SCALE_IS_INV=bool(scale_is_inv),
-        HAS_AMAX_OUT=bool(has_amax), SWIZZLE_32_4_4=bool(swizzle_32_4_4), **lk,
+        HAS_AMAX_OUT=bool(has_amax), SWIZZLE_32_4_4=bool(swizzle_32_4_4),
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lk,
     )  # fmt: skip
     if tmp_amax is not None and amax_buf is not None and valid_step_dev is not None:
         amax_buf.copy_(torch.where(valid_step_dev, tmp_amax, amax_buf))

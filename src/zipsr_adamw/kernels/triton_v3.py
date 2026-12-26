@@ -44,6 +44,7 @@ from .backend import (
     _is_compiling,
     _triton_jit,
     build_zipsr_v3_l1_tables,
+    normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
     tl,
@@ -170,6 +171,7 @@ def launch_zipsr_single_step(
     monitor_row: torch.Tensor | None = None,
     monitor_cnt: torch.Tensor | None = None,
     m_codebook: str = "nf4",
+    cautious_max_scale: float | None = None,
 ) -> None:
     """Launch the single-tensor Triton shell with strict validation and backend guards."""
     check_epilogue_supported(epilogue)
@@ -267,6 +269,7 @@ def launch_zipsr_single_step(
             bool(eff_lut), int(philox_rounds), has_lr_scale,
             int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
             eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
+            normalize_cautious_max_scale(cautious_max_scale),
         )  # fmt: skip
         return
 
@@ -282,7 +285,8 @@ def launch_zipsr_single_step(
             WEIGHT_MODE=int(weight_mode), USE_CAUTIOUS=bool(use_cautious),
             M_STOCHASTIC=bool(m_stochastic), USE_L1_LUT=bool(eff_lut),
             PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale,
-            LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=EPILOGUE_MONITOR, M_CODEBOOK=m_cb_id, **lkwargs,
+            LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=EPILOGUE_MONITOR, M_CODEBOOK=m_cb_id,
+            CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkwargs,
         )  # fmt: skip
         return
     run_fn = (
@@ -300,6 +304,7 @@ def launch_zipsr_single_step(
         int(philox_rounds), has_lr_scale,
         int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
         eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
+        normalize_cautious_max_scale(cautious_max_scale),
     )  # fmt: skip
 
 
@@ -332,6 +337,7 @@ def launch_zipsr_multitensor_step(
     monitor_cnt: torch.Tensor | None = None,
     m_codebook: str = "nf4",
     capturable: bool = False,
+    cautious_max_scale: float | None = None,
 ) -> None:
     """Launch batched multi-tensor shell in eager mode, or single-tensor `triton_op` if compiling."""
     check_epilogue_supported(epilogue)
@@ -355,6 +361,7 @@ def launch_zipsr_multitensor_step(
                 use_l1_lut=use_l1_lut, philox_rounds=philox_rounds,
                 num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg,
                 waves_per_eu=waves_per_eu, epilogue=EPILOGUE_NONE, m_codebook=m_codebook,
+                cautious_max_scale=cautious_max_scale,
             )  # fmt: skip
         return
 
@@ -408,5 +415,6 @@ def launch_zipsr_multitensor_step(
         USE_L1_LUT=bool(eff_lut), PHILOX_ROUNDS=int(philox_rounds),
         LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
         CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
         **lkwargs,
     )  # fmt: skip

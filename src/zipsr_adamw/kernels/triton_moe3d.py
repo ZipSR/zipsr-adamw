@@ -58,6 +58,7 @@ from .backend import (
     WEIGHT_MODE_BF16_SR_NOECO,
     _triton_jit,
     build_zipsr_v3_l1_tables,
+    normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
     tl,
@@ -206,6 +207,7 @@ def launch_zipsr_moe3d_step(
     epilogue: int = EPILOGUE_NONE,
     m_codebook: str = "nf4",
     cold_wd_policy: str = "lazy_exact",
+    cautious_max_scale: float | None = None,
 ) -> None:
     """Dispatch grouped-expert MoE 3D/4D update to `zipsr_moe3d_shell_kernel` or CPU reference."""
     eff_policy = validate_cold_wd_policy(cold_wd_policy)
@@ -272,6 +274,7 @@ def launch_zipsr_moe3d_step(
             expert_id_map=expert_id_map, lr_scale=lr_scale,
             sparse_pg_indexing=sparse_pg_indexing, philox_rounds=philox_rounds,
             capturable=use_captured, m_codebook=m_codebook, cold_wd_policy=eff_policy,
+            cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
         return
 
@@ -421,6 +424,7 @@ def launch_zipsr_moe3d_step(
             bool(lazy_expert_step or active_expert_mask is not None), True, has_monitor,
             int(philox_rounds), lut_mod,
             int(lkwargs["num_warps"]), int(lkwargs["num_stages"]), eff_maxnreg, eff_wpe, m_cb_id,
+            normalize_cautious_max_scale(cautious_max_scale),
         )  # fmt: skip
         step_cur = state.get("step")
         if isinstance(step_cur, torch.Tensor):
@@ -450,6 +454,7 @@ def launch_zipsr_moe3d_step(
         SPARSE_PG_INDEXING=bool(sparse_pg_indexing and has_id_map),
         PHILOX_ROUNDS=int(philox_rounds), LUT_CACHE_MOD=lut_mod,
         CAPTURED_TENSORS=False, EPILOGUE=ep_id, M_CODEBOOK=m_cb_id,
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
         **lkwargs,
     )  # fmt: skip
     state["step"] = int(state.get("step", 0)) + 1

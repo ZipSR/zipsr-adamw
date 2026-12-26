@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -29,7 +30,14 @@ _VALID_HW_SR: tuple[Any, ...] = ("auto", True, False)
 
 @dataclass(frozen=True, slots=True)
 class PrecisionConfig:
-    """Immutable precision config (instance attr only; never inside optimizer state/meta)."""
+    """Immutable precision config (instance attr only; never inside optimizer state/meta).
+
+    `cautious_max_scale`: optional cap on the per-block cautious rescale factor
+    `block_size / max(sum(m*g > 0), 1)`. `None` (default) preserves unbounded
+    Cautious AdamW bit-exact parity. For sparse/RL/noisy fine-tuning, `4.0`
+    (exact `2^-2` floor, ~2.08e-9 false-clip rate at p=0.50; `8.0` optional;
+    avoid `2.0` which clips ~46.5% of healthy blocks) is recommended.
+    """
 
     mode: str = "bf16_sr_noeco"
     m_codebook: str = "nf4"
@@ -37,6 +45,7 @@ class PrecisionConfig:
     emb_state_mode: str = "4bit"
     use_cautious: bool = True
     cautious_2d_only: bool = True
+    cautious_max_scale: float | None = None
     eco_ef_gain: float | None = None
     eco_ef_cap: float = 0.15
     block_size: int = ADAMW4BIT_BLOCK_SIZE
@@ -117,12 +126,24 @@ PROFILE_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+def _validate_cautious_max_scale(val: float | None) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0 or None, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 1.0:
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0, got {val!r}")
+    return fval
+
+
 def validate_config_matrix(
     *,
     mode: str | None = None,
     weight_mode: int | None = None,
     m_codebook: str = "nf4",
     block_size: int = ADAMW4BIT_BLOCK_SIZE,
+    cautious_max_scale: float | None = None,
     eco_ef_gain: float | None = None,
     eco_ef_cap: float = 0.15,
     philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
@@ -150,6 +171,7 @@ def validate_config_matrix(
         raise ValueError(
             f"ZipSRAdamW supports block_size={ADAMW4BIT_BLOCK_SIZE} only, got {block_size}"
         )
+    _validate_cautious_max_scale(cautious_max_scale)
     if float(eco_ef_cap) < 0.0:
         raise ValueError(f"eco_ef_cap must be >= 0.0, got {eco_ef_cap}")
     eff_eco = (
@@ -335,6 +357,7 @@ def resolve_optimizer_configs(
             _p("use_cautious", True, lc if lc is not None else ps.get("use_cautious"))
         ),
         cautious_2d_only=bool(_p("cautious_2d_only", True)),
+        cautious_max_scale=_validate_cautious_max_scale(_p("cautious_max_scale", None)),
         eco_ef_gain=(0.5 if mode == "bf16_rtn_eco050" else 0.0)
         if (eg := _p("eco_ef_gain", None)) is None
         else float(eg),
@@ -376,6 +399,7 @@ def resolve_optimizer_configs(
         mode=p_cfg.mode,
         m_codebook=p_cfg.m_codebook,
         block_size=p_cfg.block_size,
+        cautious_max_scale=p_cfg.cautious_max_scale,
         eco_ef_gain=p_cfg.eco_ef_gain,
         eco_ef_cap=p_cfg.eco_ef_cap,
         philox_rounds=p_cfg.philox_rounds,

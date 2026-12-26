@@ -425,6 +425,7 @@ def _zipsr_adamw_block_step_device(
     ALWAYS_RT_FIRST: tl.constexpr = False, M_CODEBOOK: tl.constexpr = 0,
     delta_idx_ptr=None, delta_val_ptr=None, delta_cursor_ptr=None, delta_ovf_ptr=None,
     delta_max_entries=0, DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
+    CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
 ):  # fmt: skip
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
 
@@ -518,11 +519,14 @@ def _zipsr_adamw_block_step_device(
             cm = ((m_new * g) > 0.0).to(tl.float32) * valid_f
             act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
             valid_cnt = tl.maximum(tl.sum(valid_f, axis=0), 1.0)
-            upd = upd * cm * (valid_cnt / act_c)
+            c_scale = valid_cnt / act_c
         else:
             cm = tl.where((m_new * g) > 0.0, 1.0, 0.0)
             act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
-            upd = upd * cm * (128.0 / act_c)
+            c_scale = 128.0 / act_c
+        if CAUTIOUS_MAX_SCALE > 0.0:
+            c_scale = tl.minimum(c_scale, CAUTIOUS_MAX_SCALE)
+        upd = upd * cm * c_scale
 
     mon_sub_add = 0.0
     mon_caut_add = 0.0

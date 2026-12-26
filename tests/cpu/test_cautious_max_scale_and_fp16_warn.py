@@ -1,0 +1,630 @@
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU regression tests for `cautious_max_scale` and single-instance FP16 Triton fallback warning."""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import warnings
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import torch.nn as nn
+
+from zipsr_adamw import ZipSRAdamW
+from zipsr_adamw.core.config import PrecisionConfig, validate_config_matrix
+from zipsr_adamw.core.schema import build_state_meta, validate_state_meta
+from zipsr_adamw.core.step_cpu import (
+    apply_cautious_block128,
+    step_fp32_state_param,
+    step_quant_cpu_or_eager,
+)
+from zipsr_adamw.core.step_moe_cpu import init_moe3d_expert_state, step_moe3d_cpu_ref
+from zipsr_adamw.kernels import dispatch as dispatch_mod
+from zipsr_adamw.kernels import dispatch_epilogue as dispatch_ep_mod
+from zipsr_adamw.kernels.backend import (
+    normalize_cautious_max_scale,
+    warn_triton_dtype_fallback_once,
+)
+from zipsr_adamw.kernels.epilogue_delta_ema import step_target_ema_eager
+from zipsr_adamw.kernels.epilogue_fp8 import step_fp8_epilogue_cpu_ref
+from zipsr_adamw.quant import (
+    GUARDED_ABSMAX_EPS,
+    WEIGHT_MODE_BF16_SR_NOECO,
+    WEIGHT_MODE_FP32_MASTER,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
+SRC_ROOT = REPO_ROOT / "src" / "zipsr_adamw"
+
+
+def _make_sparse_block_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Construct a 128-element block with exactly s_m=1 sign-agreeing element."""
+    upd = torch.ones(128, dtype=torch.float32)
+    m_new = torch.full((128,), -1.0, dtype=torch.float32)
+    g = torch.ones(128, dtype=torch.float32)
+    m_new[0] = 1.0
+    return upd, m_new, g
+
+
+def _init_quant_state(numel: int = 128) -> dict[str, Any]:
+    n_blk = numel // 128
+    return {
+        "step": 0,
+        "m_q": torch.full((numel // 2,), 0x77, dtype=torch.uint8),
+        "m_scale": torch.full((n_blk,), GUARDED_ABSMAX_EPS, dtype=torch.float32),
+        "v_q": torch.zeros(numel // 2, dtype=torch.uint8),
+        "v_scale": torch.full((n_blk,), GUARDED_ABSMAX_EPS, dtype=torch.float32),
+    }
+
+
+def _seed_sparse_grad_two_steps(
+    shape: tuple[int, ...], *, dtype: torch.dtype = torch.float32
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Step-1 gradient sets negative m; step-2 gradient flips only index 0 to agree."""
+    g1 = torch.full(shape, -1.0, dtype=dtype)
+    g1.reshape(-1)[0] = 1.0
+    g2 = torch.full(shape, 0.05, dtype=dtype)
+    g2.reshape(-1)[0] = 1.0
+    return g1, g2
+
+
+def test_cautious_max_scale_default_none_golden_and_schema() -> None:
+    p = nn.Parameter(torch.zeros(16, 16, dtype=torch.bfloat16))
+    opt_default = ZipSRAdamW([p], quiet_startup_summary=True)
+    assert opt_default.cautious_max_scale is None
+    assert PrecisionConfig().cautious_max_scale is None
+    meta_default = opt_default._build_meta()
+    assert "cautious_max_scale" not in meta_default
+
+    meta_cap4 = build_state_meta(
+        mode="bf16_sr_noeco",
+        block_size=128,
+        philox_rounds=7,
+        use_l1_lut=True,
+        use_cautious=True,
+        cautious_2d_only=True,
+        m_nf4_sr=False,
+        emb_state_fp32=False,
+        cautious_max_scale=4.0,
+    )
+    assert meta_cap4["cautious_max_scale"] == 4.0
+
+    # Fail closed on cautious_max_scale mismatch; succeed when matching.
+    validate_state_meta(dict(meta_cap4), dict(meta_cap4))
+    with pytest.raises(ValueError, match="cautious_max_scale"):
+        validate_state_meta(meta_cap4, meta_default)
+    with pytest.raises(ValueError, match="cautious_max_scale"):
+        validate_state_meta(meta_default, meta_cap4)
+    meta_cap8 = dict(meta_cap4)
+    meta_cap8["cautious_max_scale"] = 8.0
+    with pytest.raises(ValueError, match="cautious_max_scale"):
+        validate_state_meta(meta_cap4, meta_cap8)
+
+    # All 4 frozen golden checkpoints validate cleanly against default cautious_max_scale=None.
+    def _decode_meta(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            if obj.get("__zipsr_dict__"):
+                return {_decode_meta(k): _decode_meta(v) for k, v in obj["items"]}
+            if obj.get("__zipsr_tuple__"):
+                return tuple(_decode_meta(x) for x in obj["items"])
+            return {k: _decode_meta(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_decode_meta(x) for x in obj]
+        return obj
+
+    manifest = json.loads((FIXTURES_DIR / "MANIFEST.json").read_text(encoding="utf-8"))
+    assert len(manifest["fixtures"]) == 4
+    for entry in manifest["fixtures"]:
+        raw = json.loads((FIXTURES_DIR / entry["filename"]).read_text(encoding="utf-8"))
+        saved_opt = _decode_meta(raw["optimizer"])
+        saved_meta = saved_opt["zipsr_meta"]
+        assert "cautious_max_scale" not in saved_meta
+        expected = build_state_meta(
+            mode=saved_meta["mode"],
+            block_size=saved_meta["block_size"],
+            philox_rounds=saved_meta["philox_rounds"],
+            use_l1_lut=saved_meta["use_l1_lut"],
+            use_cautious=saved_meta["use_cautious"],
+            cautious_2d_only=saved_meta["cautious_2d_only"],
+            m_nf4_sr=saved_meta["m_nf4_sr"],
+            emb_state_fp32=saved_meta["emb_state_fp32"],
+            expert_chunked_3d=bool(saved_meta.get("expert_chunked_3d", False)),
+            emb_state_mode=str(saved_meta.get("emb_state_mode", "4bit")),
+            m_codebook=str(saved_meta.get("m_codebook", "nf4")),
+            cautious_max_scale=None,
+        )
+        validate_state_meta(saved_meta, expected)
+        expected_cap4 = dict(expected)
+        expected_cap4["cautious_max_scale"] = 4.0
+        with pytest.raises(ValueError, match="cautious_max_scale"):
+            validate_state_meta(saved_meta, expected_cap4)
+
+
+def test_cautious_max_scale_exact_clamping_all_cpu_paths() -> None:
+    upd, m_new, g = _make_sparse_block_inputs()
+    out_none = apply_cautious_block128(upd, m_new, g, cautious_max_scale=None)
+    out_4 = apply_cautious_block128(upd, m_new, g, cautious_max_scale=4.0)
+    out_8 = apply_cautious_block128(upd, m_new, g, cautious_max_scale=8.0)
+    assert out_none[0].item() == pytest.approx(128.0)
+    assert out_4[0].item() == pytest.approx(4.0)
+    assert out_8[0].item() == pytest.approx(8.0)
+    assert torch.all(out_4[1:] == 0.0) and torch.all(out_8[1:] == 0.0)
+
+    g1, g2 = _seed_sparse_grad_two_steps((1, 128), dtype=torch.float32)
+
+    # 1) step_fp32_state_param exact clamping
+    deltas_fp32: dict[float | None, float] = {}
+    for cap in (None, 4.0, 8.0):
+        p_t = torch.zeros(1, 128, dtype=torch.float32)
+        st_t = {
+            "step": 0,
+            "exp_avg": torch.zeros_like(p_t),
+            "exp_avg_sq": torch.zeros_like(p_t),
+        }
+        for g_step in (g1, g2):
+            step_fp32_state_param(
+                p_t,
+                g_step,
+                st_t,
+                lr=1e-3,
+                b1=0.9,
+                b2=0.999,
+                eps=1e-8,
+                wd=0.0,
+                capturable=False,
+                use_cautious=True,
+                eff_mode=WEIGHT_MODE_FP32_MASTER,
+                block_size=128,
+                philox_rounds=7,
+                eco_ef_gain=0.0,
+                eco_ef_cap=0.15,
+                cautious_max_scale=cap,
+            )
+        deltas_fp32[cap] = float(p_t[0, 0].item())
+    # Step 1 has all 128 active (scale=1.0); step 2 has 1 active (scale=128 vs 4 vs 8).
+    step1_delta = -1e-3
+    d2_none = deltas_fp32[None] - step1_delta
+    d2_4 = deltas_fp32[4.0] - step1_delta
+    d2_8 = deltas_fp32[8.0] - step1_delta
+    assert (d2_none / d2_4) == pytest.approx(32.0, rel=1e-4)
+    assert (d2_none / d2_8) == pytest.approx(16.0, rel=1e-4)
+
+    # 2) step_quant_cpu_or_eager exact clamping (FP32 master mode for exact ratio check)
+    deltas_q: dict[float | None, float] = {}
+    for cap in (None, 4.0, 8.0):
+        p_q = torch.zeros(1, 128, dtype=torch.float32)
+        st_q = _init_quant_state(128)
+        for g_step in (g1, g2):
+            step_quant_cpu_or_eager(
+                p_q,
+                g_step,
+                st_q,
+                lr=1e-3,
+                b1=0.9,
+                b2=0.999,
+                eps=1e-8,
+                wd=0.0,
+                base_seed=17,
+                capturable=False,
+                use_cautious=True,
+                eff_mode=WEIGHT_MODE_FP32_MASTER,
+                state_format="packed",
+                block_size=128,
+                philox_rounds=7,
+                m_nf4_sr=False,
+                eco_ef_gain=0.0,
+                eco_ef_cap=0.15,
+                cautious_max_scale=cap,
+            )
+        deltas_q[cap] = float(p_q[0, 0].item())
+    assert ((deltas_q[None] - step1_delta) / (deltas_q[4.0] - step1_delta)) == pytest.approx(
+        32.0, rel=1e-4
+    )
+    assert ((deltas_q[None] - step1_delta) / (deltas_q[8.0] - step1_delta)) == pytest.approx(
+        16.0, rel=1e-4
+    )
+
+    # 3) step_moe3d_cpu_ref exact clamping on [2, 1, 128]
+    g1_m, g2_m = _seed_sparse_grad_two_steps((2, 1, 128), dtype=torch.float32)
+    deltas_m: dict[float | None, float] = {}
+    for cap in (None, 4.0, 8.0):
+        p_m = torch.zeros(2, 1, 128, dtype=torch.float32)
+        st_m = init_moe3d_expert_state(p_m, weight_mode=WEIGHT_MODE_FP32_MASTER)
+        for g_step in (g1_m, g2_m):
+            step_moe3d_cpu_ref(
+                p_m,
+                g_step,
+                st_m,
+                lr=1e-3,
+                beta1=0.9,
+                beta2=0.999,
+                eps=1e-8,
+                weight_decay=0.0,
+                base_seed=17,
+                weight_mode=WEIGHT_MODE_FP32_MASTER,
+                use_cautious=True,
+                cautious_max_scale=cap,
+            )
+        deltas_m[cap] = float(p_m[0, 0, 0].item())
+    assert ((deltas_m[None] - step1_delta) / (deltas_m[4.0] - step1_delta)) == pytest.approx(
+        32.0, rel=1e-4
+    )
+    assert ((deltas_m[None] - step1_delta) / (deltas_m[8.0] - step1_delta)) == pytest.approx(
+        16.0, rel=1e-4
+    )
+
+    # 4) ZipSRAdamW flat kwarg vs PrecisionConfig parity and conflict rejection
+    p_flat = nn.Parameter(torch.zeros(1, 128, dtype=torch.float32))
+    p_cfg = nn.Parameter(torch.zeros(1, 128, dtype=torch.float32))
+    opt_flat = ZipSRAdamW(
+        [p_flat],
+        lr=1e-3,
+        weight_decay=0.0,
+        mode="fp32_master",
+        min_numel=128,
+        cautious_max_scale=4.0,
+        quiet_startup_summary=True,
+    )
+    opt_cfg = ZipSRAdamW(
+        [p_cfg],
+        lr=1e-3,
+        weight_decay=0.0,
+        precision=PrecisionConfig(mode="fp32_master", min_numel=128, cautious_max_scale=4.0),
+        quiet_startup_summary=True,
+    )
+    for g_step in (g1, g2):
+        p_flat.grad = g_step.clone()
+        p_cfg.grad = g_step.clone()
+        opt_flat.step()
+        opt_cfg.step()
+    assert torch.equal(p_flat, p_cfg)
+    assert float(p_flat[0, 0].item()) == pytest.approx(deltas_q[4.0], rel=1e-6)
+    with pytest.raises(ValueError, match="Conflicting cautious_max_scale"):
+        ZipSRAdamW(
+            [nn.Parameter(torch.zeros(1, 128))],
+            precision=PrecisionConfig(cautious_max_scale=4.0),
+            cautious_max_scale=8.0,
+            quiet_startup_summary=True,
+        )
+
+    # 5) Epilogue CPU refs (FP8 + Target EMA) forward cautious_max_scale cleanly
+    p_e = torch.zeros(1, 128, dtype=torch.bfloat16)
+    st_e = _init_quant_state(128)
+    step_fp8_epilogue_cpu_ref(
+        p_e,
+        g1.to(torch.bfloat16),
+        st_e,
+        mode="mxfp8_ue8m0_rowwise",
+        use_cautious=True,
+        weight_mode=WEIGHT_MODE_BF16_SR_NOECO,
+        cautious_max_scale=4.0,
+    )
+    tgt_e = torch.zeros_like(p_e)
+    step_target_ema_eager(
+        p_e,
+        g2.to(torch.bfloat16),
+        tgt_e,
+        st_e,
+        tau=0.99,
+        use_cautious=True,
+        weight_mode=WEIGHT_MODE_BF16_SR_NOECO,
+        cautious_max_scale=4.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    [0.5, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False],
+)
+def test_cautious_max_scale_rejects_invalid_values(bad_val: Any) -> None:
+    with pytest.raises(ValueError, match="cautious_max_scale"):
+        validate_config_matrix(cautious_max_scale=bad_val)
+    with pytest.raises(ValueError, match="cautious_max_scale"):
+        normalize_cautious_max_scale(bad_val)
+    with pytest.raises(ValueError, match="cautious_max_scale"):
+        ZipSRAdamW(
+            [nn.Parameter(torch.zeros(16, 16, dtype=torch.bfloat16))],
+            cautious_max_scale=bad_val,
+            quiet_startup_summary=True,
+        )
+    assert normalize_cautious_max_scale(None) == 0.0
+    assert normalize_cautious_max_scale(4.0) == 4.0
+    assert normalize_cautious_max_scale(1) == 1.0
+    assert math.isfinite(normalize_cautious_max_scale(8.0))
+
+
+def test_cautious_max_scale_rlvr_colocated_use_cautious_false_noop() -> None:
+    g1, g2 = _seed_sparse_grad_two_steps((16, 16), dtype=torch.bfloat16)
+    p_a = nn.Parameter(torch.zeros(16, 16, dtype=torch.bfloat16))
+    p_b = nn.Parameter(torch.zeros(16, 16, dtype=torch.bfloat16))
+    opt_a = ZipSRAdamW(
+        [p_a],
+        profile="rlvr_colocated",
+        min_numel=128,
+        cautious_max_scale=None,
+        quiet_startup_summary=True,
+    )
+    opt_b = ZipSRAdamW(
+        [p_b],
+        profile="rlvr_colocated",
+        min_numel=128,
+        cautious_max_scale=4.0,
+        quiet_startup_summary=True,
+    )
+    assert opt_a.use_cautious is False and opt_b.use_cautious is False
+    assert opt_b.cautious_max_scale == 4.0
+    for g_step in (g1, g2):
+        p_a.grad = g_step.clone()
+        p_b.grad = g_step.clone()
+        opt_a.step()
+        opt_b.step()
+    assert torch.equal(p_a, p_b)
+
+
+def test_warn_triton_dtype_fallback_once_dense_and_moe3d(monkeypatch: pytest.MonkeyPatch) -> None:
+    import zipsr_adamw.optim as optim_mod
+
+    # Direct helper check: 1 warning per optimizer instance, independent across instances.
+    class _DummyOpt:
+        _warned_dtype_fallback = False
+
+    t16 = torch.zeros(16, 16, dtype=torch.float16)
+    o1, o2 = _DummyOpt(), _DummyOpt()
+    with warnings.catch_warnings(record=True) as w_direct:
+        warnings.simplefilter("always")
+        warn_triton_dtype_fallback_once(o1, t16, t16)
+        warn_triton_dtype_fallback_once(o1, t16, t16)
+        warn_triton_dtype_fallback_once(o2, t16, t16)
+    assert len(w_direct) == 2
+    assert "torch.float16" in str(w_direct[0].message)
+    assert "torch.bfloat16" in str(w_direct[0].message)
+    assert "torch.float32" in str(w_direct[0].message)
+
+    # Simulate GPU Triton eligibility on CPU tensors without requiring any GPU.
+    monkeypatch.setattr(optim_mod, "TRITON_ZIPSR_AVAILABLE", True)
+    monkeypatch.setattr(optim_mod, "is_triton_device", lambda _dev: True)
+    monkeypatch.setattr(dispatch_mod, "TRITON_ZIPSR_AVAILABLE", True)
+    monkeypatch.setattr(dispatch_mod, "is_triton_device", lambda _dev: True)
+    monkeypatch.setattr(
+        dispatch_ep_mod, "warn_triton_dtype_fallback_once", warn_triton_dtype_fallback_once
+    )
+
+    # Dense: 3 float16 tensors x 2 steps -> exactly 1 UserWarning for opt1, and 1 for opt2.
+    params1 = [nn.Parameter(torch.ones(16, 16, dtype=torch.float16)) for _ in range(3)]
+    opt1 = ZipSRAdamW(
+        params1,
+        lr=1e-2,
+        min_numel=128,
+        use_triton=True,
+        warn_untagged_params=False,
+        quiet_startup_summary=True,
+    )
+    with warnings.catch_warnings(record=True) as w_opt1:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            for p in params1:
+                p.grad = torch.ones_like(p)
+            opt1.step()
+    fp16_msgs1 = [str(w.message) for w in w_opt1 if "torch.float16" in str(w.message)]
+    assert len(fp16_msgs1) == 1
+    assert "torch.bfloat16" in fp16_msgs1[0] and "torch.float32" in fp16_msgs1[0]
+
+    params2 = [nn.Parameter(torch.ones(16, 16, dtype=torch.float16)) for _ in range(2)]
+    opt2 = ZipSRAdamW(
+        params2,
+        lr=1e-2,
+        min_numel=128,
+        use_triton=True,
+        warn_untagged_params=False,
+        quiet_startup_summary=True,
+    )
+    with warnings.catch_warnings(record=True) as w_opt2:
+        warnings.simplefilter("always")
+        for p in params2:
+            p.grad = torch.ones_like(p)
+        opt2.step()
+    fp16_msgs2 = [str(w.message) for w in w_opt2 if "torch.float16" in str(w.message)]
+    assert len(fp16_msgs2) == 1
+
+    # use_triton=False -> 0 dtype fallback warnings.
+    p_notriton = nn.Parameter(torch.ones(16, 16, dtype=torch.float16))
+    opt_nt = ZipSRAdamW(
+        [p_notriton],
+        lr=1e-2,
+        min_numel=128,
+        use_triton=False,
+        warn_untagged_params=False,
+        quiet_startup_summary=True,
+    )
+    with warnings.catch_warnings(record=True) as w_nt:
+        warnings.simplefilter("always")
+        p_notriton.grad = torch.ones_like(p_notriton)
+        opt_nt.step()
+    assert not any("torch.float16" in str(w.message) for w in w_nt)
+
+    # MoE3D: 2 float16 3D tensors x 2 steps -> exactly 1 warning per optimizer instance.
+    moe_params1 = [nn.Parameter(torch.ones(2, 16, 16, dtype=torch.float16)) for _ in range(2)]
+    opt_moe1 = ZipSRAdamW(
+        moe_params1,
+        lr=1e-2,
+        min_numel=128,
+        use_triton=True,
+        expert_chunked_3d=True,
+        warn_untagged_params=False,
+        quiet_startup_summary=True,
+    )
+    with warnings.catch_warnings(record=True) as w_moe1:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            for p in moe_params1:
+                p.grad = torch.ones_like(p)
+            opt_moe1.step()
+    moe_msgs1 = [str(w.message) for w in w_moe1 if "torch.float16" in str(w.message)]
+    assert len(moe_msgs1) == 1
+    assert not any("launch_zipsr_moe3d_step falling back" in str(w.message) for w in w_moe1)
+
+    moe_params2 = [nn.Parameter(torch.ones(2, 16, 16, dtype=torch.float16))]
+    opt_moe2 = ZipSRAdamW(
+        moe_params2,
+        lr=1e-2,
+        min_numel=128,
+        use_triton=True,
+        expert_chunked_3d=True,
+        warn_untagged_params=False,
+        quiet_startup_summary=True,
+    )
+    with warnings.catch_warnings(record=True) as w_moe2:
+        warnings.simplefilter("always")
+        moe_params2[0].grad = torch.ones_like(moe_params2[0])
+        opt_moe2.step()
+    moe_msgs2 = [str(w.message) for w in w_moe2 if "torch.float16" in str(w.message)]
+    assert len(moe_msgs2) == 1
+
+
+def test_triton_core_and_shells_have_constexpr_cautious_max_scale() -> None:
+    sd_src = (SRC_ROOT / "kernels" / "step_device.py").read_text(encoding="utf-8")
+    sh_src = (SRC_ROOT / "kernels" / "shells.py").read_text(encoding="utf-8")
+    sd_tree = ast.parse(sd_src)
+    sh_tree = ast.parse(sh_src)
+
+    core_fns = {
+        n.name: [a.arg for a in n.args.args + n.args.kwonlyargs]
+        for n in ast.walk(sd_tree)
+        if isinstance(n, ast.FunctionDef)
+    }
+    assert "CAUTIOUS_MAX_SCALE" in core_fns["_zipsr_adamw_block_step_device"]
+    assert "tl.minimum(c_scale, CAUTIOUS_MAX_SCALE)" in sd_src
+
+    shell_fns = {
+        n.name: [a.arg for a in n.args.args + n.args.kwonlyargs]
+        for n in ast.walk(sh_tree)
+        if isinstance(n, ast.FunctionDef)
+    }
+    for name in (
+        "zipsr_single_shell_kernel",
+        "zipsr_multitensor_shell_kernel",
+        "zipsr_moe3d_shell_kernel",
+        "zipsr_mxfp8_dual_shell_kernel",
+    ):
+        assert "CAUTIOUS_MAX_SCALE" in shell_fns[name], name
+    for impl_name in (
+        "_step_single_impl",
+        "_step_single_captured_impl",
+        "_step_moe3d_captured_impl",
+    ):
+        assert "cautious_max_scale" in shell_fns[impl_name], impl_name
+
+
+def test_triton_offline_compile_cautious_max_scale_zero_spills() -> None:
+    from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, scan_kernel_spills
+    from zipsr_adamw.kernels.shells import zipsr_single_shell_kernel
+
+    if not TRITON_ZIPSR_AVAILABLE:
+        pytest.skip("triton not installed")
+    import triton
+    import triton.backends as tb
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    targets: list[Any] = []
+    if "amd" in tb.backends:
+        targets.append(GPUTarget("hip", "gfx1101", 32))
+    if "nvidia" in tb.backends:
+        tgt = GPUTarget("cuda", 89, 32)
+        if tb.backends["nvidia"].compiler.supports_target(tgt):
+            targets.append(tgt)
+    if not targets:
+        pytest.skip("No offline Triton GPU backend available.")
+
+    sig = {
+        "p_ptr": "*bf16",
+        "g_ptr": "*bf16",
+        "m_q_ptr": "*u8",
+        "m_scale_ptr": "*fp32",
+        "v_q_ptr": "*u8",
+        "v_scale_ptr": "*fp32",
+        "kahan_ptr": "*i8",
+        "packed_tbl_ptr": "*u32",
+        "sqrt_pair_u64_ptr": "*u64",
+        "n_elements": "i64",
+        "lr": "fp32",
+        "lr_ptr": "*fp32",
+        "step_ptr": "*fp32",
+        "lr_scale_ptr": "*fp32",
+        "step_counter": "i64",
+        "beta1": "fp32",
+        "beta2": "fp32",
+        "inv_bc1": "fp32",
+        "bc1": "fp32",
+        "inv_sqrt_bc2": "fp32",
+        "eps": "fp32",
+        "weight_decay": "fp32",
+        "eco_ef_gain": "fp32",
+        "eco_ef_cap": "fp32",
+        "base_seed": "i64",
+        "fp8_row_data_ptr": "*u8",
+        "fp8_row_scale_ptr": "*u8",
+        "amax_out_ptr": "*fp32",
+        "n_cols": "i64",
+        "tgt_ptr": "*bf16",
+        "tgt_kahan_ptr": "*i8",
+        "tau": "fp32",
+        "tau_ptr": "*fp32",
+        "monitor_row_ptr": "*fp32",
+        "monitor_cnt_ptr": "*fp32",
+        "delta_idx_ptr": "*i32",
+        "delta_val_ptr": "*u16",
+        "delta_cursor_ptr": "*i32",
+        "delta_ovf_ptr": "*i32",
+        "delta_max_entries": "i32",
+    }
+    for target in targets:
+        cache_mod = "" if getattr(target, "backend", "") == "hip" else ".ca"
+        for cap in (0.0, 4.0):
+            src = ASTSource(
+                fn=zipsr_single_shell_kernel,
+                signature=sig,
+                constexprs={
+                    "BLOCKS_PER_PROGRAM": 1,
+                    "IS_FIRST_STEP": False,
+                    "WEIGHT_MODE": 2,
+                    "USE_CAUTIOUS": True,
+                    "M_STOCHASTIC": False,
+                    "USE_L1_LUT": True,
+                    "PHILOX_ROUNDS": 7,
+                    "CAPTURED_TENSORS": True,
+                    "HAS_LR_PTR": True,
+                    "HAS_LR_SCALE": True,
+                    "CAPTURED_STEP": False,
+                    "LUT_CACHE_MOD": cache_mod,
+                    "EPILOGUE": 0,
+                    "FP8_SUBMODE": 0,
+                    "SCALE_IS_INV": False,
+                    "HAS_AMAX_OUT": False,
+                    "TARGET_MODE": 0,
+                    "M_CODEBOOK": 0,
+                    "DELTA_MODE": 0,
+                    "SWIZZLE_32_4_4": False,
+                    "CAUTIOUS_MAX_SCALE": cap,
+                },
+            )
+            comp = triton.compile(src, target=target, options={"num_warps": 2, "num_stages": 1})
+            spills, issues = scan_kernel_spills(comp)
+            assert spills == 0 and not issues, f"cap={cap}@{target}: spills={spills} {issues}"

@@ -25,50 +25,20 @@ from typing import Any, NamedTuple
 import torch
 
 from ..core.primitives import is_dtensor, is_xpu_bf16_supported, unwrap_local
-from ..quant import (
-    DYN_SIGNED_LEVELS_TUPLE as DYN_SIGNED_LEVELS_TUPLE,
-)
-from ..quant import (
-    DYN_SIGNED_MIDS_TUPLE as DYN_SIGNED_MIDS_TUPLE,
-)
-from ..quant import (
-    FP32_MAX,
-    build_l1_tables,
-    make_codebook_tensor,
-)
-from ..quant import (
-    M_CODEBOOKS as M_CODEBOOKS,
-)
-from ..quant import (
-    WEIGHT_MODE_BF16_INT8_KAHAN as WEIGHT_MODE_BF16_INT8_KAHAN,
-)
-from ..quant import (
-    WEIGHT_MODE_BF16_RTN_ECO050 as WEIGHT_MODE_BF16_RTN_ECO050,
-)
-from ..quant import (
-    WEIGHT_MODE_BF16_SR_NOECO as WEIGHT_MODE_BF16_SR_NOECO,
-)
-from ..quant import (
-    WEIGHT_MODE_FP32_MASTER as WEIGHT_MODE_FP32_MASTER,
-)
-from ..quant import (
-    m_codebook_id as m_codebook_id,
-)
-from ..quant import (
-    m_codebook_levels as m_codebook_levels,
-)
-from ..quant import (
-    quantize_m_rtn_codes as quantize_m_rtn_codes,
-)
-from ..quant import (
-    quantize_m_sr_codes as quantize_m_sr_codes,
-)
-from ..quant import (
-    validate_m_codebook as validate_m_codebook,
-)
-from ..quant import (
-    validate_m_codebook_meta as validate_m_codebook_meta,
-)
+from ..quant import DYN_SIGNED_LEVELS_TUPLE as DYN_SIGNED_LEVELS_TUPLE
+from ..quant import DYN_SIGNED_MIDS_TUPLE as DYN_SIGNED_MIDS_TUPLE
+from ..quant import FP32_MAX, build_l1_tables, make_codebook_tensor
+from ..quant import M_CODEBOOKS as M_CODEBOOKS
+from ..quant import WEIGHT_MODE_BF16_INT8_KAHAN as WEIGHT_MODE_BF16_INT8_KAHAN
+from ..quant import WEIGHT_MODE_BF16_RTN_ECO050 as WEIGHT_MODE_BF16_RTN_ECO050
+from ..quant import WEIGHT_MODE_BF16_SR_NOECO as WEIGHT_MODE_BF16_SR_NOECO
+from ..quant import WEIGHT_MODE_FP32_MASTER as WEIGHT_MODE_FP32_MASTER
+from ..quant import m_codebook_id as m_codebook_id
+from ..quant import m_codebook_levels as m_codebook_levels
+from ..quant import quantize_m_rtn_codes as quantize_m_rtn_codes
+from ..quant import quantize_m_sr_codes as quantize_m_sr_codes
+from ..quant import validate_m_codebook as validate_m_codebook
+from ..quant import validate_m_codebook_meta as validate_m_codebook_meta
 
 try:
     import triton
@@ -323,6 +293,43 @@ def validate_triton_kernel_dtypes(
                 )
             return False
     return True
+
+
+def normalize_cautious_max_scale(val: float | None) -> float:
+    """Convert optional `cautious_max_scale` to Triton `tl.constexpr` float (`0.0` = unbounded)."""
+    if val is None:
+        return 0.0
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0 or None, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 1.0:
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0, got {val!r}")
+    return fval
+
+
+def warn_triton_dtype_fallback_once(
+    optimizer: Any,
+    p_local: torch.Tensor,
+    g_local: torch.Tensor,
+    *,
+    stacklevel: int = 4,
+) -> None:
+    """Emit at most one `UserWarning` per optimizer instance when Triton skips unsupported dtypes."""
+    if getattr(optimizer, "_warned_dtype_fallback", False):
+        return
+    optimizer._warned_dtype_fallback = True
+    if p_local.dtype == torch.float16 or g_local.dtype == torch.float16:
+        msg = (
+            f"ZipSRAdamW: torch.float16 tensor(s) (param={p_local.dtype}, grad={g_local.dtype}) "
+            "skip fused Triton v3 kernels and fall back to PyTorch eager step_cpu.py "
+            "(higher memory/latency); cast to torch.bfloat16 or torch.float32 for Triton."
+        )
+    else:
+        msg = (
+            "Falling back to PyTorch eager path for unsupported Triton dtypes "
+            f"param={p_local.dtype}, grad={g_local.dtype}."
+        )
+    warnings.warn(msg, UserWarning, stacklevel=stacklevel)
 
 
 def _supports_hip_launch_kwarg(

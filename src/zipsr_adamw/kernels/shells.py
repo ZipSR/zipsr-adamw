@@ -103,6 +103,7 @@ def zipsr_single_shell_kernel(
     M_CODEBOOK: tl.constexpr = 0, delta_idx_ptr=None, delta_val_ptr=None,
     delta_cursor_ptr=None, delta_ovf_ptr=None, delta_max_entries=0,
     DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
+    CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
 ):  # fmt: skip
     """1D contiguous addressing shell supporting `EPILOGUE` in `{0: NONE, 1: FP8, 2: TARGET_EMA, 3: MONITOR, 4: DIRTY_XOR_DELTA}`."""
     do_step, eff_lr_f = _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR, HAS_LR_SCALE)
@@ -170,7 +171,7 @@ def zipsr_single_shell_kernel(
                 delta_idx_ptr=delta_idx_ptr, delta_val_ptr=delta_val_ptr,
                 delta_cursor_ptr=delta_cursor_ptr, delta_ovf_ptr=delta_ovf_ptr,
                 delta_max_entries=delta_max_entries, DELTA_MODE=DELTA_MODE,
-                SWIZZLE_32_4_4=SWIZZLE_32_4_4,
+                SWIZZLE_32_4_4=SWIZZLE_32_4_4, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
@@ -233,7 +234,7 @@ def zipsr_multitensor_shell_kernel(
     CAPTURED_SCALARS: tl.constexpr = False, UNIFORM_CTAS_PER_TENSOR: tl.constexpr = 0,
     delta_idx_slab_ptr=None, delta_val_slab_ptr=None, delta_cursors_ptr=None,
     delta_ovfs_ptr=None, delta_slab_offs_ptr=None, delta_caps_ptr=None,
-    DELTA_MODE: tl.constexpr = 0,
+    DELTA_MODE: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4`)."""
     tl.static_assert(
@@ -320,6 +321,7 @@ def zipsr_multitensor_shell_kernel(
                 CAPTURED_TENSORS=CAPTURED_SCALARS, ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
                 delta_idx_ptr=d_idx_ptr, delta_val_ptr=d_val_ptr, delta_cursor_ptr=d_cur_ptr,
                 delta_ovf_ptr=d_ovf_ptr, delta_max_entries=d_max_e, DELTA_MODE=DELTA_MODE,
+                CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
@@ -343,7 +345,7 @@ def zipsr_moe3d_shell_kernel(
     SPARSE_PG_INDEXING: tl.constexpr, PHILOX_ROUNDS: tl.constexpr, LUT_CACHE_MOD: tl.constexpr,
     lr_ptr=None, monitor_row_ptr=None, monitor_cnt_ptr=None,
     CAPTURED_TENSORS: tl.constexpr = False, EPILOGUE: tl.constexpr = 0,
-    M_CODEBOOK: tl.constexpr = 0,
+    M_CODEBOOK: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
 ):  # fmt: skip
     """2D-grid `(E, cdiv(B_e, BPP))` grouped-expert MoE3D/4D shell with `Lazy-Step`."""
     tl.static_assert(EPILOGUE != 4, "EPILOGUE=4 unsupported in moe3d shell")
@@ -403,6 +405,7 @@ def zipsr_moe3d_shell_kernel(
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
                 HAS_MASK=True, EPILOGUE=EPILOGUE, IS_FIRST_STATIC=False,
                 CAPTURED_TENSORS=False, ALWAYS_RT_FIRST=True, M_CODEBOOK=M_CODEBOOK,
+                CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
@@ -424,7 +427,7 @@ def zipsr_mxfp8_dual_shell_kernel(
     M_STOCHASTIC: tl.constexpr, USE_L1_LUT: tl.constexpr, PHILOX_ROUNDS: tl.constexpr,
     LUT_CACHE_MOD: tl.constexpr, lr_scale_ptr=None, HAS_LR_SCALE: tl.constexpr = False,
     step_ptr=None, CAPTURED_STEP: tl.constexpr = False, COL_TRANSPOSED: tl.constexpr = True,
-    SWIZZLE_32_4_4: tl.constexpr = False,
+    SWIZZLE_32_4_4: tl.constexpr = False, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
 ):  # fmt: skip
     """2D `[32, 128]` dual rowwise & colwise (transposed or non-transposed) MXFP8 shell over the single device core."""
     do_step, lr_f = _validate_lr_and_scale(lr, lr_scale_ptr, lr_scale_ptr, False, HAS_LR_SCALE)
@@ -472,6 +475,7 @@ def zipsr_mxfp8_dual_shell_kernel(
             USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
             HAS_MASK=False, EPILOGUE=1, FP8_SUBMODE=3, IS_FIRST_STATIC=IS_FIRST_STEP,
             CAPTURED_TENSORS=CAPTURED_STEP, ALWAYS_RT_FIRST=False, SWIZZLE_32_4_4=SWIZZLE_32_4_4,
+            CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
         )  # fmt: skip
 
     tl.debug_barrier()
@@ -517,7 +521,7 @@ def _step_single_impl(
     blocks_per_program: int, is_first_step: bool, weight_mode: int, use_cautious: bool,
     m_stochastic: bool, use_l1_lut: bool, philox_rounds: int, has_lr_scale: bool,
     num_warps: int, num_stages: int, maxnreg: int, lut_cache_mod: str = ".ca",
-    waves_per_eu: int = -1, m_codebook: int = 0,
+    waves_per_eu: int = -1, m_codebook: int = 0, cautious_max_scale: float = 0.0,
 ) -> None:  # fmt: skip
     n_elements = p.numel()
     grid = (triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program),)
@@ -530,7 +534,7 @@ def _step_single_impl(
         IS_FIRST_STEP=is_first_step, WEIGHT_MODE=weight_mode, USE_CAUTIOUS=use_cautious,
         M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
         CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale, LUT_CACHE_MOD=lut_cache_mod,
-        EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook,
+        EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook, CAUTIOUS_MAX_SCALE=cautious_max_scale,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
 
@@ -544,6 +548,7 @@ def _step_single_captured_impl(
     weight_mode: int, use_cautious: bool, m_stochastic: bool, use_l1_lut: bool,
     philox_rounds: int, has_lr_scale: bool, num_warps: int, num_stages: int, maxnreg: int,
     lut_cache_mod: str = ".ca", waves_per_eu: int = -1, m_codebook: int = 0,
+    cautious_max_scale: float = 0.0,
 ) -> None:  # fmt: skip
     """Device-resident capturable op reading `lr_t`, `step_t`, and optional `lr_scale_t` on-device."""
     n_elements = p.numel()
@@ -558,6 +563,7 @@ def _step_single_captured_impl(
         M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
         CAPTURED_TENSORS=True, HAS_LR_PTR=True, HAS_LR_SCALE=has_lr_scale,
         LUT_CACHE_MOD=lut_cache_mod, EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook,
+        CAUTIOUS_MAX_SCALE=cautious_max_scale,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
 
@@ -574,6 +580,7 @@ def _step_moe3d_captured_impl(
     use_l1_lut: bool, has_active_mask: bool, has_lr_scale: bool, has_monitor: bool,
     philox_rounds: int, lut_cache_mod: str, num_warps: int, num_stages: int,
     maxnreg: int = -1, waves_per_eu: int = -1, m_codebook: int = 0,
+    cautious_max_scale: float = 0.0,
 ) -> None:  # fmt: skip
     """Device-resident static-grid MoE3D launch compatible with `torch.compile` and CUDAGraph."""
     grid = (p_2d.shape[0], triton.cdiv(blocks_per_expert, blocks_per_program))
@@ -587,6 +594,7 @@ def _step_moe3d_captured_impl(
         PHILOX_ROUNDS=philox_rounds, LUT_CACHE_MOD=lut_cache_mod, lr_ptr=lr_t,
         monitor_row_ptr=monitor_row, monitor_cnt_ptr=monitor_cnt, CAPTURED_TENSORS=True,
         EPILOGUE=(EPILOGUE_MONITOR if has_monitor else EPILOGUE_NONE), M_CODEBOOK=m_codebook,
+        CAUTIOUS_MAX_SCALE=cautious_max_scale,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
 
@@ -617,13 +625,13 @@ _SINGLE_MUT = ("p", "m_q", "m_scale", "v_q", "v_scale", "kahan")
 _MOE_MUT = ("p_2d", "m_q", "m_scale", "v_q", "v_scale", "kahan_arg", "monitor_row", "monitor_cnt")
 _TRITON_OP_MODE: str = _register_triton_or_custom_op(
     [
-        ("zipsr_adamw::step_single", _step_single_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, is_first_step, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0: None),
-        ("zipsr_adamw::step_single_captured", _step_single_captured_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr_t, step_t, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0: None),
+        ("zipsr_adamw::step_single", _step_single_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, is_first_step, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0: None),
+        ("zipsr_adamw::step_single_captured", _step_single_captured_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr_t, step_t, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0: None),
     ]
 )  # fmt: skip
 _MOE3D_CUSTOM_OP_MODE: str = _register_triton_or_custom_op(
     [
-        ("zipsr_adamw::step_moe3d_captured", _step_moe3d_captured_impl, _MOE_MUT, lambda p_2d, g_2d, m_q, m_scale, v_q, v_scale, kahan_arg, active_mask, expert_steps, id_map_arg, lr_scale_t, lr_t, packed_tbl, sqrt_pair_u64, monitor_row, monitor_cnt, expert_numel, blocks_per_expert, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed_i64, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, has_active_mask, has_lr_scale, has_monitor, philox_rounds, lut_cache_mod, num_warps, num_stages, maxnreg=-1, waves_per_eu=-1, m_codebook=0: None),
+        ("zipsr_adamw::step_moe3d_captured", _step_moe3d_captured_impl, _MOE_MUT, lambda p_2d, g_2d, m_q, m_scale, v_q, v_scale, kahan_arg, active_mask, expert_steps, id_map_arg, lr_scale_t, lr_t, packed_tbl, sqrt_pair_u64, monitor_row, monitor_cnt, expert_numel, blocks_per_expert, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed_i64, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, has_active_mask, has_lr_scale, has_monitor, philox_rounds, lut_cache_mod, num_warps, num_stages, maxnreg=-1, waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0: None),
     ]
 )  # fmt: skip
 
