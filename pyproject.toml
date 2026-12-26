@@ -107,6 +107,7 @@ include = ["zipsr_adamw*"]
 zipsr_adamw = ["py.typed", "core/arch_profiles.json"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests/cpu"]
 addopts = "-q --strict-markers"
 markers = [
