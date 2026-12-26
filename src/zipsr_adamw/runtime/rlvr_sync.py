@@ -39,8 +39,8 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from .._dtensor import unwrap_local as _unwrap_local
-from ..core.runtime_meta import get_expert_pager, get_layer_pager, get_logical_shape
+from ..core.primitives import unwrap_local as _unwrap_local
+from ..core.runtime_hooks import get_expert_pager, get_layer_pager, get_logical_shape
 from ..kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
     _triton_jit,
@@ -53,7 +53,7 @@ from ..kernels.philox_sr import (
     _philox4x32_scalar_hi,
 )
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
-from ..seed import derive_hsdp_sr_seed, to_signed_i64
+from ..core.primitives import derive_hsdp_sr_seed, to_signed_i64
 from .delta_sync import (
     _UNSAFE_REPACKED_MOE_BACKENDS,
     compute_layout_signature,

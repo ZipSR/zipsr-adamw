@@ -38,14 +38,14 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from .._device import (
+from ..core.primitives import (
     contiguous_stride,
     cpu_mirror_mesh,
     get_device_module,
     is_accelerator_tensor,
 )
-from .._dtensor import is_dtensor, unwrap_local
-from ..core.runtime_meta import get_logical_shape
+from ..core.primitives import is_dtensor, unwrap_local
+from ..core.runtime_hooks import get_logical_shape
 from ..core.state_subclass import ZipSRState4Bit, wrap_local_state_for_dtensor
 from ..runtime.host_dma import (
     SLAB_ALIGNMENT_BYTES,

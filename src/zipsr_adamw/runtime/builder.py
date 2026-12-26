@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from .._dtensor import unwrap_local
+from ..core.primitives import unwrap_local
 from ..controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
 from ..core.config import KernelConfig, MoEConfig, PrecisionConfig, resolve_optimizer_configs
 from ..core.grouping_policy import is_inside_repeating_block as _is_inside_repeating_block

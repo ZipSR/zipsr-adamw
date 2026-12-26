@@ -43,9 +43,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .._device import get_device_module, is_accelerator_tensor
-from .._dtensor import unwrap_local as _unwrap_local
-from ..core.runtime_meta import (
+from ..core.primitives import get_device_module, is_accelerator_tensor
+from ..core.primitives import unwrap_local as _unwrap_local
+from ..core.runtime_hooks import (
     clear_expert_pager,
     clear_host_weight,
     clear_logical_shape,

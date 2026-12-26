@@ -142,7 +142,7 @@ class TritonZipSRKernelBackend:
         eff_seed = (int(seed_u64) ^ (int(param_id) * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
         eco_gain = 0.5 if int(weight_mode) == WEIGHT_MODE_BF16_RTN_ECO050 else 0.0
         if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
-            from ..core.plugin import get_delta_epilogue_launcher
+            from ..core.runtime_hooks import get_delta_epilogue_launcher
 
             st: dict[str, torch.Tensor] = {"m_q": m_q, "v_q": v_q, "m_scale": m_scale, "v_scale": v_scale}  # fmt: skip
             if kahan_i8 is not None:

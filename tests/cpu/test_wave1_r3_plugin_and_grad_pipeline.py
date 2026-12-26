@@ -26,13 +26,13 @@ import torch.nn as nn
 import zipsr_adamw
 from zipsr_adamw.anchor import HostAnchorW0
 from zipsr_adamw.controller import ZipsrEmb32StepController
-from zipsr_adamw.core.plugin import (
+from zipsr_adamw.core.runtime_hooks import (
     ParamStepStats,
     StepContext,
     StepControllerProtocol,
     ZipSRPlugin,
 )
-from zipsr_adamw.core.runtime_meta import get_param_name, get_param_role_flags
+from zipsr_adamw.core.runtime_hooks import get_param_name, get_param_role_flags
 from zipsr_adamw.distributed.ddp_controller import DDPTransientFP32GradController
 from zipsr_adamw.distributed.replica_patrol import HSDPReplicaHashPatrol
 from zipsr_adamw.ema import HostPolyakEMA

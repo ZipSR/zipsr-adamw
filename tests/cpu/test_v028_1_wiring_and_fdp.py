@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from zipsr_adamw._dtensor import _import_dtensor, has_non_dim0_shard, is_shard_placement
+from zipsr_adamw.core.primitives import _import_dtensor, has_non_dim0_shard, is_shard_placement
 from zipsr_adamw.core.kernels.shells import zipsr_moe3d_shell_kernel
 from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 from zipsr_adamw.core.step_cpu import init_moe3d_expert_state
@@ -241,14 +241,14 @@ def test_kernel_backend_optin_priorities_fastpath_and_none_guard() -> None:
     with patch.dict("os.environ", {}, clear=False):
         os.environ.pop(ENV_KERNEL_BACKEND, None)
         with (
-            patch("zipsr_adamw.core.step_dispatch.has_external_kernel_backends") as mock_ext,
-            patch("zipsr_adamw.core.step_dispatch.discover_kernel_backends") as mock_disc,
+            patch("zipsr_adamw.kernels.dispatch.has_external_kernel_backends") as mock_ext,
+            patch("zipsr_adamw.kernels.dispatch.discover_kernel_backends") as mock_disc,
         ):
             opt_fast = ZipSRAdamW([p], lr=1e-3, warn_untagged_params=False)
             mock_ext.assert_not_called()
             mock_disc.assert_not_called()
     assert opt_fast._plugin_backend_active is False
-    with patch("zipsr_adamw.core.step_dispatch.resolve_kernel_backend") as mock_res:
+    with patch("zipsr_adamw.kernels.dispatch.resolve_kernel_backend") as mock_res:
         opt_fast.step()
         mock_res.assert_not_called()
 
@@ -409,7 +409,7 @@ def test_kw_multitensor_bridge_sleek_sig_grad_ptrs_seeds_and_slot_isolation() ->
     opt.load_state_dict(opt.state_dict())
     assert not opt._plugin_mt_handles and not opt._plugin_scalar_bufs
 
-    with patch("zipsr_adamw.core.step_dispatch._is_cuda_capturing", return_value=True):
+    with patch("zipsr_adamw.kernels.dispatch._is_cuda_capturing", return_value=True):
         with pytest.raises(RuntimeError, match="CUDA Graph capture"):
             opt.step()
 

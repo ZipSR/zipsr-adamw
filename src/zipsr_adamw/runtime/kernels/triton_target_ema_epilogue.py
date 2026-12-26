@@ -24,13 +24,13 @@ from typing import Any
 
 import torch
 
-from ..._device import is_triton_device
+from ...core.primitives import is_triton_device
 from ...core.kernels.shells import check_epilogue_supported
 from ...core.kernels.shells import (
     zipsr_single_shell_kernel as zipsr_adamw_4bit_target_ema_v3_kernel,
 )
 from ...core.kernels.step_device import EPILOGUE_TARGET_EMA, _pack_kahan_i8_sr_triton
-from ...core.plugin import register_target_ema_launcher
+from ...core.runtime_hooks import register_target_ema_launcher
 from ...core.step_cpu import step_quant_cpu_or_eager
 from ...kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
@@ -44,7 +44,7 @@ from ...kernels.backend import (
     validate_triton_kernel_dtypes,
 )
 from ...quant import ADAMW4BIT_BLOCK_SIZE, bf16_half_ulp_f32, fp32_to_bf16_sr_u16, philox4x32
-from ...seed import to_signed_i64
+from ...core.primitives import to_signed_i64
 
 SUPPORTED_TARGET_EMA_MODES: tuple[str, ...] = ("bf16_sr", "bf16_kahan_sr")
 _TARGET_MODE_TO_INT: dict[str, int] = {"bf16_sr": 0, "bf16_kahan_sr": 1}

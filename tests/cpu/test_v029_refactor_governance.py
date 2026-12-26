@@ -286,7 +286,7 @@ def test_epilogue_launcher_registration_contract_isolated() -> None:
     unreg_probe = r"""
 import sys
 sys.path[:0] = [sys.argv[1]]
-from zipsr_adamw.core.plugin import get_fp8_epilogue_launcher, get_target_ema_launcher
+from zipsr_adamw.core.runtime_hooks import get_fp8_epilogue_launcher, get_target_ema_launcher
 for fn, hint in (
     (get_fp8_epilogue_launcher, "zipsr_adamw.runtime.kernels.triton_fp8_epilogue"),
     (get_target_ema_launcher, "zipsr_adamw.runtime.kernels.triton_target_ema_epilogue"),
@@ -312,7 +312,7 @@ import sys
 sys.path[:0] = [sys.argv[1]]
 import zipsr_adamw.runtime.fp8_cache
 import zipsr_adamw.runtime.target_ema
-from zipsr_adamw.core.plugin import get_fp8_epilogue_launcher, get_target_ema_launcher
+from zipsr_adamw.core.runtime_hooks import get_fp8_epilogue_launcher, get_target_ema_launcher
 assert callable(get_fp8_epilogue_launcher())
 assert callable(get_target_ema_launcher())
 print("EPILOGUE_REG_OK")

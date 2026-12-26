@@ -34,10 +34,10 @@ from typing import Any, Literal
 import torch
 import torch.distributed as dist
 
-from .._dtensor import unwrap_local
-from ..core.plugin import ParamStepStats, StepContext
+from ..core.primitives import unwrap_local
+from ..core.runtime_hooks import ParamStepStats, StepContext
 from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
-from ..seed import to_signed_i64
+from ..core.primitives import to_signed_i64
 
 _FNV_OFFSET_U64: int = 0xCBF29CE484222325
 _FNV_PRIME_U64: int = 0x100000001B3

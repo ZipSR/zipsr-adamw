@@ -26,11 +26,11 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
-from zipsr_adamw._dtensor import _import_dtensor, is_dtensor, unwrap_local
+from zipsr_adamw.core.primitives import _import_dtensor, is_dtensor, unwrap_local
 from zipsr_adamw.core.state_subclass import is_zipsr_state_4bit
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
 from zipsr_adamw.optim import ZipSRAdamW
-from zipsr_adamw.seed import extract_dtensor_shard_coord
+from zipsr_adamw.core.primitives import extract_dtensor_shard_coord
 
 
 def _find_free_port() -> int:

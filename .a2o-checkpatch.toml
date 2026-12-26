@@ -15,14 +15,13 @@ layer0_files = [
     "_device.py",
     "_dtensor.py",
     "grouping.py",
-    "optim.py",
     "quant.py",
     "seed.py",
 ]
 
 # Layer 1: single canonical device kernels tree
 layer1_dirs = ["kernels"]
-layer1_files = []
+layer1_files = ["optim.py"]
 
 # Layer 2: runtime orchestration, sync/delta, distributed, losses
 layer2_dirs = ["runtime", "sync", "distributed", "losses", "delta"]

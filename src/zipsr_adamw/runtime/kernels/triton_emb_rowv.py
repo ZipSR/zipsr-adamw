@@ -35,7 +35,7 @@ from ...core.grouping_policy import (
     normalize_emb_state_mode,
     resolve_preset,
 )
-from ...core.plugin import register_emb_rowv_ops
+from ...core.runtime_hooks import register_emb_rowv_ops
 from ...kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
 
 

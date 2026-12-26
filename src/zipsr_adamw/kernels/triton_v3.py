@@ -23,7 +23,7 @@ from typing import Any
 
 import torch
 
-from .._dtensor import unwrap_local as _unwrap_plain_tensor
+from ..core.primitives import unwrap_local as _unwrap_plain_tensor
 from ..core.kernels.shells import (
     _TRITON_OP_MODE,
     _step_single_captured_impl,
@@ -46,7 +46,7 @@ from ..core.kernels.step_device import (
     _zipsr_adamw_block_step_device as _zipsr_v3_tile_update,
 )
 from ..quant import ADAMW4BIT_BLOCK_SIZE
-from ..seed import to_signed_i64
+from ..core.primitives import to_signed_i64
 from . import backend as _backend
 from .backend import (
     _ALLOWED_GRAD_DTYPES,

@@ -21,7 +21,7 @@ from typing import Any
 
 import torch.nn as nn
 
-from .._dtensor import is_dtensor as _is_dtensor
+from ..core.primitives import is_dtensor as _is_dtensor
 from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
 from ..losses.chunked_ce import _is_plain_linear, chunked_linear_cross_entropy
 from ..optim import ZipSRAdamW

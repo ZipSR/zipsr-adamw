@@ -33,7 +33,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from ..core.runtime_meta import get_staged_param_tags
+from ..core.runtime_hooks import get_staged_param_tags
 from ..ema import HostPolyakEMA
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,

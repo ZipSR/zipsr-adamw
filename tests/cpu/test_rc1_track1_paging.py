@@ -214,7 +214,7 @@ def test_rt20_04_auto_bind_bfloat16_alias_router_and_byte_reporting() -> None:
         pin_memory=False,
         use_triton=False,
     )
-    from zipsr_adamw.core.runtime_meta import get_expert_pager
+    from zipsr_adamw.core.runtime_hooks import get_expert_pager
 
     assert pager.cold_weight_dtype == "bf16"
     assert not hasattr(m, "_zipsr_expert_pager")

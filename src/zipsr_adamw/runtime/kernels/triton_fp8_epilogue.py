@@ -40,7 +40,7 @@ from ...core.kernels.step_device import (
     FP8_SUBMODE_MXFP8_ROWWISE,
     _f32_to_e8m0_rceil_triton,
 )
-from ...core.plugin import register_fp8_epilogue_launcher
+from ...core.runtime_hooks import register_fp8_epilogue_launcher
 from ...core.step_cpu import step_quant_cpu_or_eager
 from ...kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
@@ -54,7 +54,7 @@ from ...kernels.backend import (
     validate_triton_kernel_dtypes,
 )
 from ...quant import ADAMW4BIT_BLOCK_SIZE
-from ...seed import to_signed_i64
+from ...core.primitives import to_signed_i64
 
 SUPPORTED_FP8_EPILOGUE_MODES: tuple[str, ...] = (
     "mxfp8_ue8m0_rowwise",

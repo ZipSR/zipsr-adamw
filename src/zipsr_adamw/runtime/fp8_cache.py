@@ -41,9 +41,9 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from .._dtensor import unwrap_local
-from ..core.plugin import ParamStepStats, StepContext
-from ..core.runtime_meta import (
+from ..core.primitives import unwrap_local
+from ..core.runtime_hooks import ParamStepStats, StepContext
+from ..core.runtime_hooks import (
     clear_cached_fp8,
     clear_step_provider,
     get_step_provider,

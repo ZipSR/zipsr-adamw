@@ -41,10 +41,10 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
-from .._device import get_device_module
-from .._dtensor import unwrap_local as _unwrap_local
-from ..core.plugin import StepContext
-from ..core.runtime_meta import (
+from ..core.primitives import get_device_module
+from ..core.primitives import unwrap_local as _unwrap_local
+from ..core.runtime_hooks import StepContext
+from ..core.runtime_hooks import (
     clear_host_weight,
     clear_layer_pager,
     clear_logical_shape,

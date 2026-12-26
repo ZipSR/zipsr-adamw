@@ -46,7 +46,7 @@ from ...runtime.kernels.triton_delta_epilogue import (
     DELTA_MODE_XOR_U16,
     DeltaBuffers,
 )
-from ...seed import to_signed_i64
+from ...core.primitives import to_signed_i64
 
 MUON_INT8_BLOCK_SIZE: int = 128
 _I32_MAX: int = (1 << 31) - 1

@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw.core.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
-from zipsr_adamw.core.step_dispatch import (
+from zipsr_adamw.kernels.dispatch import (
     _active_monitor_buffers,
     flush_mt_buckets,
     run_moe3d_step,
@@ -70,7 +70,7 @@ def test_active_monitor_buffers_hardened_and_moe3d_wiring() -> None:
 
     # Active CUDA Graph capture returns EPILOGUE_NONE.
     opt.monitor = SimpleNamespace(enabled=True, _active_slot_int=1, ring=r_cpu, counts=c_cpu)
-    with patch("zipsr_adamw.core.step_dispatch._is_cuda_capturing", return_value=True):
+    with patch("zipsr_adamw.kernels.dispatch._is_cuda_capturing", return_value=True):
         assert _active_monitor_buffers(opt, cpu, is_cap=False) == (EPILOGUE_NONE, None, None)
 
     # mon.device == torch.device("cuda") vs dev == torch.device("cuda", 0) works via ring.device.
@@ -79,7 +79,7 @@ def test_active_monitor_buffers_hardened_and_moe3d_wiring() -> None:
     t_c = torch.zeros(2, 16)
     with (
         patch.object(torch.Tensor, "device", new=cuda0),
-        patch("zipsr_adamw.core.step_dispatch._is_cuda_capturing", return_value=False),
+        patch("zipsr_adamw.kernels.dispatch._is_cuda_capturing", return_value=False),
     ):
         opt.monitor = SimpleNamespace(
             enabled=True, device=torch.device("cuda"), _active_slot_int=0, ring=t_r, counts=t_c

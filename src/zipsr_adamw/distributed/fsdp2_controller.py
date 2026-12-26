@@ -39,9 +39,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from .._device import get_device_module, is_accelerator_tensor
-from .._dtensor import is_dtensor as _is_dtensor
-from .._dtensor import unwrap_local as _unwrap_local
+from ..core.primitives import get_device_module, is_accelerator_tensor
+from ..core.primitives import is_dtensor as _is_dtensor
+from ..core.primitives import unwrap_local as _unwrap_local
 from ..runtime.host_dma import create_device_stream
 from .cpu_offload import CPUOffloadZipSR
 
@@ -724,7 +724,7 @@ class FSDP2StepInBackwardController:
             if base_opt is not self.optimizer and hasattr(base_opt, "_global_step"):
                 base_opt._global_step = int(getattr(base_opt, "_global_step", 0)) + 1
             if stepped_count > 0:
-                from ..core.plugin import finish_opt_monitor
+                from ..core.runtime_hooks import finish_opt_monitor
 
                 finish_opt_monitor(
                     base_opt,
