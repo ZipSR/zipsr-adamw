@@ -24,8 +24,13 @@ import torch
 import torch.nn as nn
 
 from .core.primitives import unwrap_local
-from .core.runtime_hooks import ParamStepStats, StepContext
-from .core.runtime_hooks import get_expert_pager, get_host_weight, get_layer_pager
+from .core.runtime_hooks import (
+    ParamStepStats,
+    StepContext,
+    get_expert_pager,
+    get_host_weight,
+    get_layer_pager,
+)
 from .quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DEFAULT_PHILOX_ROUNDS,
@@ -424,7 +429,10 @@ class HostAnchorW0:
                                 p_flat[start:end].copy_(w_bf16)
                                 kahan_flat[start:end].copy_(k_new)
                             else:
-                                from .core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
+                                from .core.primitives import (
+                                    derive_hsdp_sr_seed,
+                                    extract_dtensor_shard_coord,
+                                )
 
                                 ctr = torch.arange(start, end, dtype=torch.int64, device=dev)
                                 shard_coord = extract_dtensor_shard_coord(param)

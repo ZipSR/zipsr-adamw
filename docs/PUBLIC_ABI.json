@@ -1747,7 +1747,7 @@
       ]
     },
     "enable_fast_full_ft": {
-      "defining_module": "zipsr_adamw.fast_full_ft",
+      "defining_module": "zipsr_adamw.runtime.presets",
       "kind": "function",
       "params": [
         {

@@ -15,19 +15,25 @@
 
 from __future__ import annotations
 
-import contextlib
 import threading
-import warnings
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 from .delta_math import (
-    AnchorFullSyncRequired,
     _VALID_DELTA_MODES,
+    CHECKPOINT_LAYOUT,
+    DELTA_MODE_SIGNED_ULP_MOD16,
+    SCHEMA_VER_ZDR_V3,
+    SLICE_GUARD_FENCED,
+    SLICE_GUARD_OPEN,
+    AnchorFullSyncRequired,
+    CoalescedSignedDeltaResult,
+    DeltaRecord,
+    SparseTensorDelta,
     _fnv1a64_hex,
     _validate_index_bounds,
     _validate_sparse_pair,
@@ -35,21 +41,9 @@ from .delta_math import (
     apply_signed_ulp_delta_inplace,
     apply_xor_delta_inplace,
     check_sparse_plannable,
-    CHECKPOINT_LAYOUT,
-    CoalescedSignedDeltaResult,
-    DELTA_MODE_SIGNED_ULP_MOD16,
-    DeltaRecord,
-    REPACKED_MOE_LAYOUT,
-    SCHEMA_VER_ZDR_V3,
-    SLICE_GUARD_FENCED,
-    SLICE_GUARD_OPEN,
-    SparseTensorDelta,
-    _is_blocked_moe_backend,
-    _norm_moe_backend,
     coalesce_signed_delta_patches,
     compute_layout_signature,
     invert_sparse_delta,
-    validate_sparse_delta_layout,
 )
 
 

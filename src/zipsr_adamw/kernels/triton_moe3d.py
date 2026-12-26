@@ -26,17 +26,7 @@ from typing import Any
 
 import torch
 
-from ..kernels.shells import (
-    _MOE3D_CUSTOM_OP_MODE,
-    _register_triton_or_custom_op,
-    _step_moe3d_captured_impl,
-    _wrap_launch,
-    check_epilogue_supported,
-)
-from ..kernels.shells import (
-    zipsr_moe3d_shell_kernel as zipsr_adamw_4bit_moe3d_v3_kernel,
-)
-from ..kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from ..core.primitives import to_signed_i64
 from ..core.step_cpu import (
     _step_moe3d_cpu_ref_capturable,
     compute_step_log_decay,
@@ -49,8 +39,18 @@ from ..core.step_cpu import (
     validate_cold_wd_policy,
     view_moe_experts_2d,
 )
+from ..kernels.shells import (
+    _MOE3D_CUSTOM_OP_MODE,
+    _register_triton_or_custom_op,
+    _step_moe3d_captured_impl,
+    _wrap_launch,
+    check_epilogue_supported,
+)
+from ..kernels.shells import (
+    zipsr_moe3d_shell_kernel as zipsr_adamw_4bit_moe3d_v3_kernel,
+)
+from ..kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS, FP32_MAX
-from ..core.primitives import to_signed_i64
 from .backend import (
     DEFAULT_BLOCKS_PER_PROGRAM,
     TRITON_ZIPSR_AVAILABLE,

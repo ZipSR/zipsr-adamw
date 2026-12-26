@@ -11,28 +11,15 @@ generated_allowlist = []
 # Unidirectional dependency DAG: layer 0 <- layer 1 <- layer 2 <- layer 3 <- __init__.py
 # Layer 0: core algorithms, state schema, primitives
 layer0_dirs = ["core"]
-layer0_files = [
-    "_device.py",
-    "_dtensor.py",
-    "grouping.py",
-    "quant.py",
-    "seed.py",
-]
+layer0_files = ["grouping.py", "quant.py"]
 
 # Layer 1: single canonical device kernels tree
 layer1_dirs = ["kernels"]
 layer1_files = ["optim.py"]
 
-# Layer 2: runtime orchestration, sync/delta, distributed, losses
-layer2_dirs = ["runtime", "sync", "distributed", "losses", "delta"]
-layer2_files = [
-    "anchor.py",
-    "controller.py",
-    "ema.py",
-    "fast_full_ft.py",
-    "monitor.py",
-    "presets.py",
-]
+# Layer 2: runtime orchestration, sync, distributed, losses
+layer2_dirs = ["runtime", "sync", "distributed", "losses"]
+layer2_files = ["anchor.py", "controller.py", "monitor.py"]
 
 # Layer 3: framework integrations, CLI entrypoints, testing helpers
 layer3_dirs = ["integrations", "cli", "testing"]

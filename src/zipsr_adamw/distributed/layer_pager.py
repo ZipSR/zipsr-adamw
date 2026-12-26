@@ -43,8 +43,8 @@ from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from ..core.primitives import get_device_module
 from ..core.primitives import unwrap_local as _unwrap_local
-from ..core.runtime_hooks import StepContext
 from ..core.runtime_hooks import (
+    StepContext,
     clear_host_weight,
     clear_layer_pager,
     clear_logical_shape,

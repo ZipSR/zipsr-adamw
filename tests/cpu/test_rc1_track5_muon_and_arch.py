@@ -229,15 +229,16 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
         assert sym in zipsr_adamw._COMPAT_EXPORTS
         assert hasattr(zipsr_adamw, sym)
 
+    import zipsr_adamw.kernels.muon_int8 as muon_k
+
     for ksym in (
         "MUON_INT8_BLOCK_SIZE",
         "launch_muon_int8_prepare",
         "launch_muon_bf16_sr_writeback",
         "compute_muon_trunk_bytes_per_param",
     ):
-        assert ksym in zk._COMPAT_EXPORTS
         assert ksym not in zk.__all__
-        assert hasattr(zk, ksym)
+        assert hasattr(muon_k, ksym)
 
     # Stubbed axolotl & torchao on PYTHONPATH must NOT be loaded by import zipsr_adamw or integrations.axolotl!
     stub_dir = tmp_path / "stubs"

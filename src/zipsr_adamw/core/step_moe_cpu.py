@@ -20,16 +20,12 @@ from typing import Any, cast
 
 import torch
 
-VALID_COLD_WD_POLICIES: tuple[str, ...] = ("lazy_exact", "skip")
-_EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
-
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DYN4_LEVELS_TUPLE,
     FP32_MAX,
     GUARDED_ABSMAX_EPS,
     WEIGHT_MODE_BF16_INT8_KAHAN,
-    WEIGHT_MODE_BF16_RTN_ECO050,
     WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER,
     bf16_half_ulp_f32,
@@ -45,6 +41,9 @@ from ..quant import (
     quantize_m_sr_codes,
 )
 from .primitives import to_signed_i64, unwrap_local
+
+VALID_COLD_WD_POLICIES: tuple[str, ...] = ("lazy_exact", "skip")
+_EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
 
 
 def _sc():

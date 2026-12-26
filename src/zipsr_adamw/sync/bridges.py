@@ -18,15 +18,14 @@ from __future__ import annotations
 import contextlib
 import math
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Literal
 
 import torch
 import torch.nn as nn
 
-from ..core.primitives import derive_hsdp_sr_seed, to_signed_i64
+from ..core.primitives import to_signed_i64
 from ..core.primitives import unwrap_local as _unwrap_local
-from ..core.runtime_hooks import get_logical_shape
 from ..kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
     _triton_jit,
@@ -40,28 +39,27 @@ from ..kernels.triton_v3 import (
 )
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from .delta_math import (
-    AnchorFullSyncRequired,
+    _MOD16_MASK,
+    _SGLANG_DELTA_MODES,
+    _VALID_DELTA_MODES,
     CHECKPOINT_LAYOUT,
     DELTA_MODE_OVERWRITE_U16,
-    _VALID_DELTA_MODES,
-    validate_sparse_delta_layout,
     DELTA_MODE_SIGNED_ULP_MOD16,
     DELTA_MODE_XOR_U16,
     SGLANG_SPARSE_IDX_SUFFIX,
     SGLANG_SPARSE_VAL_OW_SUFFIX,
     SGLANG_SPARSE_VAL_XOR_SUFFIX,
+    AnchorFullSyncRequired,
     SparseTensorDelta,
     ZipSRSparseWeightPatch,
-    _MOD16_MASK,
-    _SGLANG_DELTA_MODES,
     _validate_index_bounds,
     _validate_sparse_pair,
     _validate_target_bf16_contig,
-    apply_signed_ulp_delta_inplace,
     apply_xor_delta_inplace,
     bf16_to_mono_u16,
     check_sparse_plannable,
     mono_u16_to_bf16_u16,
+    validate_sparse_delta_layout,
 )
 
 

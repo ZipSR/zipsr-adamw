@@ -20,13 +20,21 @@ import threading
 import pytest
 import torch
 
+from zipsr_adamw.kernels import epilogue_delta_ema as tde
+from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, scan_kernel_spills
+from zipsr_adamw.kernels.epilogue_delta_ema import (
+    DELTA_MODE_MONO_TRIT_1ULP,
+    DELTA_MODE_OVERWRITE_U16,
+    DELTA_MODE_XOR_U16,
+    DeltaBuffers,
+    allocate_delta_buffers,
+)
 from zipsr_adamw.kernels.muon_int8 import (
     MUON_INT8_BLOCK_SIZE,
     _muon_bf16_sr_writeback_kernel,
     _muon_bf16_sr_writeback_ref,
     launch_muon_bf16_sr_writeback,
 )
-from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, scan_kernel_spills
 from zipsr_adamw.sync.delta_math import (
     DELTA_MODE_SIGNED_ULP_MOD16,
     SCHEMA_VER_ZDR_V3,
@@ -47,14 +55,6 @@ from zipsr_adamw.sync.ring import (
     ExpertSliceGuard,
     SliceGuardTable,
     VersionedDeltaRing,
-)
-from zipsr_adamw.kernels import epilogue_delta_ema as tde
-from zipsr_adamw.kernels.epilogue_delta_ema import (
-    DELTA_MODE_MONO_TRIT_1ULP,
-    DELTA_MODE_OVERWRITE_U16,
-    DELTA_MODE_XOR_U16,
-    DeltaBuffers,
-    allocate_delta_buffers,
 )
 
 

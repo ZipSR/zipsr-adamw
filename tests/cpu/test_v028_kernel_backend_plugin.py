@@ -11,7 +11,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from zipsr_adamw.kernels.step_device import EPILOGUE_NONE
 from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_SR_NOECO
 from zipsr_adamw.kernels.plugin_api import (
@@ -23,6 +22,7 @@ from zipsr_adamw.kernels.plugin_api import (
     resolve_kernel_backend,
     unregister_kernel_backend,
 )
+from zipsr_adamw.kernels.step_device import EPILOGUE_NONE
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from zipsr_adamw.testing import verify_backend_conformance
 

@@ -24,17 +24,17 @@ import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
 from zipsr_adamw.kernels import backend
-from zipsr_adamw.runtime.fp8_cache import (
-    _bind_te_workspace,
-    _unswizzle_te_workspace,
-    attach_te_fp8_epilogue,
-    invalidate_te_fp8_targets,
-)
 from zipsr_adamw.kernels.epilogue_fp8 import (
     launch_zipsr_fp8_epilogue_step,
     step_fp8_epilogue_cpu_ref,
     swizzle_mxfp8_scales_32_4_4_ref,
     unswizzle_mxfp8_scales_32_4_4_ref,
+)
+from zipsr_adamw.runtime.fp8_te import (
+    _bind_te_workspace,
+    _unswizzle_te_workspace,
+    attach_te_fp8_epilogue,
+    invalidate_te_fp8_targets,
 )
 
 

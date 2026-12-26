@@ -399,11 +399,7 @@ def _ftz_f32(x: torch.Tensor) -> torch.Tensor:
 def test_muon_int8_e8m0_ftz_safe_encode_and_readback_golden_vectors() -> None:
     """Verify FTZ-safe E8M0 exp==0 encode/readback matches 5/5 golden vectors without inf/NaN."""
     src_path = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "zipsr_adamw"
-        / "kernels"
-        / "muon_int8.py"
+        Path(__file__).resolve().parents[2] / "src" / "zipsr_adamw" / "kernels" / "muon_int8.py"
     )
     src_txt = src_path.read_text(encoding="utf-8")
     code_only = "\n".join(ln.split("#", 1)[0] for ln in src_txt.splitlines())

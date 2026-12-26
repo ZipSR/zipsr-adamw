@@ -27,7 +27,6 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw.core.primitives import _import_dtensor, has_non_dim0_shard, is_shard_placement
-from zipsr_adamw.kernels.shells import zipsr_moe3d_shell_kernel
 from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 from zipsr_adamw.core.step_cpu import init_moe3d_expert_state
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
@@ -49,6 +48,14 @@ from zipsr_adamw.kernels.backend import (
     advance_step_and_validate_lr,
     prepare_triton_launch_env,
 )
+from zipsr_adamw.kernels.epilogue_delta_ema import (
+    DELTA_MODE_OVERWRITE_U16,
+    DELTA_MODE_XOR_U16,
+    MultiTensorDeltaBuffers,
+    _check_mt_delta_buffers,
+    allocate_multitensor_delta_buffers,
+    launch_zipsr_multitensor_delta_epilogue_step,
+)
 from zipsr_adamw.kernels.plugin_api import (
     ENV_KERNEL_BACKEND,
     ZipSRMultiTensorKernelBackend,
@@ -58,14 +65,7 @@ from zipsr_adamw.kernels.plugin_api import (
     reset_kernel_backend_discovery,
     unregister_kernel_backend,
 )
-from zipsr_adamw.kernels.epilogue_delta_ema import (
-    DELTA_MODE_OVERWRITE_U16,
-    DELTA_MODE_XOR_U16,
-    MultiTensorDeltaBuffers,
-    _check_mt_delta_buffers,
-    allocate_multitensor_delta_buffers,
-    launch_zipsr_multitensor_delta_epilogue_step,
-)
+from zipsr_adamw.kernels.shells import zipsr_moe3d_shell_kernel
 from zipsr_adamw.kernels.triton_moe3d import launch_zipsr_moe3d_step
 from zipsr_adamw.optim import ZipSRAdamW
 

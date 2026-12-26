@@ -15,10 +15,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
-import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,21 +26,16 @@ import torch
 from .checkpoint_io import (
     _DEFAULT_EXCLUDED_PEFT_LEAVES,
     _DTYPE_MAP,
-    _PT_METADATA_KEY,
-    _PT_TENSORS_KEY,
-    _TensorSourceView,
     _aggregate_energy_metrics,
     _atomic_torch_save,
     _atomic_write_bytes,
-    _load_pt_safe,
-    _load_safetensors_file,
     _load_tensor_bundle,
     _matches_targets,
     _open_streaming_source,
     _reject_symlink,
-    _resolve_shard_path,
     _save_safetensors_file,
     _save_tensor_bundle,
+    _TensorSourceView,
     load_state_dict_source,
 )
 from .delta_codecs import (
@@ -59,7 +52,7 @@ from .delta_codecs import (
     unpack_ulp_diff_bytes,
     validate_vllm_rank,
 )
-from .delta_svd import classify_energy_severity, randomized_svd_lowrank
+from .delta_svd import randomized_svd_lowrank
 
 
 def export_delta(

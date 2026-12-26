@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 import torch
 
-from zipsr_adamw import _device
+from zipsr_adamw.core import primitives as _device
 from zipsr_adamw.distributed.cpu_offload import CPUOffloadZipSR
 from zipsr_adamw.distributed.ddp_controller import DDPTransientFP32GradController
 from zipsr_adamw.kernels import triton_v3

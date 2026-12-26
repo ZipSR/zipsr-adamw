@@ -27,15 +27,7 @@ import torch
 import torch.nn as nn
 
 import zipsr_adamw
-from zipsr_adamw.runtime.fp8_cache import (
-    FP8EpilogueTarget,
-    attach_te_fp8_epilogue,
-    attach_torchao_fp8_epilogue,
-    invalidate_te_fp8_targets,
-    make_precomputed_fp8_weight_cls,
-)
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.kernels.epilogue_fp8 import (
     SUPPORTED_FP8_EPILOGUE_MODES,
     f32_to_e8m0_rceil_ref,
@@ -45,6 +37,16 @@ from zipsr_adamw.kernels.epilogue_fp8 import (
     quantize_mxfp8_ue8m0_dual_ref,
     quantize_mxfp8_ue8m0_rowwise_ref,
     validate_fp8_epilogue_shape,
+)
+from zipsr_adamw.optim import ZipSRAdamW
+from zipsr_adamw.runtime.fp8_cache import (
+    FP8EpilogueTarget,
+    attach_torchao_fp8_epilogue,
+    make_precomputed_fp8_weight_cls,
+)
+from zipsr_adamw.runtime.fp8_te import (
+    attach_te_fp8_epilogue,
+    invalidate_te_fp8_targets,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

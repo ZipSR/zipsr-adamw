@@ -28,18 +28,18 @@ from unittest.mock import patch
 
 import torch
 
-from ..kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from ..core.step_cpu import step_quant_cpu_or_eager
 from ..kernels.backend import WEIGHT_MODE_BF16_SR_NOECO
+from ..kernels.epilogue_delta_ema import allocate_delta_buffers
 from ..kernels.plugin_api import (
     STATE_LAYOUT_CONTRACT,
     ZipSRKernelBackend,
     ZipSRMultiTensorKernelBackend,
     make_step_scalars_0d,
 )
+from ..kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from ..sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
-from ..kernels.epilogue_delta_ema import allocate_delta_buffers
 
 
 @dataclass

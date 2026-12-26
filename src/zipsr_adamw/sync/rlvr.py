@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import threading
 import time
@@ -27,15 +26,12 @@ import torch
 import torch.nn as nn
 
 from ..core.primitives import derive_hsdp_sr_seed
-from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.runtime_hooks import get_expert_pager, get_layer_pager, get_logical_shape
 from .bridges import (
     _VALID_BACKENDS,
     _VALID_CAST_MODES,
     _VALID_TRANSPORTS,
-    _is_fsdp_duck,
     _iter_fsdp_scopes,
-    _maybe_unshard_module,
     _storage_ptr,
     _sync_accelerator_stream,
     _unwrap_global,

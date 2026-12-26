@@ -27,8 +27,6 @@ if TYPE_CHECKING:
     from .anchor import HostAnchorW0 as HostAnchorW0
     from .core.state_subclass import ZipSRState4Bit as ZipSRState4Bit
     from .distributed.layer_pager import LayerPagedZipSR as LayerPagedZipSR
-    from .runtime.ema import HostPolyakEMA as HostPolyakEMA
-    from .fast_full_ft import enable_fast_full_ft as enable_fast_full_ft
     from .grouping import split_zipsr_param_groups as split_zipsr_param_groups
     from .integrations.muon import MuonWithZipSRAux as MuonWithZipSRAux
     from .losses import chunked_linear_cross_entropy as chunked_linear_cross_entropy
@@ -36,7 +34,9 @@ if TYPE_CHECKING:
     from .optim import ZipSRAdamW as ZipSRAdamW
     from .runtime.builder import ZipSRBundle as ZipSRBundle
     from .runtime.builder import build_zipsr_adamw as build_zipsr_adamw
+    from .runtime.ema import HostPolyakEMA as HostPolyakEMA
     from .runtime.presets import build_zipsr_preset as build_zipsr_preset
+    from .runtime.presets import enable_fast_full_ft as enable_fast_full_ft
 
 __version__ = "0.2.8.6"
 
@@ -52,7 +52,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "build_zipsr_adamw": (".runtime.builder", "build_zipsr_adamw"),
     "build_zipsr_preset": (".runtime.presets", "build_zipsr_preset"),
     "chunked_linear_cross_entropy": (".losses", "chunked_linear_cross_entropy"),
-    "enable_fast_full_ft": (".fast_full_ft", "enable_fast_full_ft"),
+    "enable_fast_full_ft": (".runtime.presets", "enable_fast_full_ft"),
     "split_zipsr_param_groups": (".grouping", "split_zipsr_param_groups"),
 }
 
@@ -80,7 +80,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
         ".distributed.fsdp2_controller",
         "FSDP2StepInBackwardController",
     ),
-    "FastFullFTBundle": (".fast_full_ft", "FastFullFTBundle"),
+    "FastFullFTBundle": (".runtime.presets", "FastFullFTBundle"),
     "FlattenedTensorMetadata": (".sync.bucket", "FlattenedTensorMetadata"),
     "GUARDED_ABSMAX_EPS": (".quant", "GUARDED_ABSMAX_EPS"),
     "GradPipeline": (".runtime.grad_pipeline", "GradPipeline"),
@@ -111,13 +111,13 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "ZipSRPlugin": (".core.runtime_hooks", "ZipSRPlugin"),
     "ZipSRWeightSync": (".sync.rlvr", "ZipSRWeightSync"),
     "ZipsrEmb32StepController": (".controller", "ZipsrEmb32StepController"),
-    "activation_offload_context": (".fast_full_ft", "activation_offload_context"),
+    "activation_offload_context": (".runtime.presets", "activation_offload_context"),
     "attach_dual_paged_moe_hooks": (".distributed.moe_weight_hooks", "attach_dual_paged_moe_hooks"),
     "attach_target_encoder_ema_epilogue": (
         ".runtime.target_ema",
         "attach_target_encoder_ema_epilogue",
     ),
-    "attach_te_fp8_epilogue": (".runtime.fp8_cache", "attach_te_fp8_epilogue"),
+    "attach_te_fp8_epilogue": (".runtime.fp8_te", "attach_te_fp8_epilogue"),
     "attach_torchao_fp8_epilogue": (".runtime.fp8_cache", "attach_torchao_fp8_epilogue"),
     "attach_zipsr_to_megatrain": (".integrations.megatrain", "attach_zipsr_to_megatrain"),
     "build_zipsr_mp_policy_kwargs": (".distributed.mesh4d", "build_zipsr_mp_policy_kwargs"),

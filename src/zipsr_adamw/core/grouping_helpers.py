@@ -26,20 +26,23 @@ import torch.nn as nn
 
 from .grouping_policy import (
     CONV_MODULES as _CONV_MODULES,
+)
+from .grouping_policy import (
     ArchProfile,
-    is_1d_norm_module,
-    is_adaln_module,
-    is_embedding_module,
     is_modality_fp32_param_name,
     is_moe_grouped_tensor,
     is_moe_router_2d_param,
     is_moe_router_param_name,
     is_ssm_fp32_param_name,
     is_ssm_tier2_param_name,
-    collect_module_maps as _collect_module_maps,
+)
+from .grouping_policy import (
     is_conv_param_name as _is_conv_param_name,
-    is_norm_param_name as _is_norm_param_name,
+)
+from .grouping_policy import (
     name_matches_exempt_cautious as _name_matches_exempt_cautious,
+)
+from .grouping_policy import (
     name_matches_segments as _name_matches_patterns,
 )
 from .primitives import unwrap_local as _unwrap_local

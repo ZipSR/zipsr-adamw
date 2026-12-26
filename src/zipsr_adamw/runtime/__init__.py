@@ -28,9 +28,9 @@ __all__ = [
 
 _MAP = {
     ".builder": frozenset({"ZipSRBundle", "build_zipsr_adamw", "unfreeze_module_for_zipsr"}),
-    ".fp8_cache": frozenset({"FP8EpilogueTarget", "attach_te_fp8_epilogue", "attach_torchao_fp8_epilogue"}),
-    ".grad_guard": frozenset({"NonFiniteGradGuard", "attach_nonfinite_grad_guard"}),
-    ".grad_pipeline": frozenset({"GradPipeline"}),
+    ".fp8_cache": frozenset({"FP8EpilogueTarget", "attach_torchao_fp8_epilogue"}),
+    ".fp8_te": frozenset({"attach_te_fp8_epilogue", "invalidate_te_fp8_targets"}),
+    ".grad_pipeline": frozenset({"GradPipeline", "NonFiniteGradGuard", "attach_nonfinite_grad_guard"}),
     ".host_dma": frozenset({"AsyncDMAEngine", "HostMemoryBudget", "PinnedSlabArena"}),
     ".presets": frozenset({"PRESET_CONFIGS", "build_zipsr_preset"}),
     ".target_ema": frozenset({"TargetEMAEpilogueHandle", "attach_target_encoder_ema_epilogue"}),

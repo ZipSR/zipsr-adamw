@@ -24,10 +24,10 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from ..core.primitives import unwrap_local
 from ..controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
 from ..core.config import KernelConfig, MoEConfig, PrecisionConfig, resolve_optimizer_configs
 from ..core.grouping_policy import is_inside_repeating_block as _is_inside_repeating_block
+from ..core.primitives import unwrap_local
 from ..distributed.ddp_controller import DDPTransientFP32GradController
 from ..grouping import (
     _SSM_FP32_TOKENS,
@@ -251,8 +251,8 @@ def build_zipsr_adamw(
         )
 
     from ..core.grouping_policy import normalize_emb_state_mode, resolve_preset
-    from ..optim import ZipSRAdamW as _ZipSRAdamWCls
     from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
+    from ..optim import ZipSRAdamW as _ZipSRAdamWCls
 
     p_cfg: PrecisionConfig | None = None
     k_cfg: KernelConfig | None = None

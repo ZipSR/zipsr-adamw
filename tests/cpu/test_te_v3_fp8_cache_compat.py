@@ -23,18 +23,20 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
+from zipsr_adamw.kernels.epilogue_fp8 import (
+    launch_zipsr_fp8_epilogue_step,
+    quantize_mxfp8_ue8m0_dual_ref,
+    quantize_mxfp8_ue8m0_rowwise_ref,
+)
 from zipsr_adamw.runtime.fp8_cache import (
     FP8EpilogueTarget,
+)
+from zipsr_adamw.runtime.fp8_te import (
     _bind_te_workspace,
     _default_te_predicate,
     _iter_te_weight_specs,
     _unswizzle_te_workspace,
     attach_te_fp8_epilogue,
-)
-from zipsr_adamw.kernels.epilogue_fp8 import (
-    launch_zipsr_fp8_epilogue_step,
-    quantize_mxfp8_ue8m0_dual_ref,
-    quantize_mxfp8_ue8m0_rowwise_ref,
 )
 
 

@@ -19,7 +19,6 @@ import logging
 import math
 import os
 import warnings
-from collections import OrderedDict
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -30,42 +29,33 @@ from ..core.primitives import (  # fmt: skip
     has_non_dim0_shard,
     is_dtensor,
     is_shard_placement,
+    to_signed_i64,
     unwrap_local,
     wrap_like_dtensor,
 )
+from ..core.runtime_hooks import (
+    get_emb_rowv_ops,
+    get_param_name,
+)
+from ..core.state_subclass import ZipSRState4Bit, wrap_local_state_for_dtensor
+from ..core.step_cpu import detect_active_expert_mask, init_moe3d_expert_state
 from ..grouping import split_zipsr_named_params, split_zipsr_param_groups
+from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from .backend import (
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_SR_NOECO,
-    advance_step_and_validate_lr,
-    resolve_backend_profile,
 )
 from .plugin_api import (
     ENV_KERNEL_BACKEND,
-    ZipSRFlatArenaKernelBackend,
     ZipSRKernelBackend,
-    ZipSRMultiTensorKernelBackend,
     _call_supports,
     adapt_kw_multitensor_backend,
     discover_kernel_backends,
-    filter_opt_kwargs,
     get_kernel_backend_dist,
     has_external_kernel_backends,
     resolve_kernel_backend,
 )
-from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
-from ..core.primitives import to_signed_i64
 from .step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
-from ..core.runtime_hooks import (
-    active_monitor_step,
-    get_emb_rowv_ops,
-    get_fp8_epilogue_launcher,
-    get_target_ema_launcher,
-    record_optimizer_step_stats,
-)
-from ..core.runtime_hooks import get_param_name
-from ..core.state_subclass import ZipSRState4Bit, is_zipsr_state_4bit, wrap_local_state_for_dtensor
-from ..core.step_cpu import detect_active_expert_mask, init_moe3d_expert_state
 
 
 def _looks_untagged_model(tensors: list[Any]) -> bool:
@@ -605,16 +595,18 @@ def run_moe3d_step(
     return active_mask
 
 
-from .dispatch_mt import (  # noqa: E402, F401
-    _try_dispatch_plugin_mt,
+from .dispatch_epilogue import (  # noqa: E402, F401
     apply_target_ema_fp32_param,
-    build_or_get_mt_bucket,
-    enqueue_mt_if_eligible,
     extract_q_state,
-    flush_mt_buckets,
     maybe_dispatch_any_epilogue,
     maybe_dispatch_fp8_epilogue,
     maybe_dispatch_target_ema_epilogue,
     try_launch_plugin_single,
     try_launch_triton_single,
+)
+from .dispatch_mt import (  # noqa: E402, F401
+    _try_dispatch_plugin_mt,
+    build_or_get_mt_bucket,
+    enqueue_mt_if_eligible,
+    flush_mt_buckets,
 )

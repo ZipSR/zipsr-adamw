@@ -23,14 +23,14 @@ import pytest
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from zipsr_adamw.kernels import triton_moe3d, triton_v3
 from zipsr_adamw.kernels.dispatch import (
     _active_monitor_buffers,
     flush_mt_buckets,
     run_moe3d_step,
     try_launch_triton_single,
 )
-from zipsr_adamw.kernels import triton_moe3d, triton_v3
+from zipsr_adamw.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from zipsr_adamw.monitor import ZipSRMonitor
 from zipsr_adamw.optim import ZipSRAdamW
 

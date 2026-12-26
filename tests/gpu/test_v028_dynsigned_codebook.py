@@ -7,10 +7,6 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.kernels.shells import (
-    zipsr_multitensor_shell_kernel,
-    zipsr_single_shell_kernel,
-)
 from zipsr_adamw.kernels.backend import (
     DYN_SIGNED_LEVELS_TUPLE,
     DYN_SIGNED_MIDS_TUPLE,
@@ -22,13 +18,17 @@ from zipsr_adamw.kernels.backend import (
     scan_kernel_spills,
     tl,
 )
+from zipsr_adamw.kernels.shells import (
+    zipsr_multitensor_shell_kernel,
+    zipsr_single_shell_kernel,
+)
 from zipsr_adamw.kernels.triton_v3 import (
     _dequant_dynsigned_reg,
     _quant_dynsigned_rtn_reg_mul,
     _quant_dynsigned_sr_l1_mul,
     _quant_dynsigned_sr_reg_mul,
+    build_zipsr_v3_l1_tables,
 )
-from zipsr_adamw.kernels.triton_v3 import build_zipsr_v3_l1_tables
 
 pytestmark = [
     pytest.mark.gpu,

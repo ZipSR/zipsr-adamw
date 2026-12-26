@@ -23,8 +23,8 @@ from typing import Any
 
 import torch
 
-from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
 from ..quant import ADAMW4BIT_BLOCK_SIZE
+from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
 from .step_device import (
     EPILOGUE_DIRTY_XOR_DELTA,
     EPILOGUE_FP8_MXFP8,

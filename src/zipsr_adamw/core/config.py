@@ -13,9 +13,9 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from .primitives import unwrap_local
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL, DEFAULT_PHILOX_ROUNDS
 from .grouping_policy import normalize_emb_state_mode
+from .primitives import unwrap_local
 
 _STARTUP_LOGGER = logging.getLogger("zipsr_adamw")
 _SUPPORTED_MODES: tuple[str, ...] = (
@@ -258,7 +258,10 @@ def resolve_optimizer_configs(
     if prof_key is not None and prof_key not in PROFILE_SPECS:
         raise ValueError(f"Unsupported profile={profile!r}; expected one of {tuple(PROFILE_SPECS)}")
     ps = PROFILE_SPECS[prof_key] if prof_key is not None else {}
-    _has = lambda k: flat.get(k, unset_token) is not unset_token and flat.get(k) is not None
+
+    def _has(k: str) -> bool:
+        return flat.get(k, unset_token) is not unset_token and flat.get(k) is not None
+
     lm, lc, le = (
         resolve_legacy_preset(
             preset,
@@ -269,33 +272,40 @@ def resolve_optimizer_configs(
         if preset is not None
         else (None, None, None)
     )
-    _p = lambda k, d, pv=None: _pick(
-        k,
-        flat.get(k),
-        getattr(precision, k) if precision else None,
-        ps.get(k) if pv is None else pv,
-        d,
-        has_cfg=precision is not None,
-        has_flat=_has(k),
-    )
-    _k = lambda k, fk, d: _pick(
-        fk,
-        flat.get(fk),
-        getattr(kernel, k) if kernel else None,
-        None,
-        d,
-        has_cfg=kernel is not None,
-        has_flat=_has(fk),
-    )
-    _m = lambda k, d: _pick(
-        k,
-        flat.get(k),
-        getattr(moe, k) if moe else None,
-        ps.get(k),
-        d,
-        has_cfg=moe is not None,
-        has_flat=_has(k),
-    )
+
+    def _p(k: str, d: Any, pv: Any = None) -> Any:
+        return _pick(
+            k,
+            flat.get(k),
+            getattr(precision, k) if precision else None,
+            ps.get(k) if pv is None else pv,
+            d,
+            has_cfg=precision is not None,
+            has_flat=_has(k),
+        )
+
+    def _k(k: str, fk: str, d: Any) -> Any:
+        return _pick(
+            fk,
+            flat.get(fk),
+            getattr(kernel, k) if kernel else None,
+            None,
+            d,
+            has_cfg=kernel is not None,
+            has_flat=_has(fk),
+        )
+
+    def _m(k: str, d: Any) -> Any:
+        return _pick(
+            k,
+            flat.get(k),
+            getattr(moe, k) if moe else None,
+            ps.get(k),
+            d,
+            has_cfg=moe is not None,
+            has_flat=_has(k),
+        )
+
     mode = _p("mode", "bf16_sr_noeco", lm if lm is not None else ps.get("mode"))
     emb_raw = _p("emb_state_mode", "4bit", le if le is not None else ps.get("emb_state_mode"))
     use_emb_arg = (

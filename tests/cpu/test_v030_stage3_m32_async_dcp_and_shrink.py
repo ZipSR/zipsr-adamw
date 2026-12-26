@@ -29,15 +29,15 @@ import torch
 import torch.nn as nn
 
 import zipsr_adamw
+from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 from zipsr_adamw.distributed.async_dcp import (
     AsyncZipSRCheckpointAdapter,
-    _flat_codes_scale_shapes,
     estimate_checkpoint_compression_vs_fp32,
 )
-from zipsr_adamw.core.state_subclass import ZipSRState4Bit
-from zipsr_adamw.runtime.ema import HostPolyakEMA
+from zipsr_adamw.distributed.dcp_shrink import _flat_codes_scale_shapes
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.optim import ZipSRAdamW
+from zipsr_adamw.runtime.ema import HostPolyakEMA
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "zipsr_adamw"

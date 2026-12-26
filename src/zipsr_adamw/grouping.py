@@ -15,9 +15,6 @@
 
 from __future__ import annotations
 
-import fnmatch
-import re
-import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -25,10 +22,7 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from .core.primitives import unwrap_local as _unwrap_local
-from .core.grouping_policy import (
-    CONV_MODULES as _CONV_MODULES,
-)
+from .core.grouping_policy import CONV_MODULES as _CONV_MODULES  # noqa: F401
 from .core.grouping_policy import (
     ArchProfile,
     GroupingPolicy,
@@ -46,7 +40,7 @@ from .core.grouping_policy import (
     register_arch_profile,
 )
 from .core.grouping_policy import collect_module_maps as _collect_module_maps
-from .core.grouping_policy import is_conv_param_name as _is_conv_param_name
+from .core.grouping_policy import is_conv_param_name as _is_conv_param_name  # noqa: F401
 from .core.grouping_policy import is_norm_param_name as _is_norm_param_name
 from .core.grouping_policy import name_matches_exempt_cautious as _name_matches_exempt_cautious
 from .core.grouping_policy import name_matches_segments as _name_matches_patterns
