@@ -3,6 +3,17 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.8.8] - 2026-12-27
+
+### Added
+- **Plugin `cautious_max_scale` & `cautious_min_phi` ABI (`W1`)**: added `supports_cautious_max_scale` protocol/capability flag (`True` on built-in `TritonZipSRKernelBackend`), pure `cautious_scale_to_min_phi()` helper, dual-key passthrough across single-tensor (`dispatch_epilogue.py`), multi-tensor (`dispatch_mt.py`), and `ZipSRFlatArenaKernelBackend`, and loud once-per-`(optimizer, bk.name)` fallback warning (`check_plugin_cautious_or_warn`).
+- **Full `BackendProfile` architecture split & `launch_pdl` probe (`W2`)**: split CUDA `cuda_sm80`/`cuda_sm89`/`cuda_sm90`/`cuda_sm100`/`cuda_sm120`/`cuda_legacy` and AMD `cdna3`/`cdna4`/`rdna34` profiles (keeping `tile_rows=1`), added exact `supports_cvt_rs_bf16x2()` (`sm_100a`/`sm_103a`/`sm_107a` + `PTX >= 8.7`, excluding `sm_120a`), and wired fail-closed `launch_pdl` gating (`ZIPSR_DISABLE_TRITON_PDL`, `has_gdc_pair`, CUDA-only `_supports_cuda_launch_kwarg`).
+- **Embedding `row_v_int8_m` Philox `BF16-SR` & exact 4-way cold-row skip (`W3`)**: added 64-bit pair-addressed Philox `BF16-SR` writeback across both Triton (`_emb_row_v_fp32_m_int8_kernel`) and eager reference (`step_emb_rowv_int8_m_eager`), initialized/stored zero-block `m_scale_i8 = 0.0`, and enabled 0-bit-exact cold-row Pass-2 early exit (`sum_g2 == 0 && wd == 0 && v_prev == 0 && (beta2 > 0 || is_first)`).
+- **XPU probe, CDNA3/CDNA4 FP8 branching & batched dirty-block requant (`W4`)**: upgraded `triton_dirty_requant_available(device=None)` for CUDA/ROCm/XPU, added fail-closed `resolve_fp8_requant_cap()` (`gfx94*` MXFP8 `float8_e4m3fnuz` `240.0` only, rejecting `float8_e4m3fn` and NVFP4; `gfx95*`/`SM >= 8.9` OCP `float8_e4m3fn` `448.0`), and batched MXFP8/NVFP4 kernels with `BLOCKS_PER_CTA` (`1`/`8`/`16`).
+- **Unified `HostAnchorW0` & zero-sync `NonFiniteGradGuard(step_in_backward_mode="per_tensor")` (`W5`)**: removed obsolete `presets.py` `HostAnchorW0` + `step_in_backward=True` `ValueError` wall (registering via `register_plugin` only to prevent double pulls), added opt-in `"per_tensor"` mode (default `"reject"`) with zero per-param `.item()` sync, `nonfinite_tensors_skipped` accounting, and hard rejection of `torch.amp.GradScaler`.
+- **Monitor-driven `ZipSRTailSwitchCallback`, `fp32_island_cautious`, and MPS warning (`W6`)**: cached `monitor.last_flushed_row` for zero-sync patience-gated tail-switch triggers, added `PrecisionConfig.fp32_island_cautious` tristate (`None`/`False`/`True`), and added one-time Apple MPS `UserWarning` redirecting to `pip install zipsr-mlx`.
+- **Brand SVGs & `social-preview-1280x640.png` refresh (`W7`)**: updated `assets/{banner,hero-mechanism,icon,social-preview-1280x640}.svg` and re-rendered exact `1280x640` PNG via headless Chromium, adopted unified 4-layer `README.md` top layout (no matrix bar), removed unreceipted `MI300X 192GB` and `2.65->6.18x` claims, updated `docs/index.html`, and added SVG/PNG CI governance checks.
+
 ## [0.2.8.7] - 2026-12-26
 
 ### Added

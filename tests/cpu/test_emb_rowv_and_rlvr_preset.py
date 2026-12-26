@@ -85,7 +85,7 @@ def test_emb_rowv_eager_shapes_zero_rows_and_dynamic_range(
         assert torch.isfinite(p.float()).all()
         assert torch.isfinite(st["v_row"]).all()
         assert torch.isfinite(st["m_scale_i8"]).all()
-        assert (st["m_scale_i8"] >= 1e-35).all()
+        assert ((st["m_scale_i8"] == 0.0) | (st["m_scale_i8"] >= 1e-35)).all()
 
 
 @pytest.mark.parametrize(

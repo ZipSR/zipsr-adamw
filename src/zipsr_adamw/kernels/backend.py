@@ -112,6 +112,8 @@ class BackendProfile:
     mt_max_numel: int
     waves_per_eu: int | None
     allow_maxnreg: bool
+    tile_rows: int = 1
+    launch_pdl: bool = False
 
 
 def _detect_hip_family(device: torch.device) -> str:
@@ -123,128 +125,63 @@ def _detect_hip_family(device: torch.device) -> str:
         return "hip_generic"
     if arch.startswith(("gfx11", "gfx12")):
         return "rdna34"
-    if arch.startswith(("gfx94", "gfx95")):
+    if arch.startswith("gfx95"):
+        return "cdna4"
+    if arch.startswith("gfx94"):
         return "cdna3"
     if arch.startswith("gfx90"):
         return "cdna2"
     return "hip_generic"
 
 
+def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
+    try:
+        major, minor = (int(x) for x in torch.cuda.get_device_capability(dev)[:2])
+    except Exception:
+        return BackendProfile("cuda", 1, 2, 8, 8, True, ".ca", -1, None, True, 1, False)
+    if major >= 12:
+        fam, ns, bpp, pdl = "cuda_sm120", 1, 8, is_triton_pdl_safe(dev, capability=(major, minor))
+    elif major == 10:
+        fam, ns, bpp, pdl = "cuda_sm100", 1, 8, is_triton_pdl_safe(dev, capability=(major, minor))
+    elif major == 9:
+        fam, ns, bpp, pdl = "cuda_sm90", 2, 8, is_triton_pdl_safe(dev, capability=(major, minor))
+    elif (major, minor) == (8, 9):
+        fam, ns, bpp, pdl = "cuda_sm89", 2, 8, False
+    elif major == 8:
+        fam, ns, bpp, pdl = "cuda_sm80", 2, 8, False
+    else:
+        fam, ns, bpp, pdl = "cuda_legacy", 2, 4, False
+    return BackendProfile(fam, 1, ns, bpp, bpp, True, ".ca", -1, None, True, 1, pdl)
+
+
+def _read_triton_env(dev: torch.device, hip_ver: Any) -> tuple[int | None, int | None, int | None]:
+    max_warps = 16 if (dev.type == "cuda" and hip_ver is not None and _detect_hip_family(dev) in ("cdna2", "cdna3", "cdna4")) else 32  # fmt: skip
+    return (
+        _parse_positive_int_env("ZIPSR_TRITON_NUM_WARPS", power_of_two=True, max_value=max_warps),
+        _parse_positive_int_env("ZIPSR_TRITON_NUM_STAGES", max_value=16),
+        _parse_positive_int_env("ZIPSR_TRITON_BPP", max_value=64),
+    )
+
+
 def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
-    """Resolve and cache hardware-tuned Triton v3 defaults for CUDA/ROCm/XPU/CPU.
-
-    Supports optional positive-integer env overrides:
-      - `ZIPSR_TRITON_NUM_WARPS` (positive power of 2)
-      - `ZIPSR_TRITON_NUM_STAGES`
-      - `ZIPSR_TRITON_BPP` (overrides both `blocks_per_program` and `blocks_per_program_mt`)
-    """
-    dev = torch.device(device)
-    hip_ver = getattr(torch.version, "hip", None)
-    eff_idx = (
-        torch.cuda.current_device()
-        if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available())
-        else dev.index
-    )
-    max_warps = (
-        16
-        if (
-            dev.type == "cuda"
-            and hip_ver is not None
-            and _detect_hip_family(dev) in ("cdna2", "cdna3")
-        )
-        else 32
-    )
-    env_warps = _parse_positive_int_env(
-        "ZIPSR_TRITON_NUM_WARPS", power_of_two=True, max_value=max_warps
-    )
-    env_stages = _parse_positive_int_env("ZIPSR_TRITON_NUM_STAGES", max_value=16)
-    env_bpp = _parse_positive_int_env("ZIPSR_TRITON_BPP", max_value=64)
-    key = (
-        dev.type,
-        eff_idx,
-        str(hip_ver) if hip_ver is not None else None,
-        env_warps,
-        env_stages,
-        env_bpp,
-    )
-    cached = _BACKEND_PROFILE_CACHE.get(key)
-    if cached is not None:
+    """Resolve and cache hardware-tuned Triton v3 defaults (`ZIPSR_TRITON_{NUM_WARPS,NUM_STAGES,BPP}`)."""
+    dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
+    eff_idx = torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else dev.index  # fmt: skip
+    ew, es, eb = _read_triton_env(dev, hip_ver)
+    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, ew, es, eb)
+    if (cached := _BACKEND_PROFILE_CACHE.get(key)) is not None:
         return cached
-
     if dev.type == "xpu":
-        prof = BackendProfile(
-            family="xpu",
-            num_warps=4,
-            num_stages=1,
-            blocks_per_program=4,
-            blocks_per_program_mt=4,
-            use_l1_lut=True,
-            lut_cache_mod=".ca",
-            mt_max_numel=-1,
-            waves_per_eu=None,
-            allow_maxnreg=False,
-        )
+        prof = BackendProfile("xpu", 4, 1, 4, 4, True, ".ca", -1, None, False)
     elif dev.type == "cuda" and hip_ver is not None:
         fam = _detect_hip_family(dev)
-        bpp_hip = 8 if fam == "rdna34" else 4
-        nw_hip = 2 if fam in ("cdna3", "cdna2") else 1
-        prof = BackendProfile(
-            family=fam,
-            num_warps=nw_hip,
-            num_stages=1,
-            blocks_per_program=bpp_hip,
-            blocks_per_program_mt=4,
-            use_l1_lut=True,
-            lut_cache_mod=".ca",
-            mt_max_numel=-1,
-            waves_per_eu=2,
-            allow_maxnreg=False,
-        )
+        prof = BackendProfile(fam, 2 if fam in ("cdna4", "cdna3", "cdna2") else 1, 1, 8 if fam == "rdna34" else 4, 4, True, ".ca", -1, 2, False)  # fmt: skip
     elif dev.type == "cuda":
-        bpp, ns = 8, 2
-        try:
-            major, _minor = torch.cuda.get_device_capability(dev)
-            if major < 8:
-                bpp = 4
-            if major >= 10:
-                ns = 1
-        except Exception:
-            pass
-        prof = BackendProfile(
-            family="cuda",
-            num_warps=1,
-            num_stages=ns,
-            blocks_per_program=bpp,
-            blocks_per_program_mt=bpp,
-            use_l1_lut=True,
-            lut_cache_mod=".ca",
-            mt_max_numel=-1,
-            waves_per_eu=None,
-            allow_maxnreg=True,
-        )
+        prof = _resolve_cuda_profile(dev)
     else:
-        prof = BackendProfile(
-            family="cpu",
-            num_warps=1,
-            num_stages=1,
-            blocks_per_program=4,
-            blocks_per_program_mt=4,
-            use_l1_lut=False,
-            lut_cache_mod="",
-            mt_max_numel=-1,
-            waves_per_eu=None,
-            allow_maxnreg=False,
-        )
-
-    if env_warps is not None or env_stages is not None or env_bpp is not None:
-        prof = replace(
-            prof,
-            num_warps=prof.num_warps if env_warps is None else env_warps,
-            num_stages=prof.num_stages if env_stages is None else env_stages,
-            blocks_per_program=prof.blocks_per_program if env_bpp is None else env_bpp,
-            blocks_per_program_mt=prof.blocks_per_program_mt if env_bpp is None else env_bpp,
-        )
-
+        prof = BackendProfile("cpu", 1, 1, 4, 4, False, "", -1, None, False)
+    if ew is not None or es is not None or eb is not None:
+        prof = replace(prof, num_warps=prof.num_warps if ew is None else ew, num_stages=prof.num_stages if es is None else es, blocks_per_program=prof.blocks_per_program if eb is None else eb, blocks_per_program_mt=prof.blocks_per_program_mt if eb is None else eb)  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
 
@@ -397,6 +334,8 @@ def triton_launch_kwargs(
     waves_per_eu: int | None = None,
     kernel_fn: Any = None,
     available: bool | None = None,
+    launch_pdl: bool = False,
+    has_gdc_pair: bool = False,
 ) -> dict[str, Any]:
     """Build backend-safe Triton kernel launch kwargs (`CUDA`, `ROCm`, `XPU`)."""
     dev = torch.device(device)
@@ -439,7 +378,43 @@ def triton_launch_kwargs(
                     UserWarning,
                     stacklevel=2,
                 )
+    if (
+        launch_pdl
+        and not is_hip
+        and dev.type == "cuda"
+        and is_triton_pdl_safe(dev, num_stages=eff_stages, has_gdc_pair=has_gdc_pair)
+        and _supports_cuda_launch_kwarg("launch_pdl", available=available)
+    ):
+        kwargs["launch_pdl"] = True
     return kwargs
+
+
+def _supports_cuda_launch_kwarg(name: str, *, available: bool | None = None) -> bool:
+    eff_avail = TRITON_ZIPSR_AVAILABLE if available is None else bool(available)
+    if getattr(torch.version, "hip", None) is not None or not eff_avail:
+        return False
+    try:
+        from triton.backends.nvidia.compiler import CUDAOptions
+
+        return name in getattr(CUDAOptions, "__dataclass_fields__", {}) or hasattr(CUDAOptions, name)
+    except Exception:
+        return False
+
+
+def supports_cvt_rs_bf16x2(
+    device: torch.device | str,
+    *,
+    capability: tuple[int, int] | None = None,
+    ptx_version: tuple[int, int] | None = None,
+) -> bool:
+    """Exact LLVM NVPTX guard: `sm_100a/103a/107a` + `PTX >= 8.7` (explicitly excludes `sm_120a`)."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or getattr(torch.version, "hip", None) is not None or ptx_version is None:
+        return False
+    if (int(ptx_version[0]), int(ptx_version[1])) < (8, 7):
+        return False
+    cap = capability if capability is not None else (tuple(int(x) for x in torch.cuda.get_device_capability(dev)[:2]) if torch.cuda.is_available() else (0, 0))  # fmt: skip
+    return int(cap[0]) == 10 and int(cap[1]) in (0, 3, 7)
 
 
 def is_triton_pdl_safe(
@@ -448,8 +423,12 @@ def is_triton_pdl_safe(
     warp_specialize: bool = False,
     triton_version: str | None = None,
     capability: tuple[int, int] | None = None,
+    num_stages: int = 1,
+    has_gdc_pair: bool = True,
 ) -> bool:
-    """Return True iff Triton PDL is safe (CUDA SM90+, Triton >= 3.8, `warp_specialize=False`)."""
+    """Return True iff Triton PDL is safe (CUDA SM90+, Triton >= 3.8, env enabled, GDC paired)."""
+    if os.environ.get("ZIPSR_DISABLE_TRITON_PDL") == "1" or not has_gdc_pair:
+        return False
     dev = torch.device(device)
     if warp_specialize or dev.type != "cuda" or getattr(torch.version, "hip", None) is not None:
         return False
@@ -470,7 +449,9 @@ def is_triton_pdl_safe(
         t_maj, t_min = int(parts[0]), int("".join(c for c in parts[1][:3] if c.isdigit()) or "")
     except Exception:
         return False
-    return (t_maj, t_min) >= (3, 8)
+    if (t_maj, t_min) < (3, 8):
+        return False
+    return num_stages <= 1 or (t_maj, t_min) >= (3, 8)
 
 
 def _is_compiling() -> bool:

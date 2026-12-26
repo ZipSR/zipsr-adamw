@@ -77,6 +77,7 @@ from .dirty_requant_triton import (
     LAYOUT_ROW_MAJOR,
     launch_dirty_requant_mxfp8_triton,
     launch_dirty_requant_nvfp4_triton,
+    resolve_fp8_requant_cap,
     triton_dirty_requant_available,
 )
 
@@ -200,29 +201,34 @@ def _exec_mxfp8_dirty_blocks_(
 ) -> DirtyRequantTelemetry:
     if (
         use_triton
-        and w_bf16_new.is_cuda
+        and w_bf16_new.device.type in ("cuda", "xpu")
         and canonical_scale_u8 is None
-        and triton_dirty_requant_available()
+        and triton_dirty_requant_available(w_bf16_new.device)
+        and resolve_fp8_requant_cap(w_bf16_new.device, target_q_fp8.dtype, "mxfp8")[0]
     ):
-        launch_dirty_requant_mxfp8_triton(
-            w_bf16_new,
-            dm.dirty_block_ids,
-            target_q_fp8,
-            target_scale_buf,
-            layout_id=_LAYOUT_TO_TRITON_ID[layout_kind],
-            m_rows=dims[1],
-            k_s=dims[2],
-        )
-        return DirtyRequantTelemetry(
-            "mxfp8",
-            layout_kind,
-            dm.n_total_blocks,
-            dm.n_dirty_blocks,
-            0,
-            dm.clean_skip_ratio,
-            False,
-            dm.n_dirty_blocks * (MXFP8_BLOCK_SIZE + 1),
-        )
+        try:
+            launch_dirty_requant_mxfp8_triton(
+                w_bf16_new,
+                dm.dirty_block_ids,
+                target_q_fp8,
+                target_scale_buf,
+                layout_id=_LAYOUT_TO_TRITON_ID[layout_kind],
+                m_rows=dims[1],
+                k_s=dims[2],
+            )
+            return DirtyRequantTelemetry(
+                "mxfp8",
+                layout_kind,
+                dm.n_total_blocks,
+                dm.n_dirty_blocks,
+                0,
+                dm.clean_skip_ratio,
+                False,
+                dm.n_dirty_blocks * (MXFP8_BLOCK_SIZE + 1),
+            )
+        except Exception:
+            if w_bf16_new.device.type != "xpu":
+                raise
     coords = decode_block_ids(dm.dirty_block_ids, dims[1], dims[2])
     new_q, new_exp = quantize_mxfp8_block32_ref(
         w_bf16_new.view(*dims, MXFP8_BLOCK_SIZE)[coords].to(torch.float32)
@@ -410,28 +416,37 @@ def _exec_nvfp4_in_band_(
     dims: tuple[int, int, int],
     use_triton: bool,
 ) -> DirtyRequantTelemetry:
-    if use_triton and w_bf16_new.is_cuda and triton_dirty_requant_available():
-        launch_dirty_requant_nvfp4_triton(
-            w_bf16_new,
-            dm.dirty_block_ids,
-            target_q_u8,
-            target_scale_swizzled,
-            weight_scale_2=hyst_state.weight_scale_2,
-            layout_id=_LAYOUT_TO_TRITON_ID[layout_kind],
-            m_rows=dims[1],
-            k_s=dims[2],
-        )
-        hyst_state.steps_since_refresh += 1
-        return DirtyRequantTelemetry(
-            "nvfp4",
-            layout_kind,
-            dm.n_total_blocks,
-            dm.n_dirty_blocks,
-            0,
-            dm.clean_skip_ratio,
-            False,
-            dm.n_dirty_blocks * 9,
-        )
+    if (
+        use_triton
+        and w_bf16_new.device.type in ("cuda", "xpu")
+        and triton_dirty_requant_available(w_bf16_new.device)
+        and resolve_fp8_requant_cap(w_bf16_new.device, None, "nvfp4")[0]
+    ):
+        try:
+            launch_dirty_requant_nvfp4_triton(
+                w_bf16_new,
+                dm.dirty_block_ids,
+                target_q_u8,
+                target_scale_swizzled,
+                weight_scale_2=hyst_state.weight_scale_2,
+                layout_id=_LAYOUT_TO_TRITON_ID[layout_kind],
+                m_rows=dims[1],
+                k_s=dims[2],
+            )
+            hyst_state.steps_since_refresh += 1
+            return DirtyRequantTelemetry(
+                "nvfp4",
+                layout_kind,
+                dm.n_total_blocks,
+                dm.n_dirty_blocks,
+                0,
+                dm.clean_skip_ratio,
+                False,
+                dm.n_dirty_blocks * 9,
+            )
+        except Exception:
+            if w_bf16_new.device.type != "xpu":
+                raise
     new_packed, new_s_fp8 = quantize_nvfp4_block16_ref(dirty_f32, hyst_state.weight_scale_2)
     target_q_u8.view(*dims, 8)[coords] = new_packed
     n_unch, s_bytes = _patch_nvfp4_scales_(

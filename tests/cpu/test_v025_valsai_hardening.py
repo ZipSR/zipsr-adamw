@@ -35,7 +35,7 @@ from zipsr_calc import calc
 def test_fnv64_signed_zero_canonicalization_and_integer_preservation() -> None:
     import zipsr_adamw
 
-    assert zipsr_adamw.__version__ == "0.2.8.7"
+    assert zipsr_adamw.__version__ == "0.2.8.8"
     # BF16 / FP16: 8 signed zeros (-0.0 = 0x8000) vs +0.0 (0x0000).
     for dt in (torch.bfloat16, torch.float16):
         t_pos = torch.zeros(128, dtype=dt)
@@ -490,10 +490,13 @@ def test_redteam_v025_regressions() -> None:
     assert anc.skip_cold_experts is False
     anc.close()
 
-    # RT2-5 & RT2-6: preset fail-closed on step_in_backward=True; Wave 2 enables fast_full_ft composition.
+    # RT2-5 & RT2-6: W5 unifies HostAnchorW0 via register_plugin so step_in_backward=True works directly.
     m_small = nn.Sequential(nn.Linear(128, 128, bias=False))
-    with pytest.raises(ValueError, match="step_in_backward"):
-        build_zipsr_preset(m_small, "moe_agent_posttrain", step_in_backward=True)
+    b_anc_sib = build_zipsr_preset(m_small, "moe_agent_posttrain", step_in_backward=True)
+    assert b_anc_sib.controller is not None and b_anc_sib.anchor is not None
+    assert b_anc_sib.anchor.name in b_anc_sib.optimizer._plugins
+    b_anc_sib.anchor.close()
+    b_anc_sib.controller.remove_hooks()
     b_sib = enable_fast_full_ft(
         m_small,
         preset="moe_agent_posttrain",

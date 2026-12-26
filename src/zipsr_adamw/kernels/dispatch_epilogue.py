@@ -34,6 +34,8 @@ from .backend import (
     warn_triton_dtype_fallback_once,
 )
 from .plugin_api import (
+    cautious_scale_to_min_phi,
+    check_plugin_cautious_or_warn,
     filter_opt_kwargs,
 )
 from .step_device import EPILOGUE_MONITOR
@@ -77,11 +79,7 @@ def try_launch_plugin_single(
     param_id: int = 0,
 ) -> bool:
     """Dispatch single tensor to an external `ZipSRKernelBackend` when active and compatible."""
-    if (
-        not getattr(optimizer, "_plugin_backend_active", False)
-        or lr_scale is not None
-        or (use_cautious and getattr(optimizer, "cautious_max_scale", None) is not None)
-    ):
+    if not getattr(optimizer, "_plugin_backend_active", False) or lr_scale is not None:
         return False
     if not p_local.is_contiguous() or (p_local.numel() % optimizer.block_size) != 0:
         return False
@@ -94,7 +92,8 @@ def try_launch_plugin_single(
         g_dtype=g_local.dtype,
         use_cautious=use_cautious,
     )
-    if bk is None or bk.name == "triton":
+    c_max = getattr(optimizer, "cautious_max_scale", None)
+    if not check_plugin_cautious_or_warn(optimizer, bk, bool(use_cautious), c_max):
         return False
     if capturable and not getattr(bk, "supports_negative_lr_skip", False):
         raise RuntimeError(
@@ -146,6 +145,8 @@ def try_launch_plugin_single(
         stream=None,
         use_cautious=bool(use_cautious),
         m_nf4_sr=bool(optimizer.m_nf4_sr),
+        cautious_max_scale=c_max,
+        cautious_min_phi=cautious_scale_to_min_phi(c_max),
     )
     bk.step_single(**filter_opt_kwargs(bk, "step_single", kw))
     if capturable:

@@ -459,7 +459,7 @@ def test_resolve_backend_profile_blackwell_num_stages(
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: cap)
         backend._BACKEND_PROFILE_CACHE.clear()
         prof = backend.resolve_backend_profile("cuda:0")
-        assert prof.family == "cuda"
+        assert prof.family == f"cuda_sm{cap[0]}{cap[1]}"
         assert prof.num_warps == 1
         assert prof.num_stages == expected_stages
         assert prof.blocks_per_program == 8

@@ -607,6 +607,7 @@ class ZipSRMonitor:
             for col, key in enumerate(MONITOR_METRIC_KEYS):
                 row[key] = float(vals[col])
             rows.append(row)
+            self.last_flushed_row = row
             self._last_flushed_step = sid
             for sink in self.sinks:
                 try:

@@ -179,7 +179,7 @@ def test_backend_profiles_rdna34_cdna3_cuda_and_xpu(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
     triton_v3._BACKEND_PROFILE_CACHE.clear()
     prof_sm90 = triton_v3.resolve_backend_profile("cuda:0")
-    assert prof_sm90.family == "cuda"
+    assert prof_sm90.family == "cuda_sm90"
     assert prof_sm90.num_warps == 1
     assert prof_sm90.num_stages == 2
     assert prof_sm90.blocks_per_program == 8

@@ -643,6 +643,7 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         "scalar_abi_known": True,
         "supports_flat_arena": False,
         "supports_prepare_flat_arena": False,
+        "supports_cautious_max_scale": False,
     }
 
     calls: list[dict[str, Any]] = []
@@ -700,6 +701,7 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         "scalar_abi_known": True,
         "supports_flat_arena": True,
         "supports_prepare_flat_arena": True,
+        "supports_cautious_max_scale": False,
     }
     v2.step_flat_arena(
         torch.zeros(4, dtype=torch.int64),

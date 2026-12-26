@@ -399,7 +399,18 @@ def enqueue_fp32_step_item(
     global_idx: int, *, lr: float | torch.Tensor, b1: float, b2: float, eps: float, wd: float,
 ) -> None:  # fmt: skip
     """Route an FP32-state parameter into `_foreach_*` buckets or fallback list."""
-    use_cautious = optimizer._should_apply_cautious(p, group)
+    isl_c = getattr(optimizer, "fp32_island_cautious", None)
+    if isl_c is False:
+        use_cautious = False
+    elif isl_c is True:
+        use_cautious = bool(
+            optimizer.use_cautious
+            and p_local.ndim >= 2
+            and not bool(group.get("cautious_exempt", False))
+            and id(p) not in optimizer.exempt_cautious_param_ids
+        )
+    else:
+        use_cautious = optimizer._should_apply_cautious(p, group)
     eff_mode = optimizer._effective_weight_mode(p_local, group)
     can_foreach = (
         (p_local.dtype is torch.float32 or (p_local.dtype is torch.bfloat16 and eff_mode == WEIGHT_MODE_BF16_SR_NOECO))
@@ -451,16 +462,21 @@ def step_emb_rowv_param(
     optimizer: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor,
     st: dict[str, Any], *, lr: float | torch.Tensor, b1: float, b2: float, eps: float,
     wd: float, capturable: bool, lr_scale: torch.Tensor | None = None,
+    group: dict[str, Any] | None = None,
 ) -> None:  # fmt: skip
     """Dispatch a `row_v_int8_m` embedding step unwrapping any `Shard(0)` DTensor state."""
     _, launch_emb_rowv_int8_m_step = get_emb_rowv_ops()
 
+    eff_mode = optimizer._effective_weight_mode(p_local, group)
+    entry = getattr(optimizer, "_param_index_cache", {}).get(id(p))
+    base_seed = optimizer._derive_seed(p, group or (entry[0] if entry else {}), entry[1] if entry else 0, entry[2] if entry else 0, 0)  # fmt: skip
     local_st = {k: (st[k] if k == "step" else unwrap_local(st[k])) for k in ("step", "v_row", "m_q_i8", "m_scale_i8")}  # fmt: skip
     launch_emb_rowv_int8_m_step(
         p_local, g_local, local_st, lr=lr, beta1=b1, beta2=b2, eps=eps, weight_decay=wd,
         capturable=capturable,
         use_triton=bool(optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"),
-        lr_scale=lr_scale,
+        lr_scale=lr_scale, base_seed=base_seed, philox_rounds=int(optimizer.philox_rounds),
+        use_bf16_sr=(eff_mode == WEIGHT_MODE_BF16_SR_NOECO),
     )  # fmt: skip
     st["step"] = local_st["step"]
     optimizer._param_step_host[id(p)] = int(optimizer._param_step_host.get(id(p), 0)) + 1
@@ -478,6 +494,7 @@ def maybe_step_emb_rowv(
         optimizer, p, p_local, g_local, st, lr=group["lr"], b1=float(b1), b2=float(b2),
         eps=float(group["eps"]), wd=float(group["weight_decay"]),
         capturable=bool(group.get("capturable", optimizer.capturable)), lr_scale=lr_scale,
+        group=group,
     )  # fmt: skip
     return True
 

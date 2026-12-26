@@ -1043,6 +1043,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "cautious_max_scale"
+        },
+        {
+          "default_canonical": "<SENTINEL>",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_island_cautious"
         }
       ]
     },

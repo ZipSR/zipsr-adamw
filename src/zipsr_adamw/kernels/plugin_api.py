@@ -21,6 +21,7 @@ from __future__ import annotations
 import functools
 import importlib.metadata
 import inspect
+import math
 import os
 import threading
 import warnings
@@ -44,6 +45,45 @@ ENV_KERNEL_BACKEND: str = "ZIPSR_KERNEL_BACKEND"
 STATE_LAYOUT_CONTRACT: dict[str, Any] = {"block_size": 128, "nibble_order": "lo_even_hi_odd", "v_scale_domain": "v"}  # fmt: skip
 SUPPORTED_SCALAR_ABIS: frozenset[str] = frozenset({"plugin_0d", "sleek"})
 _VALID_WM = (WEIGHT_MODE_FP32_MASTER, WEIGHT_MODE_BF16_SR_NOECO, WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050)  # fmt: skip
+_OPT_KW_KEYS = ("use_cautious", "m_nf4_sr", "cautious_max_scale", "cautious_min_phi")
+
+
+def cautious_scale_to_min_phi(val: float | None) -> float:
+    """Convert optional `cautious_max_scale` to `cautious_min_phi` (`0.0` when unbounded)."""
+    if val is None:
+        return 0.0
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0 or None, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 1.0:
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0, got {val!r}")
+    return 1.0 / fval
+
+
+def check_plugin_cautious_or_warn(
+    optimizer: Any, bk: Any, use_cautious: bool, c_max: float | None
+) -> bool:
+    """Return False and warn once per `(optimizer, bk.name)` when a plugin lacks cautious cap support."""
+    if bk is None or bk.name == "triton":
+        return False
+    if not (use_cautious and c_max is not None):
+        return True
+    if bool(getattr(bk, "supports_cautious_max_scale", False)):
+        return True
+    warned = getattr(optimizer, "_warned_plugin_cautious_fallback", None)
+    if warned is None:
+        warned = set()
+        optimizer._warned_plugin_cautious_fallback = warned
+    if bk.name not in warned:
+        warned.add(bk.name)
+        warnings.warn(
+            f"Plugin backend {bk.name!r} lacks supports_cautious_max_scale=True for "
+            f"cautious_max_scale={c_max}; falling back to built-in Triton (~2.4x slower). "
+            "Upgrade the plugin or pass cautious_max_scale=None.",
+            UserWarning,
+            stacklevel=4,
+        )
+    return False
 
 
 @runtime_checkable
@@ -102,6 +142,7 @@ def get_backend_v2_capabilities(bk: Any) -> dict[str, Any]:
     abi = str(getattr(bk, "scalar_abi", None) or "plugin_0d")
     return {
         "supports_pdl": bool(getattr(bk, "supports_pdl", False)),
+        "supports_cautious_max_scale": bool(getattr(bk, "supports_cautious_max_scale", False)),
         "scalar_abi": abi, "scalar_abi_known": abi in SUPPORTED_SCALAR_ABIS,
         "supports_flat_arena": isinstance(bk, ZipSRFlatArenaKernelBackend),
         "supports_prepare_flat_arena": callable(getattr(bk, "prepare_flat_arena", None)),
@@ -114,6 +155,7 @@ class TritonZipSRKernelBackend:
     name: str = "triton"
     priority: int = 0
     supports_pdl: bool = False
+    supports_cautious_max_scale: bool = True
     scalar_abi: str = "plugin_0d"
 
     def supports(
@@ -252,11 +294,11 @@ def _opt_kw_drop_mask(bk_cls: Any, method_name: str) -> frozenset[str]:
     ps = inspect.signature(fn).parameters
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()):
         return frozenset()
-    return frozenset(k for k in ("use_cautious", "m_nf4_sr") if k not in ps)
+    return frozenset(k for k in _OPT_KW_KEYS if k not in ps)
 
 
 def filter_opt_kwargs(bk: Any, method_name: str, kw: dict[str, Any]) -> dict[str, Any]:
-    """Drop optional `use_cautious`/`m_nf4_sr` kwargs absent from a plugin method signature."""
+    """Drop optional cautious/SR kwargs absent from a plugin method signature."""
     bk_cls: Any = type(bk)
     if getattr(bk_cls, method_name, None) is not None:
         drop = _opt_kw_drop_mask(bk_cls, method_name)
@@ -266,7 +308,7 @@ def filter_opt_kwargs(bk: Any, method_name: str, kw: dict[str, Any]) -> dict[str
             return kw
         ps = inspect.signature(fn).parameters
         has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
-        drop = frozenset() if has_vk else frozenset(k for k in ("use_cautious", "m_nf4_sr") if k not in ps)  # fmt: skip
+        drop = frozenset() if has_vk else frozenset(k for k in _OPT_KW_KEYS if k not in ps)  # fmt: skip
     return kw if not drop else {k: v for k, v in kw.items() if k not in drop}
 
 
@@ -374,6 +416,8 @@ class _KwMultiTensorBridge:
         seeds_u64: list[int],
         use_cautious: bool = True,
         m_nf4_sr: bool = False,
+        cautious_max_scale: float | None = None,
+        cautious_min_phi: float = 0.0,
         stream: Any | None = None,
     ) -> None:
         buckets: dict[tuple[float, int], list[int]] = {}
@@ -430,6 +474,8 @@ class _KwMultiTensorBridge:
                 "plan": plan,
                 "use_cautious": use_cautious,
                 "m_nf4_sr": m_nf4_sr,
+                "cautious_max_scale": cautious_max_scale,
+                "cautious_min_phi": cautious_min_phi,
                 "stream": stream,
             }
             if not has_vk:
@@ -531,7 +577,8 @@ def make_step_scalars_0d(
 __all__ = [
     "ENTRY_POINT_GROUP", "ENV_KERNEL_BACKEND", "STATE_LAYOUT_CONTRACT", "SUPPORTED_SCALAR_ABIS",
     "TritonZipSRKernelBackend", "ZipSRFlatArenaKernelBackend", "ZipSRKernelBackend",
-    "ZipSRMultiTensorKernelBackend", "adapt_kw_multitensor_backend", "discover_kernel_backends",
+    "ZipSRMultiTensorKernelBackend", "adapt_kw_multitensor_backend", "cautious_scale_to_min_phi",
+    "check_plugin_cautious_or_warn", "discover_kernel_backends",
     "filter_opt_kwargs", "get_backend_v2_capabilities", "has_external_kernel_backends",
     "make_step_scalars_0d", "register_kernel_backend", "reset_kernel_backend_discovery",
     "resolve_kernel_backend", "unregister_kernel_backend",

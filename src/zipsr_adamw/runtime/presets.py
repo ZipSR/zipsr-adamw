@@ -283,12 +283,6 @@ def build_zipsr_preset(
         if enable_anchor is not None
         else (enable_anchor_default or (anchor_kwargs is not None))
     )
-    if want_anchor and bool(build_kwargs.get("step_in_backward", False)):
-        raise ValueError(
-            f"Preset {canon!r} cannot combine HostAnchorW0 with step_in_backward=True; "
-            "step-in-backward skips optimizer step_post_hooks so HostAnchorW0 would never fire. "
-            "Pass enable_anchor=False or step_in_backward=False."
-        )
 
     from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
 
@@ -329,7 +323,7 @@ def build_zipsr_preset(
         if anchor_kwargs:
             merged_anchor.update(anchor_kwargs)
         anchor_obj = HostAnchorW0(model, **merged_anchor)
-        anchor_obj.attach(bundle.optimizer)
+        bundle.optimizer.register_plugin(anchor_obj)
 
     bundle.ema = ema_obj
     bundle.target_ema_handle = tgt_handle

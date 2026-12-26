@@ -32,6 +32,8 @@ from .dispatch_epilogue import extract_q_state
 from .plugin_api import (
     ZipSRFlatArenaKernelBackend,
     ZipSRMultiTensorKernelBackend,
+    cautious_scale_to_min_phi,
+    check_plugin_cautious_or_warn,
     filter_opt_kwargs,
 )
 from .step_device import EPILOGUE_MONITOR
@@ -181,8 +183,6 @@ def _try_dispatch_plugin_mt(
     stream_key: int,
 ) -> bool:
     first = m_items[0]
-    if first["use_cautious"] and getattr(optimizer, "cautious_max_scale", None) is not None:
-        return False
     bk = _mt_shared()._resolve_plugin_for_call(
         optimizer,
         dev=dev,
@@ -192,7 +192,9 @@ def _try_dispatch_plugin_mt(
         g_dtype=first["g_local"].dtype,
         use_cautious=first["use_cautious"],
     )
-    if bk is None or bk.name == "triton":
+    if not check_plugin_cautious_or_warn(
+        optimizer, bk, bool(first["use_cautious"]), getattr(optimizer, "cautious_max_scale", None)
+    ):
         return False
     if is_cap and not getattr(bk, "supports_negative_lr_skip", False):
         raise RuntimeError(
@@ -273,6 +275,10 @@ def _try_dispatch_plugin_mt(
                 stream=None,
                 use_cautious=bool(it["use_cautious"]),
                 m_nf4_sr=bool(optimizer.m_nf4_sr),
+                cautious_max_scale=getattr(optimizer, "cautious_max_scale", None),
+                cautious_min_phi=cautious_scale_to_min_phi(
+                    getattr(optimizer, "cautious_max_scale", None)
+                ),
             )
             bk.step_single(**filter_opt_kwargs(bk, "step_single", kw))
             if is_cap:
@@ -367,6 +373,8 @@ def _try_dispatch_plugin_mt(
         seeds_u64=[int(it["seed_i64"]) & 0xFFFFFFFFFFFFFFFF for it in m_items],
         use_cautious=bool(first["use_cautious"]),
         m_nf4_sr=bool(optimizer.m_nf4_sr),
+        cautious_max_scale=getattr(optimizer, "cautious_max_scale", None),
+        cautious_min_phi=cautious_scale_to_min_phi(getattr(optimizer, "cautious_max_scale", None)),
         stream=None,
     )
     bk.step_multi(
@@ -675,6 +683,10 @@ def enqueue_mt_if_eligible(
             "is_first": prev_s == 0,
             "eff_mode": eff_mode,
             "use_cautious": use_cautious,
+            "cautious_max_scale": getattr(optimizer, "cautious_max_scale", None),
+            "cautious_min_phi": cautious_scale_to_min_phi(
+                getattr(optimizer, "cautious_max_scale", None)
+            ),
             "step_next": step_next,
             "group_key": id(group),
             "global_idx": int(global_idx),

@@ -46,6 +46,7 @@ class PrecisionConfig:
     use_cautious: bool = True
     cautious_2d_only: bool = True
     cautious_max_scale: float | None = None
+    fp32_island_cautious: bool | None = None
     eco_ef_gain: float | None = None
     eco_ef_cap: float = 0.15
     block_size: int = ADAMW4BIT_BLOCK_SIZE
@@ -230,7 +231,9 @@ def _pick(
     )
 
 
-_NULLABLE_UNSET_KEYS: frozenset[str] = frozenset({"cautious_max_scale"})
+_NULLABLE_UNSET_KEYS: frozenset[str] = frozenset(
+    {"cautious_max_scale", "fp32_island_cautious"}
+)
 
 
 def resolve_optimizer_configs(
@@ -364,6 +367,7 @@ def resolve_optimizer_configs(
         ),
         cautious_2d_only=bool(_p("cautious_2d_only", True)),
         cautious_max_scale=_validate_cautious_max_scale(_p("cautious_max_scale", None)),
+        fp32_island_cautious=_p("fp32_island_cautious", None),
         eco_ef_gain=(0.5 if mode == "bf16_rtn_eco050" else 0.0)
         if (eg := _p("eco_ef_gain", None)) is None
         else float(eg),
@@ -517,6 +521,22 @@ def emit_startup_summary(
     return lines
 
 
+def warn_mps_fallback_once(optimizer: Any) -> bool:
+    """Warn once per optimizer if any param sits on Apple MPS (redirecting to `zipsr-mlx`)."""
+    if getattr(optimizer, "_warned_mps_fallback", False):
+        return False
+    if any(unwrap_local(p).device.type == "mps" for g in optimizer.param_groups for p in g["params"]):
+        optimizer._warned_mps_fallback = True
+        warnings.warn(
+            "ZipSRAdamW: Triton v3 does not support Apple MPS; falling back to PyTorch eager. "
+            "Install native Metal 3.1 kernels via `pip install zipsr-mlx`.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return True
+    return False
+
+
 __all__ = [
     "PROFILE_SPECS",
     "KernelConfig",
@@ -526,4 +546,5 @@ __all__ = [
     "format_startup_summary",
     "resolve_optimizer_configs",
     "validate_config_matrix",
+    "warn_mps_fallback_once",
 ]

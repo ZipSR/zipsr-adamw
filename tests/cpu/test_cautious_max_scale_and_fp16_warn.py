@@ -655,7 +655,7 @@ def test_plugin_backend_fallback_and_triton_backend_step_single_cautious_max_sca
     )
     opt._plugin_backend_active = True
 
-    # Single-tensor plugin path MUST fall back immediately when use_cautious=True & cap is set.
+    # Single-tensor plugin path resolves bk and falls back when bk lacks supports_cautious_max_scale.
     ok_single = dispatch_ep_mod.try_launch_plugin_single(
         opt,
         p,
@@ -673,14 +673,14 @@ def test_plugin_backend_fallback_and_triton_backend_step_single_cautious_max_sca
         use_cautious=True,
         lr_scale=None,
     )
-    assert ok_single is False and len(resolve_calls) == 0
+    assert ok_single is False and len(resolve_calls) == 1
 
-    # Multi-tensor plugin path MUST likewise fall back without resolving external plugins.
+    # Multi-tensor plugin path likewise resolves bk and falls back cleanly.
     m_item = {"p_local": p, "g_local": g, "eff_mode": 1, "use_cautious": True}
     ok_mt = dispatch_mt_mod._try_dispatch_plugin_mt(
         opt, [m_item], is_cap=False, dev=p.device, stream_key=0
     )
-    assert ok_mt is False and len(resolve_calls) == 0
+    assert ok_mt is False and len(resolve_calls) == 2
 
     # When use_cautious=False, plugin resolution proceeds normally.
     dispatch_ep_mod.try_launch_plugin_single(
@@ -700,7 +700,7 @@ def test_plugin_backend_fallback_and_triton_backend_step_single_cautious_max_sca
         use_cautious=False,
         lr_scale=None,
     )
-    assert len(resolve_calls) == 1
+    assert len(resolve_calls) == 3
 
     # TritonZipSRKernelBackend.step_single forwards cautious_max_scale on both normal & delta paths.
     seen_single: list[float | None] = []

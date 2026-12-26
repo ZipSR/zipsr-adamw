@@ -113,6 +113,7 @@ class ZipsrEmb32StepController:
         self._prev_norm_t: torch.Tensor | None = None
         self._lagged_lr_scale_t: torch.Tensor | None = None
         self._step_has_nonfinite_t: torch.Tensor | None = None
+        self._step_nf_count_t: torch.Tensor | None = None
         self._has_prev_norm_t: torch.Tensor | None = None
         self._last_lagged_norm_t: torch.Tensor | None = None
         self._has_prev_norm: bool = False
@@ -132,7 +133,9 @@ class ZipsrEmb32StepController:
     def _validate_step_in_backward(self) -> None:
         base_opt_chk: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
         for pl in (getattr(base_opt_chk, "_plugins", None) or {}).values():
-            if type(pl).__name__ == "NonFiniteGradGuard":
+            if type(pl).__name__ == "NonFiniteGradGuard" and getattr(
+                pl, "step_in_backward_mode", "reject"
+            ) != "per_tensor":
                 raise ValueError(
                     "step_in_backward=True is incompatible with NonFiniteGradGuard "
                     "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
@@ -259,8 +262,39 @@ class ZipsrEmb32StepController:
             self._accum_sq_norm_t.zero_()
         if self._step_has_nonfinite_t is not None:
             self._step_has_nonfinite_t.zero_()
+        if self._step_nf_count_t is not None:
+            self._step_nf_count_t.zero_()
         self._awaiting_step_finalize = False
         self._final_step_touched_pids.clear()
+
+    def _per_tensor_guard(self) -> Any:
+        plugins = getattr(self.optimizer, "_plugins", None)
+        if not isinstance(plugins, dict):
+            return None
+        for pl in plugins.values():
+            if type(pl).__name__ == "NonFiniteGradGuard" and getattr(
+                pl, "step_in_backward_mode", "reject"
+            ) == "per_tensor":
+                return pl
+        return None
+
+    def _per_tensor_nonfinite_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
+        if not self.step_in_backward or self._per_tensor_guard() is None:
+            return None
+        g_f32 = g_used if g_used.dtype is torch.float32 else g_used.float()
+        is_fin = torch.isfinite(torch.linalg.vector_norm(g_f32))
+        nf_f = (~is_fin).to(device=g_used.device, dtype=torch.float32)
+        if self._step_has_nonfinite_t is None or self._step_has_nonfinite_t.device != g_used.device:
+            self._step_has_nonfinite_t = torch.zeros((), dtype=torch.float32, device=g_used.device)
+        if self._step_nf_count_t is None or self._step_nf_count_t.device != g_used.device:
+            self._step_nf_count_t = torch.zeros((), dtype=torch.float32, device=g_used.device)
+        self._step_has_nonfinite_t.copy_(torch.maximum(self._step_has_nonfinite_t, nf_f))
+        self._step_nf_count_t.add_(nf_f)
+        return is_fin.to(device=g_used.device, dtype=torch.float32)
+
+    def _resolve_eff_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
+        eff = self._accum_and_get_lagged_lr_scale(g_used)
+        return eff if eff is not None else self._per_tensor_nonfinite_lr_scale(g_used)
 
     def _accum_and_get_lagged_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
         """Accumulate param squared norm on-device and return fused 0-D `lr_scale_t` (zero `.item()`)."""
@@ -277,6 +311,9 @@ class ZipsrEmb32StepController:
         is_fin = torch.isfinite(p_norm)
         nf_f = (~is_fin).to(device=self._step_has_nonfinite_t.device, dtype=torch.float32)
         self._step_has_nonfinite_t.copy_(torch.maximum(self._step_has_nonfinite_t, nf_f))
+        if self._step_nf_count_t is None or self._step_nf_count_t.device != nf_f.device:
+            self._step_nf_count_t = torch.zeros((), dtype=torch.float32, device=nf_f.device)
+        self._step_nf_count_t.add_(nf_f)
         p_sq = p_norm * p_norm
         f32_max = torch.full_like(p_sq, torch.finfo(torch.float32).max)
         safe_sq = torch.where(
@@ -442,7 +479,7 @@ class ZipsrEmb32StepController:
                                 g_src = g_src.clone()
                             self._clip_per_param_inplace(g_src)
                             g_override = g_src
-                        eff_lr_scale_t = self._accum_and_get_lagged_lr_scale(g_override)
+                        eff_lr_scale_t = self._resolve_eff_lr_scale(g_override)
                         t.grad = None
                         if hasattr(self.optimizer, "step_single_param"):
                             if eff_lr_scale_t is not None:
@@ -657,7 +694,7 @@ class ZipsrEmb32StepController:
                         g_f32.add_(g_src)
                         p.grad = None
                     self._clip_per_param_inplace(g_f32)
-                    eff_lr_scale_t = self._accum_and_get_lagged_lr_scale(g_f32)
+                    eff_lr_scale_t = self._resolve_eff_lr_scale(g_f32)
                     if hasattr(self.optimizer, "step_single_param"):
                         if eff_lr_scale_t is not None:
                             self.optimizer.step_single_param(
@@ -676,7 +713,7 @@ class ZipsrEmb32StepController:
                     else:
                         g_src = g_src.clone()
                     self._clip_per_param_inplace(g_src)
-                    eff_lr_scale_t = self._accum_and_get_lagged_lr_scale(g_src)
+                    eff_lr_scale_t = self._resolve_eff_lr_scale(g_src)
                     p.grad = None
                     if hasattr(self.optimizer, "step_single_param"):
                         if eff_lr_scale_t is not None:
@@ -687,7 +724,24 @@ class ZipsrEmb32StepController:
                             self.optimizer.step_single_param(p, grad_override=g_src)
                     self._touched_ids.discard(id(p))
                     flushed += 1
+                nf_cnt = (
+                    int(float(cast(float, self._step_nf_count_t.tolist())))
+                    if self._step_nf_count_t is not None
+                    else 0
+                )
+                if self._step_nf_count_t is not None:
+                    self._step_nf_count_t.zero_()
                 nf_detected = self._finalize_lagged_clip_step()
+                if (
+                    not nf_detected
+                    and not self.lagged_global_clip
+                    and self._step_has_nonfinite_t is not None
+                    and self._per_tensor_guard() is not None
+                ):
+                    nf_detected = bool(
+                        float(cast(float, self._step_has_nonfinite_t.tolist())) > 0.0
+                    )
+                    self._step_has_nonfinite_t.zero_()
                 if hasattr(self.optimizer, "flush_async"):
                     self.optimizer.flush_async()
             except BaseException:
@@ -714,7 +768,11 @@ class ZipsrEmb32StepController:
             if plugins:
                 from .core.runtime_hooks import StepContext
 
-                s_ctx = StepContext(step=int(getattr(self.optimizer, "_global_step", 0)))
+                s_ctx = StepContext(
+                    step=int(getattr(self.optimizer, "_global_step", 0)),
+                    has_nonfinite=nf_detected,
+                    metadata={"step_in_backward": True, "nonfinite_tensor_count": nf_cnt},
+                )
                 for _plugin in list(plugins.values()):
                     _plugin.on_step_post(self.optimizer, s_ctx)
             mon_sib = (

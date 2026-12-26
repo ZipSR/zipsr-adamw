@@ -35,8 +35,11 @@ from ..core.grouping_policy import (
     normalize_emb_state_mode,
     resolve_preset,
 )
+from ..core.primitives import to_signed_i64
 from ..core.runtime_hooks import register_emb_rowv_ops
+from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
+from .step_device import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
 
 
 def init_emb_rowv_state(
@@ -59,7 +62,7 @@ def init_emb_rowv_state(
         "step": step_val,
         "v_row": torch.zeros((v_dim,), dtype=torch.float32, device=dev),
         "m_q_i8": torch.zeros((v_dim, d_dim), dtype=torch.int8, device=dev),
-        "m_scale_i8": torch.ones((v_dim, n_blk), dtype=torch.float32, device=dev),
+        "m_scale_i8": torch.zeros((v_dim, n_blk), dtype=torch.float32, device=dev),
     }
 
 
@@ -85,12 +88,16 @@ def _emb_row_v_fp32_m_int8_kernel(
     wd,
     lr_scale_ptr,
     step_ptr,
-    IS_FIRST: tl.constexpr,
-    IS_BF16_P: tl.constexpr,
-    IS_BF16_G: tl.constexpr,
-    BLOCK_C: tl.constexpr,
+    base_seed=0,
+    step_counter=0,
+    IS_FIRST: tl.constexpr = False,
+    IS_BF16_P: tl.constexpr = False,
+    IS_BF16_G: tl.constexpr = False,
+    BLOCK_C: tl.constexpr = 128,
     HAS_LR_SCALE: tl.constexpr = False,
     CAPTURED_STEP: tl.constexpr = False,
+    USE_BF16_SR: tl.constexpr = False,
+    PHILOX_ROUNDS: tl.constexpr = 7,
 ):
     flt_max_f: tl.constexpr = 3.4028234663852886e38
     if HAS_LR_SCALE:
@@ -147,12 +154,23 @@ def _emb_row_v_fp32_m_int8_kernel(
         v_prev = 0.0
     else:
         v_prev = tl.load(v_row_ptr + r).to(tl.float32)
+    wd_f = wd.to(tl.float32)
+    # 4-way exact cold-row guard: v_prev == 0.0 (with b2 > 0 or first step) implies m_prev == 0.
+    if (sum_g2 == 0.0) & (wd_f == 0.0) & (v_prev == 0.0) & ((b2_f > 0.0) | is_first_rt):
+        tl.store(v_row_ptr + r, 0.0)
+        return
     v_new = b2_f * v_prev + one_m_beta2 * (sum_g2 * inv_cols)
     tl.store(v_row_ptr + r, v_new)
     inv_den = 1.0 / (tl.sqrt(tl.maximum(v_new, 0.0)) * inv_sbc2_f + eps)
 
     # Pass 2: block-128 symmetric INT8 first moment m + decoupled weight decay update.
-    decay_step = lr_f * wd.to(tl.float32)
+    decay_step = lr_f * wd_f
+    pairs_per_row = (cols_64 + 1) // 2
+    offs_half = tl.arange(0, BLOCK_C // 2).to(tl.int64)
+    seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64, bitcast=True)
+    st_i64 = step_f.to(tl.int64) if CAPTURED_STEP else (tl.zeros((), dtype=tl.int64) + step_counter)
+    c2_s = (st_i64 & 0xFFFFFFFF).to(tl.uint32)
+    c3_s = ((st_i64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
     for b in range(0, n_blk):
         b_64 = tl.zeros((), dtype=tl.int64) + b
         c_offs = b_64 * BLOCK_C + c_local
@@ -174,7 +192,18 @@ def _emb_row_v_fp32_m_int8_kernel(
         w_dec = w_f32 - decay_step * w_f32
         w_out = tl.where(lr_f != 0.0, w_dec - lr_f * upd, w_dec)
 
-        if IS_BF16_P:
+        if IS_BF16_P and USE_BF16_SR:
+            pair_base = r * pairs_per_row + b_64 * (BLOCK_C // 2)
+            c0_v = (pair_base & 0xFFFFFFFF).to(tl.uint32) + offs_half.to(tl.uint32)
+            c1_s = ((pair_base >> 32) & 0xFFFFFFFF).to(tl.uint32)
+            r0, _r1, _r2, _r3 = _philox4x32_scalar_hi(
+                seed_u64, c0_v, c1_s, c2_s, c3_s, N_ROUNDS=PHILOX_ROUNDS, VEC_LEN=BLOCK_C // 2
+            )
+            u0 = r0.to(tl.uint32, bitcast=True)
+            r16 = tl.reshape(tl.join(u0 & 0xFFFF, (u0 >> 16) & 0xFFFF), (BLOCK_C,))
+            w_sr = _fp32_to_bf16_sr_u16_triton(w_out, r16)
+            tl.store(p_ptr + elem_offs, w_sr.to(tl.bfloat16), mask=mask)
+        elif IS_BF16_P:
             tl.store(p_ptr + elem_offs, w_out.to(tl.bfloat16), mask=mask)
         else:
             tl.store(p_ptr + elem_offs, w_out.to(tl.float32), mask=mask)
@@ -182,8 +211,9 @@ def _emb_row_v_fp32_m_int8_kernel(
         abs_m = tl.where(mask, tl.abs(m_new), 0.0)
         amax = tl.max(abs_m, axis=0)
         is_zero = amax == 0.0
-        s_new = tl.where(is_zero, 1.0, tl.maximum(amax * (1.0 / 127.0), 1e-35))
-        scaled = tl.minimum(tl.maximum(m_new / s_new, -127.0), 127.0)
+        s_new = tl.where(is_zero, 0.0, tl.maximum(amax * (1.0 / 127.0), 1e-35))
+        s_div = tl.where(is_zero, 1.0, s_new)
+        scaled = tl.minimum(tl.maximum(m_new / s_div, -127.0), 127.0)
         q_f = tl.where(scaled >= 0.0, tl.floor(scaled + 0.5), tl.ceil(scaled - 0.5))
         q_i8 = tl.where(is_zero, 0, q_f.to(tl.int32)).to(tl.int8)
 
@@ -204,6 +234,9 @@ def step_emb_rowv_int8_m_eager(
     capturable: bool = False,
     block_c: int = EMB_ROWV_BLOCK_C,
     lr_scale: torch.Tensor | None = None,
+    base_seed: int = 0,
+    philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
+    use_bf16_sr: bool = False,
 ) -> None:
     """Exact CPU/eager parity reference for `_emb_row_v_fp32_m_int8_kernel` with `lr_scale` guard."""
     dev = p.device
@@ -292,9 +325,10 @@ def step_emb_rowv_int8_m_eager(
     amax = m_blk.abs().amax(dim=-1)
     is_zero = amax == 0.0
     s_new = torch.where(
-        is_zero, torch.ones_like(amax), torch.clamp(amax * (1.0 / 127.0), min=1e-35)
+        is_zero, torch.zeros_like(amax), torch.clamp(amax * (1.0 / 127.0), min=1e-35)
     )
-    scaled = torch.clamp(m_blk / s_new.view(v_dim, n_blk, 1), -127.0, 127.0)
+    s_div = torch.where(is_zero, torch.ones_like(amax), s_new)
+    scaled = torch.clamp(m_blk / s_div.view(v_dim, n_blk, 1), -127.0, 127.0)
     q_f = torch.where(scaled >= 0.0, torch.floor(scaled + 0.5), torch.ceil(scaled - 0.5))
     q_i8 = (
         torch.where(is_zero.view(v_dim, n_blk, 1), torch.zeros_like(q_f), q_f)
@@ -302,18 +336,30 @@ def step_emb_rowv_int8_m_eager(
         .reshape(v_dim, n_blk * block_c)[:, :d_dim]
     )
 
+    if use_bf16_sr and p.dtype == torch.bfloat16:
+        pairs_per_row = (d_dim + 1) // 2
+        row_ids = torch.arange(v_dim, device=dev, dtype=torch.int64).view(v_dim, 1)
+        pair_c = torch.arange(pairs_per_row, device=dev, dtype=torch.int64).view(1, pairs_per_row)
+        st_ctr: int | torch.Tensor = step_t.to(dtype=torch.int64) if use_tensor_step else step_next
+        r0, _r1, _r2, _r3 = philox4x32(
+            int(base_seed), row_ids * pairs_per_row + pair_c, step_counter=st_ctr, n_rounds=int(philox_rounds)
+        )
+        r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=-1).reshape(v_dim, -1)[:, :d_dim]
+        p_new = fp32_to_bf16_sr_u16(w_out, r16).reshape_as(p)
+    else:
+        p_new = w_out.to(dtype=p.dtype).reshape_as(p)
+
     # Apply fail-closed mask cleanly without `.item()` host sync on device tensors.
     if use_tensor_step:
         v_row.copy_(torch.where(do_step_t, v_new, v_row))
         m_q.copy_(torch.where(do_step_t, q_i8, m_q))
         m_scale.copy_(torch.where(do_step_t, s_new.to(dtype=torch.float32), m_scale))
-        p_new = w_out.to(dtype=p.dtype).reshape_as(p)
         p.copy_(torch.where(do_step_t, p_new, p))
     else:
         v_row.copy_(v_new)
         m_q.copy_(q_i8)
         m_scale.copy_(s_new.to(dtype=torch.float32))
-        p.copy_(w_out.to(dtype=p.dtype).reshape_as(p))
+        p.copy_(p_new)
 
 
 def launch_emb_rowv_int8_m_step(
@@ -330,6 +376,9 @@ def launch_emb_rowv_int8_m_step(
     use_triton: bool = True,
     block_c: int = EMB_ROWV_BLOCK_C,
     lr_scale: torch.Tensor | None = None,
+    base_seed: int = 0,
+    philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
+    use_bf16_sr: bool = False,
 ) -> str:
     """Launch `_emb_row_v_fp32_m_int8_kernel` on GPU or fall back to exact eager reference."""
     dev = p_local.device
@@ -363,6 +412,9 @@ def launch_emb_rowv_int8_m_step(
             capturable=capturable,
             block_c=block_c,
             lr_scale=lr_scale,
+            base_seed=base_seed,
+            philox_rounds=philox_rounds,
+            use_bf16_sr=use_bf16_sr,
         )
         return "eager_emb_rowv_int8_m"
 
@@ -432,12 +484,16 @@ def launch_emb_rowv_int8_m_step(
         float(weight_decay),
         lr_scale_ptr,
         step_ptr,
+        to_signed_i64(int(base_seed)),
+        0 if captured_step else int(step_next),
         IS_FIRST=is_first,
         IS_BF16_P=(p_local.dtype == torch.bfloat16),
         IS_BF16_G=(g_local.dtype == torch.bfloat16),
         BLOCK_C=block_c,
         HAS_LR_SCALE=has_lr_scale,
         CAPTURED_STEP=captured_step,
+        USE_BF16_SR=bool(use_bf16_sr and p_local.dtype == torch.bfloat16),
+        PHILOX_ROUNDS=int(philox_rounds),
         **lk,
     )
     return "triton_emb_rowv_int8_m"

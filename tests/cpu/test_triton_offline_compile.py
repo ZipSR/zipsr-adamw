@@ -421,6 +421,8 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "wd": "fp32",
                 "lr_scale_ptr": "*fp32",
                 "step_ptr": "*fp32",
+                "base_seed": "i64",
+                "step_counter": "i32",
             },
             constexprs={
                 "IS_FIRST": False,
@@ -429,6 +431,8 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "BLOCK_C": 128,
                 "HAS_LR_SCALE": True,
                 "CAPTURED_STEP": True,
+                "USE_BF16_SR": True,
+                "PHILOX_ROUNDS": 7,
             },
         )
         comp_emb = triton.compile(src_emb, target=target, options={"num_warps": 4, "num_stages": 1})

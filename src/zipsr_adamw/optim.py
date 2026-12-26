@@ -31,6 +31,7 @@ from .core.config import (
     PrecisionConfig,
     emit_startup_summary,
     resolve_optimizer_configs,
+    warn_mps_fallback_once,
 )
 from .core.grouping_policy import resolve_preset
 from .core.primitives import (
@@ -191,6 +192,7 @@ class ZipSRAdamW(Optimizer):
         cold_wd_policy: str = _UNSET,
         kernel_backend: str | ZipSRKernelBackend | None = None,
         cautious_max_scale: float | None = _UNSET,
+        fp32_island_cautious: bool | None = _UNSET,
     ) -> None:  # fmt: skip
         if warn_non_multiple not in ("summary", "once", "per_param", "silent"):
             raise ValueError(f"Invalid warn_non_multiple={warn_non_multiple!r}")
@@ -211,7 +213,7 @@ class ZipSRAdamW(Optimizer):
                 "capturable": capturable, "expert_chunked_3d": expert_chunked_3d,
                 "lazy_expert_step": lazy_expert_step, "cold_wd_policy": cold_wd_policy,
                 "kernel_backend": kernel_backend if kernel_backend is not None else _UNSET,
-                "cautious_max_scale": cautious_max_scale,
+                "cautious_max_scale": cautious_max_scale, "fp32_island_cautious": fp32_island_cautious,
             },
             unset_token=_UNSET, lr=lr, resolve_legacy_preset=resolve_preset,
         )  # fmt: skip
@@ -221,6 +223,7 @@ class ZipSRAdamW(Optimizer):
         self.block_size, self.min_numel = p_cfg.block_size, p_cfg.min_numel
         self.use_cautious, self.cautious_2d_only = p_cfg.use_cautious, p_cfg.cautious_2d_only
         self.cautious_max_scale: float | None = p_cfg.cautious_max_scale
+        self.fp32_island_cautious: bool | None = p_cfg.fp32_island_cautious
         self.exempt_cautious_param_ids = set(exempt_cautious_param_ids) if exempt_cautious_param_ids is not None else set()  # fmt: skip
         self.m_nf4_sr = p_cfg.m_nf4_sr
         self.m_codebook = validate_m_codebook(p_cfg.m_codebook, m_nf4_sr=self.m_nf4_sr)
@@ -286,6 +289,7 @@ class ZipSRAdamW(Optimizer):
         self._rebuild_param_index_cache()
         for g in self.param_groups:
             _validate_group_hparams(g)
+        warn_mps_fallback_once(self)
         emit_startup_summary(
             self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary)
         )
@@ -324,6 +328,7 @@ class ZipSRAdamW(Optimizer):
         elif has_named_groups and "param_names" in pg_in:
             self.param_groups[-1]["param_names"] = list(pg_in["param_names"])
         self._rebuild_param_index_cache()
+        warn_mps_fallback_once(self)
         self._fp32_state_decision_cache.clear()
         self._mt_cache.clear()
         self._plugin_mt_handles.clear()

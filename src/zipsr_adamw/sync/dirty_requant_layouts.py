@@ -164,6 +164,13 @@ def require_fp8_e4m3fn() -> torch.dtype:
     return dt
 
 
+def require_fp8_e4m3fnuz() -> torch.dtype:
+    dt = getattr(torch, "float8_e4m3fnuz", None)
+    if dt is None:
+        raise RuntimeError("torch.float8_e4m3fnuz is required for CDNA3 (gfx94*) MXFP8 quantization")
+    return dt
+
+
 def derive_dirty_block_ids(
     changed_flat_indices: torch.Tensor,
     shape: tuple[int, ...],

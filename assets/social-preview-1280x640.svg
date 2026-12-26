@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <style>
+    text { font-variant-numeric: tabular-nums; }
+    .sans { font-family: 'Inter', 'Noto Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+    .mono { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+  <defs>
+    <marker id="sp-arr" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 2.5 1.5 L 8 5 L 2.5 8.5" fill="none" stroke="#6882FF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect width="1280" height="640" fill="#0E1017"/>
+  <rect x="48" y="44" width="1184" height="552" rx="12" fill="#14161E" stroke="#2E3448" stroke-width="1.5"/>
+  <g stroke="#2E354B" stroke-width="1.2" fill="none">
+    <path d="M60 64h14M67 57v14M1206 64h14M1213 57v14M60 576h14M67 569v14M1206 576h14M1213 569v14"/>
+  </g>
+
+  <text class="mono" x="84" y="84" font-size="13" font-weight="700" fill="#848CA0">A2O LABS · ZIPSR MASTERLESS MATRIX</text>
+  <text class="mono" x="1196" y="84" text-anchor="end" font-size="13" font-weight="700" fill="#9CB0FF">[ CUDA / ROCm TRITON ]  ·  Apple Metal  ·  ASIC/RTL</text>
+  <line x1="84" y1="100" x2="1196" y2="100" stroke="#262C3F" stroke-width="1"/>
+
+  <!-- Left Column (x=84..520, width 436) -->
+  <g transform="translate(84,122) scale(0.71875)">
+  <rect width="128" height="128" rx="20" fill="#14161E" stroke="#2E3448" stroke-width="1.2"/>
+  <g stroke="#282E42" stroke-width="1" fill="none">
+    <path d="M10 14h8M14 10v8M110 14h8M114 10v8M10 114h8M14 110v8M110 114h8M114 110v8"/>
+  </g>
+  <g fill="#1B1F2C" stroke="#2E3448" stroke-width="1">
+    <rect x="24" y="22" width="80" height="15" rx="4"/>
+    <rect x="24" y="46" width="80" height="15" rx="4"/>
+    <rect x="24" y="70" width="80" height="15" rx="4"/>
+    <rect x="24" y="94" width="80" height="15" rx="4"/>
+  </g>
+  <rect x="26.5" y="24.5" width="75" height="10" rx="2.5" fill="#5B75FF"/>
+  <rect x="59" y="48.5" width="22" height="10" rx="2.5" fill="#E4E8F2"/>
+  <rect x="42" y="72.5" width="22" height="10" rx="2.5" fill="#E4E8F2"/>
+  <rect x="26.5" y="96.5" width="7.5" height="10" rx="2" fill="#34D399"/>
+</g>
+  <text class="sans" x="196" y="162" font-size="40" font-weight="800" fill="#ECEEF4" letter-spacing="-1">zipsr-adamw</text>
+  <rect x="198" y="178" width="88" height="24" rx="4" fill="#5B75FF"/>
+  <text class="mono" x="242" y="190" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="700" fill="#FFFFFF">v0.2.8.8</text>
+  <rect x="296" y="178" width="204" height="24" rx="4" fill="#112924" stroke="#34D399" stroke-width="1"/>
+  <text class="mono" x="398" y="190" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="#34D399">LINUX KERNEL STANDARD</text>
+
+  <text class="sans" x="84" y="246" font-size="18.5" font-weight="700" fill="#ECEEF4">Masterless BF16 + 4-bit SR AdamW</text>
+  <text class="sans" x="84" y="272" font-size="18.5" font-weight="700" fill="#B4BCCF">Hardened ABI &amp; Unified Triton Kernel Tree.</text>
+  <text class="mono" x="84" y="300" font-size="12" fill="#848CA0">Division-Free Preconditioned SR  ·  PUBLIC_ABI.json</text>
+
+  <!-- 3 KPI Rows with wide separation between left detail (<=26 chars) and right KPI -->
+  <g transform="translate(84, 322)">
+    <rect width="436" height="54" rx="6" fill="#1B1F2C" stroke="#2E3448" stroke-width="1"/>
+    <text class="mono" x="16" y="21" font-size="10.5" fill="#848CA0">2D PERSISTENT STATE (vs 12B FP32)</text>
+    <text class="mono" x="16" y="42" font-size="12" font-weight="700" fill="#ECEEF4">2B BF16 + 2x0.5B + 0.0625B</text>
+    <text class="mono" x="420" y="34" text-anchor="end" font-size="18.5" font-weight="800" fill="#34D399">3.0625 B/p</text>
+  </g>
+  <g transform="translate(84, 386)">
+    <rect width="436" height="54" rx="6" fill="#1B1F2C" stroke="#2E3448" stroke-width="1"/>
+    <text class="mono" x="16" y="21" font-size="10.5" fill="#848CA0">A100 1.5B STEP SPEEDUP (vs torchao)</text>
+    <text class="mono" x="16" y="42" font-size="12" font-weight="700" fill="#ECEEF4">6.68 GiB · RX 7800 XT 2.52x</text>
+    <text class="mono" x="420" y="34" text-anchor="end" font-size="18" font-weight="800" fill="#9CB0FF">6.49x</text>
+  </g>
+  <g transform="translate(84, 450)">
+    <rect width="436" height="54" rx="6" fill="#1B1F2C" stroke="#2E3448" stroke-width="1"/>
+    <text class="mono" x="16" y="21" font-size="10.5" fill="#848CA0">KERNEL HYGIENE &amp; MUON PARITY</text>
+    <text class="mono" x="16" y="42" font-size="12" font-weight="700" fill="#ECEEF4">-12 Shims · MuonWithZipSRAux</text>
+    <text class="mono" x="420" y="34" text-anchor="end" font-size="17.5" font-weight="800" fill="#ECEEF4">5/5 SHA-256</text>
+  </g>
+
+  <line x1="544" y1="118" x2="544" y2="510" stroke="#2E3448" stroke-width="1.2" stroke-dasharray="5 4"/>
+
+  <!-- Right Column -->
+  <rect x="568" y="122" width="628" height="382" rx="8" fill="#181B26" stroke="#2E3448" stroke-width="1.2"/>
+
+  <text class="mono" x="596" y="154" font-size="12.5" font-weight="700" fill="#9CB0FF">PHYSICAL BYTE CROSS-SECTION (12.0 B/p -&gt; 3.0625 B/p)</text>
+
+  <text class="mono" x="596" y="182" font-size="11" fill="#848CA0">FP32 AdamW (12.0 B/p)</text>
+  <rect x="596" y="192" width="188" height="30" rx="3" fill="#14161E" stroke="#3D455E" stroke-width="1.2"/>
+  <rect x="784" y="192" width="188" height="30" rx="3" fill="#14161E" stroke="#3D455E" stroke-width="1.2"/>
+  <rect x="972" y="192" width="188" height="30" rx="3" fill="#14161E" stroke="#3D455E" stroke-width="1.2"/>
+  <text class="mono" x="690" y="211" text-anchor="middle" font-size="11.5" fill="#9AA1B2">4.0B W_fp32</text>
+  <text class="mono" x="878" y="211" text-anchor="middle" font-size="11.5" fill="#9AA1B2">4.0B m_fp32</text>
+  <text class="mono" x="1066" y="211" text-anchor="middle" font-size="11.5" fill="#9AA1B2">4.0B v_fp32</text>
+
+  <text class="mono" x="596" y="250" font-size="11.5" font-weight="700" fill="#ECEEF4">ZipSR-AdamW v0.2.8.8 (3.0625 B/p = 3.92x Compression)</text>
+  <rect x="596" y="260" width="94" height="32" rx="3" fill="#5B75FF"/>
+  <rect x="690" y="260" width="23.5" height="32" rx="2" fill="#E4E8F2"/>
+  <rect x="713.5" y="260" width="23.5" height="32" rx="2" fill="#CBD2E1"/>
+  <rect x="737" y="260" width="3.5" height="32" rx="1" fill="#34D399"/>
+  <text class="mono" x="643" y="280" text-anchor="middle" font-size="11.5" font-weight="700" fill="#FFFFFF">2B BF16</text>
+
+  <line x1="746" y1="276" x2="1160" y2="276" stroke="#34D399" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <rect x="808" y="263" width="292" height="26" rx="4" fill="#112924" stroke="#34D399" stroke-width="1"/>
+  <text class="mono" x="954" y="276" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="#34D399">-8.9375 B/p FREED (NO MASTER)</text>
+  <text class="mono" x="596" y="312" font-size="11" fill="#9AA1B2">Slices: 2.0B W_bf16  +  0.5B m_nf4  +  0.5B v_dyn4  +  0.0625B scale (block-128)</text>
+
+  <line x1="596" y1="334" x2="1168" y2="334" stroke="#2A3044" stroke-width="1"/>
+
+  <text class="mono" x="596" y="362" font-size="12.5" font-weight="700" fill="#9CB0FF">ONE-WAY KERNEL DAG (a2o-checkpatch CI GATE)</text>
+
+  <rect x="596" y="380" width="122" height="68" rx="6" fill="#14161E" stroke="#5B75FF" stroke-width="1.4"/>
+  <text class="mono" x="657" y="408" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ECEEF4">core/</text>
+  <text class="mono" x="657" y="428" text-anchor="middle" font-size="10.5" fill="#848CA0">Math &amp; ABI</text>
+
+  <line x1="722" y1="414" x2="740" y2="414" stroke="#6882FF" stroke-width="1.6" marker-end="url(#sp-arr)"/>
+
+  <rect x="744" y="380" width="128" height="68" rx="6" fill="#14161E" stroke="#5B75FF" stroke-width="1.4"/>
+  <text class="mono" x="808" y="408" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ECEEF4">kernels/</text>
+  <text class="mono" x="808" y="428" text-anchor="middle" font-size="10.5" fill="#848CA0">Single Triton</text>
+
+  <line x1="876" y1="414" x2="894" y2="414" stroke="#6882FF" stroke-width="1.6" marker-end="url(#sp-arr)"/>
+
+  <rect x="898" y="380" width="134" height="68" rx="6" fill="#14161E" stroke="#3D455E" stroke-width="1.2"/>
+  <text class="mono" x="965" y="408" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ECEEF4">sync / dist/</text>
+  <text class="mono" x="965" y="428" text-anchor="middle" font-size="10.5" fill="#848CA0">ZDR2 · EPLB</text>
+
+  <line x1="1036" y1="414" x2="1054" y2="414" stroke="#6882FF" stroke-width="1.6" marker-end="url(#sp-arr)"/>
+
+  <rect x="1058" y="380" width="110" height="68" rx="6" fill="#14161E" stroke="#3D455E" stroke-width="1.2"/>
+  <text class="mono" x="1113" y="408" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ECEEF4">tools/</text>
+  <text class="mono" x="1113" y="428" text-anchor="middle" font-size="10.5" fill="#848CA0">KUnit · calc</text>
+
+  <text class="mono" x="596" y="478" font-size="11" fill="#9AA1B2">B200 sleek 202.72 us  ·  ROCm: RX 7800 XT (0 spills)  ·  CTRL-EPLB 12/12 TLC</text>
+
+  <rect x="84" y="522" width="1112" height="44" rx="6" fill="#1B1F2C" stroke="#2E3448" stroke-width="1"/>
+  <text class="mono" x="102" y="544" dominant-baseline="central" font-size="12" font-weight="600" fill="#CBD2E1">
+    VERIFIED WORKLOADS:  Qwen3.5-0.8B (Hybrid GDN/SSM beats FP32)  ·  FLUX.1-schnell 11.89B  ·  LeRobot PushT  ·  zipsr-calc
+  </text>
+</svg>

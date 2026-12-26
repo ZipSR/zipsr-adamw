@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import warnings
 from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
@@ -252,8 +253,13 @@ def _is_float8_dtype(dt: torch.dtype) -> bool:
     return str(dt).startswith("torch.float8")
 
 
-def _check_not_capturable(optimizer: Any) -> None:
-    """Fail closed on CUDAGraph `capturable=True`, active stream capture, or `step_in_backward=True`."""
+def _check_not_capturable(
+    optimizer: Any,
+    *,
+    allow_step_in_backward: bool = False,
+    guard: Any = None,
+) -> None:
+    """Fail closed on CUDAGraph `capturable=True`, active capture, or disallowed `step_in_backward`."""
     if bool(getattr(optimizer, "capturable", False)):
         raise ValueError(
             "NonFiniteGradGuard is incompatible with capturable=True "
@@ -266,15 +272,31 @@ def _check_not_capturable(optimizer: Any) -> None:
                 "(CUDA Graph replay cannot branch on host skip_step)."
             )
     ctrl = getattr(optimizer, "_step_controller", None)
-    if ctrl is not None and (
+    is_sib = ctrl is not None and (
         bool(getattr(ctrl, "step_in_backward", False))
         or getattr(ctrl, "accum_mode", None) == "step_in_backward"
         or bool(getattr(getattr(ctrl, "_backend", None), "step_in_backward", False))
-    ):
-        raise ValueError(
-            "NonFiniteGradGuard is incompatible with step_in_backward=True "
-            "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
-        )
+    )
+    if is_sib:
+        if not allow_step_in_backward:
+            raise ValueError(
+                "NonFiniteGradGuard is incompatible with step_in_backward=True "
+                "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
+            )
+        if getattr(ctrl, "scaler", None) is not None or getattr(optimizer, "_grad_scaler", None) is not None:
+            raise ValueError(
+                "NonFiniteGradGuard(step_in_backward_mode='per_tensor') cannot be combined with "
+                "torch.amp.GradScaler (requires global unscale)."
+            )
+        if guard is not None and not getattr(guard, "_warned_sib_per_tensor", False):
+            guard._warned_sib_per_tensor = True
+            warnings.warn(
+                "NonFiniteGradGuard(step_in_backward_mode='per_tensor'): without ZDR2, in-place "
+                "BF16-SR and 4-bit updates from earlier layers are irreversible; this mode skips "
+                "only non-finite individual tensors (not global atomic rollback).",
+                UserWarning,
+                stacklevel=3,
+            )
     if torch.cuda.is_available():
         try:
             capturing = bool(torch.cuda.is_current_stream_capturing())
@@ -407,7 +429,12 @@ class NonFiniteGradGuard:
         sync_distributed: bool = True,
         process_group: Any = None,
         name: str = "nonfinite_grad_guard",
+        step_in_backward_mode: Literal["reject", "per_tensor"] = "reject",
     ) -> None:
+        if step_in_backward_mode not in ("reject", "per_tensor"):
+            raise ValueError(
+                f"step_in_backward_mode must be 'reject' or 'per_tensor', got {step_in_backward_mode!r}"
+            )
         if not name or not isinstance(name, str):
             raise ValueError(f"NonFiniteGradGuard.name must be a non-empty string, got {name!r}")
         if max_consecutive_skips is not None and (
@@ -423,14 +450,21 @@ class NonFiniteGradGuard:
         self.max_consecutive_skips: int | None = max_consecutive_skips
         self.sync_distributed: bool = bool(sync_distributed)
         self.process_group: Any = process_group
+        self.step_in_backward_mode: Literal["reject", "per_tensor"] = step_in_backward_mode
         self.checked_steps: int = 0
         self.skipped_steps: int = 0
         self.consecutive_skips: int = 0
+        self.nonfinite_tensors_skipped: int = 0
         self.last_skipped_step: int | None = None
+        self._warned_sib_per_tensor: bool = False
 
     def on_attach(self, optimizer: Any) -> None:
         try:
-            _check_not_capturable(optimizer)
+            _check_not_capturable(
+                optimizer,
+                allow_step_in_backward=(self.step_in_backward_mode == "per_tensor"),
+                guard=self,
+            )
         except ValueError:
             plugins = getattr(optimizer, "_plugins", None)
             if isinstance(plugins, dict) and plugins.get(self.name) is self:
@@ -439,7 +473,11 @@ class NonFiniteGradGuard:
 
     def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
         try:
-            _check_not_capturable(optimizer)
+            _check_not_capturable(
+                optimizer,
+                allow_step_in_backward=(self.step_in_backward_mode == "per_tensor"),
+                guard=self,
+            )
         except ValueError:
             if hasattr(optimizer, "_global_step"):
                 optimizer._global_step = max(0, int(optimizer._global_step) - 1)
@@ -491,16 +529,42 @@ class NonFiniteGradGuard:
         del optimizer, param, group, stats
 
     def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
-        del optimizer, step_ctx
+        if self.step_in_backward_mode != "per_tensor":
+            return
+        if not step_ctx.metadata.get("step_in_backward") and not step_ctx.has_nonfinite:
+            return
+        self.checked_steps += 1
+        if step_ctx.has_nonfinite:
+            self.skipped_steps += 1
+            self.consecutive_skips += 1
+            self.last_skipped_step = int(step_ctx.step)
+            self.nonfinite_tensors_skipped += max(
+                0, int(step_ctx.metadata.get("nonfinite_tensor_count", 1))
+            )
+            if (
+                self.max_consecutive_skips is not None
+                and self.consecutive_skips >= self.max_consecutive_skips
+            ):
+                if hasattr(optimizer, "_global_step"):
+                    optimizer._global_step = max(0, int(optimizer._global_step) - 1)
+                raise FloatingPointError(
+                    f"NonFiniteGradGuard abort: {self.consecutive_skips} consecutive non-finite "
+                    f"steps reached max_consecutive_skips={self.max_consecutive_skips} "
+                    f"(last_skipped_step={self.last_skipped_step})."
+                )
+            return
+        self.consecutive_skips = 0
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "checked_steps": int(self.checked_steps),
             "skipped_steps": int(self.skipped_steps),
             "consecutive_skips": int(self.consecutive_skips),
+            "nonfinite_tensors_skipped": int(self.nonfinite_tensors_skipped),
             "last_skipped_step": self.last_skipped_step,
             "zero_poisoned_grads": bool(self.zero_poisoned_grads),
             "max_consecutive_skips": self.max_consecutive_skips,
+            "step_in_backward_mode": self.step_in_backward_mode,
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -510,6 +574,13 @@ class NonFiniteGradGuard:
             self.skipped_steps = max(0, int(state["skipped_steps"]))
         if "consecutive_skips" in state:
             self.consecutive_skips = max(0, int(state["consecutive_skips"]))
+        if "nonfinite_tensors_skipped" in state:
+            self.nonfinite_tensors_skipped = max(0, int(state["nonfinite_tensors_skipped"]))
+        if "step_in_backward_mode" in state:
+            mode = state["step_in_backward_mode"]
+            if mode not in ("reject", "per_tensor"):
+                raise ValueError(f"Invalid step_in_backward_mode in state_dict: {mode!r}")
+            self.step_in_backward_mode = mode
         if "last_skipped_step" in state:
             ls = state["last_skipped_step"]
             self.last_skipped_step = int(ls) if ls is not None else None
@@ -533,15 +604,21 @@ def attach_nonfinite_grad_guard(
     sync_distributed: bool = True,
     process_group: Any = None,
     name: str = "nonfinite_grad_guard",
+    step_in_backward_mode: Literal["reject", "per_tensor"] = "reject",
 ) -> NonFiniteGradGuard:
     """Attach a `NonFiniteGradGuard` plugin to an eager (non-capturable) `ZipSRAdamW` optimizer."""
-    _check_not_capturable(optimizer)
     guard = NonFiniteGradGuard(
         zero_poisoned_grads=zero_poisoned_grads,
         max_consecutive_skips=max_consecutive_skips,
         sync_distributed=sync_distributed,
         process_group=process_group,
         name=name,
+        step_in_backward_mode=step_in_backward_mode,
+    )
+    _check_not_capturable(
+        optimizer,
+        allow_step_in_backward=(step_in_backward_mode == "per_tensor"),
+        guard=guard,
     )
     optimizer.register_plugin(guard)
     return guard

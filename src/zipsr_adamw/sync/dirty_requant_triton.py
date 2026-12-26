@@ -42,9 +42,53 @@ LAYOUT_FLASHINFER_5D = 1
 LAYOUT_DEEPGEMM_MN_U32 = 2
 
 
-def triton_dirty_requant_available() -> bool:
-    """Return True when Triton is importable and CUDA/ROCm is active."""
-    return bool(_TRITON_AVAILABLE and torch.cuda.is_available())
+def triton_dirty_requant_available(device: torch.device | str | None = None) -> bool:
+    """Return True when Triton is importable and CUDA/ROCm or XPU is active."""
+    if not _TRITON_AVAILABLE:
+        return False
+    has_xpu = bool(hasattr(torch, "xpu") and torch.xpu.is_available())
+    if device is None:
+        return bool(torch.cuda.is_available() or has_xpu)
+    dev_t = torch.device(device).type
+    if dev_t == "cuda":
+        return bool(torch.cuda.is_available())
+    return has_xpu if dev_t == "xpu" else False
+
+
+def resolve_fp8_requant_cap(
+    device: torch.device | str,
+    target_dtype: torch.dtype | None,
+    fmt: str,
+) -> tuple[bool, str, float, bool]:
+    """Fail-closed FP8/NVFP4 Triton capability resolver (`(ok, tl_type, fp8_max, is_fnuz)`)."""
+    dev = torch.device(device)
+    if dev.type == "xpu":
+        return (fmt in ("mxfp8", "nvfp4"), "float8e4nv", 448.0, False)
+    if dev.type != "cuda":
+        return (False, "", 0.0, False)
+    fn_dt = getattr(torch, "float8_e4m3fn", None)
+    fnuz_dt = getattr(torch, "float8_e4m3fnuz", None)
+    if getattr(torch.version, "hip", None) is not None:
+        try:
+            arch = str(getattr(torch.cuda.get_device_properties(dev), "gcnArchName", "") or "").lower().split(":")[0]
+        except Exception:
+            return (False, "", 0.0, False)
+        if arch.startswith("gfx95"):
+            ok_dt = (fmt == "nvfp4") or (target_dtype is None or target_dtype == fn_dt)
+            return (ok_dt, "float8e4nv", 448.0, False) if ok_dt else (False, "", 0.0, False)
+        if arch.startswith("gfx94"):
+            if fmt == "mxfp8" and fnuz_dt is not None and target_dtype == fnuz_dt:
+                return (True, "float8e4b8", 240.0, True)
+            return (False, "", 0.0, False)
+        return (False, "", 0.0, False)
+    try:
+        cap = tuple(int(x) for x in torch.cuda.get_device_capability(dev)[:2])
+    except Exception:
+        return (False, "", 0.0, False)
+    if cap < (8, 9):
+        return (False, "", 0.0, False)
+    ok_dt = (fmt == "nvfp4") or (target_dtype is None or target_dtype == fn_dt)
+    return (ok_dt, "float8e4nv", 448.0, False) if ok_dt else (False, "", 0.0, False)
 
 
 if _TRITON_AVAILABLE:
@@ -76,23 +120,25 @@ if _TRITON_AVAILABLE:
         kq_stride_s,
         LAYOUT_ID: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        FP8_IS_FNUZ: tl.constexpr = False,
+        BLOCKS_PER_CTA: tl.constexpr = 8,
     ):
-        pid = tl.program_id(0)
-        if pid >= n_dirty:
-            return
-        blk_id = tl.load(dirty_ids_ptr + pid).to(tl.int64)
+        row_idx = tl.program_id(0) * BLOCKS_PER_CTA + tl.arange(0, BLOCKS_PER_CTA)
+        id_mask = row_idx < n_dirty
+        blk_id = tl.load(dirty_ids_ptr + row_idx, mask=id_mask, other=0).to(tl.int64)
         k_id = blk_id % k_s
         row_all = blk_id // k_s
         r_id = row_all % m_rows
         b_id = row_all // m_rows
 
         offs = tl.arange(0, BLOCK_K)
-        elem_base = blk_id * BLOCK_K + offs
-        vals = tl.load(w_ptr + elem_base).to(tl.float32)
+        elem_base = blk_id[:, None] * BLOCK_K + offs[None, :]
+        vals = tl.load(w_ptr + elem_base, mask=id_mask[:, None], other=0.0).to(tl.float32)
 
-        amax = tl.max(tl.abs(vals), axis=0)
+        fp8_max: tl.constexpr = 240.0 if FP8_IS_FNUZ else 448.0
+        amax = tl.max(tl.abs(vals), axis=1)
         is_zero = amax == 0.0
-        raw_s = amax / 448.0
+        raw_s = amax / fp8_max
         is_sub = raw_s <= 5.877471754111438e-39
         s_norm = tl.maximum(raw_s, 1.1754943508222875e-38)
         bits = s_norm.to(tl.int32, bitcast=True)
@@ -105,8 +151,11 @@ if _TRITON_AVAILABLE:
         inv_s = tl.where(is_sub & (~is_zero), 1.7014118346046923e38, inv_s)
         inv_s = tl.where(is_zero, 0.0, inv_s)
 
-        q_f32 = tl.minimum(tl.maximum(vals * inv_s, -448.0), 448.0)
-        tl.store(q_ptr + elem_base, q_f32.to(tl.float8e4nv))
+        q_f32 = tl.minimum(tl.maximum(vals * inv_s[:, None], -fp8_max), fp8_max)
+        if FP8_IS_FNUZ:
+            tl.store(q_ptr + elem_base, q_f32.to(tl.float8e4b8), mask=id_mask[:, None])
+        else:
+            tl.store(q_ptr + elem_base, q_f32.to(tl.float8e4nv), mask=id_mask[:, None])
 
         if LAYOUT_ID == 0:
             s_off = blk_id
@@ -119,9 +168,8 @@ if _TRITON_AVAILABLE:
             s_off = word_off * 4 + sub_k
 
         exp_u8 = exp_i.to(tl.uint8)
-        old_u8 = tl.load(s_u8_ptr + s_off)
-        if exp_u8 != old_u8:
-            tl.store(s_u8_ptr + s_off, exp_u8)
+        old_u8 = tl.load(s_u8_ptr + s_off, mask=id_mask, other=0)
+        tl.store(s_u8_ptr + s_off, exp_u8, mask=id_mask & (exp_u8 != old_u8))
 
     @triton.jit
     def _quant_e2m1_codes(x):
@@ -151,36 +199,40 @@ if _TRITON_AVAILABLE:
         ncb,
         LAYOUT_ID: tl.constexpr,
         BLOCK_PAIRS: tl.constexpr,
+        BLOCKS_PER_CTA: tl.constexpr = 16,
     ):
-        pid = tl.program_id(0)
-        if pid >= n_dirty:
-            return
-        blk_id = tl.load(dirty_ids_ptr + pid).to(tl.int64)
+        row_idx = tl.program_id(0) * BLOCKS_PER_CTA + tl.arange(0, BLOCKS_PER_CTA)
+        id_mask = row_idx < n_dirty
+        blk_id = tl.load(dirty_ids_ptr + row_idx, mask=id_mask, other=0).to(tl.int64)
         k_id = blk_id % k_s
         row_all = blk_id // k_s
         r_id = row_all % m_rows
         b_id = row_all // m_rows
 
         p_offs = tl.arange(0, BLOCK_PAIRS)
-        lo_vals = tl.load(w_ptr + blk_id * 16 + p_offs * 2).to(tl.float32)
-        hi_vals = tl.load(w_ptr + blk_id * 16 + p_offs * 2 + 1).to(tl.float32)
+        base_16 = blk_id[:, None] * 16 + p_offs[None, :] * 2
+        lo_vals = tl.load(w_ptr + base_16, mask=id_mask[:, None], other=0.0).to(tl.float32)
+        hi_vals = tl.load(w_ptr + base_16 + 1, mask=id_mask[:, None], other=0.0).to(tl.float32)
 
-        amax = tl.maximum(tl.max(tl.abs(lo_vals), axis=0), tl.max(tl.abs(hi_vals), axis=0))
+        amax = tl.maximum(tl.max(tl.abs(lo_vals), axis=1), tl.max(tl.abs(hi_vals), axis=1))
         s_blk_f32 = tl.minimum(tl.maximum((amax / 6.0) / weight_scale_2, 0.0), 448.0)
         s_blk_fp8 = s_blk_f32.to(tl.float8e4nv)
         denom = s_blk_fp8.to(tl.float32) * weight_scale_2
         inv_denom = tl.where(denom > 0.0, 1.0 / tl.maximum(denom, 1e-30), 0.0)
 
-        c_lo = _quant_e2m1_codes(lo_vals * inv_denom)
-        c_hi = _quant_e2m1_codes(hi_vals * inv_denom)
+        c_lo = _quant_e2m1_codes(lo_vals * inv_denom[:, None])
+        c_hi = _quant_e2m1_codes(hi_vals * inv_denom[:, None])
         packed = (c_lo | (c_hi << 4)).to(tl.uint8)
-        tl.store(q_u8_ptr + blk_id * BLOCK_PAIRS + p_offs, packed)
+        tl.store(
+            q_u8_ptr + blk_id[:, None] * BLOCK_PAIRS + p_offs[None, :],
+            packed,
+            mask=id_mask[:, None],
+        )
 
         s_off = blk_id if LAYOUT_ID == 0 else _swizzle_128x4_phys_offset(b_id, r_id, k_id, nrb, ncb)
         new_s_u8 = s_blk_fp8.to(tl.uint8, bitcast=True)
-        old_s_u8 = tl.load(s_u8_ptr + s_off)
-        if new_s_u8 != old_s_u8:
-            tl.store(s_u8_ptr + s_off, new_s_u8)
+        old_s_u8 = tl.load(s_u8_ptr + s_off, mask=id_mask, other=0)
+        tl.store(s_u8_ptr + s_off, new_s_u8, mask=id_mask & (new_s_u8 != old_s_u8))
 
 
 def _byte_storage_view(buf: torch.Tensor) -> torch.Tensor:
@@ -201,35 +253,48 @@ def launch_dirty_requant_mxfp8_triton(
     layout_id: int,
     m_rows: int,
     k_s: int,
+    blocks_per_cta: int = 8,
 ) -> None:
     """Launch in-place MXFP8 dirty-block Triton kernel preserving all buffer data_ptr()s."""
-    if not triton_dirty_requant_available():
+    if not triton_dirty_requant_available(w_bf16.device):
         raise RuntimeError("Triton GPU backend is unavailable for dirty MXFP8 requantization")
+    cap = resolve_fp8_requant_cap(w_bf16.device, target_q_fp8.dtype, "mxfp8")
+    if not cap[0]:
+        raise RuntimeError(
+            f"Dirty MXFP8 Triton kernel rejected for device={w_bf16.device}, dtype={target_q_fp8.dtype}"
+        )
+    if blocks_per_cta not in (1, 8, 16):
+        raise ValueError(f"blocks_per_cta must be 1, 8, or 16, got {blocks_per_cta}")
     n_dirty = int(dirty_block_ids.numel())
     if n_dirty == 0:
         return
-    nrb = (m_rows + 127) // 128
-    ncb = (k_s + 3) // 4
-    b_stride, kq_stride = 0, 0
-    if layout_id == LAYOUT_DEEPGEMM_MN_U32:
-        v3 = target_scale_buf.unsqueeze(0) if target_scale_buf.ndim == 2 else target_scale_buf
-        b_stride = int(v3.stride(0)) if target_scale_buf.ndim == 3 else 0
-        kq_stride = int(v3.stride(2))
-    s_u8 = _byte_storage_view(target_scale_buf)
-    _dirty_requant_mxfp8_kernel[(n_dirty,)](
+    b_stride, kq_stride = (
+        (
+            int((target_scale_buf.unsqueeze(0) if target_scale_buf.ndim == 2 else target_scale_buf).stride(0))
+            if target_scale_buf.ndim == 3
+            else 0,
+            int((target_scale_buf.unsqueeze(0) if target_scale_buf.ndim == 2 else target_scale_buf).stride(2)),
+        )
+        if layout_id == LAYOUT_DEEPGEMM_MN_U32
+        else (0, 0)
+    )
+    _dirty_requant_mxfp8_kernel[(triton.cdiv(n_dirty, blocks_per_cta),)](
         w_bf16.contiguous().view(-1),
         dirty_block_ids.contiguous(),
         target_q_fp8.view(-1),
-        s_u8,
+        _byte_storage_view(target_scale_buf),
         n_dirty,
         m_rows,
         k_s,
-        nrb,
-        ncb,
+        (m_rows + 127) // 128,
+        (k_s + 3) // 4,
         b_stride,
         kq_stride,
         LAYOUT_ID=layout_id,
         BLOCK_K=32,
+        FP8_IS_FNUZ=cap[3],
+        BLOCKS_PER_CTA=blocks_per_cta,
+        num_warps=1 if blocks_per_cta == 1 else (2 if blocks_per_cta == 8 else 4),
     )
 
 
@@ -243,17 +308,24 @@ def launch_dirty_requant_nvfp4_triton(
     layout_id: int,
     m_rows: int,
     k_s: int,
+    blocks_per_cta: int = 16,
 ) -> None:
     """Launch in-place NVFP4 dirty-block Triton kernel preserving all buffer data_ptr()s."""
-    if not triton_dirty_requant_available():
+    if not triton_dirty_requant_available(w_bf16.device):
         raise RuntimeError("Triton GPU backend is unavailable for dirty NVFP4 requantization")
+    ok, _tl_dt, _fp8_max, _is_fnuz = resolve_fp8_requant_cap(w_bf16.device, None, "nvfp4")
+    if not ok:
+        raise RuntimeError(f"Dirty NVFP4 Triton kernel rejected for device={w_bf16.device}")
+    if blocks_per_cta not in (1, 8, 16):
+        raise ValueError(f"blocks_per_cta must be 1, 8, or 16, got {blocks_per_cta}")
     n_dirty = int(dirty_block_ids.numel())
     if n_dirty == 0:
         return
     nrb = (m_rows + 127) // 128
     ncb = (k_s + 3) // 4
     s_u8 = _byte_storage_view(target_scale_swizzled)
-    _dirty_requant_nvfp4_kernel[(n_dirty,)](
+    nw = 2 if blocks_per_cta == 16 else 1
+    _dirty_requant_nvfp4_kernel[(triton.cdiv(n_dirty, blocks_per_cta),)](
         w_bf16.contiguous().view(-1),
         dirty_block_ids.contiguous(),
         target_q_u8.view(-1),
@@ -266,4 +338,6 @@ def launch_dirty_requant_nvfp4_triton(
         ncb,
         LAYOUT_ID=layout_id,
         BLOCK_PAIRS=8,
+        BLOCKS_PER_CTA=blocks_per_cta,
+        num_warps=nw,
     )

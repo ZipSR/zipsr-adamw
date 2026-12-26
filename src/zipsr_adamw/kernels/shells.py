@@ -503,12 +503,16 @@ def _wrap_launch(kernel_fn: Any) -> Any:
     return torch.library.wrap_triton(kernel_fn) if _HAS_TRITON_OP else kernel_fn
 
 
-def _build_extra_launch_kw(num_warps: int, num_stages: int, maxnreg: int, waves_per_eu: int) -> dict[str, Any]:  # fmt: skip
+def _build_extra_launch_kw(
+    num_warps: int, num_stages: int, maxnreg: int, waves_per_eu: int, launch_pdl: bool = False
+) -> dict[str, Any]:  # fmt: skip
     extra_kw: dict[str, Any] = {"num_warps": num_warps, "num_stages": num_stages}
     if maxnreg > 0:
         extra_kw["maxnreg"] = maxnreg
     if waves_per_eu > 0:
         extra_kw["waves_per_eu"] = waves_per_eu
+    if launch_pdl:
+        extra_kw["launch_pdl"] = True
     return extra_kw
 
 

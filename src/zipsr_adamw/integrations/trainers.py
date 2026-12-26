@@ -473,19 +473,50 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
         *,
         switch_at_fraction: float | None = 0.85,
         switch_at_lr_ratio: float | None = None,
+        switch_at_sub_ulp_ratio: float | None = None,
+        switch_at_flip_ratio_below: float | None = None,
+        min_switch_fraction: float = 0.25,
+        monitor_patience: int = 3,
         ema: Any | None = None,
         ema_start_fraction: float | None = None,
     ) -> None:
         if target_mode not in _ALLOWED_TARGET_MODES:
             raise ValueError(f"target_mode must be one of {_ALLOWED_TARGET_MODES}, got {target_mode!r}.")  # fmt: skip
+        if isinstance(monitor_patience, bool) or not isinstance(monitor_patience, int) or monitor_patience < 1:
+            raise ValueError(f"monitor_patience must be a positive int, got {monitor_patience!r}.")
         self.target_mode = target_mode
         self.switch_at_fraction = _validate_opt_bound("switch_at_fraction", switch_at_fraction, allow_zero=False, allow_one=True)  # fmt: skip
         self.switch_at_lr_ratio = _validate_opt_bound("switch_at_lr_ratio", switch_at_lr_ratio, allow_zero=False, allow_one=False)  # fmt: skip
+        self.switch_at_sub_ulp_ratio = _validate_opt_bound("switch_at_sub_ulp_ratio", switch_at_sub_ulp_ratio, allow_zero=True, allow_one=True)  # fmt: skip
+        self.switch_at_flip_ratio_below = _validate_opt_bound("switch_at_flip_ratio_below", switch_at_flip_ratio_below, allow_zero=False, allow_one=True)  # fmt: skip
+        self.min_switch_fraction = _validate_opt_bound("min_switch_fraction", min_switch_fraction, allow_zero=True, allow_one=True) or 0.0  # fmt: skip
+        self.monitor_patience = monitor_patience
         self.ema = ema
         self.ema_start_fraction = _validate_opt_bound("ema_start_fraction", ema_start_fraction, allow_zero=True, allow_one=True)  # fmt: skip
         self._peak_lr: float = 0.0
         self._switched: bool = False
+        self._monitor_hits: int = 0
+        self._last_monitor_step: float | None = None
         self.last_switch_report: dict[str, Any] | None = None
+
+    def _check_monitor_trigger(self, opt: Any, progress: float | None) -> bool:
+        if self.switch_at_sub_ulp_ratio is None and self.switch_at_flip_ratio_below is None:
+            return False
+        if progress is not None and progress < self.min_switch_fraction:
+            return False
+        row = getattr(getattr(opt, "monitor", None), "last_flushed_row", None)
+        if not isinstance(row, dict):
+            return False
+        sid = row.get("step")
+        if sid is not None and sid == self._last_monitor_step:
+            return False
+        self._last_monitor_step = sid
+        sub_v = row.get("zipsr/sub_ulp_update_ratio")
+        flip_v = row.get("zipsr/step_weight_flip_ratio")
+        hit_sub = self.switch_at_sub_ulp_ratio is not None and isinstance(sub_v, (int, float)) and float(sub_v) >= self.switch_at_sub_ulp_ratio
+        hit_flip = self.switch_at_flip_ratio_below is not None and isinstance(flip_v, (int, float)) and float(flip_v) <= self.switch_at_flip_ratio_below
+        self._monitor_hits = (self._monitor_hits + 1) if (hit_sub or hit_flip) else 0
+        return self._monitor_hits >= self.monitor_patience
 
     def on_step_end(
         self,
@@ -511,7 +542,8 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
             else:
                 by_frac = self.switch_at_fraction is not None and progress is not None and progress >= self.switch_at_fraction  # fmt: skip
                 by_lr = self.switch_at_lr_ratio is not None and cur_lr is not None and self._peak_lr > 0.0 and cur_lr < self._peak_lr and cur_lr <= self._peak_lr * self.switch_at_lr_ratio  # fmt: skip
-                if by_frac or by_lr:
+                by_monitor = self._check_monitor_trigger(opt, progress)
+                if by_frac or by_lr or by_monitor:
                     self.last_switch_report = opt.switch_mode(self.target_mode)
                     self._switched = True
 
@@ -533,7 +565,8 @@ def _check_supported_accelerator() -> None:
         acc = torch.accelerator.current_accelerator()
         if acc is not None and acc.type not in ("cuda", "xpu", "cpu"):
             raise RuntimeError(
-                f"ZipSRTitanOptimizer currently supports 'cuda' (incl. ROCm), 'xpu', and 'cpu', got {acc.type!r}"
+                f"ZipSRTitanOptimizer currently supports 'cuda' (incl. ROCm), 'xpu', and 'cpu', got {acc.type!r}. "
+                "For Apple Silicon MPS, install `pip install zipsr-mlx`."
             )
 
 
