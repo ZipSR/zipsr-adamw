@@ -137,6 +137,7 @@ class TritonZipSRKernelBackend:
         beta1: float, beta2: float, eps: float, seed_u64: int, step_t: torch.Tensor, param_id: int,
         weight_mode: int, epilogue: int, epilogue_buffers: Any | None, stream: Any | None,
         use_cautious: bool = True, m_nf4_sr: bool = False,
+        cautious_max_scale: float | None = None,
     ) -> None:  # fmt: skip
         del stream
         eff_seed = (int(seed_u64) ^ (int(param_id) * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
@@ -157,6 +158,7 @@ class TritonZipSRKernelBackend:
                 eco_ef_gain=eco_gain, eco_ef_cap=0.15, base_seed=eff_seed, step_t=step_t.clone(),
                 weight_mode=weight_mode, use_cautious=bool(use_cautious), m_nf4_sr=bool(m_nf4_sr),
                 delta_mode=d_mode, capturable=True, use_triton=True,
+                cautious_max_scale=cautious_max_scale,
             )  # fmt: skip
             return
         from .triton_v3 import launch_zipsr_single_step
@@ -166,7 +168,8 @@ class TritonZipSRKernelBackend:
             inv_bc1=inv_bc1_t, bc1=1.0 / torch.clamp(inv_bc1_t, min=1e-30), inv_sqrt_bc2=inv_bc2_t,
             eps=eps, weight_decay=wd, eco_ef_gain=eco_gain, eco_ef_cap=0.15, base_seed=eff_seed,
             step_t=step_t + 1.0, weight_mode=weight_mode, use_cautious=bool(use_cautious),
-            m_stochastic=bool(m_nf4_sr), use_l1_lut=True, philox_rounds=DEFAULT_PHILOX_ROUNDS, epilogue=epilogue,
+            m_stochastic=bool(m_nf4_sr), use_l1_lut=True, philox_rounds=DEFAULT_PHILOX_ROUNDS,
+            epilogue=epilogue, cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
 
 

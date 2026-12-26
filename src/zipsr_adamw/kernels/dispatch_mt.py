@@ -181,6 +181,8 @@ def _try_dispatch_plugin_mt(
     stream_key: int,
 ) -> bool:
     first = m_items[0]
+    if first["use_cautious"] and getattr(optimizer, "cautious_max_scale", None) is not None:
+        return False
     bk = _mt_shared()._resolve_plugin_for_call(
         optimizer,
         dev=dev,

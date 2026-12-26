@@ -1,4 +1,16 @@
-# Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Zero-fork SGLang BF16 -> MXFP8 / NVFP4 dirty-block incremental requantization.
 
 Preserves all underlying tensor data_ptr()s (CUDA Graph safe), derives dirty_block_ids
@@ -18,14 +30,6 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from ..kernels.dirty_requant_triton import (
-    LAYOUT_DEEPGEMM_MN_U32,
-    LAYOUT_FLASHINFER_5D,
-    LAYOUT_ROW_MAJOR,
-    launch_dirty_requant_mxfp8_triton,
-    launch_dirty_requant_nvfp4_triton,
-    triton_dirty_requant_available,
-)
 from .delta_math import AnchorFullSyncRequired
 from .dirty_requant_layouts import (  # fmt: skip
     E8M0_MIN_SCALE,
@@ -66,6 +70,14 @@ from .dirty_requant_layouts import (  # fmt: skip
     swizzle_128x4_flat_indices,
     unswizzle_128x4_flat_index,
     validate_logical_shape,
+)
+from .dirty_requant_triton import (
+    LAYOUT_DEEPGEMM_MN_U32,
+    LAYOUT_FLASHINFER_5D,
+    LAYOUT_ROW_MAJOR,
+    launch_dirty_requant_mxfp8_triton,
+    launch_dirty_requant_nvfp4_triton,
+    triton_dirty_requant_available,
 )
 
 __all__ = [

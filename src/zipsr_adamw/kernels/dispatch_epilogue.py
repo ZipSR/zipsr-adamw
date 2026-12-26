@@ -77,7 +77,11 @@ def try_launch_plugin_single(
     param_id: int = 0,
 ) -> bool:
     """Dispatch single tensor to an external `ZipSRKernelBackend` when active and compatible."""
-    if not getattr(optimizer, "_plugin_backend_active", False) or lr_scale is not None:
+    if (
+        not getattr(optimizer, "_plugin_backend_active", False)
+        or lr_scale is not None
+        or (use_cautious and getattr(optimizer, "cautious_max_scale", None) is not None)
+    ):
         return False
     if not p_local.is_contiguous() or (p_local.numel() % optimizer.block_size) != 0:
         return False
@@ -219,7 +223,7 @@ def try_launch_triton_single(
         and g_local.is_contiguous()
     )
     if can_triton and not validate_dtypes_fn(p_local, g_local, strict=False):
-        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=4)
+        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=6)
         can_triton = False
     if not can_triton:
         return False
@@ -342,6 +346,7 @@ def maybe_dispatch_fp8_epilogue(
             optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"
         ),
         lr_scale=lr_scale,
+        optimizer=optimizer,
         **kkw,
     )
     if status == "skipped_invalid_lr":
@@ -462,32 +467,15 @@ def maybe_dispatch_target_ema_epilogue(
     kkw = _mt_shared()._opt_kernel_kw(optimizer)
     kkw.pop("m_codebook")
     _backend, tk_out = launch_zipsr_target_ema_step(
-        p_local,
-        g_local,
-        unwrap_local(target.target_param),
-        st,
-        tau=target.tau_buf,
-        target_mode=target.target_mode,
-        tgt_kahan=target.ensure_tgt_kahan(),
-        lr=lr,
-        beta1=b1,
-        beta2=b2,
-        eps=eps,
-        weight_decay=wd,
-        base_seed=base_seed,
-        capturable=capturable,
-        use_cautious=use_cautious,
-        weight_mode=eff_mode,
-        state_format=optimizer.state_format,
-        block_size=optimizer.block_size,
-        m_nf4_sr=optimizer.m_nf4_sr,
-        blocks_per_program=optimizer.blocks_per_program,
-        use_triton=bool(
-            optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"
-        ),
-        lr_scale=lr_scale,
-        **kkw,
-    )
+        p_local, g_local, unwrap_local(target.target_param), st,
+        tau=target.tau_buf, target_mode=target.target_mode, tgt_kahan=target.ensure_tgt_kahan(),
+        lr=lr, beta1=b1, beta2=b2, eps=eps, weight_decay=wd, base_seed=base_seed,
+        capturable=capturable, use_cautious=use_cautious, weight_mode=eff_mode,
+        state_format=optimizer.state_format, block_size=optimizer.block_size,
+        m_nf4_sr=optimizer.m_nf4_sr, blocks_per_program=optimizer.blocks_per_program,
+        use_triton=bool(optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"),
+        lr_scale=lr_scale, optimizer=optimizer, **kkw,
+    )  # fmt: skip
     if target.target_mode == "bf16_kahan_sr" and tk_out is not None:
         target.tgt_kahan = tk_out
     target.fresh_step = _mt_shared()._sync_host_step_counter(optimizer, p, st)

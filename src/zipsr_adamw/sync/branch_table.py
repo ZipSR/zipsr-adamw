@@ -146,7 +146,7 @@ def _validate_coalesce_backend(backend: str) -> str:
 def _coalesce_single_tensor_gpu(
     name: str, grp: Sequence[SparseTensorDelta]
 ) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
-    from zipsr_adamw.kernels.signed_delta_coalesce import gpu_coalesce_signed_ulp_u16
+    from .signed_delta_coalesce import gpu_coalesce_signed_ulp_u16
 
     dev = grp[-1].indices_i32.device
     all_idx = torch.cat(

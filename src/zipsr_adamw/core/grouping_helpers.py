@@ -54,7 +54,7 @@ def _grp_consts():
     return _g
 
 
-def _rule_matches_name(name: str, rule: _grp_consts().ParamOverrideRule) -> bool:
+def _rule_matches_name(name: str, rule: Any) -> bool:
     pat, kind = str(rule.pattern), rule.match_kind
     if kind == "regex" or (kind == "auto" and pat.startswith("re:")):
         return re.search(pat[3:] if pat.startswith("re:") else pat, name) is not None
@@ -66,14 +66,10 @@ def _rule_matches_name(name: str, rule: _grp_consts().ParamOverrideRule) -> bool
 
 
 def _coerce_override_rules(
-    lr_rules: (
-        Sequence[_grp_consts().ParamOverrideRule | Mapping[str, Any]]
-        | Mapping[str, float | _grp_consts().ParamOverrideRule | Mapping[str, Any]]
-        | None
-    ),
+    lr_rules: (Sequence[Any] | Mapping[str, Any] | None),
     param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
-) -> list[_grp_consts().ParamOverrideRule]:
-    rules: list[_grp_consts().ParamOverrideRule] = []
+) -> list[Any]:
+    rules: list[Any] = []
     if param_overrides is not None:
         for pat, spec in param_overrides.items():
             if not isinstance(spec, Mapping):
@@ -93,7 +89,7 @@ def _coerce_override_rules(
                 rules.append(_grp_consts().ParamOverrideRule(pattern=str(pat), lr=float(val)))
             else:
                 raise TypeError(
-                    f"lr_rules[{pat!r}] must be float, mapping, or _grp_consts().ParamOverrideRule, got {type(val).__name__}"
+                    f"lr_rules[{pat!r}] must be float, mapping, or ParamOverrideRule, got {type(val).__name__}"
                 )
     else:
         for item in lr_rules:
@@ -103,14 +99,12 @@ def _coerce_override_rules(
                 rules.append(_grp_consts().ParamOverrideRule(**dict(item)))
             else:
                 raise TypeError(
-                    f"lr_rules entry must be _grp_consts().ParamOverrideRule or mapping, got {type(item).__name__}"
+                    f"lr_rules entry must be ParamOverrideRule or mapping, got {type(item).__name__}"
                 )
     return rules
 
 
-def _match_first_rule(
-    name: str, rules: Sequence[_grp_consts().ParamOverrideRule]
-) -> _grp_consts().ParamOverrideRule | None:
+def _match_first_rule(name: str, rules: Sequence[Any]) -> Any:
     return next((r for r in rules if _rule_matches_name(name, r)), None)
 
 
@@ -122,7 +116,7 @@ def _maybe_promote_fp32(p: nn.Parameter, *, promote_dtypes: bool) -> None:
 def _apply_override_rule(
     name: str,
     p: torch.Tensor,
-    rule: _grp_consts().ParamOverrideRule,
+    rule: Any,
     *,
     lr: float | torch.Tensor,
     eff_lr: float | torch.Tensor,
@@ -157,7 +151,7 @@ def _apply_override_rule(
     elif rule.fp32_state is False:
         if protected_fp32:
             raise ValueError(
-                f"_grp_consts().ParamOverrideRule({rule.pattern!r}) cannot force fp32_state=False "
+                f"ParamOverrideRule({rule.pattern!r}) cannot force fp32_state=False "
                 f"on safety-protected parameter {name!r}"
             )
         is_fp32_state = False
@@ -165,7 +159,7 @@ def _apply_override_rule(
         is_exempt = True
     elif rule.cautious_exempt is False and is_exempt:
         raise ValueError(
-            f"_grp_consts().ParamOverrideRule({rule.pattern!r}) cannot strip cautious_exempt=True "
+            f"ParamOverrideRule({rule.pattern!r}) cannot strip cautious_exempt=True "
             f"on safety-protected parameter {name!r}"
         )
     return eff_lr, eff_lr_key, eff_wd, eff_betas, eff_eps, eff_mode, is_fp32_state, is_exempt
@@ -190,7 +184,7 @@ def _build_groups_from_named_params(
     block_size: int = 128,
     emb_state_mode: str | None = None,
     conv_fp32_max_numel: int | None = 65536,
-    override_rules: Sequence[_grp_consts().ParamOverrideRule] | None = None,
+    override_rules: Sequence[Any] | None = None,
     adaln_ids: set[int] | None = None,
     adaln_fp32_max_numel: int | None = 1_048_576,
     extra_group_meta: Mapping[str, Any] | None = None,

@@ -21,7 +21,9 @@ exceed 64M entries, or Triton is unavailable.
 
 from __future__ import annotations
 
+import importlib
 import logging
+from typing import Any
 
 import torch
 
@@ -31,14 +33,16 @@ _MOD16_MASK: int = 0xFFFF
 _TRITON_BLOCK: int = 1024
 _LAST_FALLBACK_REASON: str | None = None
 
+triton: Any
+tl: Any
 try:
-    import triton
-    import triton.language as tl
+    triton = importlib.import_module("triton")
+    tl = importlib.import_module("triton.language")
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover - CPU-only environments
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
+    triton = None
+    tl = None
     _HAS_TRITON = False
 
 CoalesceTuple = tuple[torch.Tensor, torch.Tensor, int, int, int, int]

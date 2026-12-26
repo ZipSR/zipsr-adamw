@@ -1,4 +1,16 @@
-# Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Triton GPU kernels for in-place dirty-block BF16 -> MXFP8 / NVFP4 requantization.
 
 Implements exact CUTLASS / FlashInfer / SGLang 128x4 5D-Swizzle physical byte offsets
@@ -8,16 +20,21 @@ without reallocating underlying tensor storage (preserving CUDA Graph data_ptr).
 
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 import torch
 
+triton: Any
+tl: Any
 try:
-    import triton
-    import triton.language as tl
+    triton = importlib.import_module("triton")
+    tl = importlib.import_module("triton.language")
 
     _TRITON_AVAILABLE = True
 except ImportError:  # pragma: no cover - CPU-only environments
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
+    triton = None
+    tl = None
     _TRITON_AVAILABLE = False
 
 LAYOUT_ROW_MAJOR = 0
@@ -170,7 +187,9 @@ def _byte_storage_view(buf: torch.Tensor) -> torch.Tensor:
     untyped = buf.untyped_storage()
     off_bytes = int(buf.storage_offset()) * int(buf.element_size())
     nbytes = int(untyped.nbytes()) - off_bytes
-    return torch.empty((), dtype=torch.uint8, device=buf.device).set_(untyped, off_bytes, (nbytes,))
+    return torch.empty((), dtype=torch.uint8, device=buf.device).set_(
+        untyped, off_bytes, (nbytes,), (1,)
+    )
 
 
 def launch_dirty_requant_mxfp8_triton(

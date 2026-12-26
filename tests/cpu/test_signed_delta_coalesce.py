@@ -20,19 +20,19 @@ import inspect
 import pytest
 import torch
 
-from zipsr_adamw.kernels import signed_delta_coalesce as _sdc
-from zipsr_adamw.kernels.signed_delta_coalesce import (
-    get_last_fallback_reason,
-    gpu_coalesce_chunked_streaming,
-    gpu_coalesce_signed_ulp_u16,
-    triton_signed_coalesce_available,
-)
+from zipsr_adamw.sync import signed_delta_coalesce as _sdc
 from zipsr_adamw.sync.branch_table import (
     WeightBranchTable,
     coalesce_signed_deltas_with_telemetry,
 )
 from zipsr_adamw.sync.delta_math import DELTA_MODE_SIGNED_ULP_MOD16, SparseTensorDelta
 from zipsr_adamw.sync.ring import VersionedDeltaRing
+from zipsr_adamw.sync.signed_delta_coalesce import (
+    get_last_fallback_reason,
+    gpu_coalesce_chunked_streaming,
+    gpu_coalesce_signed_ulp_u16,
+    triton_signed_coalesce_available,
+)
 
 
 def _assert_matches_branch_table(idx: torch.Tensor, du: torch.Tensor) -> None:

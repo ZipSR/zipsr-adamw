@@ -552,7 +552,7 @@ def _should_use_moe3d_triton(optimizer: Any, p_local: torch.Tensor, g_local: tor
         and is_triton_device(p_local.device)
         and not validate_triton_kernel_dtypes(p_local, g_local, strict=False)
     ):
-        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=4)
+        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=7)
         return False
     return True
 

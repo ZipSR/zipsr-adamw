@@ -51,6 +51,7 @@ from .backend import (
     triton,
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
+    warn_triton_dtype_fallback_once,
 )
 from .shells import (
     _zipsr_mt_cap_prep_kernel,
@@ -699,6 +700,27 @@ def step_target_ema_eager(
     return tgt_kahan
 
 
+def _warn_target_ema_fallback(
+    dev: torch.device,
+    target_mode: str,
+    p_local: torch.Tensor,
+    g_local: torch.Tensor,
+    optimizer: Any | None,
+) -> None:
+    if optimizer is not None and not validate_triton_kernel_dtypes(p_local, g_local, strict=False):
+        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=10)
+        return
+    tag = f"{dev.type}:{target_mode}:{p_local.dtype}"
+    if tag not in _WARNED_TARGET_EMA_FALLBACK:
+        _WARNED_TARGET_EMA_FALLBACK.add(tag)
+        warnings.warn(
+            f"Target EMA epilogue falling back to eager reference on {dev} "
+            f"(dtype={p_local.dtype}, numel={p_local.numel()}).",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def launch_zipsr_target_ema_step(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -730,6 +752,7 @@ def launch_zipsr_target_ema_step(
     use_triton: bool = True,
     lr_scale: torch.Tensor | None = None,
     cautious_max_scale: float | None = None,
+    optimizer: Any | None = None,
 ) -> tuple[str, torch.Tensor | None]:
     """Launch fused single-pass Target-EMA epilogue shell (or CPU/eager fallback)."""
     check_epilogue_supported(EPILOGUE_TARGET_EMA)
@@ -766,15 +789,7 @@ def launch_zipsr_target_ema_step(
     )
     if not can_triton:
         if is_triton_device(dev) and bool(use_triton):
-            tag = f"{dev.type}:{target_mode}:{p_local.dtype}"
-            if tag not in _WARNED_TARGET_EMA_FALLBACK:
-                _WARNED_TARGET_EMA_FALLBACK.add(tag)
-                warnings.warn(
-                    f"Target EMA epilogue falling back to eager reference on {dev} "
-                    f"(dtype={p_local.dtype}, numel={p_local.numel()}).",
-                    UserWarning,
-                    stacklevel=2,
-                )
+            _warn_target_ema_fallback(dev, target_mode, p_local, g_local, optimizer)
         tk_out = step_target_ema_eager(
             p_local, g_local, tgt_local, st, tau=tau, target_mode=target_mode,
             tgt_kahan=tgt_kahan, lr=lr, beta1=beta1, beta2=beta2, eps=eps,
