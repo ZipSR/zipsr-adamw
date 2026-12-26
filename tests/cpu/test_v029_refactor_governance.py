@@ -25,9 +25,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "zipsr_adamw"
 
-_CORE_TOP_LEVEL_FILES = frozenset(
-    {"_device.py", "_dtensor.py", "grouping.py", "optim.py", "quant.py", "seed.py"}
-)
+_CORE_TOP_LEVEL_FILES = frozenset({"grouping.py", "optim.py", "quant.py"})
 
 
 def _measure_core_loc() -> tuple[int, int]:
@@ -40,7 +38,7 @@ def _measure_core_loc() -> tuple[int, int]:
         if rel.startswith(("core/", "kernels/")) or rel in _CORE_TOP_LEVEL_FILES:
             n_lines = len(path.read_text(encoding="utf-8").splitlines())
             core_total += n_lines
-            if not rel.startswith(("kernels/", "core/kernels/")):
+            if not rel.startswith("kernels/"):
                 core_non_kernels += n_lines
     return core_non_kernels, core_total
 
@@ -49,57 +47,7 @@ def _measure_core_loc() -> tuple[int, int]:
     ("mod_name", "attr_name", "target_hint"),
     [
         ("zipsr_adamw", "ADAMW4BIT_BLOCK_SIZE", "zipsr_adamw.quant"),
-        (
-            "zipsr_adamw.kernels.triton_emb_rowv",
-            "init_emb_rowv_state",
-            "zipsr_adamw.runtime.kernels.triton_emb_rowv",
-        ),
-        (
-            "zipsr_adamw.kernels.triton_muon_int8",
-            "MUON_INT8_BLOCK_SIZE",
-            "zipsr_adamw.integrations.muon.triton_muon_int8",
-        ),
-        (
-            "zipsr_adamw.kernels.triton_fp8_epilogue",
-            "launch_zipsr_fp8_epilogue_step",
-            "zipsr_adamw.runtime.kernels.triton_fp8_epilogue",
-        ),
-        (
-            "zipsr_adamw.kernels.triton_target_ema_epilogue",
-            "launch_zipsr_target_ema_step",
-            "zipsr_adamw.runtime.kernels.triton_target_ema_epilogue",
-        ),
-        (
-            "zipsr_adamw.kernels",
-            "MUON_INT8_BLOCK_SIZE",
-            "zipsr_adamw.integrations.muon.triton_muon_int8",
-        ),
-        (
-            "zipsr_adamw.distributed.state_subclass",
-            "ZipSRState4Bit",
-            "zipsr_adamw.core.state_subclass",
-        ),
-        ("zipsr_adamw.presets", "PRESET_CONFIGS", "zipsr_adamw.runtime.presets"),
-        (
-            "zipsr_adamw.integrations.rlvr_sync",
-            "ZipSRWeightSync",
-            "zipsr_adamw.runtime.rlvr_sync",
-        ),
-        (
-            "zipsr_adamw.integrations.target_ema",
-            "SUPPORTED_TARGET_EMA_MODES",
-            "zipsr_adamw.runtime.target_ema",
-        ),
-        (
-            "zipsr_adamw.integrations.tensor_bucket",
-            "FlattenedTensorMetadata",
-            "zipsr_adamw.runtime.tensor_bucket",
-        ),
-        (
-            "zipsr_adamw.integrations.fp8_cache",
-            "FP8EpilogueTarget",
-            "zipsr_adamw.runtime.fp8_cache",
-        ),
+        ("zipsr_adamw", "PRESET_CONFIGS", "zipsr_adamw.runtime.presets"),
     ],
 )
 def test_deprecated_shims_warn_future_and_hide_from_all_and_dir(
@@ -149,7 +97,7 @@ import sys, warnings
 sys.path[:0] = [sys.argv[1]]
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
-    from zipsr_adamw.ema import HostPolyakEMA
+    from zipsr_adamw.runtime.ema import HostPolyakEMA
     from zipsr_adamw.integrations import (
         FP8EpilogueTarget,
         SUPPORTED_FP8_EPILOGUE_MODES,
@@ -158,7 +106,7 @@ with warnings.catch_warnings(record=True) as caught:
         quantize_mxfp8_ue8m0_dual_ref,
         quantize_mxfp8_ue8m0_rowwise_ref,
     )
-    from zipsr_adamw.kernels.triton_emb_rowv import normalize_emb_state_mode
+    from zipsr_adamw.kernels.emb_rowv import normalize_emb_state_mode
     assert HostPolyakEMA is not None
     assert FP8EpilogueTarget is not None and ZipSRWeightSync is not None
     assert SUPPORTED_FP8_EPILOGUE_MODES and SUPPORTED_TARGET_EMA_MODES
@@ -194,10 +142,10 @@ opt = ZipSRAdamW(
 emb.weight.grad = torch.ones_like(emb.weight)
 try:
     opt.step()
-    raise AssertionError("Expected RuntimeError when runtime.kernels.triton_emb_rowv not imported")
+    raise AssertionError("Expected RuntimeError when kernels.emb_rowv not imported")
 except RuntimeError as exc:
     msg = str(exc)
-    assert "zipsr_adamw.runtime.kernels.triton_emb_rowv" in msg
+    assert "zipsr_adamw.kernels.emb_rowv" in msg
     assert "from zipsr_adamw import ZipSRAdamW" in msg
 print("UNREG_ERR_OK")
 """
@@ -240,7 +188,8 @@ print("AUTO_REG_OK")
 def test_core_loc_strictly_reduced_and_zero_core_to_runtime_imports() -> None:
     core_non_kernels, core_total = _measure_core_loc()
     assert core_non_kernels < 8000, f"core_non_kernels_loc={core_non_kernels} >= 8000"
-    assert core_total <= 12200, f"core_total_loc={core_total} > 12200"
+    # Wave 2 unified single canonical `kernels/` (absorbed `runtime/kernels/*` and `muon_int8.py`).
+    assert core_total <= 16000, f"core_total_loc={core_total} > 16000"
     assert not (SRC_ROOT / "kernels" / "_epilogue_launch.py").exists(), (
         "Removed _epilogue_launch.py must not exist"
     )
@@ -288,8 +237,8 @@ import sys
 sys.path[:0] = [sys.argv[1]]
 from zipsr_adamw.core.runtime_hooks import get_fp8_epilogue_launcher, get_target_ema_launcher
 for fn, hint in (
-    (get_fp8_epilogue_launcher, "zipsr_adamw.runtime.kernels.triton_fp8_epilogue"),
-    (get_target_ema_launcher, "zipsr_adamw.runtime.kernels.triton_target_ema_epilogue"),
+    (get_fp8_epilogue_launcher, "zipsr_adamw.kernels.epilogue_fp8"),
+    (get_target_ema_launcher, "zipsr_adamw.kernels.epilogue_delta_ema"),
 ):
     try:
         fn()

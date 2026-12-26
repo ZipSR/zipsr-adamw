@@ -24,7 +24,7 @@ import torch.nn as nn
 
 from ..core.primitives import unwrap_local
 from ..core.runtime_hooks import ParamStepStats, StepContext
-from .kernels.triton_target_ema_epilogue import (
+from ..kernels.epilogue_delta_ema import (
     SUPPORTED_TARGET_EMA_MODES,
     validate_target_ema_mode,
 )

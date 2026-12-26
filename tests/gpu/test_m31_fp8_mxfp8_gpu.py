@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.integrations.fp8_cache import (
+from zipsr_adamw.runtime.fp8_cache import (
     _default_torchao_predicate,
     attach_te_fp8_epilogue,
     attach_torchao_fp8_epilogue,
@@ -30,7 +30,7 @@ from zipsr_adamw.integrations.fp8_cache import (
 )
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN
-from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.kernels.epilogue_fp8 import (
     SUPPORTED_FP8_EPILOGUE_MODES,
     launch_zipsr_fp8_epilogue_step,
     quantize_fp8_rowwise_ref,

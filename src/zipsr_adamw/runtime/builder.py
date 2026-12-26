@@ -252,7 +252,7 @@ def build_zipsr_adamw(
 
     from ..core.grouping_policy import normalize_emb_state_mode, resolve_preset
     from ..optim import ZipSRAdamW as _ZipSRAdamWCls
-    from .kernels import triton_emb_rowv as _emb_rowv_ops  # noqa: F401
+    from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
 
     p_cfg: PrecisionConfig | None = None
     k_cfg: KernelConfig | None = None

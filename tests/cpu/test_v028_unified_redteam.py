@@ -29,7 +29,7 @@ from zipsr_adamw.kernels.plugin_api import (
     resolve_kernel_backend,
     unregister_kernel_backend,
 )
-from zipsr_adamw.kernels.triton_delta_epilogue import (
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
     allocate_delta_buffers,

@@ -31,7 +31,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.kernels.triton_muon_int8 import (
+from zipsr_adamw.kernels.muon_int8 import (
     MUON_INT8_BLOCK_SIZE,
     _muon_bf16_sr_writeback_ref,
     _muon_int8_prepare_ref,
@@ -402,9 +402,8 @@ def test_muon_int8_e8m0_ftz_safe_encode_and_readback_golden_vectors() -> None:
         Path(__file__).resolve().parents[2]
         / "src"
         / "zipsr_adamw"
-        / "integrations"
-        / "muon"
-        / "triton_muon_int8.py"
+        / "kernels"
+        / "muon_int8.py"
     )
     src_txt = src_path.read_text(encoding="utf-8")
     code_only = "\n".join(ln.split("#", 1)[0] for ln in src_txt.splitlines())

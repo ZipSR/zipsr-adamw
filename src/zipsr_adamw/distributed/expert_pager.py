@@ -178,7 +178,7 @@ class ExpertPagedZipSR(CPUOffloadZipSR):
                 "safety guardrail: BF16 cold weights preserve exact theta_t == q_t updates "
                 "(MiniCPM5-15B ~44.1-45.9 GB, Qwen3-30B-A3B ~91.9-93.5 GB inside 128 GB RAM). "
                 "For FP8/MXFP8 GEMM acceleration, use the M3.1 single-pass read-only epilogue cache "
-                "(zipsr_adamw.integrations.fp8_cache) instead."
+                "(zipsr_adamw.runtime.fp8_cache) instead."
             )
         if nvme_spill_dir is not None:
             warnings.warn(

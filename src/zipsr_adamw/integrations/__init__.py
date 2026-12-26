@@ -32,11 +32,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "LeRobotHostEMA": (".lerobot", "LeRobotHostEMA"),
     "MuonWithZipSRAux": (".muon", "MuonWithZipSRAux"),
     "SUPPORTED_FP8_EPILOGUE_MODES": (
-        "..runtime.kernels.triton_fp8_epilogue",
+        "..kernels.epilogue_fp8",
         "SUPPORTED_FP8_EPILOGUE_MODES",
     ),
     "SUPPORTED_TARGET_EMA_MODES": (
-        "..runtime.kernels.triton_target_ema_epilogue",
+        "..kernels.epilogue_delta_ema",
         "SUPPORTED_TARGET_EMA_MODES",
     ),
     "TargetEMAEpilogueHandle": ("..runtime.target_ema", "TargetEMAEpilogueHandle"),
@@ -75,11 +75,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "newton_schulz_5": (".muon", "newton_schulz_5"),
     "patch_llamafactory_custom_trainer": (".llamafactory", "patch_llamafactory_custom_trainer"),
     "quantize_mxfp8_ue8m0_dual_ref": (
-        "..runtime.kernels.triton_fp8_epilogue",
+        "..kernels.epilogue_fp8",
         "quantize_mxfp8_ue8m0_dual_ref",
     ),
     "quantize_mxfp8_ue8m0_rowwise_ref": (
-        "..runtime.kernels.triton_fp8_epilogue",
+        "..kernels.epilogue_fp8",
         "quantize_mxfp8_ue8m0_rowwise_ref",
     ),
     "register_lerobot_zipsr_optimizer": (".lerobot", "register_lerobot_zipsr_optimizer"),

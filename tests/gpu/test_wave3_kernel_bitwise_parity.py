@@ -34,11 +34,11 @@ from zipsr_adamw.kernels import (
 )
 from zipsr_adamw.kernels.triton_moe3d import init_moe3d_expert_state
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, GUARDED_ABSMAX_EPS
-from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.kernels.epilogue_fp8 import (
     SUPPORTED_FP8_EPILOGUE_MODES,
     launch_zipsr_fp8_epilogue_step,
 )
-from zipsr_adamw.runtime.kernels.triton_target_ema_epilogue import (
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     SUPPORTED_TARGET_EMA_MODES,
     launch_zipsr_target_ema_step,
 )

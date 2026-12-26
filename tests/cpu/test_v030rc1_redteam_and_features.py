@@ -47,7 +47,7 @@ from zipsr_adamw.distributed.replica_patrol import (
     HSDPReplicaHashPatrol,
     compute_tensor_fnv64_xor_ref,
 )
-from zipsr_adamw.integrations.fp8_cache import (
+from zipsr_adamw.runtime.fp8_cache import (
     _default_torchao_predicate,
     attach_te_fp8_epilogue,
     attach_torchao_fp8_epilogue,
@@ -60,7 +60,7 @@ from zipsr_adamw.kernels.triton_moe3d import (
 )
 from zipsr_adamw.losses import chunked_per_token_logps_and_entropy
 from zipsr_adamw.monitor import CallbackSink
-from zipsr_adamw.runtime.kernels import triton_fp8_epilogue as fp8_kern_mod
+from zipsr_adamw.kernels import epilogue_fp8 as fp8_kern_mod
 
 _HAS_DIST = dist.is_available() and dist.is_gloo_available()
 

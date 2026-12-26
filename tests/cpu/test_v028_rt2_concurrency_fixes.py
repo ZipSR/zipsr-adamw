@@ -32,7 +32,7 @@ from zipsr_adamw.distributed.async_dcp import (
     _SlabSlot,
 )
 from zipsr_adamw.distributed.cpu_offload import CPUOffloadZipSR
-from zipsr_adamw.ema import HostPolyakEMA
+from zipsr_adamw.runtime.ema import HostPolyakEMA
 
 
 class _FakeEvent:

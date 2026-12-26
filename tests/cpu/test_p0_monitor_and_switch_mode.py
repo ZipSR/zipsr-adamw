@@ -23,7 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.core.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from zipsr_adamw.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from zipsr_adamw.kernels.dispatch import (
     _active_monitor_buffers,
     flush_mt_buckets,

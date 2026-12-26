@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
-from zipsr_adamw.kernels.triton_emb_rowv import (
+from zipsr_adamw.kernels.emb_rowv import (
     _emb_row_v_fp32_m_int8_kernel,
     init_emb_rowv_state,
     launch_emb_rowv_int8_m_step,

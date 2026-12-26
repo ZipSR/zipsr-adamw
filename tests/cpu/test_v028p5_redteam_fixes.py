@@ -80,9 +80,9 @@ def test_rt2_p0_2_and_p1_3_triton_moe3d_eager_log_decay_tensor_and_non_aliased_k
     st = init_moe3d_expert_state(p, weight_mode=1)
     assert isinstance(st["log_decay_acc"], torch.Tensor)
     # Direct contract check on error-hint strings (RT2-P2-10D)
-    with pytest.raises(NotImplementedError, match="runtime.kernels.triton_delta_epilogue"):
+    with pytest.raises(NotImplementedError, match="kernels.epilogue_delta_ema"):
         triton_moe3d.launch_zipsr_moe3d_step(p, g, st, lr=1e-3, epilogue=4)
-    with pytest.raises(NotImplementedError, match="runtime.kernels.triton_delta_epilogue"):
+    with pytest.raises(NotImplementedError, match="kernels.epilogue_delta_ema"):
         triton_v3.launch_zipsr_single_step(
             p.view(-1),
             g.view(-1),
@@ -104,7 +104,7 @@ def test_rt2_p0_2_and_p1_3_triton_moe3d_eager_log_decay_tensor_and_non_aliased_k
             base_seed=0,
             epilogue=4,
         )
-    with pytest.raises(NotImplementedError, match="runtime.kernels.triton_delta_epilogue"):
+    with pytest.raises(NotImplementedError, match="kernels.epilogue_delta_ema"):
         triton_v3.launch_zipsr_multitensor_step(
             {"entries": []},
             lr=1e-3,
@@ -381,7 +381,7 @@ def test_rt2_p1_8_flat_arena_dispatch_advances_step_and_records_stats() -> None:
     with (
         patch("zipsr_adamw.kernels.dispatch._resolve_plugin_for_call", return_value=bk),
         patch(
-            "zipsr_adamw.kernels.dispatch.record_optimizer_step_stats",
+            "zipsr_adamw.kernels.dispatch_mt.record_optimizer_step_stats",
             side_effect=lambda *_a, **_k: recorded.append(1),
         ),
     ):

@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_SR_NOECO, WEIGHT_MODE_FP32_MASTER
-from zipsr_adamw.kernels.triton_delta_epilogue import (
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
     allocate_delta_buffers,

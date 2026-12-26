@@ -34,8 +34,8 @@ from zipsr_adamw.distributed.async_dcp import (
     _flat_codes_scale_shapes,
     estimate_checkpoint_compression_vs_fp32,
 )
-from zipsr_adamw.distributed.state_subclass import ZipSRState4Bit
-from zipsr_adamw.ema import HostPolyakEMA
+from zipsr_adamw.core.state_subclass import ZipSRState4Bit
+from zipsr_adamw.runtime.ema import HostPolyakEMA
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.optim import ZipSRAdamW
 

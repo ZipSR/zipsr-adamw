@@ -44,7 +44,7 @@ from zipsr_adamw.delta.formats import (
 )
 from zipsr_adamw.delta.svd import randomized_svd_lowrank
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
-from zipsr_adamw.ema import edm2_std_to_exp
+from zipsr_adamw.runtime.ema import edm2_std_to_exp
 from zipsr_adamw.fast_full_ft import activation_offload_context, enable_fast_full_ft
 from zipsr_adamw.grouping import split_zipsr_param_groups
 

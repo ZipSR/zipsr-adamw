@@ -26,17 +26,17 @@ from typing import Any
 
 import torch
 
-from ..core.kernels.shells import (
+from ..kernels.shells import (
     _MOE3D_CUSTOM_OP_MODE,
     _register_triton_or_custom_op,
     _step_moe3d_captured_impl,
     _wrap_launch,
     check_epilogue_supported,
 )
-from ..core.kernels.shells import (
+from ..kernels.shells import (
     zipsr_moe3d_shell_kernel as zipsr_adamw_4bit_moe3d_v3_kernel,
 )
-from ..core.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from ..kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from ..core.step_cpu import (
     _step_moe3d_cpu_ref_capturable,
     compute_step_log_decay,
@@ -65,7 +65,7 @@ from .backend import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )  # fmt: skip
-from .philox_sr import (
+from .step_device import (
     _bf16_half_ulp_f32,
     _pack_kahan_i8_rtn_triton,
     _philox4x32_scalar_hi,
@@ -212,7 +212,7 @@ def launch_zipsr_moe3d_step(
     check_epilogue_supported(epilogue)
     if int(epilogue) == 4:
         raise NotImplementedError(
-            "Use runtime.kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+            "Use kernels.epilogue_delta_ema.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
     use_captured = bool(
         capturable or isinstance(state.get("step"), torch.Tensor) or isinstance(lr, torch.Tensor)

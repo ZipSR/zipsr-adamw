@@ -34,7 +34,7 @@ from zipsr_adamw.distributed.dcp_fdp_writer import (
 )
 from zipsr_adamw.distributed.iouring_fdp import validate_io_alignment
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.integrations.muon.triton_muon_int8 import (
+from zipsr_adamw.kernels.muon_int8 import (
     decode_e8m0_to_f32,
     encode_f32_to_e8m0,
     launch_muon_int8_prepare,
@@ -62,7 +62,7 @@ from zipsr_adamw.runtime.delta_sync import (
     validate_sparse_delta_layout,
 )
 from zipsr_adamw.runtime.grad_guard import attach_nonfinite_grad_guard
-from zipsr_adamw.runtime.kernels.triton_delta_epilogue import (
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_MONO_TRIT_1ULP,
     DeltaBuffers,
     advance_step_and_validate_lr,
@@ -205,7 +205,7 @@ def test_rt1_p1_1_muon_e8m0_exact_bit_level_rceil() -> None:
 
 
 def test_rt1_p2_5_muon_mono_trit_rejects_block_gt_128() -> None:
-    from zipsr_adamw.integrations.muon.triton_muon_int8 import _validate_muon_epilogue
+    from zipsr_adamw.kernels.muon_int8 import _validate_muon_epilogue
 
     p = torch.ones(256, dtype=torch.bfloat16)
     o = torch.zeros_like(p)

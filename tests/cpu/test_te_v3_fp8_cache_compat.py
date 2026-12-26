@@ -31,7 +31,7 @@ from zipsr_adamw.runtime.fp8_cache import (
     _unswizzle_te_workspace,
     attach_te_fp8_epilogue,
 )
-from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.kernels.epilogue_fp8 import (
     launch_zipsr_fp8_epilogue_step,
     quantize_mxfp8_ue8m0_dual_ref,
     quantize_mxfp8_ue8m0_rowwise_ref,

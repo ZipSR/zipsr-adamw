@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.ema import HostPolyakEMA
+from zipsr_adamw.runtime.ema import HostPolyakEMA
 from zipsr_adamw.runtime import host_dma
 
 

@@ -26,7 +26,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from ...core.grouping_policy import (
+from ..core.grouping_policy import (
     EMB_ROWV_BLOCK_C,
     EMB_STATE_MODE_ALIASES,
     RLVR_PRESET_DEFAULTS,
@@ -35,8 +35,8 @@ from ...core.grouping_policy import (
     normalize_emb_state_mode,
     resolve_preset,
 )
-from ...core.runtime_hooks import register_emb_rowv_ops
-from ...kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
+from ..core.runtime_hooks import register_emb_rowv_ops
+from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
 
 
 def init_emb_rowv_state(

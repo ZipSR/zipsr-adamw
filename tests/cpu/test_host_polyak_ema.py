@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 
 import zipsr_adamw.runtime.ema.aggregators as ema_mod
-from zipsr_adamw.ema import HostEDM2MultiEMA, HostPolyakEMA
+from zipsr_adamw.runtime.ema import HostEDM2MultiEMA, HostPolyakEMA
 
 
 def test_polyak_window_incremental_parity_drift_reset_chunked_nan_and_legacy_ckpt() -> None:

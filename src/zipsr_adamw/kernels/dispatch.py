@@ -55,7 +55,7 @@ from .plugin_api import (
 )
 from ..quant import FP32_MAX, GUARDED_ABSMAX_EPS
 from ..core.primitives import to_signed_i64
-from ..core.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from .step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from ..core.runtime_hooks import (
     active_monitor_step,
     get_emb_rowv_ops,
