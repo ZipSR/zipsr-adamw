@@ -98,7 +98,7 @@ jobs:
           assert loaded_blocked == [], loaded_blocked
           print("COLD_SMOKE_OK", zipsr_adamw.__version__, len(bare), len(zipsr_adamw.__all__))
           PY
-              "${VENV}/bin/zipsr-calc" --model modernllama-3.48b --gpu 24g --format json | "${VENV}/bin/python" -c 'import json,sys; d=json.load(sys.stdin); assert d["persistent_bpp"]["zipsr_adamw"] > 0'
+              PYTHONPATH="${GITHUB_WORKSPACE}/tools/zipsr_calc" "${VENV}/bin/python" -B -m zipsr_calc.calc --model modernllama-3.48b --gpu 24g --format json | "${VENV}/bin/python" -c 'import json,sys; d=json.load(sys.stdin); assert d["persistent_bpp"]["zipsr_adamw"] > 0'
               "${VENV}/bin/zipsr-convert" --help >/dev/null
               "${VENV}/bin/zipsr-export-delta" --help >/dev/null
             )

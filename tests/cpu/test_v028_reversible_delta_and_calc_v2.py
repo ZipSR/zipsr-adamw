@@ -24,13 +24,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from zipsr_adamw.cli import calc
-from zipsr_adamw.cli.calc_spec import (
-    RL_SYNC_FRAMEWORKS,
-    RLFleetInput,
-    rl_fleet_input_from_preset,
-    size_rl_fleet,
-)
 from zipsr_adamw.sync.bridges import (
     build_vllm_sparse_patch_payload,
     encode_sglang_sparse_named_tensors,
@@ -51,6 +44,13 @@ from zipsr_adamw.sync.delta_math import (
 )
 from zipsr_adamw.sync.ring import (
     VersionedDeltaRing,
+)
+from zipsr_calc import calc
+from zipsr_calc.calc_spec import (
+    RL_SYNC_FRAMEWORKS,
+    RLFleetInput,
+    rl_fleet_input_from_preset,
+    size_rl_fleet,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

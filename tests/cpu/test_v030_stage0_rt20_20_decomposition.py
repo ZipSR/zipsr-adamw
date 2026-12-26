@@ -177,7 +177,7 @@ print("LAZY_PROBE_OK", len(bare_mods), len(zipsr_adamw.__all__), triton_submods)
 
 
 def test_calculator_html_sync_and_drift_detection(tmp_path: Path) -> None:
-    calc_script = REPO_ROOT / "src" / "zipsr_adamw" / "cli" / "calc.py"
+    calc_script = REPO_ROOT / "tools" / "zipsr_calc" / "zipsr_calc" / "calc.py"
     build_script = REPO_ROOT / "scripts" / "build_calculator_html.py"
 
     ok_calc = subprocess.run(

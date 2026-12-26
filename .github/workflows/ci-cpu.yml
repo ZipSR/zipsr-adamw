@@ -39,19 +39,19 @@ jobs:
           uv pip install --python .venv-lint/bin/python "ruff==0.17.8" "mypy>=1.11"
 
       - name: Ruff isolated undefined-name and tab check
-        run: .venv-lint/bin/ruff check --isolated --select F821,F823,W191 src tests examples benchmarks scripts fuzz
+        run: .venv-lint/bin/ruff check --isolated --select F821,F823,W191 src tests examples benchmarks scripts fuzz tools/zipsr_calc
 
       - name: Ruff lint
-        run: .venv-lint/bin/ruff check src tests examples benchmarks scripts fuzz
+        run: .venv-lint/bin/ruff check src tests examples benchmarks scripts fuzz tools/zipsr_calc
 
       - name: Ruff format check
-        run: .venv-lint/bin/ruff format --check src tests examples benchmarks scripts fuzz
+        run: .venv-lint/bin/ruff format --check src tests examples benchmarks scripts fuzz tools/zipsr_calc
 
       - name: Mypy type check
         run: .venv-lint/bin/mypy --no-warn-unused-ignores src/zipsr_adamw fuzz
 
       - name: Zero-torch calculator HTML sync check
-        run: PYTHONPATH=src .venv-lint/bin/python -B -m zipsr_adamw.cli.calc --check-html-sync
+        run: PYTHONPATH=tools/zipsr_calc .venv-lint/bin/python -B -m zipsr_calc.calc --check-html-sync
 
       - name: Verify GitHub Actions SHA pinning
         run: .venv-lint/bin/python -B scripts/check_github_actions_pins.py .github/workflows/*.yml

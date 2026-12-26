@@ -39,7 +39,7 @@ from zipsr_adamw.sync.delta_math import (
     SparseTensorDelta,
     compress_delta_zstd1,
 )
-from zipsr_adamw.testing.backend_conformance import verify_backend_conformance
+from tests._helpers.backend_conformance import verify_backend_conformance
 
 
 class _RefPlugin:

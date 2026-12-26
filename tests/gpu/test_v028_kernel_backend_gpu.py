@@ -21,7 +21,7 @@ from zipsr_adamw.sync.delta_math import (
     SparseTensorDelta,
     apply_xor_delta_inplace,
 )
-from zipsr_adamw.testing.backend_conformance import verify_backend_conformance
+from tests._helpers.backend_conformance import verify_backend_conformance
 
 pytestmark = [
     pytest.mark.gpu,

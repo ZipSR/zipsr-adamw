@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SRC_CLI = REPO_ROOT / "src" / "zipsr_adamw" / "cli"
+SRC_CLI = REPO_ROOT / "tools" / "zipsr_calc" / "zipsr_calc"
 if str(SRC_CLI) not in sys.path:
     sys.path.insert(0, str(SRC_CLI))
 

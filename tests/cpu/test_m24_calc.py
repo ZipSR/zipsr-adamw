@@ -17,7 +17,7 @@ HTML_PATH = STAGING_ROOT / "docs" / "calculator" / "index.html"
 UPSTREAM_DIR = STAGING_ROOT / "docs" / "upstream_prs"
 CROSSOVER_DIR = STAGING_ROOT.parent / "g4_bsz_crossover_2026-12-21" / "out"
 
-from zipsr_adamw.cli import calc  # noqa: E402
+from zipsr_calc import calc  # noqa: E402
 
 
 def _run_calc(*args: str) -> subprocess.CompletedProcess[str]:

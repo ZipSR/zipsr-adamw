@@ -24,7 +24,7 @@ from zipsr_adamw.kernels.plugin_api import (
 )
 from zipsr_adamw.kernels.step_device import EPILOGUE_NONE
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
-from zipsr_adamw.testing import verify_backend_conformance
+from tests._helpers.backend_conformance import verify_backend_conformance
 
 
 class _MockRefBackend:

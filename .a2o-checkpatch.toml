@@ -22,7 +22,7 @@ layer2_dirs = ["runtime", "sync", "distributed", "losses"]
 layer2_files = ["anchor.py", "controller.py", "monitor.py"]
 
 # Layer 3: framework integrations, CLI entrypoints, testing helpers
-layer3_dirs = ["integrations", "cli", "testing"]
+layer3_dirs = ["integrations", "cli"]
 layer3_files = []
 
 [compat_exceptions]

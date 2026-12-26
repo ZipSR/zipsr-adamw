@@ -41,9 +41,6 @@ _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "runtime": frozenset({"core", "kernels", "losses", "sync", "runtime"}),
     "integrations": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations"}),
     "cli": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations", "cli"}),
-    "testing": frozenset(
-        {"core", "kernels", "losses", "sync", "runtime", "integrations", "cli", "testing"}
-    ),
 }
 
 # Wave 1 R3 burned every legacy upward edge down to zero.
@@ -74,8 +71,6 @@ def _classify_layer(rel: str) -> str:
         return "integrations"
     if rel.startswith("cli/"):
         return "cli"
-    if rel.startswith("testing/"):
-        return "testing"
     raise AssertionError(f"Unclassified source file in layer DAG: {rel}")
 
 
