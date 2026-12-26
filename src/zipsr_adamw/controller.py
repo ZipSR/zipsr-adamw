@@ -539,6 +539,7 @@ class ZipsrEmb32StepController:
                 continue
             existing.add(id(p))
             self._params.append(p)
+            self._param_pos_by_id[id(p)] = len(self._params) - 1
             self._params_by_id[id(p)] = p
             added.append(p)
         if added and self._hook_handles:

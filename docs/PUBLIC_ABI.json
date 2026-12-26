@@ -8,7 +8,8 @@
       "ema_world_size",
       "m_codebook",
       "param_shapes",
-      "cautious_max_scale"
+      "cautious_max_scale",
+      "fp32_island_cautious"
     ],
     "module": "zipsr_adamw.core.schema",
     "required_meta_keys": [

@@ -919,10 +919,13 @@ def test_fp32_island_cautious_tristate_routing() -> None:
     g[-1] = -1.0
     out = apply_cautious_block128(u, m, g)
     assert float(out[-2].item()) == pytest.approx(2.0) and float(out[-1].item()) == 0.0
-    # Exercise _step_one_param difference
+    # Exercise _step_one_param difference (2 steps: step-1 m_1 has same sign as g_1; step-2 triggers masking)
+    torch.manual_seed(0)
     w_t = m_odd.weight.detach().clone()
     w_f = w_t.clone()
-    g_odd = torch.randn_like(w_t)
+    g1 = torch.ones_like(w_t)
+    g2 = g1.clone()
+    g2[0, :5] = -0.1
     o_t = ZipSRAdamW(
         [nn.Parameter(w_t)], lr=1e-2, fp32_island_cautious=True, quiet_startup_summary=True
     )
@@ -931,9 +934,10 @@ def test_fp32_island_cautious_tristate_routing() -> None:
     )
     p_t = o_t.param_groups[0]["params"][0]
     p_f = o_f.param_groups[0]["params"][0]
-    p_t.grad, p_f.grad = g_odd.clone(), g_odd.clone()
-    o_t.step_single_param(p_t)
-    o_f.step_single_param(p_f)
+    for g_step in (g1, g2):
+        p_t.grad, p_f.grad = g_step.clone(), g_step.clone()
+        o_t.step_single_param(p_t)
+        o_f.step_single_param(p_f)
     assert not torch.equal(p_t.detach(), p_f.detach())
 
 
