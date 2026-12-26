@@ -291,6 +291,7 @@ class ZipSRMonitor:
         )
         self._pending_event: Any = None
         self._last_flushed_step: int = -1
+        self.last_flushed_row: dict[str, float] | None = None
         self._unflushed_steps: int = 0
         self._flush_count: int = 0
         self._sink_history: list[dict[str, float]] = []
@@ -413,6 +414,7 @@ class ZipSRMonitor:
         self._host_counts.zero_()
         self._host_step_ids.fill_(-1)
         self._last_flushed_step = -1
+        self.last_flushed_row = None
         self._unflushed_steps = 0
         self._flush_count = 0
 
@@ -601,11 +603,11 @@ class ZipSRMonitor:
 
         rows: list[dict[str, float]] = []
         for sid, slot_i in candidates:
-            denom = torch.clamp(cnt_cpu[slot_i], min=1.0)
-            vals = (ring_cpu[slot_i] / denom).tolist()
+            vals = (ring_cpu[slot_i] / torch.clamp(cnt_cpu[slot_i], min=1.0)).tolist()
+            cnts = cnt_cpu[slot_i].tolist()
             row: dict[str, float] = {"step": float(sid)}
             for col, key in enumerate(MONITOR_METRIC_KEYS):
-                row[key] = float(vals[col])
+                row[key] = float(vals[col]) if cnts[col] > 0.0 else float("nan")
             rows.append(row)
             self.last_flushed_row = row
             self._last_flushed_step = sid

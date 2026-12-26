@@ -613,9 +613,28 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
     with patch.object(torch.version, "hip", "6.4.43484"):
         assert is_triton_pdl_safe("cuda", capability=(9, 0), triton_version="3.8.0") is False
     with patch.object(torch.version, "hip", None):
-        assert is_triton_pdl_safe("cuda", capability=(9, 0), triton_version="3.8.0") is True
-        assert is_triton_pdl_safe("cuda", capability=(10, 0), triton_version="3.8.0+git") is True
-        assert is_triton_pdl_safe("cuda", capability=(9, 0), triton_version="3.10.1") is True
+        assert (
+            is_triton_pdl_safe("cuda", capability=(9, 0), triton_version="3.8.0", has_gdc_pair=True)
+            is True
+        )
+        assert (
+            is_triton_pdl_safe(
+                "cuda", capability=(10, 0), triton_version="3.8.0+git", has_gdc_pair=True
+            )
+            is True
+        )
+        assert (
+            is_triton_pdl_safe(
+                "cuda", capability=(9, 0), triton_version="3.10.1", has_gdc_pair=True
+            )
+            is True
+        )
+        assert (
+            is_triton_pdl_safe(
+                "cuda", capability=(9, 0), triton_version="3.8.0", has_gdc_pair=False
+            )
+            is False
+        )
 
     assert "plugin_0d" in SUPPORTED_SCALAR_ABIS and "sleek" in SUPPORTED_SCALAR_ABIS
     builtin = TritonZipSRKernelBackend()

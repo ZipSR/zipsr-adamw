@@ -190,6 +190,7 @@ def build_zipsr_adamw(
     use_cautious: bool | None = None,
     cautious_2d_only: bool = _UNSET,
     cautious_max_scale: float | None = _UNSET,
+    fp32_island_cautious: bool | None = _UNSET,
     exempt_cautious_patterns: Sequence[str] | None = None,
     promote_embeddings: bool = True,
     promote_norms: bool = True,
@@ -265,6 +266,7 @@ def build_zipsr_adamw(
             flat={
                 "weight_decay": weight_decay, "mode": mode, "use_cautious": use_cautious,
                 "cautious_2d_only": cautious_2d_only, "cautious_max_scale": cautious_max_scale,
+                "fp32_island_cautious": fp32_island_cautious,
                 "m_nf4_sr": m_nf4_sr, "m_codebook": m_codebook,
                 "emb_state_fp32": emb_state_fp32, "emb_state_mode": emb_state_mode,
                 "eco_ef_gain": eco_ef_gain, "eco_ef_cap": eco_ef_cap,
@@ -451,6 +453,7 @@ def build_zipsr_adamw(
             use_cautious=use_cautious,
             cautious_2d_only=True if cautious_2d_only is _UNSET else cautious_2d_only,
             cautious_max_scale=None if cautious_max_scale is _UNSET else cautious_max_scale,
+            fp32_island_cautious=None if fp32_island_cautious is _UNSET else fp32_island_cautious,
             exempt_cautious_param_ids=exempt_ids,
             m_nf4_sr=False if m_nf4_sr is _UNSET else m_nf4_sr,
             m_codebook="nf4" if m_codebook is _UNSET else m_codebook,

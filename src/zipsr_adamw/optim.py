@@ -30,6 +30,7 @@ from .core.config import (
     MoEConfig,
     PrecisionConfig,
     emit_startup_summary,
+    resolve_fp32_island_cautious,
     resolve_optimizer_configs,
     warn_mps_fallback_once,
 )
@@ -342,7 +343,7 @@ class ZipSRAdamW(Optimizer):
             m_codebook=self.m_codebook, emb_state_fp32=self.emb_state_fp32,
             emb_state_mode=self.emb_state_mode, triton_kernel_version=self.triton_kernel_version,
             expert_chunked_3d=self.expert_chunked_3d,
-            cautious_max_scale=self.cautious_max_scale,
+            cautious_max_scale=self.cautious_max_scale, fp32_island_cautious=self.fp32_island_cautious,
         )  # fmt: skip
 
     def _validate_meta(self, meta: dict[str, Any]) -> None:
@@ -634,7 +635,7 @@ class ZipSRAdamW(Optimizer):
         if maybe_step_emb_rowv(self, p, p_local, g_local, group, st, lr_scale):
             return
         if use_fp32_state:
-            self._step_fp32_state_param(p_local, g_local, st, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd, capturable=capturable, use_cautious=self._should_apply_cautious(p, group), base_seed=self._derive_seed(p, group, p_idx, global_p_idx, 0), lr_scale=lr_scale, group=group)  # fmt: skip
+            self._step_fp32_state_param(p_local, g_local, st, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd, capturable=capturable, use_cautious=resolve_fp32_island_cautious(self, p, p_local, group), base_seed=self._derive_seed(p, group, p_idx, global_p_idx, 0), lr_scale=lr_scale, group=group)  # fmt: skip
             apply_target_ema_fp32_param(self, p, p_local, lr_scale=lr_scale)
             return
         if self._should_use_moe3d(p, group):

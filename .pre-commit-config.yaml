@@ -41,9 +41,9 @@ repos:
       - id: check-calc-html-sync
         name: Check calculator HTML sync (zero-torch)
         language: system
-        entry: env PYTHONPATH=src python3 -B -m zipsr_adamw.cli.calc --check-html-sync
+        entry: env PYTHONPATH=tools/zipsr_calc:src python3 -B -m zipsr_calc.calc --check-html-sync
         pass_filenames: false
-        files: ^(src/zipsr_adamw/cli/calc.*\.py|docs/calculator/.*|scripts/build_calculator_html\.py)$
+        files: ^(tools/zipsr_calc/.*|docs/calculator/.*|scripts/build_calculator_html\.py)$
 
       - id: signoff-commit
         name: Append DCO Signed-off-by trailer

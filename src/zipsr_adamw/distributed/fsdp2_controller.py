@@ -356,6 +356,18 @@ class FSDP2StepInBackwardController:
 
         # Reject conflicting optimizer._step_controller (e.g., build_zipsr_adamw with grad_accum >= 5).
         base_opt_pre = _base_optimizer(optimizer)
+        seen_pl: set[int] = set()
+        for owner in (optimizer, base_opt_pre):
+            for pl in (getattr(owner, "_plugins", None) or {}).values():
+                if id(pl) in seen_pl:
+                    continue
+                seen_pl.add(id(pl))
+                pl_name = type(pl).__name__
+                if pl_name in ("NonFiniteGradGuard", "HostAnchorW0"):
+                    raise ValueError(
+                        f"FSDP2StepInBackwardController does not support plugin {pl_name} "
+                        "(finish_step() does not compute per-shard lr_scale or dispatch on_step_post)."
+                    )
         if getattr(base_opt_pre, "_step_controller", None) is not None:
             raise ValueError(
                 "FSDP2StepInBackwardController cannot be attached when optimizer._step_controller "

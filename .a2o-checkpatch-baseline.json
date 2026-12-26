@@ -119,7 +119,6 @@
     "A2O-W02|cli/convert_io.py|nesting:_flatten_for_dcp": 1,
     "A2O-W02|cli/convert_io.py|nesting:_merge_dcp_sidecar": 1,
     "A2O-W02|cli/convert_io.py|nesting:_unflatten_dcp_dict": 1,
-    "A2O-W02|controller.py|nesting:_hook": 1,
     "A2O-W02|controller.py|nesting:step": 1,
     "A2O-W02|core/config.py|nesting:format_startup_summary": 1,
     "A2O-W02|core/grouping_policy.py|nesting:name_matches_segments": 1,
@@ -244,7 +243,6 @@
     "A2O-W03|cli/export_delta.py|fn_loc_soft:main": 1,
     "A2O-W03|controller.py|fn_loc_hard:step": 1,
     "A2O-W03|controller.py|fn_loc_soft:__init__": 1,
-    "A2O-W03|controller.py|fn_loc_soft:_make_hook": 1,
     "A2O-W03|controller.py|fn_loc_soft:install_backward_hooks": 1,
     "A2O-W03|controller.py|fn_locals_hard:step": 1,
     "A2O-W03|controller.py|fn_locals_soft:_finalize_lagged_clip_step": 1,
@@ -604,9 +602,9 @@
   "rule_counts": {
     "A2O-E05": 75,
     "A2O-W01": 36,
-    "A2O-W02": 103,
-    "A2O-W03": 392
+    "A2O-W02": 102,
+    "A2O-W03": 391
   },
   "schema_version": 1,
-  "total_findings": 606
+  "total_findings": 604
 }

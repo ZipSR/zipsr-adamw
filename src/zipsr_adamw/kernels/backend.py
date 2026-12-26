@@ -74,7 +74,8 @@ _ALLOWED_GRAD_DTYPES = (torch.bfloat16, torch.float32)
 _WARNED_MAXNREG_DEVICES: set[str] = set()
 _L1_TABLE_CACHE: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
 _BACKEND_PROFILE_CACHE: dict[
-    tuple[str, int | None, str | None, int | None, int | None, int | None], BackendProfile
+    tuple[str, int | None, str | None, int | None, int | None, int | None, str | None],
+    BackendProfile,
 ] = {}
 
 
@@ -168,7 +169,7 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
     eff_idx = torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else dev.index  # fmt: skip
     ew, es, eb = _read_triton_env(dev, hip_ver)
-    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, ew, es, eb)
+    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, ew, es, eb, os.environ.get("ZIPSR_DISABLE_TRITON_PDL"))  # fmt: skip
     if (cached := _BACKEND_PROFILE_CACHE.get(key)) is not None:
         return cached
     if dev.type == "xpu":
@@ -396,7 +397,9 @@ def _supports_cuda_launch_kwarg(name: str, *, available: bool | None = None) -> 
     try:
         from triton.backends.nvidia.compiler import CUDAOptions
 
-        return name in getattr(CUDAOptions, "__dataclass_fields__", {}) or hasattr(CUDAOptions, name)
+        return name in getattr(CUDAOptions, "__dataclass_fields__", {}) or hasattr(
+            CUDAOptions, name
+        )
     except Exception:
         return False
 
@@ -424,9 +427,10 @@ def is_triton_pdl_safe(
     triton_version: str | None = None,
     capability: tuple[int, int] | None = None,
     num_stages: int = 1,
-    has_gdc_pair: bool = True,
+    has_gdc_pair: bool = False,
 ) -> bool:
     """Return True iff Triton PDL is safe (CUDA SM90+, Triton >= 3.8, env enabled, GDC paired)."""
+    del num_stages
     if os.environ.get("ZIPSR_DISABLE_TRITON_PDL") == "1" or not has_gdc_pair:
         return False
     dev = torch.device(device)
@@ -449,9 +453,7 @@ def is_triton_pdl_safe(
         t_maj, t_min = int(parts[0]), int("".join(c for c in parts[1][:3] if c.isdigit()) or "")
     except Exception:
         return False
-    if (t_maj, t_min) < (3, 8):
-        return False
-    return num_stages <= 1 or (t_maj, t_min) >= (3, 8)
+    return (t_maj, t_min) >= (3, 8)
 
 
 def _is_compiling() -> bool:

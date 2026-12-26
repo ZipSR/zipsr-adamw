@@ -138,6 +138,33 @@ def _validate_cautious_max_scale(val: float | None) -> float | None:
     return fval
 
 
+def _validate_fp32_island_cautious(val: Any) -> bool | None:
+    if val is None:
+        return None
+    if not isinstance(val, bool):
+        raise ValueError(f"fp32_island_cautious must be bool or None, got {val!r}")
+    return val
+
+
+def resolve_fp32_island_cautious(
+    optimizer: Any,
+    p: torch.Tensor,
+    p_local: torch.Tensor,
+    group: Mapping[str, Any],
+) -> bool:
+    """Resolve cautious masking for FP32-state islands (`True` overrides auto `cautious_exempt`)."""
+    isl_c = getattr(optimizer, "fp32_island_cautious", None)
+    if isl_c is False:
+        return False
+    if isl_c is True:
+        return bool(
+            optimizer.use_cautious
+            and p_local.ndim >= 2
+            and id(p) not in optimizer.exempt_cautious_param_ids
+        )
+    return bool(optimizer._should_apply_cautious(p, group))
+
+
 def validate_config_matrix(
     *,
     mode: str | None = None,
@@ -231,9 +258,7 @@ def _pick(
     )
 
 
-_NULLABLE_UNSET_KEYS: frozenset[str] = frozenset(
-    {"cautious_max_scale", "fp32_island_cautious"}
-)
+_NULLABLE_UNSET_KEYS: frozenset[str] = frozenset({"cautious_max_scale", "fp32_island_cautious"})
 
 
 def resolve_optimizer_configs(
@@ -367,7 +392,7 @@ def resolve_optimizer_configs(
         ),
         cautious_2d_only=bool(_p("cautious_2d_only", True)),
         cautious_max_scale=_validate_cautious_max_scale(_p("cautious_max_scale", None)),
-        fp32_island_cautious=_p("fp32_island_cautious", None),
+        fp32_island_cautious=_validate_fp32_island_cautious(_p("fp32_island_cautious", None)),
         eco_ef_gain=(0.5 if mode == "bf16_rtn_eco050" else 0.0)
         if (eg := _p("eco_ef_gain", None)) is None
         else float(eg),
@@ -525,7 +550,9 @@ def warn_mps_fallback_once(optimizer: Any) -> bool:
     """Warn once per optimizer if any param sits on Apple MPS (redirecting to `zipsr-mlx`)."""
     if getattr(optimizer, "_warned_mps_fallback", False):
         return False
-    if any(unwrap_local(p).device.type == "mps" for g in optimizer.param_groups for p in g["params"]):
+    if any(
+        unwrap_local(p).device.type == "mps" for g in optimizer.param_groups for p in g["params"]
+    ):
         optimizer._warned_mps_fallback = True
         warnings.warn(
             "ZipSRAdamW: Triton v3 does not support Apple MPS; falling back to PyTorch eager. "

@@ -27,7 +27,7 @@ from ..core.runtime_hooks import (
     record_optimizer_step_stats,
 )
 from ..quant import FP32_MAX
-from .backend import resolve_backend_profile
+from .backend import is_triton_pdl_safe, resolve_backend_profile
 from .dispatch_epilogue import extract_q_state
 from .plugin_api import (
     ZipSRFlatArenaKernelBackend,
@@ -211,7 +211,8 @@ def _try_dispatch_plugin_mt(
             len(m_items),
             seed_ptr_0d=arena_seed,
             active_mask_buf=arena_mask,
-            launch_pdl=bool(getattr(bk, "supports_pdl", False)),
+            launch_pdl=bool(getattr(bk, "supports_pdl", False))
+            and is_triton_pdl_safe(dev, has_gdc_pair=bool(getattr(bk, "has_gdc_pair", False))),
             fused_epilogue_spec=ep_spec,
         )
         m_step = active_monitor_step(optimizer)
@@ -275,11 +276,11 @@ def _try_dispatch_plugin_mt(
                 stream=None,
                 use_cautious=bool(it["use_cautious"]),
                 m_nf4_sr=bool(optimizer.m_nf4_sr),
-                cautious_max_scale=getattr(optimizer, "cautious_max_scale", None),
-                cautious_min_phi=cautious_scale_to_min_phi(
-                    getattr(optimizer, "cautious_max_scale", None)
-                ),
             )
+            if bool(getattr(bk, "supports_cautious_max_scale", False)):
+                c_max = getattr(optimizer, "cautious_max_scale", None)
+                kw["cautious_max_scale"] = c_max
+                kw["cautious_min_phi"] = cautious_scale_to_min_phi(c_max)
             bk.step_single(**filter_opt_kwargs(bk, "step_single", kw))
             if is_cap:
                 assert ok_lr is not None
@@ -373,10 +374,12 @@ def _try_dispatch_plugin_mt(
         seeds_u64=[int(it["seed_i64"]) & 0xFFFFFFFFFFFFFFFF for it in m_items],
         use_cautious=bool(first["use_cautious"]),
         m_nf4_sr=bool(optimizer.m_nf4_sr),
-        cautious_max_scale=getattr(optimizer, "cautious_max_scale", None),
-        cautious_min_phi=cautious_scale_to_min_phi(getattr(optimizer, "cautious_max_scale", None)),
         stream=None,
     )
+    if bool(getattr(bk, "supports_cautious_max_scale", False)):
+        c_max = getattr(optimizer, "cautious_max_scale", None)
+        kw_m["cautious_max_scale"] = c_max
+        kw_m["cautious_min_phi"] = cautious_scale_to_min_phi(c_max)
     bk.step_multi(
         handle, [it["g_local"] for it in m_items], **filter_opt_kwargs(bk, "step_multi", kw_m)
     )
@@ -617,7 +620,9 @@ def enqueue_mt_if_eligible(
             g_dtype=g_local.dtype,
             use_cautious=use_cautious,
         )
-        if bk is None or bk.name == "triton":
+        if not check_plugin_cautious_or_warn(
+            optimizer, bk, bool(use_cautious), getattr(optimizer, "cautious_max_scale", None)
+        ):
             return False
     if not g_local.is_contiguous():
         g_local = g_local.contiguous()

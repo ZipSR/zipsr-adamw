@@ -231,7 +231,8 @@ def _exec_mxfp8_dirty_blocks_(
                 raise
     coords = decode_block_ids(dm.dirty_block_ids, dims[1], dims[2])
     new_q, new_exp = quantize_mxfp8_block32_ref(
-        w_bf16_new.view(*dims, MXFP8_BLOCK_SIZE)[coords].to(torch.float32)
+        w_bf16_new.view(*dims, MXFP8_BLOCK_SIZE)[coords].to(torch.float32),
+        fp8_dtype=target_q_fp8.dtype,
     )
     target_q_fp8.view(*dims, MXFP8_BLOCK_SIZE)[coords] = new_q
     n_unch, s_bytes = _patch_mxfp8_scales_(layout_kind, target_scale_buf, coords, new_exp, dims)
@@ -266,10 +267,8 @@ def dirty_requant_mxfp8_inplace_(
     """In-place dirty-block BF16 -> MXFP8 requantization preserving all buffer data_ptr()s."""
     _check_probe_gate(layout_kind, probe_result)
     b, m, k = validate_logical_shape(tuple(w_bf16_new.shape), MXFP8_BLOCK_SIZE)
-    if target_q_fp8.dtype != require_fp8_e4m3fn() or tuple(target_q_fp8.shape) != tuple(
-        w_bf16_new.shape
-    ):
-        raise ValueError("target_q_fp8 must match w_bf16_new shape with dtype float8_e4m3fn")
+    if target_q_fp8.dtype not in (require_fp8_e4m3fn(), getattr(torch, "float8_e4m3fnuz", None)) or tuple(target_q_fp8.shape) != tuple(w_bf16_new.shape):  # fmt: skip
+        raise ValueError("target_q_fp8 must match w_bf16_new shape with dtype float8_e4m3fn or float8_e4m3fnuz")  # fmt: skip
     dm = derive_dirty_block_ids(changed_flat_indices, tuple(w_bf16_new.shape), MXFP8_BLOCK_SIZE)
     guard_ctx = _acquire_slice_guard(
         slice_guard_table, slice_key, expected_epoch, int(target_q_fp8.data_ptr())

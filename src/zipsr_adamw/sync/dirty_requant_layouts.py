@@ -167,7 +167,9 @@ def require_fp8_e4m3fn() -> torch.dtype:
 def require_fp8_e4m3fnuz() -> torch.dtype:
     dt = getattr(torch, "float8_e4m3fnuz", None)
     if dt is None:
-        raise RuntimeError("torch.float8_e4m3fnuz is required for CDNA3 (gfx94*) MXFP8 quantization")
+        raise RuntimeError(
+            "torch.float8_e4m3fnuz is required for CDNA3 (gfx94*) MXFP8 quantization"
+        )
     return dt
 
 
@@ -275,22 +277,36 @@ def _compute_mxfp8_inv_scale(
     return torch.where(is_zero, torch.zeros_like(inv_norm), inv_s)
 
 
-def quantize_mxfp8_block32_ref(blocks_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _mxfp8_dtype_max(fp8_dtype: torch.dtype | None) -> tuple[torch.dtype, float]:
+    fn_dt, fnuz_dt = require_fp8_e4m3fn(), getattr(torch, "float8_e4m3fnuz", None)
+    if fp8_dtype is None or fp8_dtype == fn_dt:
+        return fn_dt, FP8_E4M3FN_MAX
+    if fnuz_dt is not None and fp8_dtype == fnuz_dt:
+        return fnuz_dt, 240.0
+    raise ValueError(f"Unsupported MXFP8 dtype={fp8_dtype!r}")
+
+
+def quantize_mxfp8_block32_ref(
+    blocks_f32: torch.Tensor,
+    *,
+    fp8_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """FTZ-safe block-32 MXFP8 quantization returning (q_fp8[..., 32], exp_u8[...])."""
     if blocks_f32.shape[-1] != MXFP8_BLOCK_SIZE:
         raise ValueError(f"Expected last dim {MXFP8_BLOCK_SIZE}, got {blocks_f32.shape[-1]}")
-    fp8_dt = require_fp8_e4m3fn()
-    v = blocks_f32.to(dtype=torch.float32)
-    amax = v.abs().amax(dim=-1)
-    is_zero = amax == 0.0
-    raw_s = amax / FP8_E4M3FN_MAX
+    fp8_dt, fp8_max = _mxfp8_dtype_max(fp8_dtype)
+    blocks_f32 = blocks_f32.to(dtype=torch.float32)
+    amax = blocks_f32.abs().amax(dim=-1)
+    is_zero, raw_s = amax == 0.0, amax / fp8_max
     is_sub = raw_s <= E8M0_MIN_SCALE
-    bits = torch.clamp(raw_s, min=F32_MIN_NORMAL).view(torch.int32)
-    exp_i = torch.clamp((bits + 0x7FFFFF) >> 23, min=0, max=254)
+    exp_i = torch.clamp(
+        (torch.clamp(raw_s, min=F32_MIN_NORMAL).view(torch.int32) + 0x7FFFFF) >> 23, min=0, max=254
+    )
     exp_i = torch.where(is_zero | is_sub, torch.zeros_like(exp_i), exp_i)
     inv_s = _compute_mxfp8_inv_scale(exp_i, is_zero, is_sub)
-    q_fp8 = torch.clamp(v * inv_s.unsqueeze(-1), min=-FP8_E4M3FN_MAX, max=FP8_E4M3FN_MAX).to(fp8_dt)
-    return q_fp8, exp_i.to(dtype=torch.uint8)
+    return torch.clamp(blocks_f32 * inv_s.unsqueeze(-1), min=-fp8_max, max=fp8_max).to(
+        fp8_dt
+    ), exp_i.to(dtype=torch.uint8)
 
 
 def quantize_mxfp8_full_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

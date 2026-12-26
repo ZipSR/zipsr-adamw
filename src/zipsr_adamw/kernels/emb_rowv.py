@@ -142,26 +142,32 @@ def _emb_row_v_fp32_m_int8_kernel(
 
     # Pass 1: row-level FP32 second moment v_row[r] = beta2 * v_prev + (1 - beta2) * mean_d(g^2).
     acc = tl.zeros([BLOCK_C], dtype=tl.float32)
+    max_abs_g = tl.full((), 0.0, dtype=tl.float32)
     for b in range(0, n_blk):
         b_64 = tl.zeros((), dtype=tl.int64) + b
         c_offs = b_64 * BLOCK_C + c_local
         mask = c_offs < cols_64
         g_val = tl.load(g_ptr + row_base + c_offs, mask=mask, other=0.0).to(tl.float32)
         acc += g_val * g_val
+        max_abs_g = tl.maximum(max_abs_g, tl.max(tl.abs(g_val), axis=0))
 
     sum_g2 = tl.sum(acc, axis=0)
-    if is_first_rt:
-        v_prev = 0.0
-    else:
-        v_prev = tl.load(v_row_ptr + r).to(tl.float32)
-    wd_f = wd.to(tl.float32)
-    # 4-way exact cold-row guard: v_prev == 0.0 (with b2 > 0 or first step) implies m_prev == 0.
-    if (sum_g2 == 0.0) & (wd_f == 0.0) & (v_prev == 0.0) & ((b2_f > 0.0) | is_first_rt):
+    v_prev = 0.0 if is_first_rt else tl.load(v_row_ptr + r).to(tl.float32)
+    wd_f, eps_f = wd.to(tl.float32), eps.to(tl.float32)
+    # Exact cold-row guard: prevents FP32 g^2/v_1 underflow, beta2<beta1, load_state_dict, eps=0 mismatch.
+    is_cold = (sum_g2 == 0.0) & (max_abs_g == 0.0) & (wd_f == 0.0) & (v_prev == 0.0) & (eps_f > 0.0)
+    if is_cold and (not is_first_rt):
+        for sb in range(0, n_blk):
+            sv = tl.load(m_scale_ptr + s_row_base + (tl.zeros((), dtype=tl.int64) + sb)).to(
+                tl.float32
+            )
+            is_cold = is_cold & (sv == 0.0)
+    if is_cold:
         tl.store(v_row_ptr + r, 0.0)
         return
     v_new = b2_f * v_prev + one_m_beta2 * (sum_g2 * inv_cols)
     tl.store(v_row_ptr + r, v_new)
-    inv_den = 1.0 / (tl.sqrt(tl.maximum(v_new, 0.0)) * inv_sbc2_f + eps)
+    inv_den = 1.0 / (tl.sqrt(tl.maximum(v_new, 0.0)) * inv_sbc2_f + eps_f)
 
     # Pass 2: block-128 symmetric INT8 first moment m + decoupled weight decay update.
     decay_step = lr_f * wd_f
@@ -194,12 +200,16 @@ def _emb_row_v_fp32_m_int8_kernel(
 
         if IS_BF16_P and USE_BF16_SR:
             pair_base = r * pairs_per_row + b_64 * (BLOCK_C // 2)
-            c0_v = (pair_base & 0xFFFFFFFF).to(tl.uint32) + offs_half.to(tl.uint32)
+            base_lo = (pair_base & 0xFFFFFFFF).to(tl.uint32)
+            c0_v = base_lo + offs_half.to(tl.uint32)
             c1_s = ((pair_base >> 32) & 0xFFFFFFFF).to(tl.uint32)
             r0, _r1, _r2, _r3 = _philox4x32_scalar_hi(
                 seed_u64, c0_v, c1_s, c2_s, c3_s, N_ROUNDS=PHILOX_ROUNDS, VEC_LEN=BLOCK_C // 2
             )
             u0 = r0.to(tl.uint32, bitcast=True)
+            if base_lo > (0xFFFFFFFF - (BLOCK_C // 2)):
+                r0_hi, _a, _b, _c = _philox4x32_scalar_hi(seed_u64, c0_v, c1_s + 1, c2_s, c3_s, N_ROUNDS=PHILOX_ROUNDS, VEC_LEN=BLOCK_C // 2)  # fmt: skip
+                u0 = tl.where(c0_v < offs_half.to(tl.uint32), r0_hi.to(tl.uint32, bitcast=True), u0)
             r16 = tl.reshape(tl.join(u0 & 0xFFFF, (u0 >> 16) & 0xFFFF), (BLOCK_C,))
             w_sr = _fp32_to_bf16_sr_u16_triton(w_out, r16)
             tl.store(p_ptr + elem_offs, w_sr.to(tl.bfloat16), mask=mask)
@@ -336,18 +346,38 @@ def step_emb_rowv_int8_m_eager(
         .reshape(v_dim, n_blk * block_c)[:, :d_dim]
     )
 
+    # Exact cold-row guard mirrored from Triton kernel (preserves -0.0 / 0x8000 bits & eps=0 NaN).
+    max_abs_g = g2d.abs().amax(dim=1)
+    ms_zero = is_first_t if is_first_flag else (is_first_t | (m_scale == 0.0).all(dim=1))
+    is_cold_r = (
+        (mean_g2 == 0.0)
+        & (max_abs_g == 0.0)
+        & (float(weight_decay) == 0.0)
+        & (v_prev == 0.0)
+        & (float(eps) > 0.0)
+        & ms_zero
+    )
     if use_bf16_sr and p.dtype == torch.bfloat16:
         pairs_per_row = (d_dim + 1) // 2
         row_ids = torch.arange(v_dim, device=dev, dtype=torch.int64).view(v_dim, 1)
         pair_c = torch.arange(pairs_per_row, device=dev, dtype=torch.int64).view(1, pairs_per_row)
         st_ctr: int | torch.Tensor = step_t.to(dtype=torch.int64) if use_tensor_step else step_next
         r0, _r1, _r2, _r3 = philox4x32(
-            int(base_seed), row_ids * pairs_per_row + pair_c, step_counter=st_ctr, n_rounds=int(philox_rounds)
+            int(base_seed),
+            row_ids * pairs_per_row + pair_c,
+            step_counter=st_ctr,
+            n_rounds=int(philox_rounds),
         )
         r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=-1).reshape(v_dim, -1)[:, :d_dim]
         p_new = fp32_to_bf16_sr_u16(w_out, r16).reshape_as(p)
     else:
         p_new = w_out.to(dtype=p.dtype).reshape_as(p)
+    v_new = torch.where(is_cold_r, torch.zeros_like(v_new), v_new)
+    q_i8 = torch.where(is_cold_r.view(v_dim, 1), m_q, q_i8)
+    s_new = torch.where(is_cold_r.view(v_dim, 1), m_scale, s_new.to(dtype=torch.float32))
+    p_new = torch.where(
+        is_cold_r.view(v_dim, 1), p.reshape(v_dim, d_dim), p_new.reshape(v_dim, d_dim)
+    ).reshape_as(p)
 
     # Apply fail-closed mask cleanly without `.item()` host sync on device tensors.
     if use_tensor_step:
@@ -441,12 +471,18 @@ def launch_emb_rowv_int8_m_step(
             )
             step_t.add_(inc)
         else:
+            lr_s = float(lr)
+            if not (math.isfinite(lr_s) and lr_s >= 0.0 and lr_s < 3.4028234663852886e38):
+                return "triton_emb_rowv_int8_m"
             step_t.add_(1.0)
         inv_bc1 = 1.0
         inv_sqrt_bc2 = 1.0
         is_first = False
         step_ptr = step_t
     else:
+        lr_s = float(lr)
+        if not (math.isfinite(lr_s) and lr_s >= 0.0 and lr_s < 3.4028234663852886e38):
+            return "triton_emb_rowv_int8_m"
         prev_step = (
             int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
         )

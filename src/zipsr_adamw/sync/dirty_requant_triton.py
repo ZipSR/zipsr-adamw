@@ -42,11 +42,25 @@ LAYOUT_FLASHINFER_5D = 1
 LAYOUT_DEEPGEMM_MN_U32 = 2
 
 
+def _triton_xpu_probe_ok() -> bool:
+    return bool(_TRITON_AVAILABLE and hasattr(torch, "xpu") and torch.xpu.is_available())
+
+
+def _check_scale_buf_capacity(buf: torch.Tensor, min_bytes: int, *, require_contig: bool) -> None:
+    if require_contig and not buf.is_contiguous():
+        raise ValueError("target_scale_buf must be contiguous for this MXFP8/NVFP4 layout")
+    avail = int(buf.untyped_storage().nbytes()) - int(buf.storage_offset()) * int(
+        buf.element_size()
+    )
+    if avail < min_bytes:
+        raise ValueError(f"target_scale_buf capacity {avail} B < required {min_bytes} B")
+
+
 def triton_dirty_requant_available(device: torch.device | str | None = None) -> bool:
     """Return True when Triton is importable and CUDA/ROCm or XPU is active."""
     if not _TRITON_AVAILABLE:
         return False
-    has_xpu = bool(hasattr(torch, "xpu") and torch.xpu.is_available())
+    has_xpu = _triton_xpu_probe_ok()
     if device is None:
         return bool(torch.cuda.is_available() or has_xpu)
     dev_t = torch.device(device).type
@@ -61,20 +75,29 @@ def resolve_fp8_requant_cap(
     fmt: str,
 ) -> tuple[bool, str, float, bool]:
     """Fail-closed FP8/NVFP4 Triton capability resolver (`(ok, tl_type, fp8_max, is_fnuz)`)."""
-    dev = torch.device(device)
-    if dev.type == "xpu":
-        return (fmt in ("mxfp8", "nvfp4"), "float8e4nv", 448.0, False)
-    if dev.type != "cuda":
+    if fmt not in ("mxfp8", "nvfp4"):
         return (False, "", 0.0, False)
+    dev = torch.device(device)
     fn_dt = getattr(torch, "float8_e4m3fn", None)
     fnuz_dt = getattr(torch, "float8_e4m3fnuz", None)
+    if dev.type == "xpu":
+        ok_dt = (fmt == "nvfp4") or (target_dtype is None or target_dtype == fn_dt)
+        return (ok_dt, "float8e4nv", 448.0, False) if ok_dt else (False, "", 0.0, False)
+    if dev.type != "cuda":
+        return (False, "", 0.0, False)
     if getattr(torch.version, "hip", None) is not None:
         try:
-            arch = str(getattr(torch.cuda.get_device_properties(dev), "gcnArchName", "") or "").lower().split(":")[0]
+            arch = (
+                str(getattr(torch.cuda.get_device_properties(dev), "gcnArchName", "") or "")
+                .lower()
+                .split(":")[0]
+            )
         except Exception:
             return (False, "", 0.0, False)
         if arch.startswith("gfx95"):
-            ok_dt = (fmt == "nvfp4") or (target_dtype is None or target_dtype == fn_dt)
+            ok_dt = (fmt == "nvfp4") or (
+                fmt == "mxfp8" and (target_dtype is None or target_dtype == fn_dt)
+            )
             return (ok_dt, "float8e4nv", 448.0, False) if ok_dt else (False, "", 0.0, False)
         if arch.startswith("gfx94"):
             if fmt == "mxfp8" and fnuz_dt is not None and target_dtype == fnuz_dt:
@@ -87,7 +110,7 @@ def resolve_fp8_requant_cap(
         return (False, "", 0.0, False)
     if cap < (8, 9):
         return (False, "", 0.0, False)
-    ok_dt = (fmt == "nvfp4") or (target_dtype is None or target_dtype == fn_dt)
+    ok_dt = (fmt == "nvfp4") or (fmt == "mxfp8" and (target_dtype is None or target_dtype == fn_dt))
     return (ok_dt, "float8e4nv", 448.0, False) if ok_dt else (False, "", 0.0, False)
 
 
@@ -244,6 +267,17 @@ def _byte_storage_view(buf: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _mxfp8_layout_strides(
+    buf: torch.Tensor, layout_id: int, m_rows: int, k_s: int
+) -> tuple[int, int, int]:
+    if layout_id == LAYOUT_DEEPGEMM_MN_U32:
+        t3 = buf.unsqueeze(0) if buf.ndim == 2 else buf
+        return 0, (int(t3.stride(0)) if buf.ndim == 3 else 0), int(t3.stride(2))
+    if layout_id == LAYOUT_ROW_MAJOR:
+        return m_rows * k_s, 0, 0
+    return ((m_rows + 127) // 128) * ((k_s + 3) // 4) * 512, 0, 0
+
+
 def launch_dirty_requant_mxfp8_triton(
     w_bf16: torch.Tensor,
     dirty_block_ids: torch.Tensor,
@@ -268,15 +302,9 @@ def launch_dirty_requant_mxfp8_triton(
     n_dirty = int(dirty_block_ids.numel())
     if n_dirty == 0:
         return
-    b_stride, kq_stride = (
-        (
-            int((target_scale_buf.unsqueeze(0) if target_scale_buf.ndim == 2 else target_scale_buf).stride(0))
-            if target_scale_buf.ndim == 3
-            else 0,
-            int((target_scale_buf.unsqueeze(0) if target_scale_buf.ndim == 2 else target_scale_buf).stride(2)),
-        )
-        if layout_id == LAYOUT_DEEPGEMM_MN_U32
-        else (0, 0)
+    min_b, b_stride, kq_stride = _mxfp8_layout_strides(target_scale_buf, layout_id, m_rows, k_s)
+    _check_scale_buf_capacity(
+        target_scale_buf, min_b, require_contig=(layout_id != LAYOUT_DEEPGEMM_MN_U32)
     )
     _dirty_requant_mxfp8_kernel[(triton.cdiv(n_dirty, blocks_per_cta),)](
         w_bf16.contiguous().view(-1),
@@ -323,6 +351,11 @@ def launch_dirty_requant_nvfp4_triton(
         return
     nrb = (m_rows + 127) // 128
     ncb = (k_s + 3) // 4
+    _check_scale_buf_capacity(
+        target_scale_swizzled,
+        m_rows * k_s if layout_id == LAYOUT_ROW_MAJOR else nrb * ncb * 512,
+        require_contig=True,
+    )
     s_u8 = _byte_storage_view(target_scale_swizzled)
     nw = 2 if blocks_per_cta == 16 else 1
     _dirty_requant_nvfp4_kernel[(triton.cdiv(n_dirty, blocks_per_cta),)](

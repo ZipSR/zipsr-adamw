@@ -1335,3 +1335,71 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
         comp_m = triton.compile(src_m, target=target, options={"num_warps": 2, "num_stages": 1})
         assert ".wavefront_size: 64" in comp_m.asm["amdgcn"]
         _assert_zero_spills(comp_m, f"mt_wm{wm}_cap_bpp4_nw2@gfx942")
+
+
+@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
+def test_offline_compile_dirty_requant_kernels() -> None:
+    import triton
+    import triton.backends as tb
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    from zipsr_adamw.sync.dirty_requant_triton import (
+        _dirty_requant_mxfp8_kernel,
+        _dirty_requant_nvfp4_kernel,
+    )
+
+    mxfp8_sig_base = {
+        "w_ptr": "*bf16",
+        "dirty_ids_ptr": "*i32",
+        "s_u8_ptr": "*u8",
+        "n_dirty": "i32",
+        "m_rows": "i64",
+        "k_s": "i64",
+        "nrb": "i64",
+        "ncb": "i64",
+        "b_stride_s": "i64",
+        "kq_stride_s": "i64",
+    }
+    nvfp4_sig = {
+        "w_ptr": "*bf16",
+        "dirty_ids_ptr": "*i32",
+        "q_u8_ptr": "*u8",
+        "s_u8_ptr": "*u8",
+        "weight_scale_2": "fp32",
+        "n_dirty": "i32",
+        "m_rows": "i64",
+        "k_s": "i64",
+        "nrb": "i64",
+        "ncb": "i64",
+    }
+    cases: list[tuple[object, bool, str]] = []
+    for tgt in _available_fp8_targets():
+        cases.append((tgt, False, f"{getattr(tgt, 'arch', tgt)}"))
+    if "amd" in tb.backends:
+        for arch, is_fnuz in (("gfx942", True), ("gfx950", False)):
+            try:
+                tgt = GPUTarget("hip", arch, 64)
+                if tb.backends["amd"].compiler.supports_target(tgt):
+                    cases.append((tgt, is_fnuz, arch))
+            except Exception:
+                pass
+    if not cases:
+        pytest.skip("No offline FP8 Triton target available.")
+    for tgt, is_fnuz, lbl in cases:
+        q_ty = "*fp8e4b8" if is_fnuz else "*fp8e4nv"
+        src_mx = ASTSource(
+            fn=_dirty_requant_mxfp8_kernel,
+            signature={**mxfp8_sig_base, "q_ptr": q_ty},
+            constexprs={"LAYOUT_ID": 1, "BLOCK_K": 32, "FP8_IS_FNUZ": is_fnuz, "BLOCKS_PER_CTA": 8},
+        )
+        comp_mx = triton.compile(src_mx, target=tgt, options={"num_warps": 2, "num_stages": 1})
+        _assert_zero_spills(comp_mx, f"dirty_requant_mxfp8_fnuz={is_fnuz}@{lbl}")
+        if not is_fnuz:
+            src_nv = ASTSource(
+                fn=_dirty_requant_nvfp4_kernel,
+                signature=nvfp4_sig,
+                constexprs={"LAYOUT_ID": 1, "BLOCK_PAIRS": 8, "BLOCKS_PER_CTA": 16},
+            )
+            comp_nv = triton.compile(src_nv, target=tgt, options={"num_warps": 2, "num_stages": 1})
+            _assert_zero_spills(comp_nv, f"dirty_requant_nvfp4@{lbl}")

@@ -655,7 +655,9 @@ def enable_fast_full_ft(
     preset_enable_anchor = bool(pcfg.get("enable_anchor_default", False))
 
     total_params = _dedup_param_count(model)
-    merged_anchor_kwargs = dict(anchor_kwargs or {})
+    merged_anchor_kwargs = dict(pcfg.get("anchor_config") or {})
+    if anchor_kwargs:
+        merged_anchor_kwargs.update(anchor_kwargs)
     if anchor_decay is None and anchor_kwargs is None:
         want_anchor = preset_enable_anchor
         enable_anchor_arg: bool | None = None

@@ -145,9 +145,10 @@ def try_launch_plugin_single(
         stream=None,
         use_cautious=bool(use_cautious),
         m_nf4_sr=bool(optimizer.m_nf4_sr),
-        cautious_max_scale=c_max,
-        cautious_min_phi=cautious_scale_to_min_phi(c_max),
     )
+    if bool(getattr(bk, "supports_cautious_max_scale", False)):
+        kw["cautious_max_scale"] = c_max
+        kw["cautious_min_phi"] = cautious_scale_to_min_phi(c_max)
     bk.step_single(**filter_opt_kwargs(bk, "step_single", kw))
     if capturable:
         assert ok_lr is not None

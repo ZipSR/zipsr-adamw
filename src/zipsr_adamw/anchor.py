@@ -106,6 +106,7 @@ class HostAnchorW0:
         self.sr_seed = int(sr_seed)
         self._step_count: int = 0
         self._hook_handle: Any | None = None
+        self._attached_opt_ref: Any = None
 
         self._names_by_pid: dict[int, str] = {}
         self._params_by_name: dict[str, nn.Parameter] = {}
@@ -213,10 +214,23 @@ class HostAnchorW0:
         if self._hook_handle is not None:
             self._hook_handle.remove()
             self._hook_handle = None
+        opt_ref = getattr(self, "_attached_opt_ref", None)
+        opt = opt_ref() if opt_ref is not None else None
+        if opt is not None:
+            plugins = getattr(opt, "_plugins", None)
+            if isinstance(plugins, dict) and plugins.get(self.name) is self:
+                plugins.pop(self.name, None)
+        self._attached_opt_ref = None
 
     def on_attach(self, optimizer: Any) -> None:
         """Attach via `ZipSRPlugin` (dispatched at outer `step()` boundary)."""
-        del optimizer
+        import weakref
+
+        self.detach()
+        try:
+            self._attached_opt_ref = weakref.ref(optimizer)
+        except TypeError:
+            self._attached_opt_ref = lambda: optimizer
 
     def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
         del optimizer, step_ctx
@@ -231,12 +245,16 @@ class HostAnchorW0:
         del optimizer, param, group, stats
 
     def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
-        del step_ctx
+        if step_ctx.has_nonfinite:
+            return
         self.apply_pull(optimizer, force=False)
 
     def on_detach(self, optimizer: Any) -> None:
         del optimizer
-        self.detach()
+        if self._hook_handle is not None:
+            self._hook_handle.remove()
+            self._hook_handle = None
+        self._attached_opt_ref = None
 
     def close(self) -> None:
         """Detach hooks and release all host anchor tensors and param references (`RT1-18`)."""

@@ -482,7 +482,11 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
     ) -> None:
         if target_mode not in _ALLOWED_TARGET_MODES:
             raise ValueError(f"target_mode must be one of {_ALLOWED_TARGET_MODES}, got {target_mode!r}.")  # fmt: skip
-        if isinstance(monitor_patience, bool) or not isinstance(monitor_patience, int) or monitor_patience < 1:
+        if (
+            isinstance(monitor_patience, bool)
+            or not isinstance(monitor_patience, int)
+            or monitor_patience < 1
+        ):
             raise ValueError(f"monitor_patience must be a positive int, got {monitor_patience!r}.")
         self.target_mode = target_mode
         self.switch_at_fraction = _validate_opt_bound("switch_at_fraction", switch_at_fraction, allow_zero=False, allow_one=True)  # fmt: skip
@@ -499,22 +503,34 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
         self._last_monitor_step: float | None = None
         self.last_switch_report: dict[str, Any] | None = None
 
-    def _check_monitor_trigger(self, opt: Any, progress: float | None) -> bool:
+    def _check_monitor_trigger(self, opt: Any, progress: float | None, max_steps: int) -> bool:
         if self.switch_at_sub_ulp_ratio is None and self.switch_at_flip_ratio_below is None:
             return False
-        if progress is not None and progress < self.min_switch_fraction:
+        if progress is None or max_steps <= 0 or progress < self.min_switch_fraction:
             return False
         row = getattr(getattr(opt, "monitor", None), "last_flushed_row", None)
         if not isinstance(row, dict):
             return False
         sid = row.get("step")
-        if sid is not None and sid == self._last_monitor_step:
+        if sid is not None and (
+            sid == self._last_monitor_step or (float(sid) / max_steps) < self.min_switch_fraction
+        ):
             return False
         self._last_monitor_step = sid
         sub_v = row.get("zipsr/sub_ulp_update_ratio")
         flip_v = row.get("zipsr/step_weight_flip_ratio")
-        hit_sub = self.switch_at_sub_ulp_ratio is not None and isinstance(sub_v, (int, float)) and float(sub_v) >= self.switch_at_sub_ulp_ratio
-        hit_flip = self.switch_at_flip_ratio_below is not None and isinstance(flip_v, (int, float)) and float(flip_v) <= self.switch_at_flip_ratio_below
+        hit_sub = (
+            self.switch_at_sub_ulp_ratio is not None
+            and isinstance(sub_v, (int, float))
+            and math.isfinite(float(sub_v))
+            and float(sub_v) >= self.switch_at_sub_ulp_ratio
+        )
+        hit_flip = (
+            self.switch_at_flip_ratio_below is not None
+            and isinstance(flip_v, (int, float))
+            and math.isfinite(float(flip_v))
+            and float(flip_v) <= self.switch_at_flip_ratio_below
+        )
         self._monitor_hits = (self._monitor_hits + 1) if (hit_sub or hit_flip) else 0
         return self._monitor_hits >= self.monitor_patience
 
@@ -542,7 +558,7 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
             else:
                 by_frac = self.switch_at_fraction is not None and progress is not None and progress >= self.switch_at_fraction  # fmt: skip
                 by_lr = self.switch_at_lr_ratio is not None and cur_lr is not None and self._peak_lr > 0.0 and cur_lr < self._peak_lr and cur_lr <= self._peak_lr * self.switch_at_lr_ratio  # fmt: skip
-                by_monitor = self._check_monitor_trigger(opt, progress)
+                by_monitor = self._check_monitor_trigger(opt, progress, max_steps)
                 if by_frac or by_lr or by_monitor:
                     self.last_switch_report = opt.switch_mode(self.target_mode)
                     self._switched = True

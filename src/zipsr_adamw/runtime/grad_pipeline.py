@@ -253,6 +253,34 @@ def _is_float8_dtype(dt: torch.dtype) -> bool:
     return str(dt).startswith("torch.float8")
 
 
+def _check_sib_guard(ctrl: Any, optimizer: Any, allow_sib: bool, guard: Any) -> None:
+    ctrl_bk = getattr(ctrl, "_backend", ctrl)
+    if type(ctrl_bk).__name__ == "FSDP2StepInBackwardController":
+        raise ValueError(
+            "NonFiniteGradGuard is incompatible with FSDP2StepInBackwardController "
+            "(finish_step() does not compute per-shard lr_scale or dispatch on_step_post)."
+        )
+    if not allow_sib:
+        raise ValueError(
+            "NonFiniteGradGuard is incompatible with step_in_backward=True "
+            "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
+        )
+    if getattr(ctrl, "scaler", None) is not None or getattr(optimizer, "_grad_scaler", None) is not None:  # fmt: skip
+        raise ValueError(
+            "NonFiniteGradGuard(step_in_backward_mode='per_tensor') cannot be combined with "
+            "torch.amp.GradScaler (requires global unscale)."
+        )
+    if guard is not None and not getattr(guard, "_warned_sib_per_tensor", False):
+        guard._warned_sib_per_tensor = True
+        warnings.warn(
+            "NonFiniteGradGuard(step_in_backward_mode='per_tensor'): without ZDR2, in-place "
+            "BF16-SR and 4-bit updates from earlier layers are irreversible; this mode skips "
+            "only non-finite individual tensors (not global atomic rollback).",
+            UserWarning,
+            stacklevel=4,
+        )
+
+
 def _check_not_capturable(
     optimizer: Any,
     *,
@@ -272,31 +300,14 @@ def _check_not_capturable(
                 "(CUDA Graph replay cannot branch on host skip_step)."
             )
     ctrl = getattr(optimizer, "_step_controller", None)
-    is_sib = ctrl is not None and (
+    ctrl_bk = getattr(ctrl, "_backend", ctrl) if ctrl is not None else None
+    if ctrl is not None and (
         bool(getattr(ctrl, "step_in_backward", False))
         or getattr(ctrl, "accum_mode", None) == "step_in_backward"
-        or bool(getattr(getattr(ctrl, "_backend", None), "step_in_backward", False))
-    )
-    if is_sib:
-        if not allow_step_in_backward:
-            raise ValueError(
-                "NonFiniteGradGuard is incompatible with step_in_backward=True "
-                "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
-            )
-        if getattr(ctrl, "scaler", None) is not None or getattr(optimizer, "_grad_scaler", None) is not None:
-            raise ValueError(
-                "NonFiniteGradGuard(step_in_backward_mode='per_tensor') cannot be combined with "
-                "torch.amp.GradScaler (requires global unscale)."
-            )
-        if guard is not None and not getattr(guard, "_warned_sib_per_tensor", False):
-            guard._warned_sib_per_tensor = True
-            warnings.warn(
-                "NonFiniteGradGuard(step_in_backward_mode='per_tensor'): without ZDR2, in-place "
-                "BF16-SR and 4-bit updates from earlier layers are irreversible; this mode skips "
-                "only non-finite individual tensors (not global atomic rollback).",
-                UserWarning,
-                stacklevel=3,
-            )
+        or bool(getattr(ctrl_bk, "step_in_backward", False))
+        or type(ctrl_bk).__name__ == "FSDP2StepInBackwardController"
+    ):
+        _check_sib_guard(ctrl, optimizer, allow_step_in_backward, guard)
     if torch.cuda.is_available():
         try:
             capturing = bool(torch.cuda.is_current_stream_capturing())
@@ -529,9 +540,15 @@ class NonFiniteGradGuard:
         del optimizer, param, group, stats
 
     def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
-        if self.step_in_backward_mode != "per_tensor":
+        is_sib_ctx = bool(step_ctx.metadata.get("step_in_backward"))
+        if self.step_in_backward_mode != "per_tensor" and not is_sib_ctx:
             return
-        if not step_ctx.metadata.get("step_in_backward") and not step_ctx.has_nonfinite:
+        _check_not_capturable(
+            optimizer,
+            allow_step_in_backward=(self.step_in_backward_mode == "per_tensor"),
+            guard=self,
+        )
+        if not is_sib_ctx and not step_ctx.has_nonfinite:
             return
         self.checked_steps += 1
         if step_ctx.has_nonfinite:

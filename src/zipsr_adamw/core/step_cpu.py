@@ -61,17 +61,21 @@ def apply_cautious_block128(
     block_size: int = ADAMW4BIT_BLOCK_SIZE,
     cautious_max_scale: float | None = None,
 ) -> torch.Tensor:
-    """Apply block-128 cautious sign-agreement masking with density rescaling."""
-    n_blk = upd.numel() // block_size
-    m_2d = m_new.view(n_blk, block_size)
-    g_2d = g.view(n_blk, block_size)
-    cm = ((m_2d * g_2d) > 0.0).to(dtype=torch.float32)
-    act = torch.clamp(cm.sum(dim=1, keepdim=True), min=1.0)
-    scale = float(block_size) / act
+    """Apply block-128 cautious sign-agreement masking with density rescaling (tail-safe)."""
+    n_el = upd.numel()
+    if n_el == 0:
+        return upd
+    rem, n_blk = n_el % block_size, (n_el + block_size - 1) // block_size
+    pad = (block_size - rem) if rem else 0
+    _blk = lambda t: (torch.cat([t, t.new_zeros(pad)]) if pad else t).view(n_blk, block_size)  # noqa: E731
+    cm = ((_blk(m_new) * _blk(g)) > 0.0).to(dtype=torch.float32)
+    lens = cm.new_full((n_blk, 1), float(block_size))
+    if rem:
+        lens[-1, 0] = float(rem)
+    scale = lens / torch.clamp(cm.sum(dim=1, keepdim=True), min=1.0)
     if cautious_max_scale is not None:
         scale = torch.clamp(scale, max=float(cautious_max_scale))
-    scaled = upd.view(n_blk, block_size) * cm * scale
-    return scaled.reshape(-1)
+    return (_blk(upd) * cm * scale).reshape(-1)[:n_el]
 
 
 def writeback_bf16_policy(
@@ -288,7 +292,7 @@ def step_fp32_state_param(
         v.mul_(b2).addcmul_(g_f32, g_f32, value=1.0 - b2)
     den = torch.sqrt(torch.clamp(v, min=0.0)) * inv_sqrt_bc2 + eps
     upd = (m / (bc1 if not isinstance(bc1, torch.Tensor) else torch.clamp(bc1, min=1e-30))) / den
-    if use_cautious and upd.numel() >= block_size and upd.numel() % block_size == 0:
+    if use_cautious and upd.numel() > 0:
         upd = apply_cautious_block128(
             upd.reshape(-1),
             m.reshape(-1),

@@ -100,6 +100,7 @@ class ZipsrEmb32StepController:
 
         self._params: list[nn.Parameter] = [p for p in model.parameters() if p.requires_grad]
         self._params_by_id: dict[int, nn.Parameter] = {id(p): p for p in self._params}
+        self._param_pos_by_id: dict[int, int] = {id(p): i for i, p in enumerate(self._params)}
         self._fp32_grads: dict[int, torch.Tensor] = {}
         self._touched_ids: set[int] = set()
         self._hook_handles: list[Any] = []
@@ -132,14 +133,26 @@ class ZipsrEmb32StepController:
 
     def _validate_step_in_backward(self) -> None:
         base_opt_chk: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
+        if self.scaler is not None or getattr(base_opt_chk, "_grad_scaler", None) is not None:
+            raise ValueError(
+                "step_in_backward=True cannot be combined with GradScaler (requires global unscale)."
+            )
         for pl in (getattr(base_opt_chk, "_plugins", None) or {}).values():
-            if type(pl).__name__ == "NonFiniteGradGuard" and getattr(
-                pl, "step_in_backward_mode", "reject"
-            ) != "per_tensor":
-                raise ValueError(
-                    "step_in_backward=True is incompatible with NonFiniteGradGuard "
-                    "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
-                )
+            if type(pl).__name__ == "NonFiniteGradGuard":
+                if getattr(pl, "step_in_backward_mode", "reject") != "per_tensor":
+                    raise ValueError(
+                        "step_in_backward=True is incompatible with NonFiniteGradGuard "
+                        "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
+                    )
+                if not getattr(pl, "_warned_sib_per_tensor", False):
+                    pl._warned_sib_per_tensor = True
+                    warnings.warn(
+                        "NonFiniteGradGuard(step_in_backward_mode='per_tensor'): without ZDR2, in-place "
+                        "BF16-SR and 4-bit updates from earlier layers are irreversible; this mode skips "
+                        "only non-finite individual tensors (not global atomic rollback).",
+                        UserWarning,
+                        stacklevel=3,
+                    )
         if self.max_grad_norm is not None and not self.lagged_global_clip:
             raise ValueError(
                 "step_in_backward=True is incompatible with global max_grad_norm; "
@@ -156,10 +169,6 @@ class ZipsrEmb32StepController:
         if self.ddp_controller is not None:
             raise ValueError(
                 "step_in_backward=True cannot be combined with DDPTransientFP32GradController."
-            )
-        if self.scaler is not None:
-            raise ValueError(
-                "step_in_backward=True cannot be combined with GradScaler (requires global unscale)."
             )
         ddp_cls = nn.parallel.DistributedDataParallel
         if isinstance(self.model, ddp_cls) or any(
@@ -268,14 +277,17 @@ class ZipsrEmb32StepController:
         self._final_step_touched_pids.clear()
 
     def _per_tensor_guard(self) -> Any:
-        plugins = getattr(self.optimizer, "_plugins", None)
-        if not isinstance(plugins, dict):
-            return None
-        for pl in plugins.values():
-            if type(pl).__name__ == "NonFiniteGradGuard" and getattr(
-                pl, "step_in_backward_mode", "reject"
-            ) == "per_tensor":
-                return pl
+        base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
+        for opt_obj in (self.optimizer, base_opt):
+            plugins = getattr(opt_obj, "_plugins", None)
+            if not isinstance(plugins, dict):
+                continue
+            for pl in plugins.values():
+                if (
+                    type(pl).__name__ == "NonFiniteGradGuard"
+                    and getattr(pl, "step_in_backward_mode", "reject") == "per_tensor"
+                ):
+                    return pl
         return None
 
     def _per_tensor_nonfinite_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
@@ -283,11 +295,12 @@ class ZipsrEmb32StepController:
             return None
         g_f32 = g_used if g_used.dtype is torch.float32 else g_used.float()
         is_fin = torch.isfinite(torch.linalg.vector_norm(g_f32))
-        nf_f = (~is_fin).to(device=g_used.device, dtype=torch.float32)
-        if self._step_has_nonfinite_t is None or self._step_has_nonfinite_t.device != g_used.device:
-            self._step_has_nonfinite_t = torch.zeros((), dtype=torch.float32, device=g_used.device)
-        if self._step_nf_count_t is None or self._step_nf_count_t.device != g_used.device:
-            self._step_nf_count_t = torch.zeros((), dtype=torch.float32, device=g_used.device)
+        cdev = self._clip_device
+        nf_f = (~is_fin).to(device=cdev, dtype=torch.float32)
+        if self._step_has_nonfinite_t is None or self._step_has_nonfinite_t.device != cdev:
+            self._step_has_nonfinite_t = torch.zeros((), dtype=torch.float32, device=cdev)
+        if self._step_nf_count_t is None or self._step_nf_count_t.device != cdev:
+            self._step_nf_count_t = torch.zeros((), dtype=torch.float32, device=cdev)
         self._step_has_nonfinite_t.copy_(torch.maximum(self._step_has_nonfinite_t, nf_f))
         self._step_nf_count_t.add_(nf_f)
         return is_fin.to(device=g_used.device, dtype=torch.float32)
@@ -489,13 +502,9 @@ class ZipsrEmb32StepController:
                             else:
                                 self.optimizer.step_single_param(param, grad_override=g_override)
                         if hasattr(self.optimizer, "prefetch_param"):
-                            # Prefetch the preceding parameter in model order (approximate backward order).
-                            try:
-                                p_pos = self._params.index(param)
-                                if p_pos > 0:
-                                    self.optimizer.prefetch_param(self._params[p_pos - 1])
-                            except ValueError:
-                                pass
+                            p_pos = self._param_pos_by_id.get(pid)
+                            if p_pos is not None and p_pos > 0:
+                                self.optimizer.prefetch_param(self._params[p_pos - 1])
                         self._touched_ids.discard(pid)
                         return
 
@@ -762,30 +771,43 @@ class ZipsrEmb32StepController:
                 )
             from .core.runtime_hooks import finish_opt_monitor
 
+            base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
             if hasattr(self.optimizer, "_global_step"):
                 self.optimizer._global_step = int(getattr(self.optimizer, "_global_step", 0)) + 1
-            plugins = getattr(self.optimizer, "_plugins", None)
-            if plugins:
-                from .core.runtime_hooks import StepContext
-
-                s_ctx = StepContext(
-                    step=int(getattr(self.optimizer, "_global_step", 0)),
-                    has_nonfinite=nf_detected,
-                    metadata={"step_in_backward": True, "nonfinite_tensor_count": nf_cnt},
-                )
-                for _plugin in list(plugins.values()):
-                    _plugin.on_step_post(self.optimizer, s_ctx)
+            if base_opt is not self.optimizer and hasattr(base_opt, "_global_step"):
+                base_opt._global_step = int(getattr(base_opt, "_global_step", 0)) + 1
             mon_sib = (
                 self.monitor
                 if self.monitor is not None
-                else getattr(self.optimizer, "monitor", None)
+                else getattr(base_opt, "monitor", getattr(self.optimizer, "monitor", None))
             )
-            if mon_sib is not None and getattr(mon_sib, "enabled", True):
-                if not getattr(self.optimizer, "_monitor_step_begun", False):
-                    from .core.runtime_hooks import begin_opt_monitor
+            try:
+                plugins = getattr(base_opt, "_plugins", None)
+                if not plugins and base_opt is not self.optimizer:
+                    plugins = getattr(self.optimizer, "_plugins", None)
+                if plugins:
+                    from .core.runtime_hooks import StepContext
 
-                    begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
-                finish_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
+                    s_ctx = StepContext(
+                        step=int(getattr(base_opt, "_global_step", 0)),
+                        has_nonfinite=nf_detected,
+                        metadata={"step_in_backward": True, "nonfinite_tensor_count": nf_cnt},
+                    )
+                    for _plugin in list(plugins.values()):
+                        _plugin.on_step_post(base_opt, s_ctx)
+                if mon_sib is not None and getattr(mon_sib, "enabled", True):
+                    if not getattr(base_opt, "_monitor_step_begun", False):
+                        from .core.runtime_hooks import begin_opt_monitor
+
+                        begin_opt_monitor(base_opt, fallback_monitor=self.monitor)
+                    finish_opt_monitor(base_opt, fallback_monitor=self.monitor)
+            finally:
+                if hasattr(base_opt, "_monitor_step_begun"):
+                    base_opt._monitor_step_begun = False
+                if base_opt is not self.optimizer and hasattr(
+                    self.optimizer, "_monitor_step_begun"
+                ):
+                    self.optimizer._monitor_step_begun = False
             out: dict[str, Any] = {
                 "step_in_backward": True,
                 "grad_norm": None,

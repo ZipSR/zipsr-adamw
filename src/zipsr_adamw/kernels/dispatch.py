@@ -25,6 +25,7 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 
+from ..core.config import resolve_fp32_island_cautious
 from ..core.primitives import (  # fmt: skip
     has_non_dim0_shard,
     is_dtensor,
@@ -399,18 +400,7 @@ def enqueue_fp32_step_item(
     global_idx: int, *, lr: float | torch.Tensor, b1: float, b2: float, eps: float, wd: float,
 ) -> None:  # fmt: skip
     """Route an FP32-state parameter into `_foreach_*` buckets or fallback list."""
-    isl_c = getattr(optimizer, "fp32_island_cautious", None)
-    if isl_c is False:
-        use_cautious = False
-    elif isl_c is True:
-        use_cautious = bool(
-            optimizer.use_cautious
-            and p_local.ndim >= 2
-            and not bool(group.get("cautious_exempt", False))
-            and id(p) not in optimizer.exempt_cautious_param_ids
-        )
-    else:
-        use_cautious = optimizer._should_apply_cautious(p, group)
+    use_cautious = resolve_fp32_island_cautious(optimizer, p, p_local, group)
     eff_mode = optimizer._effective_weight_mode(p_local, group)
     can_foreach = (
         (p_local.dtype is torch.float32 or (p_local.dtype is torch.bfloat16 and eff_mode == WEIGHT_MODE_BF16_SR_NOECO))

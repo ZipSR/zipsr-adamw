@@ -286,13 +286,20 @@ def has_external_kernel_backends() -> bool:
     return any(bk.name != _BUILTIN_TRITON.name for bk in discover_kernel_backends())
 
 
+def _safe_sig_params(fn: Any) -> Any:
+    try:
+        return inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+
+
 @functools.lru_cache(maxsize=64)
 def _opt_kw_drop_mask(bk_cls: Any, method_name: str) -> frozenset[str]:
     fn = getattr(bk_cls, method_name, None)
     if fn is None:
         return frozenset()
-    ps = inspect.signature(fn).parameters
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()):
+    ps = _safe_sig_params(fn)
+    if ps is None or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()):
         return frozenset()
     return frozenset(k for k in _OPT_KW_KEYS if k not in ps)
 
@@ -306,7 +313,9 @@ def filter_opt_kwargs(bk: Any, method_name: str, kw: dict[str, Any]) -> dict[str
         fn = getattr(bk, method_name, None)
         if fn is None:
             return kw
-        ps = inspect.signature(fn).parameters
+        ps = _safe_sig_params(fn)
+        if ps is None:
+            return kw
         has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
         drop = frozenset() if has_vk else frozenset(k for k in _OPT_KW_KEYS if k not in ps)  # fmt: skip
     return kw if not drop else {k: v for k, v in kw.items() if k not in drop}
@@ -374,8 +383,8 @@ class _KwMultiTensorBridge:
             "weight_mode": weight_mode,
             "use_cautious": bool(use_cautious),
         }
-        ps = inspect.signature(self._inner.prepare_multi).parameters
-        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()):
+        ps = _safe_sig_params(self._inner.prepare_multi)
+        if ps is not None and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()):
             prep_kw = {k: v for k, v in prep_kw.items() if k in ps}
         return self._inner.prepare_multi(**prep_kw)
 
@@ -423,8 +432,8 @@ class _KwMultiTensorBridge:
         buckets: dict[tuple[float, int], list[int]] = {}
         for idx, (wd_val, sd_val) in enumerate(zip(wds, seeds_u64, strict=True)):
             buckets.setdefault((float(wd_val), int(sd_val) & 0xFFFFFFFFFFFFFFFF), []).append(idx)
-        ps = inspect.signature(self._inner.step_multi).parameters
-        has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
+        ps = _safe_sig_params(self._inner.step_multi)
+        has_vk = ps is None or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
         params_all, states_all, pids_all, plans = (
             handle["params"],
             handle["states"],
@@ -491,7 +500,8 @@ def adapt_kw_multitensor_backend(bk: Any) -> Any:
     sm = getattr(bk, "step_multi", None)
     if not callable(pm) or not callable(sm):
         return bk
-    if "m_qs" in inspect.signature(pm).parameters:
+    ps = _safe_sig_params(pm)
+    if ps is not None and "m_qs" in ps:
         return _KwMultiTensorBridge(bk)
     return bk
 
@@ -505,7 +515,9 @@ def _call_supports(bk: ZipSRKernelBackend, kw: dict[str, Any]) -> bool:
 
 
 def _supports_allows(bk: ZipSRKernelBackend, kw: dict[str, Any]) -> bool:
-    ps = inspect.signature(bk.supports).parameters
+    ps = _safe_sig_params(bk.supports)
+    if ps is None:
+        return True
     has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
     drop = {k for k in ("use_cautious", "m_nf4_sr") if not has_vk and k not in ps}
     if ("use_cautious" in drop and not kw["use_cautious"]) or ("m_nf4_sr" in drop and kw["m_nf4_sr"]):  # fmt: skip

@@ -117,7 +117,7 @@
 
   <rect x="1058" y="380" width="110" height="68" rx="6" fill="#14161E" stroke="#3D455E" stroke-width="1.2"/>
   <text class="mono" x="1113" y="408" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ECEEF4">tools/</text>
-  <text class="mono" x="1113" y="428" text-anchor="middle" font-size="10.5" fill="#848CA0">KUnit · calc</text>
+  <text class="mono" x="1113" y="428" text-anchor="middle" font-size="10.5" fill="#848CA0">zipsr_calc</text>
 
   <text class="mono" x="596" y="478" font-size="11" fill="#9AA1B2">B200 sleek 202.72 us  ·  ROCm: RX 7800 XT (0 spills)  ·  CTRL-EPLB 12/12 TLC</text>
 
