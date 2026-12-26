@@ -108,8 +108,9 @@ if _TRITON_AVAILABLE:
 
     @triton.jit
     def _quant_e2m1_codes(x):
-        sign = tl.where(x < 0.0, 8, 0)
-        ax = tl.minimum(tl.abs(x), 6.0)
+        x_f32 = x.to(tl.float32)
+        sign = tl.where(x_f32.to(tl.int32, bitcast=True) < 0, 8, 0)
+        ax = tl.minimum(tl.abs(x_f32), 6.0)
         mag = tl.where(ax > 0.25, 1, 0)
         mag = tl.where(ax >= 0.75, 2, mag)
         mag = tl.where(ax > 1.25, 3, mag)
