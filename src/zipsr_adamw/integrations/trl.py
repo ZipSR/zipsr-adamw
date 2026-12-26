@@ -27,8 +27,8 @@ from typing import Any, Literal
 
 import torch
 
-from ..distributed.cpu_offload import CPUOffloadZipSR
-from ..distributed.expert_pager import ExpertPagedZipSR
+from ..core.runtime_hooks import get_expert_pager_cls
+from ..distributed.pager import CPUOffloadZipSR
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..runtime.builder import build_zipsr_adamw
 from .hf_trainer import compute_chunked_ce_loss, resolve_base_and_lm_head
@@ -88,7 +88,7 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
                 else bool(opt.expert_chunked_3d)
             )
             if use_paged:
-                opt = ExpertPagedZipSR(
+                opt = get_expert_pager_cls()(
                     opt,
                     model=trainer.model,
                     page_mode=cfg.page_mode,

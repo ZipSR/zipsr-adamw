@@ -24,8 +24,8 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.distributed import ExpertPagedZipSR
-from zipsr_adamw.distributed.cpu_offload import SLAB_ALIGNMENT_BYTES
+from zipsr_adamw.distributed.pager import SLAB_ALIGNMENT_BYTES
+from zipsr_adamw.staging.moe_pager import ExpertPagedZipSR
 
 
 class _MockQwen3MoeExperts(nn.Module):

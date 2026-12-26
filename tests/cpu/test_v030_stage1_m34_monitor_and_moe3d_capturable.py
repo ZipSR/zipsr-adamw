@@ -32,7 +32,7 @@ import torch.nn as nn
 
 import zipsr_adamw
 from zipsr_adamw.controller import ZipsrEmb32StepController
-from zipsr_adamw.distributed.expert_pager import ExpertPagedZipSR
+from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.kernels.triton_moe3d import (
     _MOE3D_CUSTOM_OP_MODE,

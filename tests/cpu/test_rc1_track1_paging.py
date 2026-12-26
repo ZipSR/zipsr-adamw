@@ -24,9 +24,9 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.distributed import ExpertPagedZipSR
-from zipsr_adamw.distributed.cpu_offload import _AlignedSlabPool
-from zipsr_adamw.distributed.moe_weight_hooks import (
+from zipsr_adamw.distributed.pager import _AlignedSlabPool
+from zipsr_adamw.staging.moe_pager import ExpertPagedZipSR
+from zipsr_adamw.staging.moe_pager.moe_weight_hooks import (
     _offsets_to_topk_index_weights,
     attach_dual_paged_moe_hooks,
 )

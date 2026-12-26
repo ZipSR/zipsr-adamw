@@ -38,6 +38,7 @@ from .chunked_ce_impl import (
     _fsdp2_unshard_submodules,
     _get_fsdp2_reshard_after_forward,
     _is_fast_linear,
+    _is_plain_linear,  # noqa: F401
     _resolve_chunk_size,
     _restore_fsdp2_reshard_after_forward,
 )

@@ -28,7 +28,7 @@ from ..controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
 from ..core.config import KernelConfig, MoEConfig, PrecisionConfig, resolve_optimizer_configs
 from ..core.grouping_policy import is_inside_repeating_block as _is_inside_repeating_block
 from ..core.primitives import unwrap_local
-from ..distributed.ddp_controller import DDPTransientFP32GradController
+from ..distributed.mesh_ddp import DDPTransientFP32GradController
 from ..grouping import (
     _SSM_FP32_TOKENS,
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,

@@ -27,8 +27,8 @@ import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
-from zipsr_adamw.distributed.cpu_offload import CPUOffloadZipSR
-from zipsr_adamw.distributed.expert_pager import ExpertPagedZipSR
+from zipsr_adamw.distributed.pager import CPUOffloadZipSR
+from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.grouping import split_zipsr_param_groups
 
 

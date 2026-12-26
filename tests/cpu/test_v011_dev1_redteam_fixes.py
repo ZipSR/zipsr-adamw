@@ -30,7 +30,7 @@ import torch.nn as nn
 import zipsr_adamw
 import zipsr_adamw.distributed as zdist
 from zipsr_adamw.core import primitives as _device
-from zipsr_adamw.distributed.cpu_offload import CPUOffloadZipSR
+from zipsr_adamw.distributed.pager import CPUOffloadZipSR
 from zipsr_adamw.distributed.fsdp2_controller import FSDP2StepInBackwardController
 from zipsr_adamw.integrations import (
     ZipSRTrainerMixin,

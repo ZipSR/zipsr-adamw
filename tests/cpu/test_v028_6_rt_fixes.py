@@ -27,12 +27,12 @@ import torch.nn as nn
 
 from zipsr_adamw.controller import ZipsrEmb32StepController
 from zipsr_adamw.core.step_cpu import step_moe3d_cpu_ref
-from zipsr_adamw.distributed.cpu_offload import CPUOffloadZipSR
-from zipsr_adamw.distributed.dcp_fdp_writer import (
+from zipsr_adamw.distributed.pager import CPUOffloadZipSR
+from zipsr_adamw.staging.fdp_storage import (
     ZipSRIOUringFDPStorageReader,
     ZipSRIOUringFDPStorageWriter,
 )
-from zipsr_adamw.distributed.iouring_fdp import validate_io_alignment
+from zipsr_adamw.staging.fdp_storage.iouring_fdp import validate_io_alignment
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.integrations.tail_switch import ZipSRTailSwitchCallback, _unwrap_zipsr_optimizer
 from zipsr_adamw.kernels.backend import (
@@ -478,7 +478,7 @@ def test_rt2_p2_7_fdp_alignment_cap_and_fd_leak_guard(tmp_path: Path) -> None:
 
     from torch.distributed.checkpoint.planner import LoadItemType, LoadPlan
 
-    from zipsr_adamw.distributed.dcp_fdp_writer import ZSlabLocator
+    from zipsr_adamw.staging.fdp_storage import ZSlabLocator
 
     class _FakeReq:
         type = LoadItemType.TENSOR
@@ -500,9 +500,9 @@ def test_rt2_p2_7_fdp_alignment_cap_and_fd_leak_guard(tmp_path: Path) -> None:
     planner = MagicMock()
     with (
         patch(
-            "zipsr_adamw.distributed.dcp_fdp_writer.AlignedBuffer", side_effect=OSError("ENOMEM")
+            "zipsr_adamw.staging.fdp_storage.AlignedBuffer", side_effect=OSError("ENOMEM")
         ),
-        patch("zipsr_adamw.distributed.dcp_fdp_writer.os.close", side_effect=track_close),
+        patch("zipsr_adamw.staging.fdp_storage.os.close", side_effect=track_close),
     ):
         with pytest.raises(OSError, match="ENOMEM"):
             reader.read_data(plan, planner)

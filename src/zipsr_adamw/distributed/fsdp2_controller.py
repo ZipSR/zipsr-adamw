@@ -43,7 +43,7 @@ from ..core.primitives import get_device_module, is_accelerator_tensor
 from ..core.primitives import is_dtensor as _is_dtensor
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..runtime.host_dma import create_device_stream
-from .cpu_offload import CPUOffloadZipSR
+from .pager import CPUOffloadZipSR
 
 ClipMode = Literal["agc_row", "ema_norm", "per_param_norm", "none"]
 NonFinitePolicy = Literal["raise", "warn"]

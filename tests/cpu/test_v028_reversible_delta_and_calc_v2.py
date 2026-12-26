@@ -54,7 +54,7 @@ from zipsr_calc.calc_spec import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CALC_PATH = REPO_ROOT / "src" / "zipsr_adamw" / "cli" / "calc.py"
+CALC_PATH = REPO_ROOT / "tools" / "zipsr_calc" / "zipsr_calc" / "calc.py"
 
 
 def _run_calc(*args: str) -> subprocess.CompletedProcess[str]:

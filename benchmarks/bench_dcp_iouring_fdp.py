@@ -34,11 +34,11 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.filesystem import FileSystemReader, FileSystemWriter
 
-from zipsr_adamw.distributed.dcp_fdp_writer import (
+from zipsr_adamw.staging.fdp_storage import (
     ZipSRIOUringFDPStorageReader,
     ZipSRIOUringFDPStorageWriter,
 )
-from zipsr_adamw.distributed.iouring_fdp import fsync_dir, fsync_fd, probe_iouring_fdp_capabilities
+from zipsr_adamw.staging.fdp_storage.iouring_fdp import fsync_dir, fsync_fd, probe_iouring_fdp_capabilities
 
 
 def _dir_bytes(path: Path) -> int:

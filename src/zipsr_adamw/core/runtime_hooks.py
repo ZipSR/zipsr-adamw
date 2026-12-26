@@ -562,6 +562,8 @@ __all__ = [
     "clear_step_provider",
     "finish_opt_monitor",
     "get_active_monitor_provider",
+    "get_dcp_storage_backend",
+    "get_expert_pager_cls",
     "get_cached_fp8",
     "get_delta_epilogue_launcher",
     "get_emb_rowv_ops",
@@ -580,6 +582,8 @@ __all__ = [
     "register_emb_rowv_ops",
     "register_fp8_epilogue_launcher",
     "register_param_names_in_groups",
+    "register_dcp_storage_backend",
+    "register_expert_pager_cls",
     "register_target_ema_launcher",
     "set_active_monitor_provider",
     "set_cached_fp8",
@@ -590,3 +594,52 @@ __all__ = [
     "set_step_provider",
     "stage_param_tags",
 ]
+
+
+_DCP_STORAGE_BACKENDS: dict[str, dict[str, Any]] = {}
+
+
+def register_dcp_storage_backend(
+    name: str,
+    *,
+    writer_cls: Any,
+    reader_cls: Any,
+    validate_io_alignment: Any = None,
+) -> None:
+    """Register an optional DCP storage backend without `distributed -> staging` imports."""
+    _DCP_STORAGE_BACKENDS[str(name)] = {
+        "writer_cls": writer_cls,
+        "reader_cls": reader_cls,
+        "validate_io_alignment": validate_io_alignment,
+    }
+
+
+def get_dcp_storage_backend(name: str) -> dict[str, Any]:
+    """Look up a registered optional DCP storage backend or fail closed."""
+    key = str(name)
+    spec = _DCP_STORAGE_BACKENDS.get(key)
+    if spec is None:
+        raise RuntimeError(
+            f"DCP storage backend {key!r} is not registered. "
+            "Import `zipsr_adamw.staging.fdp_storage` to register 'iouring_fdp'."
+        )
+    return spec
+
+
+_EXPERT_PAGER_CLS: Any = None
+
+
+def register_expert_pager_cls(cls: Any) -> None:
+    """Register the optional MoE expert pager class without `integrations -> staging` imports."""
+    global _EXPERT_PAGER_CLS
+    _EXPERT_PAGER_CLS = cls
+
+
+def get_expert_pager_cls() -> Any:
+    """Return the registered MoE expert pager class or fail closed."""
+    if _EXPERT_PAGER_CLS is None:
+        raise RuntimeError(
+            "ExpertPagedZipSR is not registered. "
+            "Import `zipsr_adamw.staging.moe_pager` to enable expert paging."
+        )
+    return _EXPERT_PAGER_CLS

@@ -12,7 +12,7 @@ import pytest
 
 STAGING_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = STAGING_ROOT / "src"
-CALC_PATH = SRC_ROOT / "zipsr_adamw" / "cli" / "calc.py"
+CALC_PATH = STAGING_ROOT / "tools" / "zipsr_calc" / "zipsr_calc" / "calc.py"
 HTML_PATH = STAGING_ROOT / "docs" / "calculator" / "index.html"
 UPSTREAM_DIR = STAGING_ROOT / "docs" / "upstream_prs"
 CROSSOVER_DIR = STAGING_ROOT.parent / "g4_bsz_crossover_2026-12-21" / "out"

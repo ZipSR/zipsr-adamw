@@ -486,7 +486,7 @@ def test_layer_paged_zipsr_cuda_staging_resident_and_lr_scale(
     import contextlib
 
     import zipsr_adamw.distributed.layer_pager as lp_mod
-    from zipsr_adamw.distributed.cpu_offload import _AlignedSlabSlot
+    from zipsr_adamw.distributed.pager import _AlignedSlabSlot
 
     torch.manual_seed(11)
     model = _ToyTransformer(vocab=64, d_model=64, n_layers=2, ffn_dim=128)
@@ -662,7 +662,10 @@ def test_layer_paged_zipsr_cuda_staging_resident_and_lr_scale(
     ) -> None:
         seen_paged["lr_scale_device"] = getattr(lr_scale, "device", None)
 
+    import zipsr_adamw.distributed.layer_pager_hooks as lp_hooks
+
     monkeypatch.setattr(lp_mod, "get_device_module", lambda _d: _FakeDevMod)
+    monkeypatch.setattr(lp_hooks, "get_device_module", lambda _d: _FakeDevMod)
     monkeypatch.setattr(pager, "_get_copy_streams", lambda _d: [_FakeStream()])
     monkeypatch.setattr(pager, "_slab_pool", _FakeSlabPool())
     monkeypatch.setattr(pager.base_optimizer, "_step_one_param", _spy_step_one_paged)

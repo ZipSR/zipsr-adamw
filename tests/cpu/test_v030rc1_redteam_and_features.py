@@ -42,7 +42,7 @@ from zipsr_adamw import (
 )
 from zipsr_adamw.distributed import async_dcp as async_dcp_mod
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
-from zipsr_adamw.distributed.mesh4d import clip_grad_norm_4d_mesh
+from zipsr_adamw.distributed.mesh_ddp import clip_grad_norm_4d_mesh
 from zipsr_adamw.distributed.replica_patrol import (
     HSDPReplicaHashPatrol,
     compute_tensor_fnv64_xor_ref,
