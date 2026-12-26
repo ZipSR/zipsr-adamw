@@ -531,7 +531,7 @@ def wise_ft_blend(
         if isinstance(w0_source, Mapping):
             state_src = w0_source
         else:
-            from .delta.apply import load_state_dict_source
+            from .sync.checkpoint_delta import load_state_dict_source
 
             state_src = load_state_dict_source(w0_source)
 

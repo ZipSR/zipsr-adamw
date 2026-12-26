@@ -40,7 +40,9 @@ from zipsr_adamw.distributed.moe_weight_hooks import _offsets_to_topk_index_weig
 from zipsr_adamw.distributed.replica_patrol import compute_tensor_fnv64_xor_ref
 from zipsr_adamw.grouping import is_moe_grouped_tensor
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.runtime.rlvr_sync import default_moe_weight_mapper
+from zipsr_adamw.sync.bridges import (
+    default_moe_weight_mapper,
+)
 from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig, ZipSRTitanOptimizer
 from zipsr_adamw.kernels.triton_moe3d import (
     init_moe3d_expert_state,

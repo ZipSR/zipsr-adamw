@@ -20,7 +20,7 @@ import types
 
 import pytest
 
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.delta_math import (
     check_sparse_plannable,
     compute_layout_signature,
     validate_sparse_delta_layout,

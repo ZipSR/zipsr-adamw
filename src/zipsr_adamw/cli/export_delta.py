@@ -137,7 +137,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    from ..delta.apply import apply_delta, export_delta
+    from ..sync.checkpoint_delta import apply_delta, export_delta
 
     if args.apply:
         if not args.delta:

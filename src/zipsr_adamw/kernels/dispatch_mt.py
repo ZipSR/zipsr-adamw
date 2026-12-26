@@ -520,7 +520,7 @@ def apply_target_ema_fp32_param(
         t_loc.copy_(torch.where(valid, torch.lerp(t_loc, s_f, alpha), t_loc))
     elif t_loc.dtype == torch.bfloat16:
         from ..quant import bf16_half_ulp_f32, fp32_to_bf16_sr_u16, pack_kahan_i8_rtn, philox4x32
-        from .primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
+        from ..core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
 
         step_val = int(getattr(optimizer, "_global_step", 0))
         fqn = get_param_name(p, optimizer) or str(getattr(target, "name", "") or id(p))

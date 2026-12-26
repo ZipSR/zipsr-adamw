@@ -238,7 +238,7 @@ def get_delta_epilogue_launcher() -> Callable[..., Any]:
     if _DELTA_EPILOGUE_LAUNCHER is None:
         raise RuntimeError(
             "Delta epilogue launcher is not registered. Import "
-            "`zipsr_adamw.kernels.epilogue_delta_ema` or `zipsr_adamw.runtime.delta_sync`."
+            "`zipsr_adamw.kernels.epilogue_delta_ema` or `zipsr_adamw.sync.delta_math`."
         )
     return _DELTA_EPILOGUE_LAUNCHER
 

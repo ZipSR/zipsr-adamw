@@ -44,7 +44,9 @@ from zipsr_adamw.kernels.muon_int8 import (
     _muon_bf16_sr_writeback_kernel,
     _muon_int8_momentum_prepare_kernel,
 )
-from zipsr_adamw.runtime.rlvr_sync import _sr_cast_fp32_to_bf16_triton_kernel
+from zipsr_adamw.sync.bridges import (
+    _sr_cast_fp32_to_bf16_triton_kernel,
+)
 from zipsr_adamw.kernels.backend import scan_kernel_spills
 from zipsr_adamw.kernels.triton_moe3d import zipsr_adamw_4bit_moe3d_v3_kernel
 from zipsr_adamw.kernels.triton_v3 import (

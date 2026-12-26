@@ -31,22 +31,26 @@ from zipsr_adamw.cli.calc_spec import (
     rl_fleet_input_from_preset,
     size_rl_fleet,
 )
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.bridges import (
+    build_vllm_sparse_patch_payload,
+    encode_sglang_sparse_named_tensors,
+)
+from zipsr_adamw.sync.delta_math import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_SIGNED_ULP_MOD16,
     DELTA_MODE_XOR_U16,
     AnchorFullSyncRequired,
     SparseTensorDelta,
-    VersionedDeltaRing,
     apply_signed_ulp_delta_inplace,
     bf16_to_mono_u16,
-    build_vllm_sparse_patch_payload,
     coalesce_signed_delta_patches,
     compute_signed_ulp_delta,
-    encode_sglang_sparse_named_tensors,
     invert_signed_delta_mod16,
     invert_sparse_delta,
     mono_u16_to_bf16_u16,
+)
+from zipsr_adamw.sync.ring import (
+    VersionedDeltaRing,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

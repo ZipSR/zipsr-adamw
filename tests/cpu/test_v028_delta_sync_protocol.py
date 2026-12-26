@@ -16,19 +16,23 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     allocate_delta_buffers,
     launch_zipsr_delta_epilogue_step,
 )
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.bridges import (
+    apply_vllm_sparse_patch,
+    build_vllm_sparse_patch_payload,
+    sglang_zipsr_sparse_weight_loader,
+)
+from zipsr_adamw.sync.delta_math import (
     CHECKPOINT_LAYOUT,
     REPACKED_MOE_LAYOUT,
     AnchorFullSyncRequired,
     SparseTensorDelta,
-    VersionedDeltaRing,
-    apply_vllm_sparse_patch,
     apply_xor_delta_inplace,
-    build_vllm_sparse_patch_payload,
     check_sparse_plannable,
     compress_delta_zstd1,
     decompress_delta_zstd1,
-    sglang_zipsr_sparse_weight_loader,
+)
+from zipsr_adamw.sync.ring import (
+    VersionedDeltaRing,
 )
 
 
@@ -138,9 +142,7 @@ def test_overwrite_and_xor_reconstruction_plus_vllm_sglang_bridges() -> None:
     assert torch.equal(w_mat, w_xr)
 
     # SGLang import path & custom-weight-loader contract (dense + sparse tuple)
-    mod_name, fn_name = "zipsr_adamw.runtime.delta_sync:sglang_zipsr_sparse_weight_loader".split(
-        ":"
-    )
+    mod_name, fn_name = "zipsr_adamw.sync.bridges:sglang_zipsr_sparse_weight_loader".split(":")
     loader = getattr(importlib.import_module(mod_name), fn_name)
     assert loader is sglang_zipsr_sparse_weight_loader
     m = nn.Linear(16, 32, bias=False).to(torch.bfloat16)

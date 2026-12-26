@@ -11,39 +11,40 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Runtime orchestration, builder, presets, DMA, FP8 caches, and EMA."""
+"""Runtime orchestration, builder, presets, DMA, FP8 caches, and EMA (lazy PEP 562)."""
 
 from __future__ import annotations
 
-from .builder import ZipSRBundle, build_zipsr_adamw, unfreeze_module_for_zipsr
-from .fp8_cache import FP8EpilogueTarget, attach_te_fp8_epilogue, attach_torchao_fp8_epilogue
-from .grad_guard import NonFiniteGradGuard
-from .grad_pipeline import GradPipeline
-from .host_dma import AsyncDMAEngine, HostMemoryBudget, PinnedSlabArena
-from .presets import PRESET_CONFIGS, build_zipsr_preset
-from .rlvr_sync import ZipSRWeightSync, default_moe_weight_mapper, sr_cast_fp32_to_bf16
-from .target_ema import TargetEMAEpilogueHandle, attach_target_encoder_ema_epilogue
-from .tensor_bucket import FlattenedTensorMetadata, ZipSRFlattenedTensorBucket
+import importlib
+from typing import Any
 
 __all__ = [
-    "AsyncDMAEngine",
-    "FP8EpilogueTarget",
-    "FlattenedTensorMetadata",
-    "GradPipeline",
-    "HostMemoryBudget",
-    "NonFiniteGradGuard",
-    "PRESET_CONFIGS",
-    "PinnedSlabArena",
-    "TargetEMAEpilogueHandle",
-    "ZipSRBundle",
-    "ZipSRFlattenedTensorBucket",
-    "ZipSRWeightSync",
-    "attach_target_encoder_ema_epilogue",
-    "attach_te_fp8_epilogue",
-    "attach_torchao_fp8_epilogue",
-    "build_zipsr_adamw",
-    "build_zipsr_preset",
-    "default_moe_weight_mapper",
-    "sr_cast_fp32_to_bf16",
-    "unfreeze_module_for_zipsr",
-]
+    "AsyncDMAEngine", "FP8EpilogueTarget", "GradPipeline", "HostMemoryBudget",
+    "NonFiniteGradGuard", "PRESET_CONFIGS", "PinnedSlabArena", "TargetEMAEpilogueHandle",
+    "ZipSRBundle", "attach_target_encoder_ema_epilogue", "attach_te_fp8_epilogue",
+    "attach_torchao_fp8_epilogue", "build_zipsr_adamw", "build_zipsr_preset",
+    "unfreeze_module_for_zipsr", "attach_nonfinite_grad_guard",
+]  # fmt: skip
+
+_MAP = {
+    ".builder": frozenset({"ZipSRBundle", "build_zipsr_adamw", "unfreeze_module_for_zipsr"}),
+    ".fp8_cache": frozenset({"FP8EpilogueTarget", "attach_te_fp8_epilogue", "attach_torchao_fp8_epilogue"}),
+    ".grad_guard": frozenset({"NonFiniteGradGuard", "attach_nonfinite_grad_guard"}),
+    ".grad_pipeline": frozenset({"GradPipeline"}),
+    ".host_dma": frozenset({"AsyncDMAEngine", "HostMemoryBudget", "PinnedSlabArena"}),
+    ".presets": frozenset({"PRESET_CONFIGS", "build_zipsr_preset"}),
+    ".target_ema": frozenset({"TargetEMAEpilogueHandle", "attach_target_encoder_ema_epilogue"}),
+}  # fmt: skip
+
+
+def __getattr__(name: str) -> Any:
+    for mod, names in _MAP.items():
+        if name in names:
+            val = getattr(importlib.import_module(mod, __name__), name)
+            globals()[name] = val
+            return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(list(globals().keys()) + __all__)

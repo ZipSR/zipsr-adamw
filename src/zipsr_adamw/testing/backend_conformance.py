@@ -38,7 +38,7 @@ from ..kernels.plugin_api import (
     make_step_scalars_0d,
 )
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
-from ..runtime.delta_sync import SparseTensorDelta, apply_xor_delta_inplace
+from ..sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
 from ..kernels.epilogue_delta_ema import allocate_delta_buffers
 
 

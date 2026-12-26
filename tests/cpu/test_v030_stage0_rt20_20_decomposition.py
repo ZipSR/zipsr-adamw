@@ -59,7 +59,7 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw.kernels.triton_v3 as tv3_mod
     import zipsr_adamw.optim as optim_mod
     import zipsr_adamw.runtime.builder as builder_mod
-    import zipsr_adamw.runtime.rlvr_sync as rlvr_mod
+    import zipsr_adamw.sync.bridges as rlvr_mod
 
     assert zipsr_adamw.__version__ == "0.2.8.6"
 
