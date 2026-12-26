@@ -42,6 +42,7 @@ from zipsr_adamw.sync.ring import VersionedDeltaRing
 _MOD16_MASK: int = 0xFFFF
 _UNIT_POS_U16: int = 1
 _UNIT_NEG_U16: int = 0xFFFF
+_VALID_COALESCE_BACKENDS: frozenset[str] = frozenset({"cpu", "auto", "gpu"})
 
 BranchRef = int | str | tuple[str, int]
 
@@ -133,6 +134,40 @@ def _build_surviving_patch(
     return SparseTensorDelta(name, surv_idx, surv_du, DELTA_MODE_SIGNED_ULP_MOD16), n_s
 
 
+def _validate_coalesce_backend(backend: str) -> str:
+    if backend not in _VALID_COALESCE_BACKENDS:
+        raise ValueError(
+            f"Unsupported coalesce backend {backend!r}; expected one of "
+            f"{sorted(_VALID_COALESCE_BACKENDS)}."
+        )
+    return backend
+
+
+def _coalesce_single_tensor_gpu(
+    name: str, grp: Sequence[SparseTensorDelta]
+) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
+    from zipsr_adamw.kernels.signed_delta_coalesce import gpu_coalesce_signed_ulp_u16
+
+    dev = grp[-1].indices_i32.device
+    all_idx = torch.cat(
+        [p.indices_i32.detach().to(device=dev, dtype=torch.int32) for p in grp],
+        dim=0,
+    )
+    all_du = torch.cat(
+        [p.values_u16.detach().to(device=dev, dtype=torch.uint16) for p in grp],
+        dim=0,
+    )
+    n_in = int(all_idx.numel())
+    if n_in == 0:
+        return None, (0, 0, 0, 0, 0, 0)
+    res = gpu_coalesce_signed_ulp_u16(all_idx, all_du)
+    n_s = int(res[0].numel())
+    patch = (
+        SparseTensorDelta(name, res[0], res[1], DELTA_MODE_SIGNED_ULP_MOD16) if n_s > 0 else None
+    )
+    return patch, (n_in, res[2], n_s, res[3], res[4], res[5])
+
+
 def _coalesce_single_tensor(
     name: str, grp: Sequence[SparseTensorDelta]
 ) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
@@ -151,6 +186,14 @@ def _coalesce_single_tensor(
     return patch, (int(all_idx.numel()), n_u, n_s, u_stats[0], u_stats[1], u_stats[2])
 
 
+def _dispatch_coalesce_tensor(
+    name: str, grp: Sequence[SparseTensorDelta], backend: str
+) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
+    if backend == "gpu" or (backend == "auto" and any(p.indices_i32.is_cuda for p in grp)):
+        return _coalesce_single_tensor_gpu(name, grp)
+    return _coalesce_single_tensor(name, grp)
+
+
 def _accumulate_stats(totals: list[int], stats: tuple[int, int, int, int, int, int]) -> None:
     for idx in range(6):
         totals[idx] += stats[idx]
@@ -161,13 +204,15 @@ def coalesce_signed_deltas_with_telemetry(
     *,
     from_ver: int = 0,
     to_ver: int = 0,
+    backend: str = "cpu",
 ) -> SignedCoalesceTelemetry:
     """Single-pass Z/65536Z coalescing with exact `+1/-1` ULP cancellation telemetry."""
+    resolved_backend = _validate_coalesce_backend(backend)
     grouped = _group_signed_patches(patches)
     merged: list[SparseTensorDelta] = []
     totals = [0, 0, 0, 0, 0, 0]
     for name, grp in grouped.items():
-        patch, stats = _coalesce_single_tensor(name, grp)
+        patch, stats = _dispatch_coalesce_tensor(name, grp, resolved_backend)
         if patch is not None:
             merged.append(patch)
         _accumulate_stats(totals, stats)
@@ -367,7 +412,7 @@ class WeightBranchTable:
         return patches
 
     def coalesce_signed_deltas_telemetry(
-        self, v_from: int, v_to: int, *, tag: str = "main"
+        self, v_from: int, v_to: int, *, tag: str = "main", backend: str = "cpu"
     ) -> SignedCoalesceTelemetry:
         """Coalesce contiguous signed deltas `[v_from, v_to]` on `tag` with `+1/-1` telemetry."""
         span = self._span_records(tag, int(v_from), int(v_to))
@@ -375,6 +420,7 @@ class WeightBranchTable:
             (p for rec in span for p in rec.patches),
             from_ver=v_from,
             to_ver=v_to,
+            backend=backend,
         )
 
     def checkout_delta(
@@ -383,6 +429,7 @@ class WeightBranchTable:
         to_ref: BranchRef,
         *,
         target_params: Mapping[str, torch.Tensor] | None = None,
+        backend: str = "cpu",
     ) -> SignedCoalesceTelemetry:
         """Compute (and optionally apply) exact mod-65536 coalesced delta `from_ver -> to_ref`."""
         src = self._resolve_ref(from_ver)
@@ -392,7 +439,7 @@ class WeightBranchTable:
         inv_up = [invert_sparse_delta(p) for p in reversed(up_raw)]
         down = self._path_from_lca(lca_node[0], lca_node[1], dst[0], dst[1])
         telemetry = coalesce_signed_deltas_with_telemetry(
-            (*inv_up, *down), from_ver=src[1], to_ver=dst[1]
+            (*inv_up, *down), from_ver=src[1], to_ver=dst[1], backend=backend
         )
         if target_params is not None:
             _apply_checkout_patches(telemetry.result.patches, target_params)
