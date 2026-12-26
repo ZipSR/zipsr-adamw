@@ -31,7 +31,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from .._dtensor import unwrap_local as _unwrap_local
+from .primitives import unwrap_local as _unwrap_local
 
 CONV_MODULES = (nn.Conv1d, nn.Conv2d, nn.Conv3d)
 _NORM_TYPES: tuple[type[nn.Module], ...] = tuple(

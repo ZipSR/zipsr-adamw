@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 
 from ..core.grouping_policy import is_moe_router_param_name, is_ssm_fp32_param_name
-from ..core.runtime_meta import StagedParamTags, get_staged_param_tags, stage_param_tags
+from ..core.runtime_hooks import StagedParamTags, get_staged_param_tags, stage_param_tags
 from ..grouping import (
     _CONV_MODULES,
     _DIRECT_EMBED_PARAM_TOKENS,

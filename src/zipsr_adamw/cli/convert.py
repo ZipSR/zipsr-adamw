@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     import torch
     import torch.distributed as dist
 
-    from .._dtensor import unwrap_local as _unwrap_local
+    from ..core.primitives import unwrap_local as _unwrap_local
     from ..core.state_subclass import ZipSRState4Bit
     from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, split_zipsr_named_params
     from ..optim import SUPPORTED_MODES, ZIPSR_STATE_SCHEMA_VERSION
@@ -101,7 +101,7 @@ def _ensure_torch() -> None:
     import torch as _torch
     import torch.distributed as _dist
 
-    from .._dtensor import unwrap_local as _unwrap_local
+    from ..core.primitives import unwrap_local as _unwrap_local
     from ..core.state_subclass import ZipSRState4Bit as _ZipSRState4Bit
     from ..grouping import (
         DEFAULT_EXEMPT_CAUTIOUS_PATTERNS as _DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,

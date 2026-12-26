@@ -27,7 +27,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 
-from zipsr_adamw.core.plugin import ZipSRPlugin
+from zipsr_adamw.core.runtime_hooks import ZipSRPlugin
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
 from zipsr_adamw.distributed.dcp_fdp_writer import (
     ZipSRFDPStorageReader,

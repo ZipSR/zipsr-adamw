@@ -21,8 +21,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from .._dtensor import unwrap_local
-from ..core.plugin import ParamStepStats, StepContext
+from ..core.primitives import unwrap_local
+from ..core.runtime_hooks import ParamStepStats, StepContext
 
 _COMPRESSED_SPARSE_LAYOUTS: tuple[Any, ...] = tuple(
     lay

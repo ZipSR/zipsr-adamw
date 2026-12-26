@@ -25,10 +25,10 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
-from ._device import get_device_module, is_accelerator_tensor, is_triton_device
-from ._dtensor import has_non_dim0_shard, wrap_like_dtensor
-from ._dtensor import is_dtensor as _is_dtensor
-from ._dtensor import unwrap_local as _unwrap_local
+from .core.primitives import get_device_module, is_accelerator_tensor, is_triton_device
+from .core.primitives import has_non_dim0_shard, wrap_like_dtensor
+from .core.primitives import is_dtensor as _is_dtensor
+from .core.primitives import unwrap_local as _unwrap_local
 from .core.config import (
     KernelConfig,
     MoEConfig,
@@ -37,7 +37,7 @@ from .core.config import (
     resolve_optimizer_configs,
 )
 from .core.grouping_policy import resolve_preset
-from .core.plugin import (
+from .core.runtime_hooks import (
     StepContext,
     StepControllerProtocol,
     ZipSRPlugin,
@@ -46,7 +46,7 @@ from .core.plugin import (
     finish_opt_monitor,
     record_optimizer_step_stats,
 )
-from .core.runtime_meta import get_param_name
+from .core.runtime_hooks import get_param_name
 from .core.schema import (
     MODE_TO_INT as _MODE_TO_INT,
 )
@@ -84,7 +84,7 @@ from .core.step_cpu import (
 from .core.step_cpu import (
     is_zero_lr as _is_zero_lr,
 )
-from .core.step_dispatch import (
+from .kernels.dispatch import (
     _is_cuda_capturing,
     apply_target_ema_fp32_param,
     build_or_get_mt_bucket,
@@ -116,7 +116,7 @@ from .kernels.triton_v3 import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
-from .seed import compute_ddp_sr_step_seed, derive_hsdp_sr_seed, extract_dtensor_shard_coord
+from .core.primitives import compute_ddp_sr_step_seed, derive_hsdp_sr_seed, extract_dtensor_shard_coord
 
 __all__ = [
     "SUPPORTED_MODES", "ZIPSRSynthAdamW", "ZIPSR_STATE_SCHEMA_VERSION", "ZipSRAdamW",

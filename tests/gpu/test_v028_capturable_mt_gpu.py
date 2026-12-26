@@ -179,8 +179,8 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
 
     # Pre-populate MT bucket tables before capture using a 0.0-lr? No, use step=-1?
     # Build bucket directly with exact same helper signature before capture.
-    from zipsr_adamw._device import is_triton_device
-    from zipsr_adamw.core.step_dispatch import enqueue_mt_if_eligible
+    from zipsr_adamw.core.primitives import is_triton_device
+    from zipsr_adamw.kernels.dispatch import enqueue_mt_if_eligible
     from zipsr_adamw.kernels.triton_v3 import validate_triton_kernel_dtypes
 
     tmp_buckets: dict = {}

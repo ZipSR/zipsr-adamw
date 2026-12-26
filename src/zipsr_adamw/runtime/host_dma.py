@@ -29,8 +29,8 @@ from typing import Any
 
 import torch
 
-from .._device import _set_active_pin_provider, get_device_module, pin_memory_supported
-from .._dtensor import unwrap_local as _unwrap_local
+from ..core.primitives import _set_active_pin_provider, get_device_module, pin_memory_supported
+from ..core.primitives import unwrap_local as _unwrap_local
 
 SLAB_ALIGNMENT_BYTES: int = 4096
 _DEFAULT_MEM_LIMIT_FRACTION: float = 0.80

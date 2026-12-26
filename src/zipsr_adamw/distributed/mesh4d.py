@@ -28,7 +28,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from .._dtensor import is_dtensor, unwrap_local
+from ..core.primitives import is_dtensor, unwrap_local
 from ..grouping import (
     _DIRECT_EMBED_PARAM_TOKENS,
     _SSM_FP32_TOKENS,

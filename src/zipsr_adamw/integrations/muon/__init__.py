@@ -37,8 +37,8 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
-from ..._dtensor import unwrap_local as _unwrap_local
-from ...core.runtime_meta import get_param_name
+from ...core.primitives import unwrap_local as _unwrap_local
+from ...core.runtime_hooks import get_param_name
 from ...grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     _name_matches_exempt_cautious,
@@ -48,7 +48,7 @@ from ...grouping import (
 )
 from ...optim import ZipSRAdamW
 from ...quant import DEFAULT_PHILOX_ROUNDS
-from ...seed import derive_hsdp_sr_seed, extract_dtensor_shard_coord
+from ...core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
 from .triton_muon_int8 import (
     MUON_INT8_BLOCK_SIZE,
     launch_muon_bf16_sr_writeback,

@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from .._device import get_device_module, is_accelerator_tensor
+from ..core.primitives import get_device_module, is_accelerator_tensor
 from ..runtime.host_dma import create_device_event
 
 

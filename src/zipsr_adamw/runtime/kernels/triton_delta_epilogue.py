@@ -21,7 +21,7 @@ from typing import Any
 
 import torch
 
-from ..._dtensor import is_dtensor, is_shard_placement, unwrap_local
+from ...core.primitives import is_dtensor, is_shard_placement, unwrap_local
 from ...core.config import validate_config_matrix
 from ...core.kernels.shells import (
     _zipsr_mt_cap_prep_kernel,
@@ -30,7 +30,7 @@ from ...core.kernels.shells import (
     zipsr_single_shell_kernel,
 )
 from ...core.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA
-from ...core.plugin import register_delta_epilogue_launcher
+from ...core.runtime_hooks import register_delta_epilogue_launcher
 from ...core.step_cpu import step_quant_cpu_or_eager
 from ...kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
@@ -45,7 +45,7 @@ from ...kernels.backend import (
     validate_triton_kernel_dtypes,
 )
 from ...quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
-from ...seed import to_signed_i64
+from ...core.primitives import to_signed_i64
 
 DELTA_MODE_OVERWRITE_U16: int = 0
 DELTA_MODE_XOR_U16: int = 1

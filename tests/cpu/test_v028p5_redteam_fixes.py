@@ -24,7 +24,7 @@ from zipsr_adamw.core.config import (
 )
 from zipsr_adamw.core.grouping_policy import is_adaln_module, is_moe_router_2d_param
 from zipsr_adamw.core.step_cpu import flush_lazy_expert_decay_state, init_moe3d_expert_state
-from zipsr_adamw.core.step_dispatch import _try_dispatch_plugin_mt
+from zipsr_adamw.kernels.dispatch import _try_dispatch_plugin_mt
 from zipsr_adamw.delta.apply import _aggregate_energy_metrics
 from zipsr_adamw.delta.svd import randomized_svd_lowrank
 from zipsr_adamw.grouping import _check_fp32_non_emb_2d_guard, split_zipsr_param_groups
@@ -379,9 +379,9 @@ def test_rt2_p1_8_flat_arena_dispatch_advances_step_and_records_stats() -> None:
         },
     ]
     with (
-        patch("zipsr_adamw.core.step_dispatch._resolve_plugin_for_call", return_value=bk),
+        patch("zipsr_adamw.kernels.dispatch._resolve_plugin_for_call", return_value=bk),
         patch(
-            "zipsr_adamw.core.step_dispatch.record_optimizer_step_stats",
+            "zipsr_adamw.kernels.dispatch.record_optimizer_step_stats",
             side_effect=lambda *_a, **_k: recorded.append(1),
         ),
     ):

@@ -171,7 +171,7 @@ def test_layer_paged_zipsr_convergence_sentinels_and_detach() -> None:
     orig_shapes = {n: tuple(p.shape) for n, p in model.named_parameters()}
     orig_dtypes = {n: p.dtype for n, p in model.named_parameters()}
 
-    from zipsr_adamw.core.runtime_meta import get_layer_pager
+    from zipsr_adamw.core.runtime_hooks import get_layer_pager
 
     pager = LayerPagedZipSR(model, lr=3e-3, weight_decay=0.01, pin_memory=False, use_triton=False)
     assert not hasattr(model, "_zipsr_layer_pager")

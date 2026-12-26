@@ -50,7 +50,7 @@ from ..core.step_cpu import (
     view_moe_experts_2d,
 )
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS, FP32_MAX
-from ..seed import to_signed_i64
+from ..core.primitives import to_signed_i64
 from .backend import (
     DEFAULT_BLOCKS_PER_PROGRAM,
     TRITON_ZIPSR_AVAILABLE,

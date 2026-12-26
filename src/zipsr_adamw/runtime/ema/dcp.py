@@ -20,9 +20,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from ..._device import contiguous_stride, cpu_mirror_mesh
-from ..._dtensor import is_dtensor as _is_dtensor
-from ..._dtensor import unwrap_local as _unwrap_local
+from ...core.primitives import contiguous_stride, cpu_mirror_mesh
+from ...core.primitives import is_dtensor as _is_dtensor
+from ...core.primitives import unwrap_local as _unwrap_local
 from ..host_dma import safe_pin_memory
 from .aggregators import (
     PolyakWindowAggregator,

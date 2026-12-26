@@ -33,8 +33,8 @@ from typing import Any
 
 import torch
 
-from ._device import get_device_module
-from .core.plugin import (
+from .core.primitives import get_device_module
+from .core.runtime_hooks import (
     ParamStepStats,
     StepContext,
     get_active_monitor_provider,

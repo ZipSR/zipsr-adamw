@@ -129,19 +129,14 @@ def _is_blocked_moe_backend(norm: str) -> bool:
     )
 
 
-DELTA_MODE_SIGNED_ULP_MOD16: int = 3
+from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16
+
 _MOD16_MASK: int = 0xFFFF
 _DeltaValT = TypeVar("_DeltaValT", int, torch.Tensor)
 _SGLANG_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
 _VALID_DELTA_MODES: frozenset[int] = frozenset(
     {DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16, DELTA_MODE_SIGNED_ULP_MOD16}
 )
-
-
-def bf16_to_mono_u16(values: torch.Tensor) -> torch.Tensor:
-    """Map BF16 (or uint16 bit pattern) tensor to order-preserving ordinals in `[0, 65535]`."""
-    x = (values.view(torch.uint16) if values.dtype == torch.bfloat16 else values).to(torch.int32)
-    return torch.where((x & 0x8000) == 0, x ^ 0x8000, x ^ _MOD16_MASK)
 
 
 def mono_u16_to_bf16_u16(ordinals: torch.Tensor) -> torch.Tensor:

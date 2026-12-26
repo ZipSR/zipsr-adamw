@@ -24,84 +24,29 @@ from typing import Any, NamedTuple
 
 import torch
 
-from .._device import is_xpu_bf16_supported
-from .._dtensor import is_dtensor, unwrap_local
+from ..core.primitives import is_xpu_bf16_supported
+from ..core.primitives import is_dtensor, unwrap_local
 from ..quant import (
+    DYN_SIGNED_LEVELS_TUPLE as DYN_SIGNED_LEVELS_TUPLE,
+    DYN_SIGNED_MIDS_TUPLE as DYN_SIGNED_MIDS_TUPLE,
     FP32_MAX,
+    M_CODEBOOKS as M_CODEBOOKS,
     NF4_LEVELS_TUPLE,
+    WEIGHT_MODE_BF16_INT8_KAHAN as WEIGHT_MODE_BF16_INT8_KAHAN,
+    WEIGHT_MODE_BF16_RTN_ECO050 as WEIGHT_MODE_BF16_RTN_ECO050,
+    WEIGHT_MODE_BF16_SR_NOECO as WEIGHT_MODE_BF16_SR_NOECO,
+    WEIGHT_MODE_FP32_MASTER as WEIGHT_MODE_FP32_MASTER,
     build_l1_tables,
+    m_codebook_id as m_codebook_id,
+    m_codebook_levels as m_codebook_levels,
     make_codebook_tensor,
+    quantize_m_rtn_codes as quantize_m_rtn_codes,
+    quantize_m_sr_codes as quantize_m_sr_codes,
     quantize_nf4_rtn_codes,
     quantize_nf4_sr_codes,
+    validate_m_codebook as validate_m_codebook,
+    validate_m_codebook_meta as validate_m_codebook_meta,
 )
-
-# Cleanroom 16-entry signed dynamic-exponent midpoint LUT (Dettmers 2015 arXiv:1511.04561 /
-# Li et al. 2023 arXiv:2309.01507; Apache-2.0 cleanroom derivation).
-M_CODEBOOKS: tuple[str, ...] = ("nf4", "dyn_signed")
-DYN_SIGNED_LEVELS_TUPLE: tuple[float, ...] = (
-    -0.8875, -0.6625, -0.4375, -0.2125, -0.0775, -0.0325, -0.0055, 0.0,
-    0.0055, 0.0325, 0.0775, 0.2125, 0.4375, 0.6625, 0.8875, 1.0,
-)  # fmt: skip
-DYN_SIGNED_MIDS_TUPLE: tuple[float, ...] = tuple(
-    0.5 * (DYN_SIGNED_LEVELS_TUPLE[i] + DYN_SIGNED_LEVELS_TUPLE[i + 1]) for i in range(15)
-)
-
-
-def validate_m_codebook(m_codebook: str, *, m_nf4_sr: bool = False) -> str:
-    cb = str(m_codebook)
-    if cb not in M_CODEBOOKS:
-        raise ValueError(f"Unsupported m_codebook={m_codebook!r}; expected one of {M_CODEBOOKS}")
-    if cb == "dyn_signed" and m_nf4_sr:
-        raise ValueError("m_codebook='dyn_signed' rejects m_nf4_sr=True (asymmetric -0.8875).")
-    return cb
-
-
-def m_codebook_id(m_codebook: str) -> int:
-    return 1 if validate_m_codebook(m_codebook) == "dyn_signed" else 0
-
-
-def m_codebook_levels(m_codebook: str) -> tuple[float, ...]:
-    return (
-        DYN_SIGNED_LEVELS_TUPLE
-        if validate_m_codebook(m_codebook) == "dyn_signed"
-        else NF4_LEVELS_TUPLE
-    )
-
-
-def validate_m_codebook_meta(meta: dict[str, Any], expected: dict[str, Any]) -> None:
-    cm = str(meta.get("m_codebook", "nf4"))
-    em = str(expected.get("m_codebook", "nf4"))
-    if cm != em:
-        raise ValueError(
-            f"Checkpoint zipsr_meta mismatch on 'm_codebook': checkpoint={cm!r} vs optimizer={em!r}"
-        )
-
-
-def quantize_m_rtn_codes(
-    x: torch.Tensor, inv_s: torch.Tensor, m_codebook: str = "nf4"
-) -> torch.Tensor:
-    if validate_m_codebook(m_codebook) == "nf4":
-        return quantize_nf4_rtn_codes(x, inv_s)
-    y = torch.clamp(x.to(dtype=torch.float32) * inv_s, min=-1.0, max=1.0)
-    mids = make_codebook_tensor(DYN_SIGNED_MIDS_TUPLE, x.device)
-    return torch.bucketize(y, mids, right=True).to(dtype=torch.uint8)
-
-
-def quantize_m_sr_codes(
-    x: torch.Tensor, inv_s: torch.Tensor, u_rand: torch.Tensor, m_codebook: str = "nf4"
-) -> torch.Tensor:
-    if validate_m_codebook(m_codebook) == "nf4":
-        return quantize_nf4_sr_codes(x, inv_s, u_rand)
-    y = torch.clamp(x.to(dtype=torch.float32) * inv_s, min=-1.0, max=1.0)
-    tbl = make_codebook_tensor(DYN_SIGNED_LEVELS_TUPLE, x.device)
-    lo = torch.clamp(torch.bucketize(y, tbl[1:15], right=False), min=0, max=14)
-    # Match strict `y > tbl[k]` bracket rule (`right=False` gives count of `tbl[k] < y`).
-    lo_val = tbl[lo]
-    hi_val = tbl[lo + 1]
-    span = torch.clamp(hi_val - lo_val, min=1e-30)
-    prob_hi = torch.clamp((y - lo_val) / span, min=0.0, max=1.0)
-    return torch.where(u_rand < prob_hi, lo + 1, lo).to(dtype=torch.uint8) & 0x0F
-
 
 try:
     import triton
@@ -130,10 +75,6 @@ except ImportError:
     tl_random = None
     _triton_jit = triton.jit
 
-WEIGHT_MODE_FP32_MASTER: int = 0
-WEIGHT_MODE_BF16_SR_NOECO: int = 1
-WEIGHT_MODE_BF16_INT8_KAHAN: int = 2
-WEIGHT_MODE_BF16_RTN_ECO050: int = 3
 DEFAULT_BLOCKS_PER_PROGRAM: int = 8
 
 _ALLOWED_PARAM_DTYPES = (torch.bfloat16, torch.float32)
@@ -659,7 +600,7 @@ def extract_and_validate_4bit_state(
     allow_sharded: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:  # fmt: skip
     """Extract `(m_q, m_scale, v_q, v_scale, kahan)` for packed or subclass state."""
-    from .._dtensor import is_shard_placement
+    from ..core.primitives import is_shard_placement
 
     def _unw(t: torch.Tensor, nm: str) -> torch.Tensor:
         if not allow_sharded and is_dtensor(t) and any(is_shard_placement(pl) for pl in getattr(t, "placements", ())):  # fmt: skip

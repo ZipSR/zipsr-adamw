@@ -22,7 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
-from ..._dtensor import unwrap_local as _unwrap_local
+from ...core.primitives import unwrap_local as _unwrap_local
 from ..host_dma import safe_pin_memory
 from .schedules import (
     DecaySchedule,

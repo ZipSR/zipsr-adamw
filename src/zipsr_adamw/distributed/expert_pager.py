@@ -33,9 +33,9 @@ from typing import Any, Literal
 
 import torch
 
-from .._device import get_device_module, is_accelerator_tensor
-from .._dtensor import unwrap_local as _unwrap_local
-from ..core.runtime_meta import clear_host_weight, clear_logical_shape, get_logical_shape
+from ..core.primitives import get_device_module, is_accelerator_tensor
+from ..core.primitives import unwrap_local as _unwrap_local
+from ..core.runtime_hooks import clear_host_weight, clear_logical_shape, get_logical_shape
 from ..kernels.triton_moe3d import (
     detect_active_expert_mask,
     init_moe3d_expert_state,

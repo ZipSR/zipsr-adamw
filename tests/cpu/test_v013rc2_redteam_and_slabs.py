@@ -562,7 +562,7 @@ def test_rt13_12_13_controllers_double_rescale_and_hybrid_grouping() -> None:
     qg, fg, _, _ = split_zipsr_param_groups(hyb, lr=1e-3, weight_decay=0.1, promote_dtypes=True)
     nqg, nfg, _, _ = split_zipsr_named_params(hyb.named_parameters(), lr=1e-3, weight_decay=0.1)
     by_name: dict[str, dict[str, Any]] = {}
-    from zipsr_adamw.core.runtime_meta import get_param_name
+    from zipsr_adamw.core.runtime_hooks import get_param_name
 
     for g in qg + fg:
         for p, n in zip(g["params"], g["param_names"], strict=True):

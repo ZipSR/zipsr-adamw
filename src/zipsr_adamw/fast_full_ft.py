@@ -40,8 +40,8 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from ._device import get_device_module
-from .core.runtime_meta import get_host_weight, get_layer_pager
+from .core.primitives import get_device_module
+from .core.runtime_hooks import get_host_weight, get_layer_pager
 from .distributed.layer_pager import LayerPagedZipSR
 from .runtime.host_dma import create_device_event, create_device_stream, safe_pin_memory
 from .runtime.presets import build_zipsr_preset

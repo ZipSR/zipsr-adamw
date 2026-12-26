@@ -35,12 +35,12 @@ from typing import Any
 
 import torch
 
-from .._device import (
+from ..core.primitives import (
     get_device_module,
     is_accelerator_tensor,
     wrap_host_tensor_for_dtensor,
 )
-from .._dtensor import unwrap_local as _unwrap_local
+from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.state_subclass import ZipSRState4Bit
 from ..optim import ZipSRAdamW
 from ..runtime.host_dma import SLAB_ALIGNMENT_BYTES as SLAB_ALIGNMENT_BYTES
@@ -837,7 +837,7 @@ class CPUOffloadZipSR(torch.optim.Optimizer):
         """Hot-switch quantized BF16 mode directly on persistent `host_state`."""
         import math
 
-        from ..core.step_dispatch import should_use_emb_rowv
+        from ..kernels.dispatch import should_use_emb_rowv
 
         self.flush_async()
         allowed = ("bf16_sr_noeco", "bf16_int8_kahan")

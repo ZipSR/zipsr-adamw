@@ -22,7 +22,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from .._dtensor import unwrap_local
+from ..core.primitives import unwrap_local
 from ..ema import HostPolyakEMA
 from ..runtime.builder import ZipSRBundle
 from ..runtime.presets import build_zipsr_preset

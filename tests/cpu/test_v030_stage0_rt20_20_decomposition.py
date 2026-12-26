@@ -46,7 +46,7 @@ def test_line_budgets_and_zero_duplicate_dtensor_defs() -> None:
 
 def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw
-    import zipsr_adamw._dtensor as dtensor_mod
+    import zipsr_adamw.core.primitives as dtensor_mod
     import zipsr_adamw.core as core_mod
     import zipsr_adamw.core.schema as schema_mod
     import zipsr_adamw.core.step_cpu as step_cpu_mod

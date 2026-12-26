@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from ._dtensor import is_dtensor as _is_dtensor
+from .core.primitives import is_dtensor as _is_dtensor
 
 DEFAULT_TRANSIENT_FP32_MIN_GA: int = 5
 
@@ -323,7 +323,7 @@ class ZipsrEmb32StepController:
         )
         self._has_prev_norm = True
         self._last_lagged_norm_t = self._prev_norm_t.clone()
-        from .core.plugin import begin_opt_monitor
+        from .core.runtime_hooks import begin_opt_monitor
 
         mon = self.monitor if self.monitor is not None else getattr(self.optimizer, "monitor", None)
         if mon is not None and getattr(mon, "enabled", True):
@@ -706,13 +706,13 @@ class ZipsrEmb32StepController:
                     RuntimeWarning,
                     stacklevel=2,
                 )
-            from .core.plugin import finish_opt_monitor
+            from .core.runtime_hooks import finish_opt_monitor
 
             if hasattr(self.optimizer, "_global_step"):
                 self.optimizer._global_step = int(getattr(self.optimizer, "_global_step", 0)) + 1
             plugins = getattr(self.optimizer, "_plugins", None)
             if plugins:
-                from .core.plugin import StepContext
+                from .core.runtime_hooks import StepContext
 
                 s_ctx = StepContext(step=int(getattr(self.optimizer, "_global_step", 0)))
                 for _plugin in list(plugins.values()):
@@ -724,7 +724,7 @@ class ZipsrEmb32StepController:
             )
             if mon_sib is not None and getattr(mon_sib, "enabled", True):
                 if not getattr(self.optimizer, "_monitor_step_begun", False):
-                    from .core.plugin import begin_opt_monitor
+                    from .core.runtime_hooks import begin_opt_monitor
 
                     begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
                 finish_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
@@ -741,7 +741,7 @@ class ZipsrEmb32StepController:
         if self.use_transient_fp32_grad and self._fp32_grads:
             self.sync_transient_to_params()
         grad_norm: torch.Tensor | None = None
-        from .core.plugin import begin_opt_monitor, finish_opt_monitor
+        from .core.runtime_hooks import begin_opt_monitor, finish_opt_monitor
 
         mon = self.monitor if self.monitor is not None else getattr(self.optimizer, "monitor", None)
         mon_on = mon is not None and getattr(mon, "enabled", True)
