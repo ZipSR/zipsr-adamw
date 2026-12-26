@@ -163,6 +163,8 @@ def _worker_2d_mesh(rank: int, world_size: int, port: int, ckpt_root: str) -> No
             assert torch.isfinite(full_loc.dequantize()).all()
 
         # Assertion 5: AsyncZipSRCheckpointAdapter round-trip for both posix & iouring_fdp.
+        import zipsr_adamw.staging.fdp_storage  # noqa: F401
+
         for backend in ("posix", "iouring_fdp"):
             ckpt_dir = Path(ckpt_root) / backend
             fdp_kw = {"prefer_iouring": False, "prefer_odirect": False, "chunk_bytes": 65536}

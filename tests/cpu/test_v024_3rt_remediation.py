@@ -327,10 +327,11 @@ def test_rt1_15_rt1_19_rt2_11_rt2_23_misc_guards(tmp_path: Path) -> None:
 
 def test_rt3_08_and_rt3_10_convert_cli_zero_torch_and_row_v_int8_m() -> None:
     repo_src = Path(__file__).resolve().parents[2] / "src"
+    tools_calc = Path(__file__).resolve().parents[2] / "tools" / "zipsr_calc"
     for mod in ("zipsr_adamw.cli.convert", "zipsr_adamw.cli.export_delta", "zipsr_calc.calc"):
         code = (
             "import sys;"
-            f"sys.path[:0] = [{str(repo_src)!r}];"
+            f"sys.path[:0] = [{str(repo_src)!r}, {str(tools_calc)!r}];"
             "sys.modules['torch'] = None;"
             f"import {mod} as m;"
             "rc = m.main(['--help']) if hasattr(m, 'main') else 0;"
