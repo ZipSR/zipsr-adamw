@@ -24,25 +24,25 @@ from typing import Any
 
 import torch
 
-from ...core.kernels.shells import (
+from .shells import (
     check_epilogue_supported,
 )
-from ...core.kernels.shells import (
+from .shells import (
     zipsr_mxfp8_dual_shell_kernel as zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
 )
-from ...core.kernels.shells import (
+from .shells import (
     zipsr_single_shell_kernel as zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
 )
-from ...core.kernels.step_device import (
+from .step_device import (
     EPILOGUE_FP8_MXFP8,
     FP8_SUBMODE_FP8_ROWWISE,
     FP8_SUBMODE_FP8_TENSORWISE,
     FP8_SUBMODE_MXFP8_ROWWISE,
     _f32_to_e8m0_rceil_triton,
 )
-from ...core.runtime_hooks import register_fp8_epilogue_launcher
-from ...core.step_cpu import step_quant_cpu_or_eager
-from ...kernels.backend import (
+from ..core.runtime_hooks import register_fp8_epilogue_launcher
+from ..core.step_cpu import step_quant_cpu_or_eager
+from .backend import (
     TRITON_ZIPSR_AVAILABLE,
     advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
@@ -53,8 +53,8 @@ from ...kernels.backend import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
-from ...quant import ADAMW4BIT_BLOCK_SIZE
-from ...core.primitives import to_signed_i64
+from ..quant import ADAMW4BIT_BLOCK_SIZE
+from ..core.primitives import to_signed_i64
 
 SUPPORTED_FP8_EPILOGUE_MODES: tuple[str, ...] = (
     "mxfp8_ue8m0_rowwise",

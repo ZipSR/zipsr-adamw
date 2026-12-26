@@ -21,7 +21,7 @@ from typing import Any
 import torch.nn as nn
 
 from ..core.grouping_policy import normalize_emb_state_mode
-from ..ema import HostPolyakEMA
+from ..runtime.ema import HostPolyakEMA
 from .builder import ZipSRBundle, build_zipsr_adamw
 from .target_ema import attach_target_encoder_ema_epilogue
 
@@ -267,7 +267,7 @@ def build_zipsr_preset(
             "Pass enable_anchor=False or step_in_backward=False."
         )
 
-    from .kernels import triton_emb_rowv as _emb_rowv_ops  # noqa: F401
+    from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
 
     bundle = build_zipsr_adamw(model, **build_kwargs)
 

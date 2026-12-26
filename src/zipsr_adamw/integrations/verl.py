@@ -165,7 +165,7 @@ class ZipSRVerlAdamW(ZipSRAdamW):
         **kwargs: Any,
     ) -> None:
         from ..core.grouping_policy import normalize_emb_state_mode, resolve_preset
-        from ..runtime.kernels import triton_emb_rowv as _emb_rowv_ops  # noqa: F401
+        from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
 
         mode_res, use_cautious_res, emb_mode_raw = resolve_preset(
             preset,

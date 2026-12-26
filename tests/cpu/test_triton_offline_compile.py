@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import pytest
 
-from zipsr_adamw.core.kernels import (
+from zipsr_adamw.kernels.shells import (
     EPILOGUE_DIRTY_XOR_DELTA,
     EPILOGUE_FP8_MXFP8,
     EPILOGUE_MONITOR,
@@ -40,11 +40,11 @@ from zipsr_adamw.core.kernels import (
     zipsr_single_shell_kernel,
 )
 from zipsr_adamw.distributed.replica_patrol import triton_bf16_fnv64_hash_kernel
-from zipsr_adamw.integrations.muon.triton_muon_int8 import (
+from zipsr_adamw.kernels.muon_int8 import (
     _muon_bf16_sr_writeback_kernel,
     _muon_int8_momentum_prepare_kernel,
 )
-from zipsr_adamw.integrations.rlvr_sync import _sr_cast_fp32_to_bf16_triton_kernel
+from zipsr_adamw.runtime.rlvr_sync import _sr_cast_fp32_to_bf16_triton_kernel
 from zipsr_adamw.kernels.backend import scan_kernel_spills
 from zipsr_adamw.kernels.triton_moe3d import zipsr_adamw_4bit_moe3d_v3_kernel
 from zipsr_adamw.kernels.triton_v3 import (
@@ -52,12 +52,12 @@ from zipsr_adamw.kernels.triton_v3 import (
     zipsr_adamw_4bit_multitensor_v3_kernel,
     zipsr_adamw_4bit_single_v3_kernel,
 )
-from zipsr_adamw.runtime.kernels.triton_emb_rowv import _emb_row_v_fp32_m_int8_kernel
-from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.kernels.emb_rowv import _emb_row_v_fp32_m_int8_kernel
+from zipsr_adamw.kernels.epilogue_fp8 import (
     zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
     zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
 )
-from zipsr_adamw.runtime.kernels.triton_target_ema_epilogue import (
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     zipsr_adamw_4bit_target_ema_v3_kernel,
 )
 
@@ -1050,7 +1050,10 @@ def test_wave3_reserved_dirty_xor_delta_and_u0_nf4_dyn4_parity() -> None:
         == (dyn4_tbl * 0.25).tolist()
     )
 
-    with patch("zipsr_adamw.core.step_cpu.philox4x32", side_effect=_zero_philox):
+    with (
+        patch("zipsr_adamw.core.step_cpu.philox4x32", side_effect=_zero_philox),
+        patch("zipsr_adamw.core.step_moe_cpu.philox4x32", side_effect=_zero_philox),
+    ):
         step_quant_cpu_or_eager(
             p_cpu, g_cpu, st_cpu, lr=1e-2, b1=0.9, b2=0.999, eps=1e-8, wd=0.01,
             base_seed=0, capturable=False, use_cautious=True, eff_mode=1,

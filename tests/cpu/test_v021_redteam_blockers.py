@@ -49,7 +49,7 @@ from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
 from zipsr_adamw.distributed.fsdp2_controller import FSDP2StepInBackwardController
 from zipsr_adamw.distributed.moe_weight_hooks import ExpertLRUCache
 from zipsr_adamw.distributed.replica_patrol import HSDPReplicaHashPatrol
-from zipsr_adamw.integrations.fp8_cache import (
+from zipsr_adamw.runtime.fp8_cache import (
     FP8EpilogueTarget,
     _current_param_step,
     attach_torchao_fp8_epilogue,
@@ -536,7 +536,7 @@ def test_rt021_04_delayed_scale_scrub_and_host_step_freshness() -> None:
     o_sib.step_single_param(p, lr_scale=None)
     o_sib.state[p]["step"] = torch.tensor(1.0, device="meta")
     with mock.patch(
-        "zipsr_adamw.runtime.kernels.triton_fp8_epilogue.launch_zipsr_fp8_epilogue_step",
+        "zipsr_adamw.kernels.epilogue_fp8.launch_zipsr_fp8_epilogue_step",
         return_value=None,
     ):
         step_dispatch.maybe_dispatch_fp8_epilogue(

@@ -48,7 +48,7 @@ from ..kernels.backend import (
     triton,
     triton_launch_kwargs,
 )
-from ..kernels.philox_sr import (
+from ..kernels.triton_v3 import (
     _fp32_to_bf16_sr_u16_triton,
     _philox4x32_scalar_hi,
 )

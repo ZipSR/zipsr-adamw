@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 
 from ..core.runtime_hooks import get_staged_param_tags
-from ..ema import HostPolyakEMA
+from ..runtime.ema import HostPolyakEMA
 from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
     _build_groups_from_named_params,

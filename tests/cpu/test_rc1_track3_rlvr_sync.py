@@ -28,7 +28,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
-from zipsr_adamw.integrations.rlvr_sync import ZipSRWeightSync, default_moe_weight_mapper
+from zipsr_adamw.runtime.rlvr_sync import ZipSRWeightSync, default_moe_weight_mapper
 
 
 def _find_free_port() -> int:

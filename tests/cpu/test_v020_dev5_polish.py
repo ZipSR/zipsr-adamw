@@ -29,7 +29,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ExpertPagedZipSR, HostPolyakEMA, ZipSRAdamW
-from zipsr_adamw.ema import _materialize_dtensor, _unwrap_local
+from zipsr_adamw.runtime.ema import _materialize_dtensor, _unwrap_local
 from zipsr_adamw.grouping import split_zipsr_named_params, split_zipsr_param_groups
 
 _SRC_DIR = str(Path(__file__).resolve().parents[2] / "src")
@@ -99,7 +99,7 @@ def test_ema_dcp_roundtrip_2rank_gloo_cpu_dtensor() -> None:
         import os, sys, torch, torch.nn as nn, torch.distributed as dist, torch.multiprocessing as mp
         from torch.distributed.fsdp import fully_shard
         from zipsr_adamw import HostPolyakEMA
-        from zipsr_adamw.ema import _unwrap_local
+        from zipsr_adamw.runtime.ema import _unwrap_local
 
         def worker(rank, ws, port):
             os.environ["MASTER_ADDR"] = "127.0.0.1"

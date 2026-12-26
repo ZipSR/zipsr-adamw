@@ -52,10 +52,10 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw.core.step_cpu as step_cpu_mod
     import zipsr_adamw.kernels as kernels_mod
     import zipsr_adamw.kernels.backend as backend_mod
-    import zipsr_adamw.kernels.philox_sr as philox_mod
-    import zipsr_adamw.kernels.quant_device as quant_dev_mod
+    import zipsr_adamw.kernels.triton_v3 as philox_mod
+    import zipsr_adamw.kernels.triton_v3 as quant_dev_mod
     import zipsr_adamw.kernels.triton_moe3d as moe3d_mod
-    import zipsr_adamw.kernels.triton_muon_int8 as muon_k_mod
+    import zipsr_adamw.kernels.muon_int8 as muon_k_mod
     import zipsr_adamw.kernels.triton_v3 as tv3_mod
     import zipsr_adamw.optim as optim_mod
     import zipsr_adamw.runtime.builder as builder_mod

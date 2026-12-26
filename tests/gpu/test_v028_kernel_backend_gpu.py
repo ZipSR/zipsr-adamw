@@ -5,14 +5,14 @@ from __future__ import annotations
 import pytest
 import torch
 
-from zipsr_adamw.core.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
+from zipsr_adamw.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, WEIGHT_MODE_BF16_SR_NOECO
 from zipsr_adamw.kernels.plugin_api import (
     TritonZipSRKernelBackend,
     make_step_scalars_0d,
     resolve_kernel_backend,
 )
-from zipsr_adamw.kernels.triton_delta_epilogue import (
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16,
     allocate_delta_buffers,
     launch_zipsr_delta_epilogue_step,

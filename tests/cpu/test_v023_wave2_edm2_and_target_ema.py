@@ -35,8 +35,8 @@ from zipsr_adamw import (
     edm2_exp_to_std,
     edm2_std_to_exp,
 )
-from zipsr_adamw.ema import EDM2_MAX_SIGMA_REL
-from zipsr_adamw.runtime.kernels.triton_target_ema_epilogue import (
+from zipsr_adamw.runtime.ema import EDM2_MAX_SIGMA_REL
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     launch_zipsr_target_ema_step,
     step_target_ema_eager,
 )

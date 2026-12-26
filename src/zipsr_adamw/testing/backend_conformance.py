@@ -28,7 +28,7 @@ from unittest.mock import patch
 
 import torch
 
-from ..core.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
+from ..kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from ..core.step_cpu import step_quant_cpu_or_eager
 from ..kernels.backend import WEIGHT_MODE_BF16_SR_NOECO
 from ..kernels.plugin_api import (
@@ -39,7 +39,7 @@ from ..kernels.plugin_api import (
 )
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from ..runtime.delta_sync import SparseTensorDelta, apply_xor_delta_inplace
-from ..runtime.kernels.triton_delta_epilogue import allocate_delta_buffers
+from ..kernels.epilogue_delta_ema import allocate_delta_buffers
 
 
 @dataclass

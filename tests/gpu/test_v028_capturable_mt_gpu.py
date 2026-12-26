@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.core.kernels.shells import (
+from zipsr_adamw.kernels.shells import (
     _zipsr_mt_cap_prep_kernel,
     zipsr_multitensor_shell_kernel,
 )

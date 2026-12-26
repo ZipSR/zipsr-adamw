@@ -20,7 +20,7 @@ import threading
 import pytest
 import torch
 
-from zipsr_adamw.integrations.muon.triton_muon_int8 import (
+from zipsr_adamw.kernels.muon_int8 import (
     MUON_INT8_BLOCK_SIZE,
     _muon_bf16_sr_writeback_kernel,
     _muon_bf16_sr_writeback_ref,
@@ -46,8 +46,8 @@ from zipsr_adamw.runtime.delta_sync import (
     mono_u16_to_bf16_u16,
     validate_sparse_delta_layout,
 )
-from zipsr_adamw.runtime.kernels import triton_delta_epilogue as tde
-from zipsr_adamw.runtime.kernels.triton_delta_epilogue import (
+from zipsr_adamw.kernels import epilogue_delta_ema as tde
+from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_MONO_TRIT_1ULP,
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,

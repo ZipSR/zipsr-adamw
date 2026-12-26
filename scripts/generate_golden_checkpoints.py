@@ -55,7 +55,7 @@ import torch
 import torch.nn as nn
 import zipsr_adamw
 from zipsr_adamw import HostPolyakEMA, ZipSRAdamW, build_zipsr_adamw
-from zipsr_adamw.distributed.state_subclass import ZipSRState4Bit
+from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 
 
 def encode_obj(obj):

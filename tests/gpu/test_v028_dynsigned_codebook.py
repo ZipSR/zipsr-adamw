@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.core.kernels.shells import (
+from zipsr_adamw.kernels.shells import (
     zipsr_multitensor_shell_kernel,
     zipsr_single_shell_kernel,
 )
@@ -22,7 +22,7 @@ from zipsr_adamw.kernels.backend import (
     scan_kernel_spills,
     tl,
 )
-from zipsr_adamw.kernels.quant_device import (
+from zipsr_adamw.kernels.triton_v3 import (
     _dequant_dynsigned_reg,
     _quant_dynsigned_rtn_reg_mul,
     _quant_dynsigned_sr_l1_mul,

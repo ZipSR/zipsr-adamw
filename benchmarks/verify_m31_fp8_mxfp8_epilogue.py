@@ -23,7 +23,7 @@ import time
 
 import torch
 
-from zipsr_adamw.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.kernels.epilogue_fp8 import (
     SUPPORTED_FP8_EPILOGUE_MODES,
     launch_zipsr_fp8_epilogue_step,
     quantize_fp8_rowwise_ref,

@@ -21,44 +21,39 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "zipsr_adamw"
 
-_CORE_TOP_LEVEL_FILES = frozenset(
-    {
-        "_device.py",
-        "_dtensor.py",
-        "grouping.py",
-        "optim.py",
-        "quant.py",
-        "seed.py",
-    }
-)
+_CORE_TOP_LEVEL_FILES = frozenset({"grouping.py", "quant.py"})
+
+_KERNELS_TOP_LEVEL_FILES = frozenset({"optim.py"})
 
 _RUNTIME_TOP_LEVEL_FILES = frozenset(
     {
         "anchor.py",
         "controller.py",
-        "ema.py",
         "fast_full_ft.py",
         "monitor.py",
-        "presets.py",
     }
 )
 
 _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "core": frozenset({"core"}),
-    "losses": frozenset({"core", "losses"}),
-    "delta": frozenset({"core", "delta"}),
-    "runtime": frozenset({"core", "losses", "delta", "runtime"}),
-    "integrations": frozenset({"core", "losses", "delta", "runtime", "integrations"}),
-    "cli": frozenset({"core", "losses", "delta", "runtime", "integrations", "cli"}),
-    "testing": frozenset({"core", "losses", "delta", "runtime", "integrations", "cli", "testing"}),
+    "kernels": frozenset({"core", "kernels"}),
+    "losses": frozenset({"core", "kernels", "losses"}),
+    "delta": frozenset({"core", "kernels", "delta"}),
+    "runtime": frozenset({"core", "kernels", "losses", "delta", "runtime"}),
+    "integrations": frozenset({"core", "kernels", "losses", "delta", "runtime", "integrations"}),
+    "cli": frozenset({"core", "kernels", "losses", "delta", "runtime", "integrations", "cli"}),
+    "testing": frozenset(
+        {"core", "kernels", "losses", "delta", "runtime", "integrations", "cli", "testing"}
+    ),
 }
 
 # Wave 1 R3 burned every legacy upward edge down to zero.
 _WAVE0_LEGACY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
-# Wave 3 R1 tightened ceilings: non-kernel core < 8,000, total core (incl. core/kernels + kernels) <= 13,000.
+# Wave 2 unified single canonical `kernels/` (absorbed `runtime/kernels/*` and `muon_int8.py`):
+# non-kernel core (Layer 0 + `optim.py`) < 8,000; Layer 0 + Layer 1 total <= 16,000.
 _CORE_NON_KERNELS_LOC_MAX = 8000
-_CORE_TOTAL_LOC_MAX = 13000
+_CORE_TOTAL_LOC_MAX = 16000
 
 
 def _iter_python_files(root: Path) -> list[Path]:
@@ -66,8 +61,10 @@ def _iter_python_files(root: Path) -> list[Path]:
 
 
 def _classify_layer(rel: str) -> str:
-    if rel.startswith(("core/", "kernels/")) or rel in _CORE_TOP_LEVEL_FILES:
+    if rel.startswith("core/") or rel in _CORE_TOP_LEVEL_FILES:
         return "core"
+    if rel.startswith("kernels/") or rel in _KERNELS_TOP_LEVEL_FILES:
+        return "kernels"
     if rel.startswith("losses/"):
         return "losses"
     if rel.startswith("delta/"):
@@ -158,10 +155,10 @@ def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
             continue
         src_layer = _classify_layer(rel)
         text = path.read_text(encoding="utf-8")
-        if src_layer == "core":
+        if src_layer in ("core", "kernels"):
             n_lines = len(text.splitlines())
             core_total_loc += n_lines
-            if not rel.startswith(("kernels/", "core/kernels/")):
+            if not rel.startswith("kernels/"):
                 core_non_kernels_loc += n_lines
         tree = ast.parse(text, filename=rel)
         for node in ast.walk(tree):
@@ -206,10 +203,8 @@ def test_ast_single_triton_adamw_core() -> None:
     moment_ema_markers = frozenset(
         {"m_new", "m_prev", "v_pos", "sqrt_v_bc2", "m_next", "v_row_new"}
     )
-    allowed_4bit_core = {("core/kernels/step_device.py", "_zipsr_adamw_block_step_device")}
-    allowed_moment_non4bit = {
-        ("runtime/kernels/triton_emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")
-    }
+    allowed_4bit_core = {("kernels/step_device.py", "_zipsr_adamw_block_step_device")}
+    allowed_moment_non4bit = {("kernels/emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")}
 
     found_4bit: set[tuple[str, str]] = set()
     found_moment: set[tuple[str, str]] = set()
@@ -233,7 +228,7 @@ def test_ast_single_triton_adamw_core() -> None:
             }
             arg_names = {a.arg for a in node.args.args + node.args.kwonlyargs}
             all_syms = names_in_fn | arg_names
-            if rel != "kernels/quant_device.py" and (all_syms & fourbit_helpers):
+            if node.name not in fourbit_helpers and (all_syms & fourbit_helpers):
                 found_4bit.add((rel, node.name))
             has_ema_vars = bool(all_syms & moment_ema_markers)
             if has_ema_vars and (

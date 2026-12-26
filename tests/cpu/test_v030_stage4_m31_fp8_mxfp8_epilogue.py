@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 
 import zipsr_adamw
-from zipsr_adamw.integrations.fp8_cache import (
+from zipsr_adamw.runtime.fp8_cache import (
     FP8EpilogueTarget,
     attach_te_fp8_epilogue,
     attach_torchao_fp8_epilogue,
@@ -36,7 +36,7 @@ from zipsr_adamw.integrations.fp8_cache import (
 )
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.optim import ZipSRAdamW
-from zipsr_adamw.runtime.kernels.triton_fp8_epilogue import (
+from zipsr_adamw.kernels.epilogue_fp8 import (
     SUPPORTED_FP8_EPILOGUE_MODES,
     f32_to_e8m0_rceil_ref,
     launch_zipsr_fp8_epilogue_step,

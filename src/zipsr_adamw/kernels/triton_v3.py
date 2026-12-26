@@ -13,8 +13,8 @@
 # limitations under the License.
 """Thin launcher & compatibility shim over the unified single Triton device core (`R1`).
 
-All GPU step math lives strictly in `zipsr_adamw.core.kernels.step_device` and the
-addressing shells live in `zipsr_adamw.core.kernels.shells`.
+All GPU step math lives strictly in `zipsr_adamw.kernels.step_device` and the
+addressing shells live in `zipsr_adamw.kernels.shells`.
 """
 
 from __future__ import annotations
@@ -24,27 +24,51 @@ from typing import Any
 import torch
 
 from ..core.primitives import unwrap_local as _unwrap_plain_tensor
-from ..core.kernels.shells import (
+from .shells import (
     _TRITON_OP_MODE,
     _step_single_captured_impl,
     _step_single_impl,
     _zipsr_mt_cap_prep_kernel,
     check_epilogue_supported,
 )
-from ..core.kernels.shells import (
+from .shells import (
     zipsr_multitensor_shell_kernel as zipsr_adamw_4bit_multitensor_v3_kernel,
 )
-from ..core.kernels.shells import (
+from .shells import (
     zipsr_single_shell_kernel as zipsr_adamw_4bit_single_v3_kernel,
 )
-from ..core.kernels.step_device import (
+from .step_device import (
     EPILOGUE_DIRTY_XOR_DELTA,
     EPILOGUE_MONITOR,
     EPILOGUE_NONE,
 )
-from ..core.kernels.step_device import (
+from .step_device import (
     _zipsr_adamw_block_step_device as _zipsr_v3_tile_update,
 )
+from .step_device import (
+    _bf16_half_ulp_f32,
+    _bucket15_tree,
+    _dequant_dyn4_reg,
+    _dequant_dynsigned_reg,
+    _dequant_inv_dsqrt_dyn4_reg,
+    _dequant_lut16_reg,
+    _dequant_nf4_reg,
+    _dequant_sqrt_dyn4_reg,
+    _dyn4_finish,
+    _fp32_to_bf16_sr_u16_triton,
+    _pack_kahan_i8_rtn_triton,
+    _philox4x32_scalar_hi,
+    _quant_dynsigned_rtn_reg_mul,
+    _quant_dynsigned_sr_l1_mul,
+    _quant_dynsigned_sr_reg_mul,
+    _quant_nf4_rtn_reg_mul,
+    _quant_nf4_sr_l1_mul,
+    _quant_nf4_sr_reg_mul,
+    _quant_sr_finish,
+    _quant_zipsr_dyn4_l1_nodiv,
+    _quant_zipsr_dyn4_reg_nodiv,
+)
+
 from ..quant import ADAMW4BIT_BLOCK_SIZE
 from ..core.primitives import to_signed_i64
 from . import backend as _backend
@@ -71,23 +95,6 @@ from .backend import (
     tl_random,
     triton,
     validate_triton_kernel_dtypes,
-)  # fmt: skip
-from .philox_sr import (
-    _bf16_half_ulp_f32,
-    _fp32_to_bf16_sr_u16_triton,
-    _pack_kahan_i8_rtn_triton,
-    _philox4x32_scalar_hi,
-)  # fmt: skip
-from .quant_device import (
-    _dequant_dyn4_reg,
-    _dequant_inv_dsqrt_dyn4_reg,
-    _dequant_nf4_reg,
-    _dequant_sqrt_dyn4_reg,
-    _quant_nf4_rtn_reg_mul,
-    _quant_nf4_sr_l1_mul,
-    _quant_nf4_sr_reg_mul,
-    _quant_zipsr_dyn4_l1_nodiv,
-    _quant_zipsr_dyn4_reg_nodiv,
 )  # fmt: skip
 
 __all__ = [
@@ -181,7 +188,7 @@ def launch_zipsr_single_step(
         epilogue = EPILOGUE_NONE
     if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
         raise NotImplementedError(
-            "Use runtime.kernels.triton_delta_epilogue.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+            "Use kernels.epilogue_delta_ema.launch_zipsr_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
     if not TRITON_ZIPSR_AVAILABLE:
         raise RuntimeError("Triton is not installed; use the PyTorch CPU/eager fallback.")
@@ -343,7 +350,7 @@ def launch_zipsr_multitensor_step(
         epilogue = EPILOGUE_NONE
     if int(epilogue) == EPILOGUE_DIRTY_XOR_DELTA:
         raise NotImplementedError(
-            "Use runtime.kernels.triton_delta_epilogue.launch_zipsr_multitensor_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
+            "Use kernels.epilogue_delta_ema.launch_zipsr_multitensor_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
     if _is_compiling():
         for entry in bucket["entries"]:

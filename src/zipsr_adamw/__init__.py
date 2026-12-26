@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from .anchor import HostAnchorW0 as HostAnchorW0
     from .core.state_subclass import ZipSRState4Bit as ZipSRState4Bit
     from .distributed.layer_pager import LayerPagedZipSR as LayerPagedZipSR
-    from .ema import HostPolyakEMA as HostPolyakEMA
+    from .runtime.ema import HostPolyakEMA as HostPolyakEMA
     from .fast_full_ft import enable_fast_full_ft as enable_fast_full_ft
     from .grouping import split_zipsr_param_groups as split_zipsr_param_groups
     from .integrations.muon import MuonWithZipSRAux as MuonWithZipSRAux
@@ -42,7 +42,7 @@ __version__ = "0.2.8.6"
 
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "HostAnchorW0": (".anchor", "HostAnchorW0"),
-    "HostPolyakEMA": (".ema", "HostPolyakEMA"),
+    "HostPolyakEMA": (".runtime.ema", "HostPolyakEMA"),
     "LayerPagedZipSR": (".distributed.layer_pager", "LayerPagedZipSR"),
     "MuonWithZipSRAux": (".integrations.muon", "MuonWithZipSRAux"),
     "ZipSRAdamW": (".optim", "ZipSRAdamW"),
@@ -86,7 +86,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "GradPipeline": (".runtime.grad_pipeline", "GradPipeline"),
     "GroupingPolicy": (".core.grouping_policy", "GroupingPolicy"),
     "HSDPReplicaHashPatrol": (".distributed.replica_patrol", "HSDPReplicaHashPatrol"),
-    "HostEDM2MultiEMA": (".ema", "HostEDM2MultiEMA"),
+    "HostEDM2MultiEMA": (".runtime.ema", "HostEDM2MultiEMA"),
     "HostMemoryBudget": (".runtime.host_dma", "HostMemoryBudget"),
     "MONITOR_METRIC_KEYS": (".monitor", "MONITOR_METRIC_KEYS"),
     "NF4_LEVELS_TUPLE": (".quant", "NF4_LEVELS_TUPLE"),
@@ -95,7 +95,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "PinnedSlabArena": (".runtime.host_dma", "PinnedSlabArena"),
     "PrometheusOTelSink": (".monitor", "PrometheusOTelSink"),
     "SUPPORTED_FP8_EPILOGUE_MODES": (
-        ".runtime.kernels.triton_fp8_epilogue",
+        ".kernels.epilogue_fp8",
         "SUPPORTED_FP8_EPILOGUE_MODES",
     ),
     "SUPPORTED_MODES": (".core.schema", "SUPPORTED_MODES"),
@@ -127,7 +127,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "clip_grad_norm_4d_mesh": (".distributed.mesh4d", "clip_grad_norm_4d_mesh"),
     "compute_ddp_sr_step_seed": (".core.primitives", "compute_ddp_sr_step_seed"),
     "compute_muon_trunk_bytes_per_param": (
-        ".integrations.muon.triton_muon_int8",
+        ".kernels.muon_int8",
         "compute_muon_trunk_bytes_per_param",
     ),
     "compute_tensor_fnv64_xor_ref": (".distributed.replica_patrol", "compute_tensor_fnv64_xor_ref"),
@@ -136,8 +136,8 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "dyn4_sr_prob_and_quant_l1_nodiv_cpu": (".quant", "dyn4_sr_prob_and_quant_l1_nodiv_cpu"),
     "dyn4_sr_prob_and_quant_lut_ref": (".quant", "dyn4_sr_prob_and_quant_lut_ref"),
     "dyn4_sr_prob_and_quant_nodiv": (".quant", "dyn4_sr_prob_and_quant_nodiv"),
-    "edm2_exp_to_std": (".ema", "edm2_exp_to_std"),
-    "edm2_std_to_exp": (".ema", "edm2_std_to_exp"),
+    "edm2_exp_to_std": (".runtime.ema", "edm2_exp_to_std"),
+    "edm2_std_to_exp": (".runtime.ema", "edm2_std_to_exp"),
     "estimate_checkpoint_compression_vs_fp32": (
         ".distributed.async_dcp",
         "estimate_checkpoint_compression_vs_fp32",
@@ -162,11 +162,11 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "newton_schulz_5": (".integrations.muon", "newton_schulz_5"),
     "promote_embeddings_and_norms_to_fp32": (".grouping", "promote_embeddings_and_norms_to_fp32"),
     "quantize_mxfp8_ue8m0_dual_ref": (
-        ".runtime.kernels.triton_fp8_epilogue",
+        ".kernels.epilogue_fp8",
         "quantize_mxfp8_ue8m0_dual_ref",
     ),
     "quantize_mxfp8_ue8m0_rowwise_ref": (
-        ".runtime.kernels.triton_fp8_epilogue",
+        ".kernels.epilogue_fp8",
         "quantize_mxfp8_ue8m0_rowwise_ref",
     ),
     "register_arch_profile": (".core.grouping_policy", "register_arch_profile"),
@@ -210,7 +210,7 @@ def __getattr__(name: str) -> Any:
         )
     mod = importlib.import_module(mod_name, __name__)
     if name == "ZipSRAdamW":
-        importlib.import_module(".runtime.kernels.triton_emb_rowv", __name__)
+        importlib.import_module(".kernels.emb_rowv", __name__)
     val = getattr(mod, attr_name)
     globals()[name] = val
     return val

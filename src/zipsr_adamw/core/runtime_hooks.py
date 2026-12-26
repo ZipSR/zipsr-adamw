@@ -172,7 +172,7 @@ def register_emb_rowv_ops(
     init_fn: Callable[..., dict[str, Any]],
     launch_fn: Callable[..., str],
 ) -> None:
-    """Register `runtime.kernels.triton_emb_rowv` ops without `core -> runtime` imports."""
+    """Register `kernels.emb_rowv` ops without `core -> runtime` imports."""
     global _EMB_ROWV_OPS
     _EMB_ROWV_OPS = (init_fn, launch_fn)
 
@@ -182,7 +182,7 @@ def get_emb_rowv_ops() -> tuple[Callable[..., dict[str, Any]], Callable[..., str
     if _EMB_ROWV_OPS is None:
         raise RuntimeError(
             "row_v_int8_m embedding ops are not registered. Import "
-            "`zipsr_adamw.runtime.kernels.triton_emb_rowv` or construct via "
+            "`zipsr_adamw.kernels.emb_rowv` or construct via "
             "`from zipsr_adamw import ZipSRAdamW` / `build_zipsr_adamw` / `build_zipsr_preset`."
         )
     return _EMB_ROWV_OPS
@@ -194,7 +194,7 @@ _DELTA_EPILOGUE_LAUNCHER: Callable[..., Any] | None = None
 
 
 def register_fp8_epilogue_launcher(fn: Callable[..., str]) -> None:
-    """Register `runtime.kernels.triton_fp8_epilogue` launcher without `core -> runtime` imports."""
+    """Register `kernels.epilogue_fp8` launcher without `core -> runtime` imports."""
     global _FP8_EPILOGUE_LAUNCHER
     _FP8_EPILOGUE_LAUNCHER = fn
 
@@ -204,14 +204,14 @@ def get_fp8_epilogue_launcher() -> Callable[..., str]:
     if _FP8_EPILOGUE_LAUNCHER is None:
         raise RuntimeError(
             "FP8/MXFP8 epilogue launcher is not registered. Import "
-            "`zipsr_adamw.runtime.kernels.triton_fp8_epilogue` or attach via "
+            "`zipsr_adamw.kernels.epilogue_fp8` or attach via "
             "`zipsr_adamw.runtime.fp8_cache`."
         )
     return _FP8_EPILOGUE_LAUNCHER
 
 
 def register_target_ema_launcher(fn: Callable[..., tuple[str, Any]]) -> None:
-    """Register `runtime.kernels.triton_target_ema_epilogue` launcher without `core -> runtime` imports."""
+    """Register `kernels.epilogue_delta_ema` launcher without `core -> runtime` imports."""
     global _TARGET_EMA_LAUNCHER
     _TARGET_EMA_LAUNCHER = fn
 
@@ -221,14 +221,14 @@ def get_target_ema_launcher() -> Callable[..., tuple[str, Any]]:
     if _TARGET_EMA_LAUNCHER is None:
         raise RuntimeError(
             "Target-EMA epilogue launcher is not registered. Import "
-            "`zipsr_adamw.runtime.kernels.triton_target_ema_epilogue` or attach via "
+            "`zipsr_adamw.kernels.epilogue_delta_ema` or attach via "
             "`zipsr_adamw.runtime.target_ema`."
         )
     return _TARGET_EMA_LAUNCHER
 
 
 def register_delta_epilogue_launcher(fn: Callable[..., Any]) -> None:
-    """Register `runtime.kernels.triton_delta_epilogue` launcher without `core -> runtime` imports."""
+    """Register `kernels.epilogue_delta_ema` launcher without `core -> runtime` imports."""
     global _DELTA_EPILOGUE_LAUNCHER
     _DELTA_EPILOGUE_LAUNCHER = fn
 
@@ -238,7 +238,7 @@ def get_delta_epilogue_launcher() -> Callable[..., Any]:
     if _DELTA_EPILOGUE_LAUNCHER is None:
         raise RuntimeError(
             "Delta epilogue launcher is not registered. Import "
-            "`zipsr_adamw.runtime.kernels.triton_delta_epilogue` or `zipsr_adamw.runtime.delta_sync`."
+            "`zipsr_adamw.kernels.epilogue_delta_ema` or `zipsr_adamw.runtime.delta_sync`."
         )
     return _DELTA_EPILOGUE_LAUNCHER
 

@@ -433,7 +433,7 @@ def enable_fast_full_ft(
             anchor_obj = HostAnchorW0(model, **merged_anchor_kwargs)
             paged_opt.base_optimizer.register_plugin(anchor_obj)
         if merged_ema_kwargs is not None:
-            from .ema import HostPolyakEMA
+            from .runtime.ema import HostPolyakEMA
 
             ema_obj = HostPolyakEMA(model, **merged_ema_kwargs)
             paged_opt.base_optimizer.register_plugin(ema_obj)
@@ -479,7 +479,7 @@ def enable_fast_full_ft(
             anchor_obj = HostAnchorW0(model, **merged_anchor_kwargs)
             optimizer.register_plugin(anchor_obj)
         if merged_ema_kwargs is not None and ema_obj is None:
-            from .ema import HostPolyakEMA
+            from .runtime.ema import HostPolyakEMA
 
             ema_obj = HostPolyakEMA(model, **merged_ema_kwargs)
         mode_val = getattr(optimizer, "mode", kwargs.get("mode", "bf16_sr_noeco"))

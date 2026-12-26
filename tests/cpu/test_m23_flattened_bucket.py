@@ -31,7 +31,7 @@ from zipsr_adamw.integrations import (
     ZipSRFlattenedTensorBucket,
     ZipSRWeightSync,
 )
-from zipsr_adamw.integrations.tensor_bucket import (
+from zipsr_adamw.runtime.tensor_bucket import (
     _ipc_shareable_allocations,
     pack_flattened_bucket_payloads,
 )
@@ -358,7 +358,7 @@ def test_zero_eager_sglang_vllm_import_with_tensor_bucket() -> None:
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
     code = (
         "import sys; "
-        "import zipsr_adamw, zipsr_adamw.integrations, zipsr_adamw.integrations.tensor_bucket; "
+        "import zipsr_adamw, zipsr_adamw.integrations, zipsr_adamw.runtime.tensor_bucket; "
         "assert 'vllm' not in sys.modules and 'sglang' not in sys.modules; "
         "print('OK')"
     )

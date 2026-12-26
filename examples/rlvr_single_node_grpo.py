@@ -17,7 +17,7 @@
     from transformers import TrainerCallback
     from trl import GRPOConfig
     from zipsr_adamw.integrations.trl import ZipSRGRPOTrainer, ZipSRTRLConfig
-    from zipsr_adamw.integrations.rlvr_sync import ZipSRWeightSync
+    from zipsr_adamw.runtime.rlvr_sync import ZipSRWeightSync
 
     cfg = GRPOConfig(output_dir="./out", bf16=True, beta=0.01, use_vllm=True, vllm_mode="colocate")
     zcfg = ZipSRTRLConfig(mode="bf16_sr_noeco", use_cautious=True, use_chunked_ce=True, chunk_size=1024)
@@ -43,7 +43,7 @@ import json
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.integrations.rlvr_sync import ZipSRWeightSync
+from zipsr_adamw.runtime.rlvr_sync import ZipSRWeightSync
 
 
 class _MockVLLMEngine:

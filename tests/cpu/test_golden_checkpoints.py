@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import HostPolyakEMA, ZipSRAdamW
-from zipsr_adamw.distributed.state_subclass import ZipSRState4Bit
+from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"

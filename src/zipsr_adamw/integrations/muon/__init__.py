@@ -49,7 +49,7 @@ from ...grouping import (
 from ...optim import ZipSRAdamW
 from ...quant import DEFAULT_PHILOX_ROUNDS
 from ...core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
-from .triton_muon_int8 import (
+from ...kernels.muon_int8 import (
     MUON_INT8_BLOCK_SIZE,
     launch_muon_bf16_sr_writeback,
     launch_muon_int8_prepare,
@@ -825,7 +825,7 @@ class MuonWithZipSRAux(Optimizer):
         st_saved: dict[str, Any],
     ) -> dict[str, Any]:
         """Convert legacy `v0.1.3` / mismatched Muon state entries & re-wrap `DTensor`s."""
-        from .triton_muon_int8 import decode_e8m0_to_f32, encode_f32_to_e8m0
+        from ...kernels.muon_int8 import decode_e8m0_to_f32, encode_f32_to_e8m0
 
         def _place(t: torch.Tensor, *, is_scale: bool = False) -> torch.Tensor:
             if hasattr(t, "device_mesh"):

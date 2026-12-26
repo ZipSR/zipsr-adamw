@@ -27,7 +27,7 @@ import json
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.integrations.rlvr_sync import ZipSRWeightSync
+from zipsr_adamw.runtime.rlvr_sync import ZipSRWeightSync
 
 
 class _NoOpRollout:

@@ -24,7 +24,7 @@ from typing import Any, cast
 
 import torch
 
-from ..core.kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from .step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
 from ..core.primitives import (
     is_dtensor,
     to_signed_i64,
