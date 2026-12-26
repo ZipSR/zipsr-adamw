@@ -48,7 +48,7 @@ from zipsr_adamw import (
     step_moe3d_cpu_ref,
     validate_or_rescale_ema_norm_for_world_size,
 )
-from zipsr_adamw.distributed.cpu_offload import SLAB_ALIGNMENT_BYTES, _AlignedSlabPool
+from zipsr_adamw.distributed.pager import SLAB_ALIGNMENT_BYTES, _AlignedSlabPool
 from zipsr_adamw.integrations.axolotl import ZipSRAxolotlPlugin
 from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig, match_titan_param_group
 from zipsr_adamw.integrations.verl import ZipSRVerlAdamW, tag_verl_model_for_zipsr

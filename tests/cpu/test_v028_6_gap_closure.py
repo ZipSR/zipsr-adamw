@@ -29,21 +29,6 @@ import torch.nn as nn
 
 from zipsr_adamw.core.runtime_hooks import ZipSRPlugin
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
-from zipsr_adamw.distributed.dcp_fdp_writer import (
-    ZipSRFDPStorageReader,
-    ZipSRFDPStorageWriter,
-    ZipSRIOUringFDPStorageReader,
-    ZipSRIOUringFDPStorageWriter,
-)
-from zipsr_adamw.distributed.iouring_fdp import (
-    AlignedBuffer,
-    FDPStreamClass,
-    get_system_page_alignment,
-    probe_device_io_alignment,
-    read_aligned_buffer,
-    validate_io_alignment,
-    write_aligned_buffer,
-)
 from zipsr_adamw.kernels import backend
 from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.runtime import NonFiniteGradGuard, attach_nonfinite_grad_guard
@@ -52,6 +37,21 @@ from zipsr_adamw.runtime.fp8_cache import (
 )
 from zipsr_adamw.runtime.fp8_te import (
     attach_te_fp8_epilogue,
+)
+from zipsr_adamw.staging.fdp_storage import (
+    ZipSRFDPStorageReader,
+    ZipSRFDPStorageWriter,
+    ZipSRIOUringFDPStorageReader,
+    ZipSRIOUringFDPStorageWriter,
+)
+from zipsr_adamw.staging.fdp_storage.iouring_fdp import (
+    AlignedBuffer,
+    FDPStreamClass,
+    get_system_page_alignment,
+    probe_device_io_alignment,
+    read_aligned_buffer,
+    validate_io_alignment,
+    write_aligned_buffer,
 )
 
 
@@ -137,9 +137,9 @@ def test_probe_device_io_alignment_sysfs_matrix(
         return orig_stat(p, *args, **kwargs)
 
     with (
-        patch("zipsr_adamw.distributed.iouring_fdp.os.stat", side_effect=_fake_stat),
-        patch("zipsr_adamw.distributed.iouring_fdp.os.major", return_value=259),
-        patch("zipsr_adamw.distributed.iouring_fdp.os.minor", return_value=1),
+        patch("zipsr_adamw.staging.fdp_storage.iouring_fdp.os.stat", side_effect=_fake_stat),
+        patch("zipsr_adamw.staging.fdp_storage.iouring_fdp.os.major", return_value=259),
+        patch("zipsr_adamw.staging.fdp_storage.iouring_fdp.os.minor", return_value=1),
     ):
         got = probe_device_io_alignment(target, _sysfs_root=sysfs, _system="Linux")
     assert got == max(expected, get_system_page_alignment())
@@ -152,7 +152,7 @@ def test_probe_device_io_alignment_fallbacks(tmp_path: Path) -> None:
         probe_device_io_alignment(tmp_path, _sysfs_root=tmp_path / "missing", _system="Linux")
         == page
     )
-    with patch("zipsr_adamw.distributed.iouring_fdp.os.stat", side_effect=OSError("boom")):
+    with patch("zipsr_adamw.staging.fdp_storage.iouring_fdp.os.stat", side_effect=OSError("boom")):
         assert probe_device_io_alignment(tmp_path, _system="Linux") == page
 
 
@@ -287,7 +287,8 @@ def test_dcp_fdp_roundtrip_and_auto_reader_match(tmp_path: Path, io_align: int) 
 def test_dcp_fdp_auto_alignment_and_async_adapter_validation(tmp_path: Path) -> None:
     ckpt_dir = tmp_path / "ckpt_auto"
     with patch(
-        "zipsr_adamw.distributed.dcp_fdp_writer.probe_device_io_alignment", return_value=32768
+        "zipsr_adamw.staging.fdp_storage.dcp_fdp_writer.probe_device_io_alignment",
+        return_value=32768,
     ):
         with ZipSRFDPStorageWriter(
             ckpt_dir, prefer_iouring=False, prefer_odirect=False, io_alignment_bytes="auto"
@@ -692,7 +693,8 @@ def test_dcp_fdp_auto_no_downgrade_explicit_warn_and_corrupt_meta_fail_closed(
 
     dst = {"w": torch.zeros_like(src["w"])}
     with patch(
-        "zipsr_adamw.distributed.dcp_fdp_writer.probe_device_io_alignment", return_value=16384
+        "zipsr_adamw.staging.fdp_storage.dcp_fdp_writer.probe_device_io_alignment",
+        return_value=16384,
     ):
         with ZipSRFDPStorageReader(
             ckpt_4k, prefer_iouring=False, prefer_odirect=False, io_alignment_bytes="auto"
@@ -733,7 +735,7 @@ def test_dcp_fdp_auto_no_downgrade_explicit_warn_and_corrupt_meta_fail_closed(
 
 
 def test_dcp_fdp_tail_read_reopens_buffered_fd_when_odirect_true(tmp_path: Path) -> None:
-    from zipsr_adamw.distributed.dcp_fdp_writer import ZSlabLocator
+    from zipsr_adamw.staging.fdp_storage import ZSlabLocator
 
     slab = tmp_path / "tail.zslab"
     payload = bytes((i * 19 + 5) & 0xFF for i in range(100))
@@ -770,9 +772,13 @@ def test_dcp_fdp_tail_read_reopens_buffered_fd_when_odirect_true(tmp_path: Path)
     with ZipSRFDPStorageReader(tmp_path, prefer_iouring=False, prefer_odirect=True) as reader:
         with (
             AlignedBuffer(4096, align=4096) as buf,
-            patch("zipsr_adamw.distributed.dcp_fdp_writer.os.open", side_effect=_spy_open),
-            patch("zipsr_adamw.distributed.dcp_fdp_writer.os.pread", side_effect=_spy_pread),
-            patch("zipsr_adamw.distributed.dcp_fdp_writer.os.close", side_effect=_spy_close),
+            patch("zipsr_adamw.staging.fdp_storage.dcp_fdp_reader.os.open", side_effect=_spy_open),
+            patch(
+                "zipsr_adamw.staging.fdp_storage.dcp_fdp_reader.os.pread", side_effect=_spy_pread
+            ),
+            patch(
+                "zipsr_adamw.staging.fdp_storage.dcp_fdp_reader.os.close", side_effect=_spy_close
+            ),
         ):
             out = reader._read_tensor_streaming(
                 odirect_sentinel_fd,
@@ -811,9 +817,9 @@ def test_probe_device_io_alignment_absolute_symlink_to_missing_child(tmp_path: P
         return orig_stat(p, *args, **kwargs)
 
     with (
-        patch("zipsr_adamw.distributed.iouring_fdp.os.stat", side_effect=_fake_stat),
-        patch("zipsr_adamw.distributed.iouring_fdp.os.major", return_value=259),
-        patch("zipsr_adamw.distributed.iouring_fdp.os.minor", return_value=7),
+        patch("zipsr_adamw.staging.fdp_storage.iouring_fdp.os.stat", side_effect=_fake_stat),
+        patch("zipsr_adamw.staging.fdp_storage.iouring_fdp.os.major", return_value=259),
+        patch("zipsr_adamw.staging.fdp_storage.iouring_fdp.os.minor", return_value=7),
     ):
         got = probe_device_io_alignment(link_path, _sysfs_root=sysfs, _system="Linux")
     assert got == max(32768, get_system_page_alignment())

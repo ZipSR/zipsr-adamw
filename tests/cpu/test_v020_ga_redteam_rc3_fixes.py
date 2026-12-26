@@ -31,8 +31,8 @@ from zipsr_adamw.cli.convert import _dequantize_zipsr_state_entry
 from zipsr_adamw.cli.convert import main as convert_main
 from zipsr_adamw.controller import ZipsrEmb32StepController
 from zipsr_adamw.core.state_subclass import ZipSRState4Bit
-from zipsr_adamw.distributed.cpu_offload import CPUOffloadZipSR
-from zipsr_adamw.distributed.expert_pager import ExpertPagedZipSR
+from zipsr_adamw.distributed.pager import CPUOffloadZipSR
+from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
 from zipsr_adamw.integrations.axolotl import ZipSRAxolotlPlugin
 from zipsr_adamw.integrations.megatrain import ZipSRHostOptimizer, attach_zipsr_to_megatrain
@@ -289,7 +289,7 @@ def test_rt20rc3_03_megatrain_protection_unnamed_guard_shared_storage_and_kahan(
     import contextlib
 
     import zipsr_adamw.integrations.megatrain as mt_mod
-    from zipsr_adamw.distributed.cpu_offload import _AlignedSlabSlot
+    from zipsr_adamw.distributed.pager import _AlignedSlabSlot
 
     pk = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
     opt_k = ZipSRHostOptimizer(

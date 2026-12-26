@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CALC_PATH = REPO_ROOT / "src" / "zipsr_adamw" / "cli" / "calc.py"
+CALC_PATH = REPO_ROOT / "tools" / "zipsr_calc" / "zipsr_calc" / "calc.py"
 HTML_PATH = REPO_ROOT / "docs" / "calculator" / "index.html"
 
 from zipsr_calc import calc  # noqa: E402
@@ -36,7 +36,7 @@ def test_rl_fleet_zero_torch_import() -> None:
     import os
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src" / "zipsr_adamw" / "cli")
+    env["PYTHONPATH"] = str(REPO_ROOT / "tools" / "zipsr_calc" / "zipsr_calc")
     proc = subprocess.run(
         [
             sys.executable,

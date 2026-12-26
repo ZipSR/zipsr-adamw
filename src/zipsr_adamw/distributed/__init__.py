@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Distributed controllers, sharding, async DCP, and paging (lazy PEP 562 namespace)."""
+"""Distributed controllers, sharding, async DCP, and host paging (lazy PEP 562)."""
 
 from __future__ import annotations
 
@@ -20,25 +20,18 @@ from typing import Any
 
 __all__ = [
     "AsyncZipSRCheckpointAdapter", "CPUOffloadZipSR", "DDPTransientFP32GradController",
-    "DualPagedMoEHandle", "ExpertLRUCache", "ExpertPagedZipSR",
     "FSDP2StepInBackwardController", "HSDPReplicaHashPatrol", "LayerPagedZipSR",
-    "ZeroSyncInBackwardClipper", "ZipSRFDPStorageReader", "ZipSRFDPStorageWriter",
-    "ZipSRIOUringFDPStorageReader", "ZipSRIOUringFDPStorageWriter", "attach_dual_paged_moe_hooks",
-    "build_zipsr_mp_policy_kwargs", "clip_grad_norm_4d_mesh", "compute_tensor_fnv64_xor_ref",
-    "estimate_checkpoint_compression_vs_fp32", "estimate_megatrain_vs_zipsr_host_ram",
-    "estimate_moe_host_ram_bytes", "validate_or_rescale_ema_norm_for_world_size",
+    "ZeroSyncInBackwardClipper", "build_zipsr_mp_policy_kwargs", "clip_grad_norm_4d_mesh",
+    "compute_tensor_fnv64_xor_ref", "estimate_checkpoint_compression_vs_fp32",
+    "estimate_megatrain_vs_zipsr_host_ram", "validate_or_rescale_ema_norm_for_world_size",
 ]  # fmt: skip
 
 _MAP = {
     ".async_dcp": frozenset({"AsyncZipSRCheckpointAdapter", "estimate_checkpoint_compression_vs_fp32"}),
-    ".cpu_offload": frozenset({"CPUOffloadZipSR"}),
-    ".dcp_fdp_writer": frozenset({"ZipSRFDPStorageReader", "ZipSRFDPStorageWriter", "ZipSRIOUringFDPStorageReader", "ZipSRIOUringFDPStorageWriter"}),
-    ".ddp_controller": frozenset({"DDPTransientFP32GradController"}),
-    ".expert_pager": frozenset({"ExpertPagedZipSR", "estimate_moe_host_ram_bytes"}),
+    ".pager": frozenset({"CPUOffloadZipSR"}),
+    ".mesh_ddp": frozenset({"DDPTransientFP32GradController", "build_zipsr_mp_policy_kwargs", "clip_grad_norm_4d_mesh"}),
     ".fsdp2_controller": frozenset({"FSDP2StepInBackwardController", "ZeroSyncInBackwardClipper", "validate_or_rescale_ema_norm_for_world_size"}),
     ".layer_pager": frozenset({"LayerPagedZipSR", "estimate_megatrain_vs_zipsr_host_ram"}),
-    ".mesh4d": frozenset({"build_zipsr_mp_policy_kwargs", "clip_grad_norm_4d_mesh"}),
-    ".moe_weight_hooks": frozenset({"DualPagedMoEHandle", "ExpertLRUCache", "attach_dual_paged_moe_hooks"}),
     ".replica_patrol": frozenset({"HSDPReplicaHashPatrol", "compute_tensor_fnv64_xor_ref"}),
 }  # fmt: skip
 

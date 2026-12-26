@@ -30,20 +30,6 @@ from zipsr_adamw.core.primitives import _import_dtensor, has_non_dim0_shard, is_
 from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 from zipsr_adamw.core.step_cpu import init_moe3d_expert_state
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
-from zipsr_adamw.distributed.iouring_fdp import (
-    AlignedBuffer,
-    FDPStreamClass,
-    IoUringCqe,
-    IoUringSqe,
-    LibUringRing,
-    get_system_page_alignment,
-    open_io_uring_ring,
-    open_stream_file,
-    probe_iouring_fdp_capabilities,
-    read_aligned_buffer,
-    resolve_odirect_flag,
-    write_aligned_buffer,
-)
 from zipsr_adamw.kernels.backend import (
     advance_step_and_validate_lr,
     prepare_triton_launch_env,
@@ -68,6 +54,20 @@ from zipsr_adamw.kernels.plugin_api import (
 from zipsr_adamw.kernels.shells import zipsr_moe3d_shell_kernel
 from zipsr_adamw.kernels.triton_moe3d import launch_zipsr_moe3d_step
 from zipsr_adamw.optim import ZipSRAdamW
+from zipsr_adamw.staging.fdp_storage.iouring_fdp import (
+    AlignedBuffer,
+    FDPStreamClass,
+    IoUringCqe,
+    IoUringSqe,
+    LibUringRing,
+    get_system_page_alignment,
+    open_io_uring_ring,
+    open_stream_file,
+    probe_iouring_fdp_capabilities,
+    read_aligned_buffer,
+    resolve_odirect_flag,
+    write_aligned_buffer,
+)
 
 
 class _RecordingSingleBackend:
@@ -914,11 +914,12 @@ def test_async_dcp_adapter_iouring_fdp_filters_keys_validates_and_closes(tmp_pat
     closed_readers: list[int] = []
     seen_reader_kw: dict[str, object] = {}
 
-    from zipsr_adamw.distributed import dcp_fdp_writer as dfw
+    from zipsr_adamw.staging.fdp_storage import dcp_fdp_reader as dfr
+    from zipsr_adamw.staging.fdp_storage import dcp_fdp_writer as dfw
 
     orig_w_close = dfw.ZipSRIOUringFDPStorageWriter.close
-    orig_r_init = dfw.ZipSRIOUringFDPStorageReader.__init__
-    orig_r_close = dfw.ZipSRIOUringFDPStorageReader.close
+    orig_r_init = dfr.ZipSRIOUringFDPStorageReader.__init__
+    orig_r_close = dfr.ZipSRIOUringFDPStorageReader.close
 
     def _w_close(self: object) -> None:
         closed_writers.append(id(self))
@@ -943,8 +944,8 @@ def test_async_dcp_adapter_iouring_fdp_filters_keys_validates_and_closes(tmp_pat
     ckpt = tmp_path / "fdp_ckpt"
     with (
         patch.object(dfw.ZipSRIOUringFDPStorageWriter, "close", _w_close),
-        patch.object(dfw.ZipSRIOUringFDPStorageReader, "__init__", _r_init),
-        patch.object(dfw.ZipSRIOUringFDPStorageReader, "close", _r_close),
+        patch.object(dfr.ZipSRIOUringFDPStorageReader, "__init__", _r_init),
+        patch.object(dfr.ZipSRIOUringFDPStorageReader, "close", _r_close),
     ):
         with AsyncZipSRCheckpointAdapter(
             model, opt, use_pinned_mem=False, storage_backend="iouring_fdp", fdp_kwargs=fdp_kw

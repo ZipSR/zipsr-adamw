@@ -35,6 +35,7 @@ _RUNTIME_TOP_LEVEL_FILES = frozenset(
 
 _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "core": frozenset({"core"}),
+    "staging": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations", "cli", "staging"}),
     "kernels": frozenset({"core", "kernels"}),
     "losses": frozenset({"core", "kernels", "losses"}),
     "sync": frozenset({"core", "kernels", "sync"}),
@@ -57,6 +58,8 @@ def _iter_python_files(root: Path) -> list[Path]:
 
 
 def _classify_layer(rel: str) -> str:
+    if rel.startswith("staging/"):
+        return "staging"
     if rel.startswith("core/") or rel in _CORE_TOP_LEVEL_FILES:
         return "core"
     if rel.startswith("kernels/") or rel in _KERNELS_TOP_LEVEL_FILES:

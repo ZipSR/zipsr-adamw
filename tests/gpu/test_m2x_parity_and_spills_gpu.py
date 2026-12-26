@@ -25,7 +25,7 @@ import torch.nn.functional as F
 
 from zipsr_adamw import HostPolyakEMA, ZipSRAdamW
 from zipsr_adamw.cli.convert import main as convert_main
-from zipsr_adamw.distributed.expert_pager import ExpertPagedZipSR
+from zipsr_adamw.staging.moe_pager.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE

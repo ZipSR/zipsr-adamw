@@ -35,14 +35,16 @@ from torch.distributed.checkpoint.metadata import Metadata
 
 from zipsr_adamw import ZipSRAdamW
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
-from zipsr_adamw.distributed.dcp_fdp_writer import (
+from zipsr_adamw.staging.fdp_storage import (
     ZipSRIOUringFDPStorageReader,
     ZipSRIOUringFDPStorageWriter,
-    _encode_metadata_json,
-    _safe_slab_path,
     classify_dcp_fqn,
 )
-from zipsr_adamw.distributed.iouring_fdp import (
+from zipsr_adamw.staging.fdp_storage.dcp_fdp_writer import (
+    _encode_metadata_json,
+    _safe_slab_path,
+)
+from zipsr_adamw.staging.fdp_storage.iouring_fdp import (
     ODIRECT_ALIGNMENT_BYTES,
     AlignedBuffer,
     FDPStreamClass,
@@ -66,7 +68,10 @@ def _count_open_fds() -> int:
 
 
 def test_zero_pickle_import_in_dcp_fdp_writer() -> None:
-    p = Path(__file__).resolve().parents[2] / "src/zipsr_adamw/distributed/dcp_fdp_writer.py"
+    p = (
+        Path(__file__).resolve().parents[2]
+        / "src/zipsr_adamw/staging/fdp_storage/dcp_fdp_writer.py"
+    )
     tree = ast.parse(p.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -130,7 +135,8 @@ def test_stream_classification_capability_probe_and_kver_gate(tmp_path: Path) ->
 
     # Mock Linux 6.8 kernel -> sqe.write_stream MUST stay disabled.
     with patch(
-        "zipsr_adamw.distributed.iouring_fdp.platform.release", return_value="6.8.12-generic"
+        "zipsr_adamw.staging.fdp_storage.iouring_fdp.platform.release",
+        return_value="6.8.12-generic",
     ):
         caps_old = probe_iouring_fdp_capabilities(tmp_path)
         assert caps_old.kernel_major_minor == (6, 8)
@@ -139,7 +145,7 @@ def test_stream_classification_capability_probe_and_kver_gate(tmp_path: Path) ->
 
     # Simulate seccomp blocking io_uring_setup -> graceful fallback to pwrite_*.
     with patch(
-        "zipsr_adamw.distributed.iouring_fdp.IoUringRing",
+        "zipsr_adamw.staging.fdp_storage.iouring_fdp.IoUringRing",
         side_effect=OSError(errno.EPERM, "blocked"),
     ):
         fb = probe_iouring_fdp_capabilities(tmp_path)
@@ -149,7 +155,7 @@ def test_stream_classification_capability_probe_and_kver_gate(tmp_path: Path) ->
     # Simulate tmpfs rejecting O_DIRECT -> graceful fallback to pwrite_buffered.
     dummy_fd = os.open(str(tmp_path / "dummy"), os.O_RDWR | os.O_CREAT, 0o600)
     with patch(
-        "zipsr_adamw.distributed.iouring_fdp.open_stream_file",
+        "zipsr_adamw.staging.fdp_storage.iouring_fdp.open_stream_file",
         return_value=(dummy_fd, False, False),
     ):
         fb2 = probe_iouring_fdp_capabilities(tmp_path)
@@ -173,7 +179,8 @@ def test_iouring_enter_eintr_and_partial_submit_loop() -> None:
 
     ring._libc = _FakeLibc()
     with patch(
-        "zipsr_adamw.distributed.iouring_fdp.ctypes.get_errno", side_effect=lambda: errno.EINTR
+        "zipsr_adamw.staging.fdp_storage.iouring_fdp.ctypes.get_errno",
+        side_effect=lambda: errno.EINTR,
     ):
         got = ring._enter(5, 5, 1)
     assert got == 5
@@ -340,7 +347,7 @@ def test_rofs_cross_mode_streaming_and_tampered_metadata_guards(tmp_path: Path) 
     doc_zip["storage_data"][0]["locator"]["file"] = "../escape.zslab"
     meta_path.write_text(json.dumps(doc_zip), encoding="utf-8")
     with (
-        patch("zipsr_adamw.distributed.dcp_fdp_writer.ctypes.memmove") as mm_spy,
+        patch("zipsr_adamw.staging.fdp_storage.dcp_fdp_reader.ctypes.memmove") as mm_spy,
         pytest.raises(ValueError, match="path traversal"),
         ZipSRIOUringFDPStorageReader(ckpt_dir) as rdr_z,
     ):
@@ -351,7 +358,7 @@ def test_rofs_cross_mode_streaming_and_tampered_metadata_guards(tmp_path: Path) 
     doc_sz["storage_data"][0]["locator"]["unpadded_nbytes"] += 4
     meta_path.write_text(json.dumps(doc_sz), encoding="utf-8")
     with (
-        patch("zipsr_adamw.distributed.dcp_fdp_writer.ctypes.memmove") as mm_spy2,
+        patch("zipsr_adamw.staging.fdp_storage.dcp_fdp_reader.ctypes.memmove") as mm_spy2,
         pytest.raises(ValueError, match="unpadded_nbytes mismatch"),
         ZipSRIOUringFDPStorageReader(ckpt_dir) as rdr_s,
     ):
@@ -369,7 +376,8 @@ def test_torn_write_crash_preserves_prior_committed_checkpoint(tmp_path: Path) -
     sd_v2 = {"w": torch.full((4096,), -9.5, dtype=torch.bfloat16)}
     with (
         patch(
-            "zipsr_adamw.distributed.dcp_fdp_writer.os.replace", side_effect=OSError("power loss")
+            "zipsr_adamw.staging.fdp_storage.dcp_fdp_writer.os.replace",
+            side_effect=OSError("power loss"),
         ),
         pytest.raises((OSError, CheckpointException), match="power loss"),
         ZipSRIOUringFDPStorageWriter(ckpt_dir) as w2,

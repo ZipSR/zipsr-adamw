@@ -176,7 +176,7 @@ class ZipSRTitanOptimizer(ZipSRAdamW):
         error_if_nonfinite: bool = False,
     ) -> torch.Tensor:
         """Clip gradients across `HSDP + TP + EP + PP` meshes without replica double-counting."""
-        from ..distributed.mesh4d import clip_grad_norm_4d_mesh
+        from ..distributed.mesh_ddp import clip_grad_norm_4d_mesh
 
         params = [p for g in self.param_groups for p in g["params"]]
         return clip_grad_norm_4d_mesh(
@@ -191,7 +191,7 @@ class ZipSRTitanOptimizer(ZipSRAdamW):
 
 def clip_grad_norm_4d_mesh(*args: Any, **kwargs: Any) -> torch.Tensor:
     """Lazy forwarding helper exposing `distributed.mesh4d.clip_grad_norm_4d_mesh`."""
-    from ..distributed.mesh4d import clip_grad_norm_4d_mesh as _impl
+    from ..distributed.mesh_ddp import clip_grad_norm_4d_mesh as _impl
 
     return _impl(*args, **kwargs)
 

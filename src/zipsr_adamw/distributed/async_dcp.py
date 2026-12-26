@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +26,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from ..core.primitives import get_device_module, is_accelerator_tensor, is_dtensor, unwrap_local
-from ..core.runtime_hooks import get_logical_shape
+from ..core.runtime_hooks import get_dcp_storage_backend, get_logical_shape
 from ..core.state_subclass import ZipSRState4Bit
 from ..runtime.host_dma import (
     SlabSlot as _SlabSlot,
@@ -100,11 +99,10 @@ class AsyncZipSRCheckpointAdapter:
         if "io_alignment_bytes" in fkw:
             ia_val = fkw["io_alignment_bytes"]
             if ia_val != "auto":
-                validate_io_alignment = importlib.import_module(
-                    "zipsr_adamw.distributed.iouring_fdp"
-                ).validate_io_alignment
-
-                validate_io_alignment(ia_val)
+                if self.storage_backend == "iouring_fdp":
+                    v_fn = get_dcp_storage_backend("iouring_fdp").get("validate_io_alignment")
+                    if v_fn is not None:
+                        v_fn(ia_val)
         self._fdp_kwargs: dict[str, Any] = fkw
         self.model = model
         self.optimizer = optimizer

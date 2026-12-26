@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 from concurrent.futures import Future
 from pathlib import Path
@@ -23,6 +22,7 @@ from typing import Any
 
 import torch.distributed as dist
 
+from ..core.runtime_hooks import get_dcp_storage_backend
 from .dcp_shrink import (
     _READER_FDP_KEYS,
     AsyncSaveHandle,
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 def load_validate_io_alignment() -> Any:
-    return importlib.import_module("zipsr_adamw.distributed.iouring_fdp").validate_io_alignment
+    return get_dcp_storage_backend("iouring_fdp")["validate_io_alignment"]
 
 
 def async_save_adapter(
@@ -67,9 +67,7 @@ def async_save_adapter(
     if storage_writer is not None:
         writer: Any = storage_writer
     elif self.storage_backend == "iouring_fdp":
-        ZipSRIOUringFDPStorageWriter = importlib.import_module(
-            "zipsr_adamw.distributed.dcp_fdp_writer"
-        ).ZipSRIOUringFDPStorageWriter
+        ZipSRIOUringFDPStorageWriter = get_dcp_storage_backend("iouring_fdp")["writer_cls"]
 
         writer = ZipSRIOUringFDPStorageWriter(ckpt_dir, **self._fdp_kwargs)
         owns_writer = True
@@ -195,9 +193,7 @@ def load_adapter(
     if storage_reader is not None:
         reader: Any = storage_reader
     elif self.storage_backend == "iouring_fdp":
-        ZipSRIOUringFDPStorageReader = importlib.import_module(
-            "zipsr_adamw.distributed.dcp_fdp_writer"
-        ).ZipSRIOUringFDPStorageReader
+        ZipSRIOUringFDPStorageReader = get_dcp_storage_backend("iouring_fdp")["reader_cls"]
 
         reader_kw = {k: v for k, v in self._fdp_kwargs.items() if k in _READER_FDP_KEYS}
         reader = ZipSRIOUringFDPStorageReader(str(checkpoint_id), **reader_kw)

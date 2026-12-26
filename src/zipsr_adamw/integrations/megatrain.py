@@ -27,7 +27,7 @@ from ..core.primitives import get_device_module, is_accelerator_available
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.runtime_hooks import get_param_name
 from ..core.state_subclass import ZipSRState4Bit
-from ..distributed.cpu_offload import (
+from ..distributed.pager_helpers import (
     _state_dict_to_device,
     _state_dict_to_host,
     _tensor_bytes_and_pinned,

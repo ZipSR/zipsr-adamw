@@ -17,8 +17,8 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from ..distributed.cpu_offload import CPUOffloadZipSR
-from ..distributed.expert_pager import ExpertPagedZipSR
+from ..core.runtime_hooks import get_expert_pager_cls
+from ..distributed.pager import CPUOffloadZipSR
 from .hf_trainer import ZipSROptimizerFactory, compute_chunked_ce_loss
 
 
@@ -119,7 +119,7 @@ class ZipSRAxolotlPlugin:
                     page_mode_val = "states_only"
                 else:
                     raise ValueError(f"Unsupported zipsr_page_mode: {page_mode_raw!r}")
-                opt = ExpertPagedZipSR(
+                opt = get_expert_pager_cls()(
                     opt,
                     model=trainer.model,
                     page_mode=page_mode_val,
