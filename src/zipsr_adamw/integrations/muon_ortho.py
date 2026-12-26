@@ -249,9 +249,10 @@ def wrap_normuon_v_dtensor(v_local: torch.Tensor, p: torch.Tensor) -> torch.Tens
 def _dt_to_full(upd_local: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     from torch.distributed.tensor import DTensor
 
+    p_dt: Any = p
     gs = torch.Size(tuple(int(d) for d in p.shape))
     return DTensor.from_local(
-        upd_local.contiguous(), p.device_mesh, p.placements,
+        upd_local.contiguous(), p_dt.device_mesh, p_dt.placements,
         run_check=False, shape=gs, stride=(max(1, int(gs[1])), 1),
     ).full_tensor()  # fmt: skip
 
@@ -259,13 +260,14 @@ def _dt_to_full(upd_local: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
 def _full_to_local(full_o: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     from torch.distributed.tensor import DTensor, Replicate
 
+    p_dt: Any = p
     gs = torch.Size(tuple(int(d) for d in p.shape))
     return (
         DTensor.from_local(
-            full_o.contiguous(), p.device_mesh, [Replicate() for _ in p.placements],
+            full_o.contiguous(), p_dt.device_mesh, [Replicate() for _ in p_dt.placements],
             run_check=False, shape=gs, stride=(max(1, int(gs[1])), 1),
         )
-        .redistribute(p.device_mesh, p.placements)
+        .redistribute(p_dt.device_mesh, p_dt.placements)
         .to_local()
         .contiguous()
     )  # fmt: skip
@@ -285,7 +287,8 @@ def _run_sharded_pe_chunk(
     )  # fmt: skip
     out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
     for it, full_o in zip(chunk, batched.unbind(0), strict=True):
-        is_s1 = any(type(pl).__name__ == "Shard" and int(pl.dim) == 1 for pl in it.param.placements)
+        param_dt: Any = it.param
+        is_s1 = any(type(pl).__name__ == "Shard" and int(pl.dim) == 1 for pl in param_dt.placements)
         vm = full_o.to(torch.float32).square().mean(dim=-1, keepdim=True) if (use_normuon and is_s1) else None  # fmt: skip
         out[id(it.param)] = (_full_to_local(full_o, it.param), vm)
     return out

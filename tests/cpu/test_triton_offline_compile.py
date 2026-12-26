@@ -117,29 +117,39 @@ def test_offline_compile_philox_veclen_and_muon_kernels() -> None:
         pytest.skip("No offline Triton GPU compiler backend available in this environment.")
 
     for target in targets:
-        src_wb = ASTSource(
-            fn=_muon_bf16_sr_writeback_kernel,
-            signature={
-                "p_ptr": "*bf16",
-                "o_ptr": "*bf16",
-                "numel": "i64",
-                "decay": "fp32",
-                "eff_lr": "fp32",
-                "seed_u64": "i64",
-                "step_lo": "u32",
-                "step_hi": "u32",
-                "delta_idx_ptr": "*i32",
-                "delta_val_ptr": "*u16",
-                "delta_cursor_ptr": "*i32",
-                "delta_ovf_ptr": "*i32",
-                "delta_max_entries": "i64",
-                "delta_cnt_b_ptr": "*u8",
-                "delta_e_base": "i32",
-            },
-            constexprs={"N_ROUNDS": 7, "BLOCK": 256, "EPILOGUE": 0, "DELTA_MODE": 0},
-        )
-        comp_wb = triton.compile(src_wb, target=target, options={"num_warps": 1, "num_stages": 1})
-        assert comp_wb is not None
+        wb_sig = {
+            "p_ptr": "*bf16",
+            "o_ptr": "*bf16",
+            "numel": "i64",
+            "decay": "fp32",
+            "eff_lr": "fp32",
+            "seed_u64": "i64",
+            "step_lo": "u32",
+            "step_hi": "u32",
+            "delta_idx_ptr": "*i32",
+            "delta_val_ptr": "*u16",
+            "delta_cursor_ptr": "*i32",
+            "delta_ovf_ptr": "*i32",
+            "delta_max_entries": "i64",
+            "delta_cnt_b_ptr": "*u8",
+            "delta_e_base": "i32",
+        }
+        for use_cwd in (False, True):
+            src_wb = ASTSource(
+                fn=_muon_bf16_sr_writeback_kernel,
+                signature=wb_sig,
+                constexprs={
+                    "N_ROUNDS": 7,
+                    "BLOCK": 256,
+                    "EPILOGUE": 0,
+                    "DELTA_MODE": 0,
+                    "USE_CWD": use_cwd,
+                },
+            )
+            comp_wb = triton.compile(
+                src_wb, target=target, options={"num_warps": 1, "num_stages": 1}
+            )
+            assert comp_wb is not None
 
         src_prep = ASTSource(
             fn=_muon_int8_momentum_prepare_kernel,

@@ -846,7 +846,13 @@ def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
             src = ASTSource(
                 fn=_muon_bf16_sr_writeback_kernel,
                 signature=sig,
-                constexprs={"N_ROUNDS": 7, "BLOCK": blk, "EPILOGUE": ep, "DELTA_MODE": dm},
+                constexprs={
+                    "N_ROUNDS": 7,
+                    "BLOCK": blk,
+                    "EPILOGUE": ep,
+                    "DELTA_MODE": dm,
+                    "USE_CWD": False,
+                },
             )
             comp = triton.compile(src, target=target, options={"num_warps": 4, "num_stages": 1})
             assert comp is not None
