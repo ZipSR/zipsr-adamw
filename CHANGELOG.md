@@ -3,6 +3,22 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.8.7] - 2026-12-26
+
+### Added
+- **Reversible `WeightBranchTable`, `rollback(k)`, and Layer-1 GPU signed-ULP delta coalescing (`sync/branch_table.py`, `sync/signed_delta_coalesce.py`)**: modular `Z/65536Z` reversible weight branches, exact `+1/-1` cancellation telemetry, and a portable CUDA/ROCm radix-sort + fused Triton `uint32` segment-reduction coalescing kernel with OOB lane masking, singleton-tail guards, and fail-closed bit-exact CPU fallback.
+- **In-place dirty-block MXFP8 / NVFP4 incremental requantization (`sync/dirty_requant.py`, `sync/dirty_requant_layouts.py`, `sync/dirty_requant_triton.py`, `benchmarks/bench_modal_sglang_dirty_requant.py`)**: zero-reallocation `data_ptr()`-preserving requantization supporting `row_major`, `flashinfer_128x4_5d` 128x4 5D-Swizzle, and `deepgemm_mn_major_u32` packing, NVFP4 `[1.05x, 1.10x]` amax hysteresis with atomic `alpha` refresh, IEEE `-0.0` `fp32` bitcast signbit parity in `_quant_e2m1_codes`, and a Blackwell A/B benchmark harness.
+- **Opt-in `cautious_max_scale` `tl.constexpr` cap (`None` default preserving `0`-bit parity; `4.0` recommended for sparse/RL/noisy fine-tuning)**: wired end-to-end across Dense (`triton_v3.py`, `step_device.py`, `shells.py`, `step_cpu.py`), MoE3D (`triton_moe3d.py`), FP8/Delta/Target-EMA epilogues, plugin backend fallback guards (`try_launch_plugin_single`, `_try_dispatch_plugin_mt`) and `TritonZipSRKernelBackend.step_single`, `ExpertPagedZipSR` / `DualPagedMoEHandle`, and `build_zipsr_adamw` / `build_zipsr_preset` / `enable_fast_full_ft` (with `docs/PUBLIC_ABI.json` synced).
+- **Single-instance `float16` Triton fallback warning & caller-accurate `stacklevel`**: deduplicated `warn_triton_dtype_fallback_once` across all four paths (dense, MoE3D, FP8 epilogue, Target-EMA epilogue) with user-caller `stacklevel` pointing directly at `opt.step()`.
+
+### Changed
+- **Linux engineering standard architectural refactor**: froze `docs/PUBLIC_ABI.json`, added `scripts/a2o_checkpatch.py --ratchet` (ratchet baseline `608`, `A2O-E07=0`), unified single `kernels/` and `sync/` trees (deleting 12 forwarding shims), quarantined `staging/` (`fdp_storage`, `moe_pager`, `adapters`) and streamlined `integrations/`, extracted standalone zero-`torch` `tools/zipsr_calc`, and brought `core_total_loc = 15,662 <= 16,000` and `core_non_kernels_loc = 7,432 < 8,000` without relaxing AST ceilings.
+- **PR `diff-cover` coverage configuration (`pyproject.toml`)**: added `[tool.coverage.run]` omitting the `6` pure-GPU Triton JIT kernel modules (keeping CPU-reference epilogues `epilogue_fp8.py` and `epilogue_delta_ema.py` measured) and `[tool.coverage.report]` excluding `@(?:triton\.)?jit` bodies, lifting CPU PR diff coverage to `82.50%` (`>= 80%`).
+
+### Fixed
+- **Nullable `_UNSET` config conflict detection (`core/config.py`)**: added `_NULLABLE_UNSET_KEYS` so explicit `cautious_max_scale=None` properly raises `ValueError` when combined with `PrecisionConfig(cautious_max_scale=4.0)` instead of silently adopting `4.0`.
+- **CI hygiene, Apache-2.0 SPDX headers, and dual-environment `mypy`**: completed `100%` Apache-2.0 headers across all `103` `src/zipsr_adamw/**/*.py` modules, replaced `# type: ignore[assignment]` on optional `triton` imports with `importlib.import_module` (`0` `[unused-ignore]` without `triton`), resolved `30` Wave-1 invalid type annotations in `core/grouping_helpers.py` and `core/state_ops.py` plus `2` `Tensor.set_` stride overload errors (`mypy` `0` issues across all `104` source files with and without `torch`), and updated `tests/cpu/test_redteam_regressions.py` trailing-arg index for `cautious_max_scale`.
+
 ## [0.2.8.6] - 2026-12-26
 
 ### Added
