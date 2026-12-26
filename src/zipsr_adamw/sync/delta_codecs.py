@@ -25,7 +25,7 @@ from typing import Any
 
 import torch
 
-from .svd import randomized_svd_lowrank
+from .delta_svd import randomized_svd_lowrank
 
 VLLM_MAX_LORA_RANKS: tuple[int, ...] = (1, 8, 16, 32, 64, 128, 256, 320, 512)
 SUPPORTED_DELTA_FORMATS: tuple[str, ...] = (

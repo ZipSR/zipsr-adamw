@@ -29,20 +29,24 @@ import torch.nn as nn
 
 from zipsr_adamw.anchor import HostAnchorW0, wise_ft_blend
 from zipsr_adamw.cli.convert import _dequantize_zipsr_state_entry, _load_obj
-from zipsr_adamw.delta.apply import (
-    _load_pt_safe,
+from zipsr_adamw.sync.checkpoint_delta import (
     apply_delta,
     export_delta,
     load_state_dict_source,
 )
-from zipsr_adamw.delta.formats import (
+from zipsr_adamw.sync.checkpoint_io import (
+    _load_pt_safe,
+)
+from zipsr_adamw.sync.delta_codecs import (
     ZDELTA_MAGIC,
     encode_bitdelta,
     format_lora_keys,
     pack_ulp_diff_bytes,
     unpack_ulp_diff_bytes,
 )
-from zipsr_adamw.delta.svd import randomized_svd_lowrank
+from zipsr_adamw.sync.delta_svd import (
+    randomized_svd_lowrank,
+)
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
 from zipsr_adamw.runtime.ema import edm2_std_to_exp
 from zipsr_adamw.fast_full_ft import activation_offload_context, enable_fast_full_ft

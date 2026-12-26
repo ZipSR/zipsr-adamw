@@ -27,15 +27,17 @@ import torch.nn as nn
 import zipsr_adamw
 from zipsr_adamw import PRESET_CONFIGS, HostAnchorW0, build_zipsr_preset, wise_ft_blend
 from zipsr_adamw.cli.export_delta import main as export_delta_main
-from zipsr_adamw.delta import (
-    VLLM_MAX_LORA_RANKS,
+from zipsr_adamw.sync.checkpoint_delta import (
     apply_delta,
+    export_delta,
+    merge_delta,
+)
+from zipsr_adamw.sync.delta_codecs import (
+    VLLM_MAX_LORA_RANKS,
     decode_bitdelta,
     decode_lora_sparse,
     encode_bitdelta,
     encode_lora_sparse,
-    export_delta,
-    merge_delta,
     pack_ulp_diff_bytes,
     unpack_ulp_diff_bytes,
     validate_vllm_rank,

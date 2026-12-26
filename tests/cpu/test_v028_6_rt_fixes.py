@@ -46,20 +46,24 @@ from zipsr_adamw.kernels.backend import (
     triton_launch_kwargs,
 )
 from zipsr_adamw.optim import ZipSRAdamW
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.bridges import (
+    apply_vllm_sparse_patch,
+    build_vllm_sparse_patch_payload,
+    sglang_zipsr_sparse_weight_loader,
+)
+from zipsr_adamw.sync.delta_math import (
     DELTA_MODE_SIGNED_ULP_MOD16,
     DELTA_MODE_XOR_U16,
     AnchorFullSyncRequired,
-    SliceGuardTable,
     SparseTensorDelta,
     apply_signed_ulp_delta_inplace,
-    apply_vllm_sparse_patch,
     apply_xor_delta_inplace,
-    build_vllm_sparse_patch_payload,
     coalesce_signed_delta_patches,
     compute_layout_signature,
-    sglang_zipsr_sparse_weight_loader,
     validate_sparse_delta_layout,
+)
+from zipsr_adamw.sync.ring import (
+    SliceGuardTable,
 )
 from zipsr_adamw.runtime.grad_guard import attach_nonfinite_grad_guard
 from zipsr_adamw.kernels.epilogue_delta_ema import (

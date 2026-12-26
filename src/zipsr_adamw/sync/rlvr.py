@@ -11,306 +11,47 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Zero-copy BF16 weight sync bridge for vLLM V1 and SGLang RLVR/GRPO loops.
-
-Zero hard dependencies on `vllm` or `sglang`: optional engine/process-group imports happen
-lazily inside runtime methods only.
-
-Key properties:
-  - Native BF16 ZipSR weights (`theta_t == q_t`) push **zero-copy** (no cast kernel or temp buffer).
-  - Promoted FP32 tensors (`Emb32` / `LN32` — `~14.3%–15.2%` of params on 152k-vocab models such
-    as `Qwen2.5-1.5B/7B`) cast via **unbiased deterministic Philox-7 stochastic rounding**
-    (`sr_cast_fp32_to_bf16`) by default (`fp32_cast_mode="sr"`).
-  - Tied `lm_head` pointer deduplication (`seen_ptrs`), FSDP2 layer-by-layer unshard/reshard,
-    and fused/per-expert 3D MoE weight mapping (`default_moe_weight_mapper`).
-"""
+"""Zero-copy BF16 weight sync coordinator (`ZipSRWeightSync`) for vLLM V1 / SGLang RLVR loops."""
 
 from __future__ import annotations
 
 import contextlib
 import inspect
-import re
 import threading
 import time
 import warnings
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from typing import Any, Literal
 
 import torch
 import torch.nn as nn
 
+from ..core.primitives import derive_hsdp_sr_seed
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.runtime_hooks import get_expert_pager, get_layer_pager, get_logical_shape
-from ..kernels.backend import (
-    TRITON_ZIPSR_AVAILABLE,
-    _triton_jit,
-    tl,
-    triton,
-    triton_launch_kwargs,
+from .bridges import (
+    _VALID_BACKENDS,
+    _VALID_CAST_MODES,
+    _VALID_TRANSPORTS,
+    _is_fsdp_duck,
+    _iter_fsdp_scopes,
+    _maybe_unshard_module,
+    _storage_ptr,
+    _sync_accelerator_stream,
+    _unwrap_global,
+    default_moe_weight_mapper,
+    sr_cast_fp32_to_bf16,
 )
-from ..kernels.triton_v3 import (
-    _fp32_to_bf16_sr_u16_triton,
-    _philox4x32_scalar_hi,
-)
-from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
-from ..core.primitives import derive_hsdp_sr_seed, to_signed_i64
-from .delta_sync import (
-    _UNSAFE_REPACKED_MOE_BACKENDS,
-    compute_layout_signature,
-    validate_sparse_delta_layout,
-)
-from .tensor_bucket import (
+from .bucket import (
     FlattenedTensorMetadata,
     ZipSRFlattenedTensorBucket,
     pack_flattened_bucket_payloads,
 )
-
-_VALID_BACKENDS: tuple[str, ...] = ("vllm_v1", "sglang")
-_VALID_TRANSPORTS: tuple[str, ...] = ("auto", "colocate_ipc", "nccl_bucketed")
-_VALID_CAST_MODES: tuple[str, ...] = ("sr", "rtn")
-_SR_CAST_BLOCK: int = 1024
-
-_MOE_GATE_UP_RE = re.compile(
-    r"^(?P<prefix>.*?)(?:\.experts)?\.(?:gate_up_proj|w13(?:_weight|\.weight)?)$"
+from .delta_math import (
+    _UNSAFE_REPACKED_MOE_BACKENDS,
+    compute_layout_signature,
+    validate_sparse_delta_layout,
 )
-_MOE_DOWN_RE = re.compile(r"^(?P<prefix>.*?)(?:\.experts)?\.(?:down_proj|w2(?:_weight|\.weight)?)$")
-
-
-@_triton_jit
-def _sr_cast_fp32_to_bf16_triton_kernel(
-    in_ptr,
-    out_ptr,
-    numel_i64,
-    base_seed_i64,
-    step_counter_i64,
-    N_ROUNDS: tl.constexpr,
-    BLOCK: tl.constexpr = 1024,
-):
-    """Single-pass zero-temp-buffer fused FP32 -> BF16 Philox-4x32 SR cast (64-bit offsets)."""
-    pid = tl.program_id(0).to(tl.int64)
-    tile_base = pid * BLOCK
-    offs_i64 = tile_base + tl.arange(0, BLOCK).to(tl.int64)
-    mask = offs_i64 < numel_i64.to(tl.int64)
-    seed_u64 = tl.full((), base_seed_i64, dtype=tl.int64).to(tl.uint64)
-    step_u64 = tl.full((), step_counter_i64, dtype=tl.int64).to(tl.uint64)
-    c2_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32)
-    c3_scalar = ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    x_f32 = tl.load(in_ptr + offs_i64, mask=mask, other=0.0).to(tl.float32)
-    c0_vec = (offs_i64 & 0xFFFFFFFF).to(tl.uint32)
-    c1_scalar = ((tile_base >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    ctr0, _c1, _c2, _c3 = _philox4x32_scalar_hi(
-        seed_u64,
-        c0_vec,
-        c1_scalar,
-        c2_scalar,
-        c3_scalar,
-        N_ROUNDS=N_ROUNDS,
-        VEC_LEN=BLOCK,
-    )
-    r16 = ctr0 & 0xFFFF
-    y_bf16 = _fp32_to_bf16_sr_u16_triton(x_f32, r16)
-    tl.store(out_ptr + offs_i64, y_bf16, mask=mask)
-
-
-def _pack_step_shard_counter(step: int, shard_index: int) -> int:
-    return ((int(step) & 0xFFFFFFFF) << 32) | (int(shard_index) & 0xFFFFFFFF)
-
-
-def sr_cast_fp32_to_bf16(
-    tensor: torch.Tensor,
-    *,
-    seed: int = 0,
-    step: int = 0,
-    shard_index: int = 0,
-    philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
-    use_fused_triton: bool = True,
-) -> torch.Tensor:
-    """Unbiased deterministic Philox-4x32-7 FP32 -> BF16 stochastic rounding cast.
-
-    Packs `(step, shard_index)` into the 64-bit counter `((step & 0xFFFFFFFF) << 32) | (shard_index & 0xFFFFFFFF)`.
-    Uses a single-pass zero-temp-buffer fused Triton kernel on CUDA/ROCm/XPU when available,
-    falling back to a bit-identical pure-PyTorch reference on CPU or when `use_fused_triton=False`.
-    """
-    if tensor.dtype == torch.bfloat16:
-        return tensor
-    x = tensor.detach().to(dtype=torch.float32).contiguous()
-    numel = x.numel()
-    if numel == 0:
-        return torch.empty(tensor.shape, dtype=torch.bfloat16, device=tensor.device)
-    step_counter = _pack_step_shard_counter(step, shard_index)
-    if use_fused_triton and TRITON_ZIPSR_AVAILABLE and x.device.type in ("cuda", "xpu"):
-        out = torch.empty(tensor.shape, dtype=torch.bfloat16, device=x.device)
-        grid = (triton.cdiv(numel, _SR_CAST_BLOCK),)
-        lk = triton_launch_kwargs(x.device, kernel_fn=_sr_cast_fp32_to_bf16_triton_kernel)
-        _sr_cast_fp32_to_bf16_triton_kernel[grid](
-            x,
-            out,
-            int(numel),
-            to_signed_i64(int(seed)),
-            to_signed_i64(step_counter),
-            N_ROUNDS=int(philox_rounds),
-            BLOCK=_SR_CAST_BLOCK,
-            **lk,
-        )
-        return out
-    offsets = torch.arange(numel, dtype=torch.int64, device=x.device)
-    ctr0, _c1, _c2, _c3 = philox4x32(
-        int(seed),
-        offsets,
-        step_counter=step_counter,
-        n_rounds=int(philox_rounds),
-    )
-    r16 = ctr0 & 0xFFFF
-    return fp32_to_bf16_sr_u16(x.reshape(-1), r16).view(tensor.shape)
-
-
-def default_moe_weight_mapper(
-    name: str,
-    tensor: torch.Tensor,
-    *,
-    target_layout: Literal["fused", "per_expert"] = "fused",
-) -> list[tuple[str, torch.Tensor]]:
-    """Map 3D (`[E, 2F, D]` / `[E, D, F]`) or 4D (`[E, 2, F, D]`) grouped MoE tensors."""
-    if target_layout not in ("fused", "per_expert"):
-        raise ValueError(f"target_layout must be 'fused' or 'per_expert', got {target_layout!r}")
-    if tensor.ndim not in (3, 4):
-        return [(name, tensor)]
-
-    m_gu = _MOE_GATE_UP_RE.match(name)
-    if m_gu is not None:
-        prefix = m_gu.group("prefix")
-        base = f"{prefix}.experts" if prefix else "experts"
-        if tensor.ndim == 4:
-            if tensor.shape[1] != 2:
-                raise ValueError(
-                    f"Expected 4D gate_up dim 1 == 2 for {name!r}, got shape {tuple(tensor.shape)}"
-                )
-            if target_layout == "fused":
-                flat_gu = tensor.reshape(tensor.shape[0], 2 * tensor.shape[2], tensor.shape[3])
-                return [(f"{base}.w13_weight", flat_gu)]
-            out4: list[tuple[str, torch.Tensor]] = []
-            for e in range(tensor.shape[0]):
-                out4.append((f"{base}.{e}.gate_proj.weight", tensor[e, 0]))
-                out4.append((f"{base}.{e}.up_proj.weight", tensor[e, 1]))
-            return out4
-        if target_layout == "fused":
-            return [(f"{base}.w13_weight", tensor)]
-        num_e = tensor.shape[0]
-        two_f = tensor.shape[1]
-        if two_f % 2 != 0:
-            raise ValueError(
-                f"Expected even fused gate_up dim 1 for {name!r}, got shape {tuple(tensor.shape)}"
-            )
-        half = two_f // 2
-        out: list[tuple[str, torch.Tensor]] = []
-        for e in range(num_e):
-            out.append((f"{base}.{e}.gate_proj.weight", tensor[e, :half]))
-            out.append((f"{base}.{e}.up_proj.weight", tensor[e, half:]))
-        return out
-
-    m_dn = _MOE_DOWN_RE.match(name)
-    if m_dn is not None:
-        if tensor.ndim == 4:
-            raise ValueError(
-                f"Expected 3D down_proj/w2 tensor for {name!r}, got invalid 4D shape {tuple(tensor.shape)}"
-            )
-        prefix = m_dn.group("prefix")
-        base = f"{prefix}.experts" if prefix else "experts"
-        if target_layout == "fused":
-            return [(f"{base}.w2_weight", tensor)]
-        num_e = tensor.shape[0]
-        return [(f"{base}.{e}.down_proj.weight", tensor[e]) for e in range(num_e)]
-
-    return [(name, tensor)]
-
-
-@contextlib.contextmanager
-def _maybe_unshard_module(module: nn.Module) -> Iterator[None]:
-    unshard = getattr(module, "unshard", None)
-    reshard = getattr(module, "reshard", None)
-    if callable(unshard) and callable(reshard):
-        unshard()
-        try:
-            yield
-        finally:
-            reshard()
-    else:
-        yield
-
-
-def _storage_ptr(t: torch.Tensor) -> int:
-    tl = _unwrap_local(t)
-    return int(tl.untyped_storage().data_ptr()) + int(tl.storage_offset() * tl.element_size())
-
-
-def _is_fsdp_duck(module: nn.Module) -> bool:
-    return callable(getattr(module, "unshard", None)) and callable(getattr(module, "reshard", None))
-
-
-def _unwrap_global(t: torch.Tensor) -> torch.Tensor:
-    if hasattr(t, "full_tensor"):
-        return t.full_tensor()
-    return t
-
-
-def _sync_accelerator_stream() -> None:
-    if torch.cuda.is_available():
-        torch.cuda.current_stream().synchronize()
-    elif hasattr(torch, "accelerator") and callable(
-        getattr(torch.accelerator, "is_available", None)
-    ):
-        try:
-            if torch.accelerator.is_available():
-                torch.accelerator.synchronize()
-        except Exception:
-            pass
-
-
-def _iter_fsdp_scopes(
-    model: nn.Module,
-    *,
-    fsdp2_layerwise_unshard: bool,
-) -> Iterator[tuple[bool, list[tuple[str, torch.Tensor]]]]:
-    """Yield `(in_fsdp_layer, named_params)` keeping each child FSDP2 layer unsharded across the body.
-
-    Tracks covered parameters by canonical FQN (`covered_names`) rather than ephemeral
-    `id(p_unsharded)` because PyTorch FSDP2 swaps parameter identities back on `reshard()`.
-    """
-    if not fsdp2_layerwise_unshard:
-        yield False, list(model.named_parameters())
-        return
-
-    # Collect leaf-most FSDP modules (avoid double-wrapping nested root+child simultaneously).
-    fsdp_layers: list[tuple[str, nn.Module]] = []
-    for m_name, mod in model.named_modules():
-        if not _is_fsdp_duck(mod):
-            continue
-        has_fsdp_child = any(child is not mod and _is_fsdp_duck(child) for child in mod.modules())
-        if not has_fsdp_child:
-            fsdp_layers.append((m_name, mod))
-
-    if not fsdp_layers:
-        yield False, list(model.named_parameters())
-        return
-
-    covered_names: set[str] = set()
-    for m_name, mod in fsdp_layers:
-        with _maybe_unshard_module(mod):
-            scope_items: list[tuple[str, torch.Tensor]] = []
-            for p_name, p in mod.named_parameters():
-                full_name = f"{m_name}.{p_name}" if m_name else p_name
-                covered_names.add(full_name)
-                scope_items.append((full_name, p))
-            yield True, scope_items
-
-    # Emit remaining root / non-FSDP parameters strictly excluding already-pushed leaf FQNs.
-    rem: list[tuple[str, torch.Tensor]] = [
-        (full_name, p)
-        for full_name, p in model.named_parameters()
-        if full_name not in covered_names
-    ]
-    if rem:
-        yield False, rem
 
 
 class ZipSRWeightSync:

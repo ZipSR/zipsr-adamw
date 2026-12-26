@@ -27,16 +27,13 @@ from zipsr_adamw.kernels.muon_int8 import (
     launch_muon_bf16_sr_writeback,
 )
 from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, scan_kernel_spills
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.delta_math import (
     DELTA_MODE_SIGNED_ULP_MOD16,
     SCHEMA_VER_ZDR_V3,
     SLICE_GUARD_FENCED,
     SLICE_GUARD_OPEN,
     AnchorFullSyncRequired,
-    ExpertSliceGuard,
-    SliceGuardTable,
     SparseTensorDelta,
-    VersionedDeltaRing,
     apply_signed_ulp_delta_inplace,
     apply_xor_delta_inplace,
     bf16_to_mono_u16,
@@ -45,6 +42,11 @@ from zipsr_adamw.runtime.delta_sync import (
     invert_sparse_delta,
     mono_u16_to_bf16_u16,
     validate_sparse_delta_layout,
+)
+from zipsr_adamw.sync.ring import (
+    ExpertSliceGuard,
+    SliceGuardTable,
+    VersionedDeltaRing,
 )
 from zipsr_adamw.kernels import epilogue_delta_ema as tde
 from zipsr_adamw.kernels.epilogue_delta_ema import (

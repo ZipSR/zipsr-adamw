@@ -27,7 +27,14 @@ import torch
 import torch.nn as nn
 
 import zipsr_adamw
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.bridges import (
+    apply_vllm_sparse_patch,
+    build_vllm_sparse_patch_payload,
+    build_vllm_sparse_weight_patches,
+    encode_sglang_sparse_named_tensors,
+    sglang_zipsr_sparse_weight_loader,
+)
+from zipsr_adamw.sync.delta_math import (
     CHECKPOINT_LAYOUT,
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
@@ -36,17 +43,16 @@ from zipsr_adamw.runtime.delta_sync import (
     SGLANG_SPARSE_VAL_XOR_SUFFIX,
     AnchorFullSyncRequired,
     SparseTensorDelta,
-    VersionedDeltaRing,
     ZipSRSparseWeightPatch,
-    apply_vllm_sparse_patch,
-    build_vllm_sparse_patch_payload,
-    build_vllm_sparse_weight_patches,
     check_sparse_plannable,
-    encode_sglang_sparse_named_tensors,
-    sglang_zipsr_sparse_weight_loader,
 )
-from zipsr_adamw.runtime.rlvr_sync import ZipSRWeightSync
-from zipsr_adamw.runtime.tensor_bucket import (
+from zipsr_adamw.sync.ring import (
+    VersionedDeltaRing,
+)
+from zipsr_adamw.sync.rlvr import (
+    ZipSRWeightSync,
+)
+from zipsr_adamw.sync.bucket import (
     FlattenedTensorMetadata,
     ZipSRFlattenedTensorBucket,
     pack_flattened_bucket_payloads,

@@ -567,7 +567,7 @@ def run_moe3d_step(
     if raw_ext_mask is None:
         raw_ext_mask = group.get("tokens_per_expert")
     if raw_ext_mask is not None:
-        from .step_cpu import normalize_active_expert_mask
+        from ..core.step_cpu import normalize_active_expert_mask
 
         active_mask: torch.Tensor | None = normalize_active_expert_mask(
             raw_ext_mask, int(p_local.shape[0]), p_local.device

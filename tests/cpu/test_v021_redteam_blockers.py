@@ -44,7 +44,7 @@ from zipsr_adamw import (
     ZipSRAdamW,
     ZipSRMonitor,
 )
-from zipsr_adamw.core import step_dispatch
+from zipsr_adamw.kernels import dispatch as step_dispatch
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
 from zipsr_adamw.distributed.fsdp2_controller import FSDP2StepInBackwardController
 from zipsr_adamw.distributed.moe_weight_hooks import ExpertLRUCache
@@ -617,7 +617,7 @@ def _fsdp2_monitor_worker(rank: int, ws: int, port: int) -> None:
 def test_rt021_05_monitor_flush_moe3d_guard_and_add_param_group() -> None:
     # 1. zipsr_moe3d_shell_kernel early-return guard present for non-finite / negative lr_f.
     moe3d_src = (
-        Path(__file__).resolve().parents[2] / "src/zipsr_adamw/core/kernels/shells.py"
+        Path(__file__).resolve().parents[2] / "src/zipsr_adamw/kernels/shells.py"
     ).read_text(encoding="utf-8")
     assert (
         "if not ((lr_f == lr_f) & (tl.abs(lr_f) < flt_max_f) & (lr_f >= 0.0)):\n        return"

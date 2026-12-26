@@ -30,11 +30,13 @@ from zipsr_adamw.kernels.plugin_api import (
     make_step_scalars_0d,
 )
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.bridges import (
+    build_vllm_sparse_patch_payload,
+)
+from zipsr_adamw.sync.delta_math import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
     SparseTensorDelta,
-    build_vllm_sparse_patch_payload,
     compress_delta_zstd1,
 )
 from zipsr_adamw.testing.backend_conformance import verify_backend_conformance
@@ -341,8 +343,8 @@ def test_delta_sync_vectorized_coalesce_zero_item_and_zstd_timeout() -> None:
 
     with (
         patch("builtins.__import__", side_effect=_no_zstd),
-        patch("zipsr_adamw.runtime.delta_sync.shutil.which", return_value="/usr/bin/zstd"),
-        patch("zipsr_adamw.runtime.delta_sync.subprocess.run", side_effect=_fake_run),
+        patch("zipsr_adamw.sync.delta_math.shutil.which", return_value="/usr/bin/zstd"),
+        patch("zipsr_adamw.sync.delta_math.subprocess.run", side_effect=_fake_run),
     ):
         assert compress_delta_zstd1(b"abc") == b"compressed"
     assert captured["kwargs"].get("timeout") == 30.0

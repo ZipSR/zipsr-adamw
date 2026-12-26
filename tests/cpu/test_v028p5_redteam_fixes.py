@@ -25,8 +25,12 @@ from zipsr_adamw.core.config import (
 from zipsr_adamw.core.grouping_policy import is_adaln_module, is_moe_router_2d_param
 from zipsr_adamw.core.step_cpu import flush_lazy_expert_decay_state, init_moe3d_expert_state
 from zipsr_adamw.kernels.dispatch import _try_dispatch_plugin_mt
-from zipsr_adamw.delta.apply import _aggregate_energy_metrics
-from zipsr_adamw.delta.svd import randomized_svd_lowrank
+from zipsr_adamw.sync.checkpoint_delta import (
+    _aggregate_energy_metrics,
+)
+from zipsr_adamw.sync.delta_svd import (
+    randomized_svd_lowrank,
+)
 from zipsr_adamw.grouping import _check_fp32_non_emb_2d_guard, split_zipsr_param_groups
 from zipsr_adamw.kernels import triton_moe3d, triton_v3
 from zipsr_adamw.kernels.plugin_api import ZipSRFlatArenaKernelBackend, get_backend_v2_capabilities

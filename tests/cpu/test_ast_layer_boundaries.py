@@ -38,12 +38,12 @@ _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "core": frozenset({"core"}),
     "kernels": frozenset({"core", "kernels"}),
     "losses": frozenset({"core", "kernels", "losses"}),
-    "delta": frozenset({"core", "kernels", "delta"}),
-    "runtime": frozenset({"core", "kernels", "losses", "delta", "runtime"}),
-    "integrations": frozenset({"core", "kernels", "losses", "delta", "runtime", "integrations"}),
-    "cli": frozenset({"core", "kernels", "losses", "delta", "runtime", "integrations", "cli"}),
+    "sync": frozenset({"core", "kernels", "sync"}),
+    "runtime": frozenset({"core", "kernels", "losses", "sync", "runtime"}),
+    "integrations": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations"}),
+    "cli": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations", "cli"}),
     "testing": frozenset(
-        {"core", "kernels", "losses", "delta", "runtime", "integrations", "cli", "testing"}
+        {"core", "kernels", "losses", "sync", "runtime", "integrations", "cli", "testing"}
     ),
 }
 
@@ -67,8 +67,8 @@ def _classify_layer(rel: str) -> str:
         return "kernels"
     if rel.startswith("losses/"):
         return "losses"
-    if rel.startswith("delta/"):
-        return "delta"
+    if rel.startswith("sync/"):
+        return "sync"
     if rel.startswith(("distributed/", "runtime/")) or rel in _RUNTIME_TOP_LEVEL_FILES:
         return "runtime"
     if rel.startswith("integrations/"):

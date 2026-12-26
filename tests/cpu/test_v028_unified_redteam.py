@@ -15,7 +15,9 @@ from zipsr_adamw import ExpertPagedZipSR, LayerPagedZipSR, ZipSRAdamW
 from zipsr_adamw.cli.convert import _dequantize_zipsr_state_entry
 from zipsr_adamw.core.state_subclass import ZipSRState4Bit
 from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
-from zipsr_adamw.delta.apply import export_delta
+from zipsr_adamw.sync.checkpoint_delta import (
+    export_delta,
+)
 from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
 from zipsr_adamw.fast_full_ft import FastFullFTBundle
 from zipsr_adamw.integrations.torchtitan import ZipSRTitanConfig, ZipSRTitanOptimizer
@@ -35,17 +37,21 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     allocate_delta_buffers,
     launch_zipsr_delta_epilogue_step,
 )
-from zipsr_adamw.runtime.delta_sync import (
+from zipsr_adamw.sync.bridges import (
+    apply_vllm_sparse_patch,
+    build_vllm_sparse_patch_payload,
+    sglang_zipsr_sparse_weight_loader,
+)
+from zipsr_adamw.sync.delta_math import (
     AnchorFullSyncRequired,
     SparseTensorDelta,
-    VersionedDeltaRing,
-    apply_vllm_sparse_patch,
     apply_xor_delta_inplace,
-    build_vllm_sparse_patch_payload,
     check_sparse_plannable,
     compress_delta_zstd1,
     decompress_delta_zstd1,
-    sglang_zipsr_sparse_weight_loader,
+)
+from zipsr_adamw.sync.ring import (
+    VersionedDeltaRing,
 )
 from zipsr_adamw.runtime.fp8_cache import attach_te_fp8_epilogue, attach_torchao_fp8_epilogue
 from zipsr_adamw.runtime.target_ema import attach_target_encoder_ema_epilogue
@@ -255,7 +261,7 @@ def test_rt3_colab_notebook_and_streaming_export_delta(tmp_path: Path) -> None:
     st.save_file({"layers.0.proj.weight": w0}, str(base_p))
     st.save_file({"layers.0.proj.weight": w0 + 0.01}, str(ft_p))
     with patch(
-        "zipsr_adamw.delta.apply.load_state_dict_source",
+        "zipsr_adamw.sync.checkpoint_delta.load_state_dict_source",
         side_effect=AssertionError("eager load forbidden for safetensors"),
     ):
         res = export_delta(base_p, ft_p, tmp_path / "out", fmt="peft-lora", rank=8)

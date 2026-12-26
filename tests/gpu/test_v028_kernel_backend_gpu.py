@@ -17,7 +17,10 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     allocate_delta_buffers,
     launch_zipsr_delta_epilogue_step,
 )
-from zipsr_adamw.runtime.delta_sync import SparseTensorDelta, apply_xor_delta_inplace
+from zipsr_adamw.sync.delta_math import (
+    SparseTensorDelta,
+    apply_xor_delta_inplace,
+)
 from zipsr_adamw.testing.backend_conformance import verify_backend_conformance
 
 pytestmark = [

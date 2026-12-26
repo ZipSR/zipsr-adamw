@@ -28,7 +28,7 @@ from zipsr_adamw.cli.convert import main as convert_main
 from zipsr_adamw.distributed.expert_pager import ExpertPagedZipSR
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.runtime.rlvr_sync import (
+from zipsr_adamw.sync.bridges import (
     _sr_cast_fp32_to_bf16_triton_kernel,
     sr_cast_fp32_to_bf16,
 )

@@ -35,7 +35,12 @@ from zipsr_adamw import (
     tag_zipsr_param_groups,
 )
 from zipsr_adamw.cli.export_delta import main as export_delta_main
-from zipsr_adamw.delta import export_delta, randomized_svd_lowrank
+from zipsr_adamw.sync.checkpoint_delta import (
+    export_delta,
+)
+from zipsr_adamw.sync.delta_svd import (
+    randomized_svd_lowrank,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

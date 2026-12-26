@@ -11,8 +11,13 @@ import pytest
 import torch
 
 from zipsr_adamw.cli.export_delta import main as export_delta_main
-from zipsr_adamw.delta.apply import export_delta
-from zipsr_adamw.delta.svd import classify_energy_severity, randomized_svd_lowrank
+from zipsr_adamw.sync.checkpoint_delta import (
+    export_delta,
+)
+from zipsr_adamw.sync.delta_svd import (
+    classify_energy_severity,
+    randomized_svd_lowrank,
+)
 
 
 def test_rsvd_exact_rho_stable_rank_and_erank_bounds() -> None:
