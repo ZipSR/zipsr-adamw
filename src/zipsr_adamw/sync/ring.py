@@ -700,6 +700,20 @@ class VersionedDeltaRing:
                     apply_xor_delta_inplace(tgt, p)
         return tuple(inv_patches)
 
+    def rollback(
+        self,
+        k: int,
+        *,
+        current_version: int | None = None,
+        target_params: Mapping[str, torch.Tensor] | None = None,
+    ) -> tuple[SparseTensorDelta, ...]:
+        """Rollback `k` steps via `rollback_to(cur_v - k)` without mutating `_ring`."""
+        steps = int(k)
+        cur_v = self.train_ver if current_version is None else int(current_version)
+        if steps < 0 or steps > cur_v:
+            raise ValueError(f"Invalid rollback steps k={steps} for current_version={cur_v}.")
+        return self.rollback_to(cur_v - steps, current_version=cur_v, target_params=target_params)
+
     def coalesce_signed_deltas(self, v_from: int, v_to: int) -> CoalescedSignedDeltaResult:
         """Merge contiguous signed Z/65536Z deltas `[v_from, v_to]` without `W_old`."""
         span = self._collect_contiguous_span(v_from, v_to)
