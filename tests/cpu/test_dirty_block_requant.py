@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -608,3 +609,70 @@ def test_triton_kernel_module_and_modal_script_contract() -> None:
     assert payload["schema"] == "dirtyquant_rl_ab_v1"
     assert payload["steps_completed"] == 2
     assert payload["no_pip_install_sgl_kernel"] is True
+
+
+def test_nvfp4_negzero_signbit_parity_and_triton_ast() -> None:
+    """T12: Verify Triton _quant_e2m1_codes uses IEEE bitcast signbit and -0.0 maps to 0x80."""
+    repo_root = Path(__file__).resolve().parents[2]
+    triton_src = (
+        repo_root / "src" / "zipsr_adamw" / "kernels" / "dirty_requant_triton.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(triton_src)
+    quant_fns = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_quant_e2m1_codes"
+    ]
+    assert len(quant_fns) == 1
+    qfn = quant_fns[0]
+    has_bitcast_call = any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "to"
+        and any(
+            kw.arg == "bitcast" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in n.keywords
+        )
+        for n in ast.walk(qfn)
+    )
+    assert has_bitcast_call, "_quant_e2m1_codes must bitcast IEEE fp32 bits for signbit"
+    has_float_lt_zero = any(
+        isinstance(n, ast.Compare)
+        and len(n.ops) == 1
+        and isinstance(n.ops[0], ast.Lt)
+        and len(n.comparators) == 1
+        and isinstance(n.comparators[0], ast.Constant)
+        and isinstance(n.comparators[0].value, float)
+        and n.comparators[0].value == 0.0
+        for n in ast.walk(qfn)
+    )
+    assert not has_float_lt_zero, "_quant_e2m1_codes must not use `x < 0.0` (drops -0.0 signbit)"
+
+    # Verify IEEE int32 bitcast `< 0` matches torch.signbit on all zero/subnormal edge floats.
+    edge_f32 = torch.tensor(
+        [0.0, -0.0, 1e-42, -1e-42, 1.0 * 0.0, -1.0 * 0.0, 6.0, -6.0], dtype=torch.float32
+    )
+    assert torch.equal(edge_f32.view(torch.int32) < 0, torch.signbit(edge_f32))
+
+    # Block 0 (normal scale): (+0.0, -0.0) -> 0x80, (+0.0, -bf16_subnormal) -> 0x80, (+0.0, +0.0) -> 0x00.
+    # Block 1 (tiny scale underflowing s_blk to 0 -> inv_denom=0 -> (-val)*0 == -0.0): -> 0x80.
+    neg_sub_bf16 = torch.tensor([0x8001], dtype=torch.uint16).view(torch.bfloat16).item()
+    pos_sub_bf16 = torch.tensor([0x0001], dtype=torch.uint16).view(torch.bfloat16).item()
+    row = torch.zeros((1, 32), dtype=torch.bfloat16)
+    row[0, 1] = -0.0
+    row[0, 3] = neg_sub_bf16
+    row[0, 5] = pos_sub_bf16
+    row[0, 6] = -0.0
+    row[0, 8] = -0.0
+    row[0, 9] = -0.0
+    row[0, 15] = 6.0
+    row[0, 17] = neg_sub_bf16
+    row[0, 19] = pos_sub_bf16
+    packed, _ = quantize_nvfp4_full_ref(row, weight_scale_2=1.0)
+    assert int(packed[0, 0].item()) == 0x80
+    assert int(packed[0, 1].item()) == 0x80
+    assert int(packed[0, 2].item()) == 0x00
+    assert int(packed[0, 3].item()) == 0x08
+    assert int(packed[0, 4].item()) == 0x88
+    assert int(packed[0, 8].item()) == 0x80
+    assert int(packed[0, 9].item()) == 0x00
