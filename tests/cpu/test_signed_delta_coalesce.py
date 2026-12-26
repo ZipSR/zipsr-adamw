@@ -15,13 +15,17 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 import torch
 
+from zipsr_adamw.kernels import signed_delta_coalesce as _sdc
 from zipsr_adamw.kernels.signed_delta_coalesce import (
     get_last_fallback_reason,
     gpu_coalesce_chunked_streaming,
     gpu_coalesce_signed_ulp_u16,
+    triton_signed_coalesce_available,
 )
 from zipsr_adamw.sync.branch_table import (
     WeightBranchTable,
@@ -195,3 +199,77 @@ def test_cpu_fallback_chunked_and_branch_table_backend_parity() -> None:
     assert torch.equal(w_cpu.view(torch.uint16), w_gpu.view(torch.uint16))
     assert out_cpu.exact_plus1_minus1_cancels == out_gpu.exact_plus1_minus1_cancels
     assert out_cpu.unit_pair_cancels == out_gpu.unit_pair_cancels
+
+
+_MOD1024_BOUNDARY_NS: tuple[int, ...] = (1, 1023, 1024, 1025, 2048, 2049)
+_MOD1024_PATTERNS: tuple[str, ...] = ("uniq", "last_single", "all_same")
+
+
+def _make_mod1024_case(
+    n: int, pattern: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int, int, int]]:
+    du = torch.ones((n,), dtype=torch.uint16)
+    if pattern == "uniq":
+        idx = torch.arange(n, dtype=torch.int32)
+        return idx, du, idx.clone(), du.clone(), (n, 0, n, 0)
+    if pattern == "last_single":
+        if n == 1:
+            idx = torch.zeros((1,), dtype=torch.int32)
+            return idx, du, idx.clone(), du.clone(), (1, 0, 1, 0)
+        idx = torch.zeros((n,), dtype=torch.int32)
+        idx[-1] = 1
+        exp_idx = torch.tensor([0, 1], dtype=torch.int32)
+        exp_du = torch.tensor([(n - 1) & 0xFFFF, 1], dtype=torch.uint16)
+        return idx, du, exp_idx, exp_du, (2, 0, n, 0)
+    if pattern == "all_same":
+        idx = torch.zeros((n,), dtype=torch.int32)
+        exp_idx = torch.tensor([0], dtype=torch.int32)
+        exp_du = torch.tensor([n & 0xFFFF], dtype=torch.uint16)
+        return idx, du, exp_idx, exp_du, (1, 0, n, 0)
+    raise ValueError(f"Unknown pattern: {pattern}")
+
+
+@pytest.mark.parametrize("n", _MOD1024_BOUNDARY_NS)
+@pytest.mark.parametrize("pattern", _MOD1024_PATTERNS)
+def test_mod1024_boundary_patterns_cpu_reference(n: int, pattern: str) -> None:
+    idx, du, exp_idx, exp_du, exp_tel = _make_mod1024_case(n, pattern)
+    got = gpu_coalesce_signed_ulp_u16(idx, du)
+    assert torch.equal(got[0], exp_idx)
+    assert int((got[1].to(torch.int64) - exp_du.to(torch.int64)).abs().max().item()) == 0
+    assert torch.equal(got[1], exp_du)
+    assert got[2:] == exp_tel
+    _assert_matches_branch_table(idx, du)
+
+
+@pytest.mark.skipif(
+    not triton_signed_coalesce_available(),
+    reason="requires CUDA/ROCm GPU with Triton",
+)
+@pytest.mark.parametrize("hot_index_safe", (True, False))
+@pytest.mark.parametrize("n", _MOD1024_BOUNDARY_NS)
+@pytest.mark.parametrize("pattern", _MOD1024_PATTERNS)
+def test_mod1024_boundary_patterns_triton_gpu(n: int, pattern: str, hot_index_safe: bool) -> None:
+    idx_cpu, du_cpu, exp_idx, exp_du, exp_tel = _make_mod1024_case(n, pattern)
+    ref = gpu_coalesce_signed_ulp_u16(idx_cpu, du_cpu)
+    got = gpu_coalesce_signed_ulp_u16(
+        idx_cpu.to(device="cuda"),
+        du_cpu.to(device="cuda"),
+        hot_index_safe=hot_index_safe,
+    )
+    assert get_last_fallback_reason() is None
+    got_idx = got[0].to(device="cpu")
+    got_du = got[1].to(device="cpu")
+    assert torch.equal(got_idx, exp_idx)
+    assert torch.equal(got_idx, ref[0])
+    assert int((got_du.to(torch.int64) - exp_du.to(torch.int64)).abs().max().item()) == 0
+    assert torch.equal(got_du, ref[1])
+    assert got[2:] == exp_tel
+    assert got[2:] == ref[2:]
+
+
+def test_reduce_runs_kernel_guards_oob_mask_and_singleton_tail() -> None:
+    if not _sdc._HAS_TRITON:
+        pytest.skip("Triton not installed")
+    src = inspect.getsource(_sdc._reduce_runs_coalesced_int_kernel.fn)
+    assert "m & (sid == sid_first)" in src
+    assert "valid_cnt > 1" in src

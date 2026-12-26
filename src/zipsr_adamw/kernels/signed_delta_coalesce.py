@@ -271,7 +271,10 @@ if _HAS_TRITON:
         tl.store(c_oth_ptr + sid, oth, mask=is_single)
 
         sid_first = tl.load(seg_id_ptr + pid * BLOCK, mask=(pid * BLOCK) < n, other=0)
-        all_same = tl.sum((sid == sid_first).to(tl.int32), axis=0) == tl.sum(m.to(tl.int32), axis=0)
+        valid_cnt = tl.sum(m.to(tl.int32), axis=0)
+        all_same = (tl.sum((m & (sid == sid_first)).to(tl.int32), axis=0) == valid_cnt) & (
+            valid_cnt > 1
+        )
         if all_same:
             tl.atomic_add(sum_du_ptr + sid_first, tl.sum(tl.where(m, du, 0), axis=0))
             tl.atomic_add(c_p1_ptr + sid_first, tl.sum(tl.where(m, p1, 0), axis=0))
