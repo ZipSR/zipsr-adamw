@@ -97,7 +97,7 @@ class _RecordingPlugin:
 
 
 def test_public_all_invariant_and_compat_exports() -> None:
-    assert len(zipsr_adamw.__all__) == 14
+    assert len(zipsr_adamw.__all__) == 15
     assert zipsr_adamw.ZipSRPlugin is ZipSRPlugin
     assert zipsr_adamw.GradPipeline is GradPipeline
 

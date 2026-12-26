@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from .distributed.layer_pager import LayerPagedZipSR as LayerPagedZipSR
     from .grouping import split_zipsr_param_groups as split_zipsr_param_groups
     from .integrations.muon import MuonWithZipSRAux as MuonWithZipSRAux
+    from .integrations.muon import ZipSRMuon as ZipSRMuon
     from .losses import chunked_linear_cross_entropy as chunked_linear_cross_entropy
     from .monitor import ZipSRMonitor as ZipSRMonitor
     from .optim import ZipSRAdamW as ZipSRAdamW
@@ -48,6 +49,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "ZipSRAdamW": (".optim", "ZipSRAdamW"),
     "ZipSRBundle": (".runtime.builder", "ZipSRBundle"),
     "ZipSRMonitor": (".monitor", "ZipSRMonitor"),
+    "ZipSRMuon": (".integrations.muon", "MuonWithZipSRAux"),
     "ZipSRState4Bit": (".core.state_subclass", "ZipSRState4Bit"),
     "build_zipsr_adamw": (".runtime.builder", "build_zipsr_adamw"),
     "build_zipsr_preset": (".runtime.presets", "build_zipsr_preset"),

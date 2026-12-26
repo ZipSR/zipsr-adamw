@@ -24,11 +24,12 @@ Guardrails:
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 
-from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, to_signed_i64
-from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
+from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, to_signed_i64
+from ..quant import DEFAULT_PHILOX_ROUNDS
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
     _triton_jit,
@@ -99,88 +100,18 @@ def encode_f32_to_e8m0(scale_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return exp_biased, eff
 
 
-def _muon_int8_prepare_ref(
-    g: torch.Tensor,
-    m_q: torch.Tensor,
-    m_scale: torch.Tensor,
-    out_bf16: torch.Tensor,
-    *,
-    beta: float,
-    nesterov: bool = True,
-    is_first: bool = False,
-    scale_dtype: str = "fp32",
-    block_size: int = MUON_INT8_BLOCK_SIZE,
-) -> torch.Tensor:
-    """Pure-PyTorch bit-exact reference for row-wise block-128 INT8 RTN Muon momentum prepare.
+_MUON_PREPARE_REF_FN: Callable[..., torch.Tensor] | None = None
+_MUON_WRITEBACK_REF_FN: Callable[..., torch.Tensor] | None = None
 
-    Updates `m_q`, `m_scale`, and `out_bf16` in-place and returns `out_bf16`.
-    """
-    _validate_scale_dtype(scale_dtype)
-    if g.ndim != 2 or m_q.ndim != 2 or m_scale.ndim != 2 or out_bf16.ndim != 2:
-        raise ValueError("muon_int8_prepare expects 2D tensors (g, m_q, m_scale, out_bf16).")
-    rows, cols = g.shape
-    n_blk = (cols + block_size - 1) // block_size
-    if (
-        m_q.shape != (rows, cols)
-        or out_bf16.shape != (rows, cols)
-        or m_scale.shape != (rows, n_blk)
-    ):
-        raise ValueError(
-            f"Shape mismatch: g={tuple(g.shape)}, m_q={tuple(m_q.shape)}, "
-            f"m_scale={tuple(m_scale.shape)}, out_bf16={tuple(out_bf16.shape)}"
-        )
 
-    g_f32 = g.detach().to(dtype=torch.float32)
-    b = float(beta)
-    one_m_b = 1.0 - b
-    pad = n_blk * block_size - cols
-
-    if is_first:
-        m_prev = torch.zeros((rows, cols), dtype=torch.float32, device=g.device)
-    else:
-        s_prev = (
-            decode_e8m0_to_f32(m_scale).to(device=g.device)
-            if scale_dtype == "e8m0"
-            else m_scale.to(device=g.device, dtype=torch.float32)
-        )
-        m_q_pad = (
-            torch.nn.functional.pad(m_q.to(dtype=torch.float32), (0, pad))
-            if pad
-            else m_q.to(dtype=torch.float32)
-        )
-        m_prev_pad = m_q_pad.view(rows, n_blk, block_size) * s_prev.view(rows, n_blk, 1)
-        m_prev = m_prev_pad.reshape(rows, n_blk * block_size)[:, :cols]
-
-    m_new = b * m_prev + one_m_b * g_f32
-
-    if pad:
-        m_pad = torch.nn.functional.pad(m_new, (0, pad))
-        mask_row = torch.arange(n_blk * block_size, device=g.device) < cols
-        m_blk = (m_pad * mask_row.view(1, -1)).view(rows, n_blk, block_size)
-    else:
-        m_blk = m_new.view(rows, n_blk, block_size)
-
-    amax = m_blk.abs().amax(dim=-1)
-    is_zero = amax == 0.0
-
-    if scale_dtype == "e8m0":
-        s_for_e8 = torch.where(is_zero, torch.ones_like(amax), amax / 127.0)
-        e8m0_u8, s_eff = encode_f32_to_e8m0(s_for_e8)
-        e8m0_u8 = torch.where(is_zero, torch.full_like(e8m0_u8, 127), e8m0_u8)
-        s_eff = torch.where(is_zero, torch.ones_like(s_eff), s_eff)
-        m_scale.copy_(e8m0_u8.to(device=m_scale.device, dtype=m_scale.dtype))
-    else:
-        s_eff = torch.where(is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30))
-        m_scale.copy_(s_eff.to(device=m_scale.device, dtype=m_scale.dtype))
-
-    # Deterministic symmetric INT8 IEEE-754 ties-to-even rint (per MuonQ Appendix E: NO SR on momentum).
-    scaled = torch.clamp(m_blk / s_eff.view(rows, n_blk, 1), -127.0, 127.0)
-    q_blk = torch.clamp(torch.round(scaled), -127.0, 127.0).to(dtype=torch.int8)
-    m_q.copy_(q_blk.reshape(rows, n_blk * block_size)[:, :cols].to(device=m_q.device))
-
-    upd_in = (one_m_b * g_f32 + b * m_new) if nesterov else m_new
-    out_bf16.copy_(upd_in.to(device=out_bf16.device, dtype=torch.bfloat16))
-    return out_bf16
+def register_muon_cpu_refs(
+    prepare_fn: Callable[..., torch.Tensor],
+    writeback_fn: Callable[..., torch.Tensor],
+) -> None:
+    """Register Layer-5 CPU reference callbacks without introducing upward AST imports."""
+    global _MUON_PREPARE_REF_FN, _MUON_WRITEBACK_REF_FN
+    _MUON_PREPARE_REF_FN = prepare_fn
+    _MUON_WRITEBACK_REF_FN = writeback_fn
 
 
 def _validate_muon_epilogue(
@@ -276,181 +207,6 @@ def _validate_muon_epilogue(
             if cnt_b.numel() < n_blk * 8:
                 raise ValueError(f"cnt_b_u8 too small: got {cnt_b.numel()}, need >= {n_blk * 8}.")
     return ep, dm
-
-
-def _emit_muon_delta_ref(
-    old_u16: torch.Tensor,
-    new_u16: torch.Tensor,
-    delta_buffers: DeltaBuffers,
-    *,
-    delta_mode: int,
-    block_size: int = MUON_INT8_BLOCK_SIZE,
-) -> None:
-    """Bit-exact CPU reference for in-register Muon `EPILOGUE=4` delta modes 0/1/2/3.
-
-    Mode 2 emits ZDR1 absolute-on-escape (`w_new_u16` when `|du| >= 16`); mode 3 emits
-    Abelian `Z/65536Z` invertible `du_mod16` matching `zdr2_abelian_codec.py`.
-    """
-    n_el = int(old_u16.numel())
-    if n_el == 0:
-        return
-    old_i32 = old_u16.to(torch.int32)
-    new_i32 = new_u16.to(torch.int32)
-    dirty_mask = old_i32 != new_i32
-    cap = int(delta_buffers.max_entries)
-
-    if delta_mode == DELTA_MODE_MONO_TRIT_1ULP:
-        assert delta_buffers.cnt_b_u8 is not None
-        e_base = int(delta_buffers.e_base)
-        n_blk = (n_el + block_size - 1) // block_size
-        cnt_out = delta_buffers.cnt_b_u8
-        idx_list: list[int] = []
-        val_list: list[int] = []
-        # Process strictly per Block-128 matching Triton kernel layout.
-        old_list = old_i32.tolist()
-        new_list = new_i32.tolist()
-        for blk_id in range(n_blk):
-            start = blk_id * block_size
-            end = min(start + block_size, n_el)
-            bucket_counts = [0] * 8
-            for local_i in range(end - start):
-                ov = old_list[start + local_i]
-                nv = new_list[start + local_i]
-                eo = (ov >> 7) & 0xFF
-                bk = min(max(eo - e_base, 0), 7)
-                local_rank = bucket_counts[bk]
-                bucket_counts[bk] = local_rank + 1
-                if ov != nv:
-                    mo = (ov ^ 0x8000) if (ov & 0x8000) == 0 else (ov ^ 0xFFFF)
-                    mn = (nv ^ 0x8000) if (nv & 0x8000) == 0 else (nv ^ 0xFFFF)
-                    du = mn - mo
-                    esc = 1 if abs(du) >= 16 else 0
-                    packed_idx = (blk_id << 11) | (esc << 7) | (bk << 8) | local_rank
-                    emit_val = nv if esc else ((du + 16) & 0xFFFF)
-                    idx_list.append(packed_idx)
-                    val_list.append(emit_val)
-            cnt_base = blk_id * 8
-            for bk in range(8):
-                cnt_out[cnt_base + bk] = bucket_counts[bk]
-        n_new = len(idx_list)
-        if n_new == 0:
-            return
-        base = int(delta_buffers.cursor_i32.item())
-        if base >= 0 and (base + n_new) <= _I32_MAX:
-            delta_buffers.cursor_i32.fill_(base + n_new)
-        else:
-            delta_buffers.overflow_i32.fill_(1)
-            return
-        if base >= 0 and (base + n_new) <= cap:
-            dev = delta_buffers.idx_i32.device
-            delta_buffers.idx_i32[base : base + n_new].copy_(
-                torch.tensor(idx_list, dtype=torch.int64, device=dev)
-            )
-            delta_buffers.val_u16[base : base + n_new].copy_(
-                torch.tensor(val_list, dtype=torch.uint16, device=dev)
-            )
-        else:
-            delta_buffers.overflow_i32.fill_(1)
-        return
-
-    dirty_idx = torch.nonzero(dirty_mask, as_tuple=False).flatten().to(torch.int32)
-    n_new = int(dirty_idx.numel())
-    if n_new == 0:
-        return
-    base = int(delta_buffers.cursor_i32.item())
-    if base >= 0 and (base + n_new) <= _I32_MAX:
-        delta_buffers.cursor_i32.fill_(base + n_new)
-    else:
-        delta_buffers.overflow_i32.fill_(1)
-        return
-    if base >= 0 and (base + n_new) <= cap:
-        d_l = dirty_idx.to(torch.int64)
-        o_sel = old_i32.index_select(0, d_l)
-        n_sel = new_i32.index_select(0, d_l)
-        if delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
-            emit_u16 = (
-                (
-                    bf16_to_mono_u16(n_sel.to(torch.uint16))
-                    - bf16_to_mono_u16(o_sel.to(torch.uint16))
-                )
-                & 0xFFFF
-            ).to(torch.uint16)
-        elif delta_mode == DELTA_MODE_XOR_U16:
-            emit_u16 = (o_sel ^ n_sel).to(torch.uint16)
-        else:
-            emit_u16 = n_sel.to(torch.uint16)
-        delta_buffers.idx_i32[base : base + n_new].copy_(dirty_idx.to(delta_buffers.idx_i32.device))
-        delta_buffers.val_u16[base : base + n_new].copy_(emit_u16.to(delta_buffers.val_u16.device))
-    else:
-        delta_buffers.overflow_i32.fill_(1)
-
-
-def _muon_bf16_sr_writeback_ref(
-    p: torch.Tensor,
-    ortho: torch.Tensor,
-    *,
-    lr: float,
-    eff_lr: float,
-    weight_decay: float,
-    base_seed: int,
-    step_counter: int,
-    philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
-    epilogue: int = 0,
-    delta_mode: int = DELTA_MODE_OVERWRITE_U16,
-    delta_buffers: DeltaBuffers | None = None,
-    block_size: int = MUON_INT8_BLOCK_SIZE,
-) -> torch.Tensor:
-    """Pure-PyTorch reference for decoupled WD + Philox-4x32-7 BF16 SR weight writeback."""
-    ep, dm = _validate_muon_epilogue(
-        epilogue, delta_mode, delta_buffers, p, ortho, block_size=block_size
-    )
-    old_u16_copy = (
-        p.detach().reshape(-1).view(torch.uint16).clone()
-        if (ep == 4 and p.dtype == torch.bfloat16)
-        else None
-    )
-    p_f32 = p.detach().to(dtype=torch.float32)
-    o_f32 = ortho.detach().to(dtype=torch.float32, device=p.device)
-    decay = 1.0 - float(lr) * float(weight_decay)
-    if float(eff_lr) == 0.0 and decay == 1.0:
-        if ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP and old_u16_copy is not None:
-            assert delta_buffers is not None
-            _emit_muon_delta_ref(
-                old_u16_copy,
-                old_u16_copy,
-                delta_buffers,
-                delta_mode=dm,
-                block_size=block_size,
-            )
-        return p
-    if float(eff_lr) == 0.0:
-        w_ideal = p_f32 * decay
-    else:
-        w_ideal = p_f32 * decay - float(eff_lr) * o_f32
-
-    if p.dtype == torch.bfloat16:
-        offsets = torch.arange(p.numel(), dtype=torch.int64, device=p.device)
-        ctr0, _c1, _c2, _c3 = philox4x32(
-            int(base_seed),
-            offsets,
-            step_counter=int(step_counter),
-            n_rounds=int(philox_rounds),
-        )
-        r16 = ctr0 & 0xFFFF
-        w_out = fp32_to_bf16_sr_u16(w_ideal.reshape(-1), r16).view(p.shape)
-        p.copy_(w_out)
-        if ep == 4 and old_u16_copy is not None:
-            assert delta_buffers is not None
-            _emit_muon_delta_ref(
-                old_u16_copy,
-                w_out.detach().reshape(-1).view(torch.uint16),
-                delta_buffers,
-                delta_mode=dm,
-                block_size=block_size,
-            )
-    else:
-        p.copy_(w_ideal.to(dtype=p.dtype))
-    return p
 
 
 @_triton_jit
@@ -560,6 +316,7 @@ def _muon_bf16_sr_writeback_kernel(
     BLOCK: tl.constexpr = 256,
     EPILOGUE: tl.constexpr = 0,
     DELTA_MODE: tl.constexpr = 0,
+    USE_CWD: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     tile_base = pid * BLOCK
@@ -569,8 +326,16 @@ def _muon_bf16_sr_writeback_kernel(
     p_raw = tl.load(p_ptr + offs, mask=mask, other=0.0)
     p_f32 = p_raw.to(tl.float32)
     o_f32 = tl.load(o_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    upd = tl.where(eff_lr == 0.0, tl.zeros([BLOCK], dtype=tl.float32), eff_lr * o_f32)
-    w_ideal = p_f32 * decay - upd
+    dec_f = tl.full((), decay, dtype=tl.float32)
+    lr_f = tl.full((), eff_lr, dtype=tl.float32)
+    # Ruling SG-1: strict > 0.0 (no fast-math sign folding; +0.0/-0.0 do not decay).
+    eff_decay = (
+        tl.where((p_f32 * o_f32) > 0.0, dec_f, tl.full((), 1.0, dtype=tl.float32))
+        if USE_CWD
+        else dec_f
+    )
+    upd = tl.where(lr_f == 0.0, tl.zeros([BLOCK], dtype=tl.float32), lr_f * o_f32)
+    w_ideal = p_f32 * eff_decay - upd
     c0_u32 = (offs & 0xFFFFFFFF).to(tl.uint32)
     c1_s = ((tile_base >> 32) & 0xFFFFFFFF).to(tl.uint32)
     seed_val = tl.full((), seed_u64, dtype=tl.int64).to(tl.uint64)
@@ -708,7 +473,11 @@ def launch_muon_int8_prepare(
             **lk,
         )
         return out_bf16
-    return _muon_int8_prepare_ref(
+    if _MUON_PREPARE_REF_FN is None:
+        raise RuntimeError(
+            "Muon CPU ref not registered; import zipsr_adamw.integrations.muon first."
+        )
+    return _MUON_PREPARE_REF_FN(
         g,
         m_q,
         m_scale,
@@ -734,87 +503,35 @@ def launch_muon_bf16_sr_writeback(
     epilogue: int = 0,
     delta_mode: int = DELTA_MODE_OVERWRITE_U16,
     delta_buffers: DeltaBuffers | None = None,
+    use_cwd: bool = False,
+    decay_override: float | None = None,
 ) -> torch.Tensor:
-    """Launch fused Triton Philox-7 BF16 SR writeback on GPU, or exact CPU reference fallback."""
+    """Launch fused Triton Philox-7 BF16 SR writeback on GPU, or registered CPU fallback."""
     ep, dm = _validate_muon_epilogue(epilogue, delta_mode, delta_buffers, p, ortho)
-    if (
-        float(eff_lr) == 0.0
-        and float(lr) * float(weight_decay) == 0.0
-        and not (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP)
-    ):
+    eff_decay = (1.0 - float(lr) * float(weight_decay)) if decay_override is None else float(decay_override)  # fmt: skip
+    if float(eff_lr) == 0.0 and eff_decay == 1.0 and not (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP):  # fmt: skip
         return p
-    if (
-        use_triton
-        and TRITON_ZIPSR_AVAILABLE
-        and p.device.type in ("cuda", "xpu")
-        and p.dtype == torch.bfloat16
-        and p.is_contiguous()
-        and ortho.is_contiguous()
-    ):
+    if use_triton and TRITON_ZIPSR_AVAILABLE and p.device.type in ("cuda", "xpu") and p.dtype == torch.bfloat16 and p.is_contiguous() and ortho.is_contiguous():  # fmt: skip
         numel = p.numel()
         if numel == 0:
             return p
         block = MUON_INT8_BLOCK_SIZE if (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP) else 256
-        grid = (triton.cdiv(numel, block),)
-        seed_i64 = to_signed_i64(int(base_seed))
         st_u64 = int(step_counter) & 0xFFFFFFFFFFFFFFFF
-        step_lo = st_u64 & 0xFFFFFFFF
-        step_hi = (st_u64 >> 32) & 0xFFFFFFFF
-        lk = triton_launch_kwargs(p.device, kernel_fn=_muon_bf16_sr_writeback_kernel)
-        if ep == 4:
-            assert delta_buffers is not None
-            _muon_bf16_sr_writeback_kernel[grid](
-                p,
-                ortho,
-                numel,
-                1.0 - float(lr) * float(weight_decay),
-                float(eff_lr),
-                seed_i64,
-                step_lo,
-                step_hi,
-                delta_buffers.idx_i32,
-                delta_buffers.val_u16,
-                delta_buffers.cursor_i32,
-                delta_buffers.overflow_i32,
-                int(delta_buffers.max_entries),
-                delta_buffers.cnt_b_u8,
-                int(delta_buffers.e_base),
-                N_ROUNDS=int(philox_rounds),
-                BLOCK=block,
-                EPILOGUE=ep,
-                DELTA_MODE=dm,
-                **lk,
-            )
-        else:
-            _muon_bf16_sr_writeback_kernel[grid](
-                p,
-                ortho,
-                numel,
-                1.0 - float(lr) * float(weight_decay),
-                float(eff_lr),
-                seed_i64,
-                step_lo,
-                step_hi,
-                N_ROUNDS=int(philox_rounds),
-                BLOCK=block,
-                EPILOGUE=0,
-                DELTA_MODE=0,
-                **lk,
-            )
+        extra = (delta_buffers.idx_i32, delta_buffers.val_u16, delta_buffers.cursor_i32, delta_buffers.overflow_i32, int(delta_buffers.max_entries), delta_buffers.cnt_b_u8, int(delta_buffers.e_base)) if (ep == 4 and delta_buffers is not None) else ()  # fmt: skip
+        _muon_bf16_sr_writeback_kernel[(triton.cdiv(numel, block),)](
+            p, ortho, numel, eff_decay, float(eff_lr), to_signed_i64(int(base_seed)),
+            st_u64 & 0xFFFFFFFF, (st_u64 >> 32) & 0xFFFFFFFF, *extra,
+            N_ROUNDS=int(philox_rounds), BLOCK=block, EPILOGUE=ep, DELTA_MODE=dm,
+            USE_CWD=bool(use_cwd), **triton_launch_kwargs(p.device, kernel_fn=_muon_bf16_sr_writeback_kernel),
+        )  # fmt: skip
         return p
-    return _muon_bf16_sr_writeback_ref(
-        p,
-        ortho,
-        lr=lr,
-        eff_lr=eff_lr,
-        weight_decay=weight_decay,
-        base_seed=base_seed,
-        step_counter=step_counter,
-        philox_rounds=philox_rounds,
-        epilogue=ep,
-        delta_mode=dm,
-        delta_buffers=delta_buffers,
-    )
+    if _MUON_WRITEBACK_REF_FN is None:
+        raise RuntimeError("Muon CPU ref not registered; import zipsr_adamw.integrations.muon first.")  # fmt: skip
+    return _MUON_WRITEBACK_REF_FN(
+        p, ortho, lr=lr, eff_lr=eff_lr, weight_decay=weight_decay, base_seed=base_seed,
+        step_counter=step_counter, philox_rounds=philox_rounds, epilogue=ep, delta_mode=dm,
+        delta_buffers=delta_buffers, use_cwd=bool(use_cwd), decay_override=decay_override,
+    )  # fmt: skip
 
 
 def compute_muon_trunk_bytes_per_param(

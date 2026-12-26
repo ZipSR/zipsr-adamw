@@ -243,8 +243,8 @@ def test_fp32_state_decision_cache_temp_view_guard_and_invariants() -> None:
     except ValueError:
         pass
 
-    # GINV-01: zero banned orthogonalized-momentum variants in src/.
-    banned = ["polar" + "_express", "cautious" + "_muon", "muon" + "_4bit"]
+    # GINV-01/NEG-MM-01: zero banned variants in src/ (Polar Express enabled in v0.2.9).
+    banned = ["cautious" + "_muon", "muon" + "_4bit"]
     hits = []
     for path in SRC_ROOT.rglob("*.py"):
         if "__pycache__" in path.parts:

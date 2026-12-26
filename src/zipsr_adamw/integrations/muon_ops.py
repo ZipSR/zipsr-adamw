@@ -34,9 +34,21 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ..core.grouping_policy import (
+    CONV_MODULES,
+    is_1d_norm_module,
+    is_adaln_module,
+    is_moe_router_2d_param,
+    is_moe_router_param_name,
+    is_ssm_fp32_param_name,
+)
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..grouping import (
+    _DIRECT_EMBED_PARAM_TOKENS,
+    _EMBED_NAME_TOKENS,
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
+    _is_conv_param_name,
+    _is_norm_param_name,
     _name_matches_exempt_cautious,
     _name_matches_patterns,
     promote_embeddings_and_norms_to_fp32,
@@ -222,9 +234,70 @@ class _MuonLiveStateDict(defaultdict[torch.Tensor, Any]):
 _MUON_EXCLUDED_EXTRA_PATTERNS: tuple[str, ...] = (
     "lora_a",
     "lora_b",
+    "lora",
     "a_log",
+    "d_skip",
     "dt_bias",
+    "router",
+    "shared_expert_gate",
+    "lm_head",
+    "embed_out",
+    "emb",
+    "embed",
+    "embedding",
+    "embeddings",
+    "tok_emb",
+    "pos_emb",
 )
+_HARD_EMBED_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (*_EMBED_NAME_TOKENS, *_DIRECT_EMBED_PARAM_TOKENS, *_MUON_EXCLUDED_EXTRA_PATTERNS)
+    )
+)
+_TOP_OUTPUT_PARENTS: frozenset[str] = frozenset(
+    {"model", "transformer", "backbone", "language_model"}
+)
+
+
+def _is_final_output_head(name: str) -> bool:
+    segs = [s for s in str(name).lower().split(".") if s]
+    if segs in (["output"], ["output", "weight"], ["output", "bias"]):
+        return True
+    return (
+        len(segs) == 3
+        and segs[0] in _TOP_OUTPUT_PARENTS
+        and segs[1] == "output"
+        and segs[2] in ("weight", "bias")
+    )
+
+
+def _is_hard_muon_excluded_name(name: str, param: torch.Tensor | None = None) -> bool:
+    """Un-clearable name exclusions (independent of exempt_patterns=())."""
+    low = str(name).lower()
+    if low == "bias" or low.endswith(".bias"):
+        return True
+    if _is_final_output_head(low) or _is_norm_param_name(low):
+        return True
+    if param is not None and _is_conv_param_name(low, _unwrap_local(param)):
+        return True
+    if is_ssm_fp32_param_name(low) or is_moe_router_param_name(low):
+        return True
+    if param is not None and is_moe_router_2d_param(low, _unwrap_local(param)):
+        return True
+    return _name_matches_patterns(low, _HARD_EMBED_TOKENS)
+
+
+def _collect_structural_muon_exclusions(model: nn.Module) -> set[int]:
+    """Collect IDs of params owned by Embedding, Norm, AdaLN, or Conv modules (un-clearable)."""
+    excluded: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, (nn.Embedding, *CONV_MODULES)) or is_1d_norm_module(module):
+            for p in module.parameters(recurse=False):
+                excluded.add(id(p))
+        elif is_adaln_module(module):
+            for p in module.parameters(recurse=True):
+                excluded.add(id(p))
+    return excluded
 
 
 def newton_schulz_5(
@@ -325,36 +398,45 @@ def split_muon_and_zipsr_param_groups(
             )
 
     pats = tuple(exempt_patterns)
-    muon_params: list[nn.Parameter] = []
-    muon_names: list[str] = []
-    muon_ids: set[int] = set()
-    seen: set[int] = set()
-    for name, p in model.named_parameters():
+    hard_ids = _collect_structural_muon_exclusions(model)
+    alias_names: dict[int, list[str]] = defaultdict(list)
+    param_by_id: dict[int, nn.Parameter] = {}
+    for name, p in model.named_parameters(remove_duplicate=False):
         if not p.requires_grad:
             continue
         pid = id(p)
-        if pid in seen:
-            continue
-        seen.add(pid)
+        alias_names[pid].append(name)
+        param_by_id.setdefault(pid, p)
+
+    muon_params: list[nn.Parameter] = []
+    muon_names: list[str] = []
+    muon_ids: set[int] = set()
+    for pid, p in param_by_id.items():
+        names_for_p = alias_names[pid]
         if (
             p.is_floating_point()
-            and p.ndim == 2
+            and _unwrap_local(p).ndim == 2
             and pid not in emb_ids
             and pid not in norm_ids
-            and not _is_muon_excluded_name(name, pats)
+            and pid not in hard_ids
+            and not any(
+                _is_hard_muon_excluded_name(nm, p) or _is_muon_excluded_name(nm, pats)
+                for nm in names_for_p
+            )
         ):
             muon_params.append(p)
-            muon_names.append(name)
+            muon_names.append(names_for_p[0])
             muon_ids.add(pid)
 
+    # R-P1-1: preserve promote_embeddings/promote_norms safety tags in aux groups without recasting.
     q_groups, f_groups, _, _ = split_zipsr_param_groups(
         model,
         lr=float(aux_lr),
         weight_decay=eff_aux_wd,
         betas=betas,
         eps=float(eps),
-        promote_embeddings=False,
-        promote_norms=False,
+        promote_embeddings=promote_embeddings,
+        promote_norms=promote_norms,
         promote_dtypes=False,
         exempt_cautious_patterns=pats,
     )

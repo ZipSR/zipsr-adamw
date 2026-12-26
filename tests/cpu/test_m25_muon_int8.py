@@ -31,10 +31,12 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.kernels.muon_int8 import (
-    MUON_INT8_BLOCK_SIZE,
+from zipsr_adamw.integrations.muon_ref import (
     _muon_bf16_sr_writeback_ref,
     _muon_int8_prepare_ref,
+)
+from zipsr_adamw.kernels.muon_int8 import (
+    MUON_INT8_BLOCK_SIZE,
     compute_muon_trunk_bytes_per_param,
     decode_e8m0_to_f32,
 )

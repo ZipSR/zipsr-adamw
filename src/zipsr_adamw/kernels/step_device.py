@@ -95,8 +95,9 @@ def _fp32_to_bf16_sr_u16_triton(x_f32, r16_u32):
     mag_bits = u & 0x7FFFFFFF
     can_add = (~is_special) & (mag_bits < 0x7F7F0000)
     u_added = tl.where(can_add, u + r16_u32, u)
-    u_trunc = tl.where(is_special, u, u_added & 0xFFFF0000)
-    return u_trunc.to(tl.float32, bitcast=True).to(tl.bfloat16)
+    is_nan = is_special & ((u & 0x007FFFFF) != 0)
+    u_sel = tl.where(is_nan, tl.full((), 0x7FC00000, dtype=tl.uint32), tl.where(is_special, u, u_added))  # fmt: skip
+    return (u_sel >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
 
 @_triton_jit

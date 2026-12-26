@@ -208,8 +208,13 @@ def fp32_to_bf16_sr_u16(x_f32: torch.Tensor, r16_int: torch.Tensor) -> torch.Ten
     can_add = (~is_special) & (mag_bits < 0x7F7F0000)
     noise = r16_int.reshape(x.shape).to(device=x.device, dtype=torch.int64) & 0xFFFF
     added = torch.where(can_add, bits_i64 + noise, bits_i64)
-    trunc = torch.where(is_special, bits_i64, added & 0xFFFF0000)
-    return trunc.to(dtype=torch.int32).view(torch.float32).to(dtype=torch.bfloat16)
+    is_nan = is_special & ((bits_i64 & 0x007FFFFF) != 0)
+    out_u16 = torch.where(
+        is_nan,
+        torch.full_like(bits_i64, 0x7FC0),
+        torch.where(is_special, bits_i64, added) >> 16,
+    )
+    return out_u16.to(dtype=torch.int16).view(torch.bfloat16)
 
 
 def pack_kahan_i8_rtn(res_f32: torch.Tensor, half_ulp: torch.Tensor) -> torch.Tensor:

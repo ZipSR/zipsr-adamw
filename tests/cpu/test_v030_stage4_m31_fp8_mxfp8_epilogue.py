@@ -387,7 +387,8 @@ print("DEV4_LAZY_OK", len(bare), len(zipsr_adamw.__all__))
             muon_momentum_mode="4bit",  # type: ignore[arg-type]
             use_triton=False,
         )
-    banned = ("polar" + "_express", "cautious" + "_muon", "muon" + "_4bit")
+    # Polar Express enabled in ZipSR-Muon v0.2.9; cautious_muon/muon_4bit stay banned.
+    banned = ("cautious" + "_muon", "muon" + "_4bit")
     hits = [
         f"{p.name}:{tok}"
         for p in SRC_ROOT.rglob("*.py")

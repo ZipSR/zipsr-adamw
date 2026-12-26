@@ -1,0 +1,319 @@
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""3D batched Polar Express / NS-5 orthogonalization, FSDP2 global-shape bucketing, and NorMuon.
+
+Implements `arXiv:2505.16932v5` (strict two-enum Polar Express, FP16 forbidden, zero double
+division) and `arXiv:2510.05491v1` (post-orthogonalization NorMuon row variance normalization).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.distributed as dist
+
+# Strict two-enum Polar Express coefficients (arXiv:2505.16932v5).
+# NEVER divide nanochat_prebaked_1p02 a second time by 1.01 or 1.02.
+POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "nanochat_prebaked_1p02": (
+        (8.156554524902461, -22.48329292557795, 15.878769915207462),
+        (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+        (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+        (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+        (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+    ),
+    "paper_v5_1p01_unbuffered_last": (
+        (8.205160414005574, -22.901934987056048, 16.460724910180314),
+        (4.066395159942775, -2.861154086755143, 0.518399522669474),
+        (3.909594904437915, -2.823351735039516, 0.525036976939003),
+        (3.285564017198615, -2.415301959635945, 0.485294065527909),
+        (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    ),
+}
+_NS5_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
+DEFAULT_MAX_BUCKET_BYTES: int = 128 * 1024 * 1024
+DEFAULT_MAX_BUCKET_BATCH: int = 16
+
+
+def validate_ortho_dtype(work_dtype: torch.dtype | str) -> torch.dtype:
+    """Resolve and enforce BF16/FP32-only Polar Express work dtype (hard-forbid FP16)."""
+    if isinstance(work_dtype, str):
+        mapping = {
+            "bfloat16": torch.bfloat16,
+            "float32": torch.float32,
+            "float16": torch.float16,
+        }
+        if work_dtype not in mapping:
+            raise ValueError(f"Unsupported ortho work_dtype={work_dtype!r}")
+        dt = mapping[work_dtype]
+    else:
+        dt = work_dtype
+    if dt == torch.float16:
+        raise ValueError(
+            "Polar Express forbids float16 due to exponent overflow; use bfloat16 or float32."
+        )
+    if dt not in (torch.bfloat16, torch.float32):
+        raise ValueError(f"Polar Express requires bfloat16 or float32, got {dt}.")
+    return dt
+
+
+def _get_coeffs(
+    ortho_method: str, variant: str, steps: int
+) -> tuple[tuple[float, float, float], ...]:
+    if ortho_method not in ("polar_express", "ns5"):
+        raise ValueError(f"Unsupported ortho_method={ortho_method!r}")
+    if variant not in POLAR_EXPRESS_COEFFS:
+        raise ValueError(f"Unsupported polar_express_variant={variant!r}")
+    n = int(steps)
+    if n < 1 or n > 5:
+        raise ValueError(f"ortho_steps must be in [1, 5], got {steps}")
+    return (
+        POLAR_EXPRESS_COEFFS[variant][:n] if ortho_method == "polar_express" else (_NS5_COEFFS,) * n
+    )
+
+
+def _pe_loop(
+    x: torch.Tensor, coeffs: tuple[tuple[float, float, float], ...], w_dt: torch.dtype
+) -> torch.Tensor:
+    for ak, bk, ck in coeffs:
+        gram = torch.bmm(x, x.transpose(1, 2))
+        b_mat = (bk * gram.to(torch.float32) + ck * torch.bmm(gram, gram).to(torch.float32)).to(dtype=w_dt)  # fmt: skip
+        x = (ak * x.to(torch.float32) + torch.bmm(b_mat, x).to(torch.float32)).to(dtype=w_dt)
+    return x
+
+
+def batched_polar_express_3d(
+    mats: torch.Tensor,
+    *,
+    ortho_method: str = "polar_express",
+    variant: str = "nanochat_prebaked_1p02",
+    steps: int = 5,
+    work_dtype: torch.dtype | str = torch.bfloat16,
+) -> torch.Tensor:
+    """3D batched Polar Express or NS-5 orthogonalization over `[B, R, C]` via `torch.bmm`."""
+    if mats.ndim != 3 or mats.dtype == torch.float16:
+        raise ValueError(f"Expected 3D non-float16 tensor, got {tuple(mats.shape)} {mats.dtype}")
+    w_dt = validate_ortho_dtype(work_dtype)
+    coeffs = _get_coeffs(ortho_method, variant, steps)
+    tall = int(mats.shape[1]) > int(mats.shape[2])
+    x32 = (mats.transpose(1, 2) if tall else mats).to(dtype=torch.float32)
+    scale = (x32.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6) if ortho_method == "polar_express" else (x32.norm(dim=(-2, -1), keepdim=True) + 1e-7)  # fmt: skip
+    x = _pe_loop((x32 / scale).to(dtype=w_dt), coeffs, w_dt)
+    return (x.transpose(1, 2) if tall else x).to(dtype=mats.dtype).contiguous()
+
+
+def polar_express_2d(
+    mat: torch.Tensor,
+    *,
+    ortho_method: str = "polar_express",
+    variant: str = "nanochat_prebaked_1p02",
+    steps: int = 5,
+    work_dtype: torch.dtype | str = torch.bfloat16,
+) -> torch.Tensor:
+    """2D Polar Express or NS-5 orthogonalization (delegates to `batched_polar_express_3d`)."""
+    if mat.ndim != 2:
+        raise ValueError(f"polar_express_2d expects 2D tensor, got {tuple(mat.shape)}")
+    return batched_polar_express_3d(
+        mat.unsqueeze(0),
+        ortho_method=ortho_method,
+        variant=variant,
+        steps=steps,
+        work_dtype=work_dtype,
+    ).squeeze(0)
+
+
+@dataclass(frozen=True)
+class OrthoBucketItem:
+    key: tuple[Any, ...]
+    param: torch.Tensor
+    upd_local: torch.Tensor
+
+
+def _placement_sig(p: torch.Tensor) -> str:
+    if hasattr(p, "placements"):
+        return ",".join(repr(pl) for pl in p.placements)
+    return "local"
+
+
+def build_ortho_buckets(
+    items: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    ortho_method: str,
+    variant: str,
+    steps: int,
+    work_dtype: torch.dtype,
+    max_bucket_bytes: int = DEFAULT_MAX_BUCKET_BYTES,
+    max_batch: int = DEFAULT_MAX_BUCKET_BATCH,
+) -> list[list[OrthoBucketItem]]:
+    """Deterministically group tensors by global shape `(g_rows, g_cols, dtype, device, placement)`.
+
+    Never keys on local shard shape, preventing FSDP2 non-divisible `Shard(0)` deadlocks.
+    """
+    eff_max_batch = max(1, min(int(max_batch), DEFAULT_MAX_BUCKET_BATCH))
+    grouped: dict[tuple[Any, ...], list[OrthoBucketItem]] = defaultdict(list)
+    for p, upd_local in items:
+        bkey = (
+            int(p.shape[0]), int(p.shape[1]), str(work_dtype), str(upd_local.device),
+            _placement_sig(p), int(steps), ortho_method, variant,
+        )  # fmt: skip
+        grouped[bkey].append(OrthoBucketItem(bkey, p, upd_local))
+    chunks: list[list[OrthoBucketItem]] = []
+    elem_bytes = 2 if work_dtype == torch.bfloat16 else 4
+    for bkey in sorted(grouped):
+        cap = max(1, min(eff_max_batch, max(1, int(max_bucket_bytes)) // max(1, bkey[0] * bkey[1] * elem_bytes)))  # fmt: skip
+        chunks.extend(grouped[bkey][i : i + cap] for i in range(0, len(grouped[bkey]), cap))
+    return chunks
+
+
+def apply_normuon_post_ortho_local(
+    ortho: torch.Tensor,
+    v_prev: torch.Tensor | None,
+    *,
+    beta2: float = 0.95,
+    eps: float = 1e-10,
+    v_dtype: torch.dtype = torch.float32,
+    v_mean_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Post-ortho NorMuon row normalization (single-pass Frobenius-norm-preserving)."""
+    o32 = ortho.to(dtype=torch.float32)
+    cols = float(max(1, int(o32.shape[-1])))
+    v_mean = (
+        v_mean_override.to(device=o32.device, dtype=torch.float32)
+        if v_mean_override is not None
+        else o32.square().mean(dim=-1, keepdim=True)
+    )
+    b2 = float(beta2)
+    v_new = (
+        (1.0 - b2) * v_mean
+        if v_prev is None
+        else (b2 * v_prev.to(device=o32.device, dtype=torch.float32) + (1.0 - b2) * v_mean)
+    )
+    row_s = 1.0 / (torch.sqrt(v_new) + float(eps))
+    v_norm = torch.sqrt(torch.clamp(v_mean.sum() * cols, min=0.0))
+    hat_norm = torch.sqrt(torch.clamp((v_mean * (row_s * row_s)).sum() * cols, min=0.0))
+    o_out = (o32 * (row_s * (v_norm / (hat_norm + float(eps))))).to(dtype=ortho.dtype)
+    return o_out, v_new.to(dtype=v_dtype)
+
+
+def wrap_normuon_v_dtensor(v_local: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """Wrap NorMuon `v_row [g_rows, 1]`: `Shard(0)` stays `Shard(0)`, `Shard(1)` uses `Replicate()`."""
+    if not (hasattr(p, "device_mesh") and hasattr(p, "placements")):
+        return v_local
+    from torch.distributed.tensor import DTensor, Replicate
+
+    mesh = p.device_mesh
+    placements = p.placements
+    shard_dims = [int(pl.dim) for pl in placements if type(pl).__name__ == "Shard"]
+    target_pl = [Replicate() for _ in placements] if any(d == 1 for d in shard_dims) else placements
+    g_rows = int(p.shape[0])
+    return DTensor.from_local(
+        v_local.contiguous(),
+        device_mesh=mesh,
+        placements=target_pl,
+        run_check=False,
+        shape=torch.Size((g_rows, 1)),
+        stride=(1, 1),
+    ).to(p.device)
+
+
+def _dt_to_full(upd_local: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    from torch.distributed.tensor import DTensor
+
+    gs = torch.Size(tuple(int(d) for d in p.shape))
+    return DTensor.from_local(
+        upd_local.contiguous(), p.device_mesh, p.placements,
+        run_check=False, shape=gs, stride=(max(1, int(gs[1])), 1),
+    ).full_tensor()  # fmt: skip
+
+
+def _full_to_local(full_o: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    from torch.distributed.tensor import DTensor, Replicate
+
+    gs = torch.Size(tuple(int(d) for d in p.shape))
+    return (
+        DTensor.from_local(
+            full_o.contiguous(), p.device_mesh, [Replicate() for _ in p.placements],
+            run_check=False, shape=gs, stride=(max(1, int(gs[1])), 1),
+        )
+        .redistribute(p.device_mesh, p.placements)
+        .to_local()
+        .contiguous()
+    )  # fmt: skip
+
+
+def _run_sharded_pe_chunk(
+    chunk: list[OrthoBucketItem],
+    *,
+    steps: int,
+    variant: str,
+    work_dtype: torch.dtype,
+    use_normuon: bool,
+) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
+    fulls = [_dt_to_full(it.upd_local, it.param) for it in chunk]
+    batched = batched_polar_express_3d(
+        torch.stack(fulls, dim=0), ortho_method="polar_express", variant=variant, steps=steps, work_dtype=work_dtype,
+    )  # fmt: skip
+    out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+    for it, full_o in zip(chunk, batched.unbind(0), strict=True):
+        is_s1 = any(type(pl).__name__ == "Shard" and int(pl.dim) == 1 for pl in it.param.placements)
+        vm = full_o.to(torch.float32).square().mean(dim=-1, keepdim=True) if (use_normuon and is_s1) else None  # fmt: skip
+        out[id(it.param)] = (_full_to_local(full_o, it.param), vm)
+    return out
+
+
+def ortho_batch_polar_express(
+    pair_items: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    variant: str,
+    steps: int,
+    work_dtype: torch.dtype,
+    use_normuon: bool,
+    max_bucket_bytes: int,
+    max_batch: int,
+) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
+    """Run global-shape bucketed 3D Polar Express across plain and sharded DTensor params."""
+    out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+    for chunk in build_ortho_buckets(
+        pair_items, ortho_method="polar_express", variant=variant, steps=steps,
+        work_dtype=work_dtype, max_bucket_bytes=max_bucket_bytes, max_batch=max_batch,
+    ):  # fmt: skip
+        sharded = any(
+            hasattr(it.param, "device_mesh") and hasattr(it.param, "placements")
+            and any(type(pl).__name__ == "Shard" for pl in it.param.placements)
+            for it in chunk
+        )  # fmt: skip
+        if sharded:
+            out.update(_run_sharded_pe_chunk(chunk, steps=steps, variant=variant, work_dtype=work_dtype, use_normuon=use_normuon))  # fmt: skip
+            continue
+        batched = batched_polar_express_3d(
+            torch.stack([it.upd_local.contiguous() for it in chunk], dim=0),
+            ortho_method="polar_express", variant=variant, steps=steps, work_dtype=work_dtype,
+        )  # fmt: skip
+        for it, o_mat in zip(chunk, batched.unbind(0), strict=True):
+            out[id(it.param)] = (o_mat.contiguous(), None)
+    return out
+
+
+def global_grad_present_mask(local_has_grad: bool, p: torch.Tensor) -> bool:
+    """Synchronize `grad_present` across FSDP2 shard ranks so collective sequences never diverge."""
+    if not (hasattr(p, "device_mesh") and hasattr(p, "placements") and dist.is_initialized()):
+        return bool(local_has_grad)
+    if not any(type(pl).__name__ == "Shard" for pl in p.placements):
+        return bool(local_has_grad)
+    flag = torch.tensor(1 if local_has_grad else 0, dtype=torch.int32, device=p.device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=p.device_mesh.get_group())
+    return bool(flag.item() > 0)

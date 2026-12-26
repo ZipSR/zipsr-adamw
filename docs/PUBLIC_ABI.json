@@ -258,6 +258,7 @@
     "ZipSRAdamW",
     "ZipSRBundle",
     "ZipSRMonitor",
+    "ZipSRMuon",
     "ZipSRState4Bit",
     "__version__",
     "build_zipsr_adamw",
@@ -744,6 +745,66 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "aux_kwargs"
+        },
+        {
+          "default_canonical": "'ns5'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_method"
+        },
+        {
+          "default_canonical": "'nanochat_prebaked_1p02'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "polar_express_variant"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_normuon"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_beta2"
+        },
+        {
+          "default_canonical": "1e-10",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_eps"
+        },
+        {
+          "default_canonical": "'float32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_dtype"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cwd_2d_only"
+        },
+        {
+          "default_canonical": "'bfloat16'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_work_dtype"
+        },
+        {
+          "default_canonical": "134217728",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "max_ortho_bucket_bytes"
+        },
+        {
+          "default_canonical": "16",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "max_ortho_batch"
         }
       ]
     },
@@ -1146,6 +1207,246 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "sinks"
+        }
+      ]
+    },
+    "ZipSRMuon": {
+      "defining_module": "zipsr_adamw.integrations.muon",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": "0.02",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_lr"
+        },
+        {
+          "default_canonical": "0.0003",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_lr"
+        },
+        {
+          "default_canonical": "0.1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_weight_decay"
+        },
+        {
+          "default_canonical": "(0.9, 0.95)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "momentum"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "nesterov"
+        },
+        {
+          "default_canonical": "5",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ns_steps"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "adjust_lr"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_momentum_mode"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_weight_mode"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_scale_dtype"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_adjust_lr_mode"
+        },
+        {
+          "default_canonical": "0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "global_seed"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "philox_rounds"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_embeddings"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_norms"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "promote_dtypes"
+        },
+        {
+          "default_canonical": "('lm_head', 'embed_tokens', 'embeddings', 'embed_tokens_per_layer', 'ngram_embedding', 'position_embedding_table', 'wte', 'wpe', 'tok_embeddings', 'word_embeddings', 'position_embeddings', 'per_layer_input_gate', 'block_inject_weight', 'input_mix_weight_down', 'input_mix_weight_up', 'index_qk_proj', 'o_norm', 'g_norm', 'router', 'mlp.gate', 'gate', 'shared_expert_gate', 'conv', 'conv1d', 'q_conv1d', 'k_conv1d', 'v_conv1d', 'short_conv', 'dconv', 'causal_conv', 'a_log', 'dt_bias', 'in_proj_a', 'in_proj_b', 'a_proj', 'b_proj')",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "exempt_patterns"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_fp32"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cautious_2d_only"
+        },
+        {
+          "default_canonical": "'bf16_sr_noeco'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mode"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_triton"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cautious"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_optimizer"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "muon_optimizer_factory"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_kwargs"
+        },
+        {
+          "default_canonical": "'ns5'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_method"
+        },
+        {
+          "default_canonical": "'nanochat_prebaked_1p02'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "polar_express_variant"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_normuon"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_beta2"
+        },
+        {
+          "default_canonical": "1e-10",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_eps"
+        },
+        {
+          "default_canonical": "'float32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_dtype"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cwd_2d_only"
+        },
+        {
+          "default_canonical": "'bfloat16'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_work_dtype"
+        },
+        {
+          "default_canonical": "134217728",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "max_ortho_bucket_bytes"
+        },
+        {
+          "default_canonical": "16",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "max_ortho_batch"
         }
       ]
     },

@@ -22,7 +22,7 @@ __all__ = [
     "AccelerateZipSRBridge", "FP8EpilogueHandle", "FP8EpilogueTarget", "FlattenedTensorMetadata", "LeRobotHostEMA",
     "MuonWithZipSRAux", "SUPPORTED_FP8_EPILOGUE_MODES", "SUPPORTED_TARGET_EMA_MODES", "TargetEMAEpilogueHandle", "TargetEMAEpilogueTarget",
     "ZipSRFlattenedTensorBucket", "ZipSRLeRobotOptimizer", "ZipSROptimizerFactory", "ZipSRTRLConfig", "ZipSRTailSwitchCallback",
-    "ZipSRTitanConfig", "ZipSRTitanOptimizer", "ZipSRTrainerMixin", "ZipSRVerlAdamW", "ZipSRWeightSync",
+    "ZipSRTitanConfig", "ZipSRTitanOptimizer", "ZipSRTrainerMixin", "ZipSRVerlAdamW", "ZipSRWeightSync", "ZipSRMuon",
     "attach_target_encoder_ema_epilogue", "attach_te_fp8_epilogue", "attach_torchao_fp8_epilogue", "build_lerobot_zipsr_bundle", "build_verl_tier0_config",
     "compute_chunked_ce_loss", "default_moe_weight_mapper", "invalidate_te_fp8_targets", "make_precomputed_fp8_weight_cls", "make_zipsr_factory",
     "make_zipsr_grpo_trainer_cls", "make_zipsr_sft_trainer_cls", "newton_schulz_5", "quantize_mxfp8_ue8m0_dual_ref", "quantize_mxfp8_ue8m0_rowwise_ref",
@@ -32,7 +32,7 @@ __all__ = [
 
 _MAP = {
     ".lerobot": frozenset({"LeRobotHostEMA", "ZipSRLeRobotOptimizer", "build_lerobot_zipsr_bundle", "register_lerobot_zipsr_optimizer", "tag_lerobot_policy_for_zipsr", "unfreeze_lerobot_stage"}),
-    ".muon": frozenset({"MuonWithZipSRAux", "newton_schulz_5", "split_muon_and_zipsr_param_groups"}),
+    ".muon": frozenset({"MuonWithZipSRAux", "ZipSRMuon", "newton_schulz_5", "split_muon_and_zipsr_param_groups"}),
     ".rlvr": frozenset({"ZipSRTRLConfig", "ZipSRVerlAdamW", "build_verl_tier0_config", "make_zipsr_grpo_trainer_cls", "make_zipsr_sft_trainer_cls", "tag_verl_model_for_zipsr", "verl_chunked_logps_entropy"}),
     ".trainers": frozenset({"AccelerateZipSRBridge", "ZipSROptimizerFactory", "ZipSRTailSwitchCallback", "ZipSRTitanConfig", "ZipSRTitanOptimizer", "ZipSRTrainerMixin", "compute_chunked_ce_loss", "make_zipsr_factory", "resolve_base_and_lm_head"}),
     "..runtime.fp8_cache": frozenset({"FP8EpilogueHandle", "FP8EpilogueTarget", "attach_torchao_fp8_epilogue", "make_precomputed_fp8_weight_cls"}),

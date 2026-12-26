@@ -103,7 +103,7 @@ def test_top_level_public_abi_matches_snapshot() -> None:
     pkg = importlib.import_module("zipsr_adamw")
 
     assert sorted(pkg.__all__) == snap["top_level_all"]
-    assert len(pkg.__all__) == 14
+    assert len(pkg.__all__) == 15
 
     for sym, spec in snap["top_level_exports"].items():
         obj = getattr(pkg, sym)
