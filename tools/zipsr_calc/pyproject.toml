@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zipsr-calc"
-version = "0.2.8.8"
+version = "0.2.9"
 description = "Zero-torch VRAM and RL fleet memory calculator for zipsr-adamw."
 license = "Apache-2.0"
 requires-python = ">=3.10"

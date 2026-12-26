@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="ZipSR-AdamW v0.2.8.8 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
+  <img alt="ZipSR-AdamW v0.2.9 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md)
 
 <p align="center">
-  <img alt="ZipSR-AdamW v0.2.8.8 Core Architecture and Benchmark" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/hero-mechanism.svg" width="840">
+  <img alt="ZipSR-AdamW v0.2.9 Core Architecture and Benchmark" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/hero-mechanism.svg" width="840">
 </p>
 
 ## Quickstart
@@ -36,7 +36,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 # Or RLVR preset (row-FP32 v + INT8 m embeddings): build_zipsr_adamw(model, preset="rlvr", lr=5e-6)
 ```
 
-> **Typed Config & `profile=` API (`v0.2.8.8`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`, including opt-in `cautious_max_scale=4.0` for sparse/RL/noisy fine-tuning and `fp32_island_cautious`). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
+> **Typed Config & `profile=` API (`v0.2.9`)**: Configure via `5` modality profiles — `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, and `moe_sparse` — e.g. `build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4)`, or typed `PrecisionConfig` / `KernelConfig` / `MoEConfig` objects (all legacy kwargs stay supported until `v0.4`, including opt-in `cautious_max_scale=4.0` for sparse/RL/noisy fine-tuning and `fp32_island_cautious`). Global PRNG default stays **`Keep-7-Default`** (`philox_rounds=7`; `philox_rounds=5` fails strict avalanche by `+43.02` sigma on `w3` low bits).
 
 > **ROCm / Intel XPU**: On ROCm, keep the Triton wheel bundled with ROCm PyTorch (upstream MIOpen BF16 `Conv1d` limitations apply outside ZipSR's optimizer kernels). On Intel XPU (`torch>=2.10+xpu`), install `triton-xpu` from the PyTorch `/whl/xpu` index.
 
@@ -48,7 +48,7 @@ optimizer = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=3e-4, weight_decay
 
 ## Benchmarks
 
-Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1` through `v0.2.8.8`; defaults unchanged with `DEFAULT_PHILOX_ROUNDS=7` and `cold_wd_policy="lazy_exact"`):
+Core comparison across persistent 2D footprint (`B/p`) and historical verified GPU runs (`v0.1.1` through `v0.2.9`; defaults unchanged with `DEFAULT_PHILOX_ROUNDS=7` and `cold_wd_policy="lazy_exact"`):
 
 | Optimizer | 2D Persistent `B/p` | A100 1.5B (VRAM / Step) | A100 3.5B (VRAM / Step) | OLMoE 6.92B (A100) | RX 7800 XT ROCm 6.4 (`124M`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -77,7 +77,11 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 </details>
 
-## Latest Release (`v0.2.8.8`)
+## Latest Release (`v0.2.9`)
+
+`v0.2.9` introduces `ZipSRMuon` (`ZipSRMuon = MuonWithZipSRAux`, `PUBLIC_ABI` `15` exports): 3D batched `Polar Express` (`nanochat_prebaked_1p02` default, `paper_v5_1p01_unbuffered_last`, plus optional prebaked `1.02` `smooth_knee_8bit_1p02` and `smooth_knee_6bit_1p02`; FP16 forbidden, 4-bit held), FSDP2 global-shape bucketing (`128 MiB`, `max_batch <= 16`), post-ortho `NorMuon` (`beta2 = 0.95`), fused `[SG-1]` `CWD` (`(p_f32 * o_f32) > 0.0`) with `ZDR2` default, cross-vendor `0x7FC0` canonical `NaN` bitcast parity across CPU / ROCm `gfx1101` / Apple M4 Metal `v3.1`, and `register_muon_cpu_refs` Layer-1 subtraction (`core_total_loc = 15,596 / 16,000`, `checkpatch 603`, `optim.py` `794 / 800` untouched).
+
+### Previous Release (`v0.2.8.8`)
 
 `v0.2.8.8` delivers Wave 1 hardening and unified brand assets: plugin `supports_cautious_max_scale` + `cautious_min_phi` passthrough with loud once-per-backend fallback warning; full `BackendProfile` architecture split (`cuda_sm80/89/90/100/120`, `cdna3`/`cdna4`, `rdna34`), exact `supports_cvt_rs_bf16x2` (`sm_100a/103a/107a` only, excluding `sm_120a`), and safe `launch_pdl` wiring (`triton#11905/#11906` GDC + env guard); `emb_rowv` 64-bit Philox `BF16-SR` writeback with strict 4-way `0-bit` cold-row early exit; XPU runtime probe, `gfx942` FNUZ (`240.0`) vs `gfx950` OCP (`448.0`) FP8 dispatch, and batched `BLOCKS_PER_CTA` dirty-block requantization; `HostAnchorW0` + `step_in_backward=True` plugin unification and zero-sync `NonFiniteGradGuard(step_in_backward_mode="per_tensor")` (hard-rejecting `GradScaler`); `EPILOGUE_MONITOR -> ZipSRTailSwitchCallback` patience triggers, `fp32_island_cautious` tristate, and one-time Apple MPS `zipsr-mlx` redirect warning; plus refreshed `assets/*.svg` and `1280x640` social preview PNG.
 

@@ -138,7 +138,10 @@ class MuonWithZipSRAux(Optimizer):
         aux_kwargs: dict[str, Any] | None = None,
         ortho_method: Literal["ns5", "polar_express"] = "ns5",
         polar_express_variant: Literal[
-            "nanochat_prebaked_1p02", "paper_v5_1p01_unbuffered_last"
+            "nanochat_prebaked_1p02",
+            "paper_v5_1p01_unbuffered_last",
+            "smooth_knee_8bit_1p02",
+            "smooth_knee_6bit_1p02",
         ] = "nanochat_prebaked_1p02",
         use_normuon: bool = False,
         normuon_beta2: float = 0.95,

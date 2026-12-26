@@ -968,7 +968,7 @@ def test_mps_warning_emits_once_and_mentions_zipsr_mlx() -> None:
 
 def test_w7_brand_svgs_png_and_readme_governance() -> None:
     ver = f"v{zipsr_adamw.__version__}"
-    assert ver == "v0.2.8.8"
+    assert ver == "v0.2.9"
     assets = REPO_ROOT / "assets"
     for old in (
         "zipsr-hero-dark.svg",
@@ -1023,7 +1023,7 @@ def test_w7_brand_svgs_png_and_readme_governance() -> None:
     assert (REPO_ROOT / "docs" / "assets" / "hero-mechanism.svg").read_bytes() == (
         assets / "hero-mechanism.svg"
     ).read_bytes()
-    assert "v0.2.8.8" in (REPO_ROOT / "llms.txt").read_text("utf-8").splitlines()[19]
+    assert "v0.2.9" in (REPO_ROOT / "llms.txt").read_text("utf-8").splitlines()[19]
     assert "check_version_sync.py" in (
         REPO_ROOT / ".github" / "workflows" / "ci-cpu.yml"
     ).read_text("utf-8")

@@ -280,3 +280,44 @@ def test_polar_express_normuon_bucketing_and_ckpt_backcompat() -> None:
     opt_nm_i8.load_state_dict(sd_nm, strict_meta=False)
     st_converted = opt_nm_i8.muon_state[m[0].weight]
     assert "m_q" in st_converted and "m_scale" in st_converted and "normuon_v" in st_converted
+
+
+def test_smooth_knee_8bit_6bit_and_4bit_hold() -> None:
+    """Verify smooth_knee 8-bit/6-bit enums are finite, reject FP16, and 4-bit raises ValueError."""
+    assert set(POLAR_EXPRESS_COEFFS) == {
+        "nanochat_prebaked_1p02",
+        "paper_v5_1p01_unbuffered_last",
+        "smooth_knee_8bit_1p02",
+        "smooth_knee_6bit_1p02",
+    }
+    assert "smooth_knee_4bit_1p02" not in POLAR_EXPRESS_COEFFS
+
+    torch.manual_seed(0)
+    mats_bf16 = torch.randn(2, 32, 64, dtype=torch.bfloat16)
+    mats_tall = torch.randn(64, 32, dtype=torch.float32)
+    ref_nc = batched_polar_express_3d(mats_bf16, variant="nanochat_prebaked_1p02")
+
+    for var in ("smooth_knee_8bit_1p02", "smooth_knee_6bit_1p02"):
+        assert len(POLAR_EXPRESS_COEFFS[var]) == 5
+        o3 = batched_polar_express_3d(mats_bf16, variant=var, work_dtype=torch.bfloat16)
+        o2 = polar_express_2d(mats_bf16[0], variant=var, work_dtype=torch.bfloat16)
+        ot = polar_express_2d(mats_tall, variant=var, work_dtype=torch.float32)
+        assert torch.isfinite(o3).all() and torch.isfinite(ot).all()
+        assert torch.allclose(o3[0].float(), o2.float(), atol=1e-2, rtol=1e-2)
+        assert not torch.equal(o3, ref_nc)
+        with pytest.raises(ValueError, match="float16"):
+            polar_express_2d(torch.randn(8, 8, dtype=torch.float16), variant=var)
+        with pytest.raises(ValueError, match="float16"):
+            polar_express_2d(
+                torch.randn(8, 8, dtype=torch.bfloat16), variant=var, work_dtype="float16"
+            )
+
+    with pytest.raises(ValueError, match="smooth_knee_4bit_1p02"):
+        polar_express_2d(mats_tall, variant="smooth_knee_4bit_1p02")
+    m = nn.Sequential(nn.Linear(32, 32, bias=False))
+    with pytest.raises(ValueError, match="smooth_knee_4bit_1p02"):
+        ZipSRMuon(
+            m,
+            ortho_method="polar_express",
+            polar_express_variant="smooth_knee_4bit_1p02",  # type: ignore[arg-type]
+        )

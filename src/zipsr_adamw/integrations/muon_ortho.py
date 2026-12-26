@@ -13,8 +13,9 @@
 # limitations under the License.
 """3D batched Polar Express / NS-5 orthogonalization, FSDP2 global-shape bucketing, and NorMuon.
 
-Implements `arXiv:2505.16932v5` (strict two-enum Polar Express, FP16 forbidden, zero double
-division) and `arXiv:2510.05491v1` (post-orthogonalization NorMuon row variance normalization).
+Implements `arXiv:2505.16932v5` (standard two-enum Polar Express plus optional prebaked `1.02`
+`smooth_knee_8bit_1p02` / `smooth_knee_6bit_1p02` enums; FP16 forbidden, zero double division,
+4-bit variant intentionally omitted) and `arXiv:2510.05491v1` (post-orthogonalization NorMuon).
 """
 
 from __future__ import annotations
@@ -42,6 +43,21 @@ POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
         (3.909594904437915, -2.823351735039516, 0.525036976939003),
         (3.285564017198615, -2.415301959635945, 0.485294065527909),
         (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    ),
+    # Optional prebaked 1.02 smooth-knee coefficients (NEVER divide a second time; 4-bit held).
+    "smooth_knee_8bit_1p02": (
+        (5.16914933670535, -5.458679604344805, 0.7152506578368151),
+        (4.220687660909013, -2.789131269816539, 0.5063764415977041),
+        (2.375027047114492, -0.8977290981985204, 0.11991167167196295),
+        (2.5788511291265164, -1.127670075384295, 0.09549050476844934),
+        (2.2450830580065575, -1.5845122306118162, 0.3922058448115416),
+    ),
+    "smooth_knee_6bit_1p02": (
+        (6.34646874301518, -12.843894068332762, 8.358881275785349),
+        (1.7259322894870215, -0.9752680919831803, 0.16127647551032584),
+        (2.138448662767934, 0.0020910318944648756, -1.5041434836500984),
+        (1.4487628847153646, -1.8494137231463088, 0.7101523491141057),
+        (3.5362270281033847, -1.7555261026555669, -18.020838133970628),
     ),
 }
 _NS5_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)

@@ -3,6 +3,20 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.9] - 2026-12-27
+
+### Added
+- **`ZipSRMuon` (`ZipSRMuon = MuonWithZipSRAux`, `PUBLIC_ABI` `14 -> 15`)**: unified 3D batched `Polar Express` orthogonalization (`integrations/muon_ortho.py`) with `nanochat_prebaked_1p02` (default) and `paper_v5_1p01_unbuffered_last`, plus optional prebaked `1.02` `smooth_knee_8bit_1p02` and `smooth_knee_6bit_1p02` enums (FP16 forbidden, zero double division, `smooth_knee_4bit_1p02` held and rejected with `ValueError`).
+- **FSDP2 global-shape bucketing & post-ortho `NorMuon` (`beta2 = 0.95`)**: deterministic bucketing by global tensor shape (`max_bucket_bytes = 128 MiB`, `max_batch <= 16`) avoiding `Shard(0)` deadlocks, single-pass Frobenius-norm-preserving row variance normalization (`Shard(0)` local / `Shard(1)` `Replicate()`), and `integrations/muon_ckpt.py` preserving `normuon_v` across `fp32 <-> int8_block128` / `e8m0` conversions with `v0.2.8.8` checkpoint metadata backcompat.
+- **Fused `[SG-1]` `CWD` in `_muon_bf16_sr_writeback_kernel`**: `USE_CWD: tl.constexpr = False` with strict `(p_f32 * o_f32) > 0.0` (no fast-math sign folding; `+0.0` / `-0.0` do not decay) achieving 3-silicon `0-bit` SHA-256 parity across CPU, ROCm `gfx1101`, and Apple M4 Metal `v3.1`.
+- **Routing safety & `ZDR2` default**: `muon_ops.py` preserves `promote_embeddings` / `promote_norms` under `promote_dtypes=False`, aggregates tied aliases with `remove_duplicate=False`, enforces un-clearable structural/vocab exclusions (retaining dense `mlp.gate_proj`), validates `add_param_group(is_muon=True)` `ndim == 2` (warning on ambiguous `is_muon=None` without `param_names`), and defaults `attach_delta_buffers` to reversible `ZDR2` (mode `3`), rejecting non-128-multiple `ZDR1` (mode `2`).
+
+### Changed
+- **Core Layer-1 subtraction (`-277` core LOC)**: migrated `3` pure-PyTorch CPU reference helpers from `kernels/muon_int8.py` into `integrations/muon_ref.py` via `register_muon_cpu_refs` (zero `kernels -> integrations` AST edges), reducing `core_total_loc` from `15,873` to `15,596 / 16,000` (`core_non_kernels_loc = 7,484`, `optim.py` untouched at `794 / 800`), and shrunk `.a2o-checkpatch-baseline.json` from `604` to `603` (`A2O-E07 = 0`).
+
+### Fixed
+- **Cross-vendor `0x7FC0` canonical `NaN` bitcast (`quant.py`, `kernels/step_device.py`)**: canonicalized full 23-bit-mantissa `NaN` detection prior to 16-bit shift into `0x7FC0` via integer select + bitcast instead of hardware `.to(bfloat16)` (`0xFFFF` on x86_64 PyTorch, `0x7FFF` on ROCm Triton `3.5.1`, `0x7FC0` on Metal `3.1`), eliminating silent low-mantissa `sNaN -> Inf` truncation and aligning `20/20` golden vectors bit-for-bit.
+
 ## [0.2.8.8] - 2026-12-27
 
 ### Added

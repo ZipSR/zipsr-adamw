@@ -38,7 +38,7 @@
 </g>
   <text class="sans" x="196" y="162" font-size="40" font-weight="800" fill="#ECEEF4" letter-spacing="-1">zipsr-adamw</text>
   <rect x="198" y="178" width="88" height="24" rx="4" fill="#5B75FF"/>
-  <text class="mono" x="242" y="190" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="700" fill="#FFFFFF">v0.2.8.8</text>
+  <text class="mono" x="242" y="190" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="700" fill="#FFFFFF">v0.2.9</text>
   <rect x="296" y="178" width="204" height="24" rx="4" fill="#112924" stroke="#34D399" stroke-width="1"/>
   <text class="mono" x="398" y="190" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="#34D399">LINUX KERNEL STANDARD</text>
 
@@ -81,7 +81,7 @@
   <text class="mono" x="878" y="211" text-anchor="middle" font-size="11.5" fill="#9AA1B2">4.0B m_fp32</text>
   <text class="mono" x="1066" y="211" text-anchor="middle" font-size="11.5" fill="#9AA1B2">4.0B v_fp32</text>
 
-  <text class="mono" x="596" y="250" font-size="11.5" font-weight="700" fill="#ECEEF4">ZipSR-AdamW v0.2.8.8 (3.0625 B/p = 3.92x Compression)</text>
+  <text class="mono" x="596" y="250" font-size="11.5" font-weight="700" fill="#ECEEF4">ZipSR-AdamW v0.2.9 (3.0625 B/p = 3.92x Compression)</text>
   <rect x="596" y="260" width="94" height="32" rx="3" fill="#5B75FF"/>
   <rect x="690" y="260" width="23.5" height="32" rx="2" fill="#E4E8F2"/>
   <rect x="713.5" y="260" width="23.5" height="32" rx="2" fill="#CBD2E1"/>
