@@ -11,10 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Public conformance and verification helpers for ZipSR-AdamW plugins."""
-
-from __future__ import annotations
-
-from .backend_conformance import ConformanceReport, verify_backend_conformance
-
-__all__ = ["ConformanceReport", "verify_backend_conformance"]
+"""Test-only backend conformance helpers (outside the production wheel)."""

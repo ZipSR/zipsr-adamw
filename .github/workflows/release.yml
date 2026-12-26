@@ -79,7 +79,7 @@ jobs:
             (
               cd "${RUNNER_TEMP}"
               "${VENV}/bin/python" -I -B -c 'import zipsr_adamw; assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}; assert set(zipsr_adamw._PUBLIC_EXPORTS).isdisjoint(zipsr_adamw._COMPAT_EXPORTS); assert all(hasattr(zipsr_adamw, s) for s in zipsr_adamw._COMPAT_EXPORTS); print("OK", zipsr_adamw.__version__, len(zipsr_adamw.__all__))'
-              "${VENV}/bin/zipsr-calc" --model modernllama-3.48b --gpu 24g --format json >/dev/null
+              PYTHONPATH="${GITHUB_WORKSPACE}/tools/zipsr_calc" "${VENV}/bin/python" -B -m zipsr_calc.calc --model modernllama-3.48b --gpu 24g --format json >/dev/null
               "${VENV}/bin/zipsr-convert" --help >/dev/null
               "${VENV}/bin/zipsr-export-delta" --help >/dev/null
             )

@@ -55,7 +55,6 @@ dependencies = [
 
 [project.scripts]
 zipsr-convert = "zipsr_adamw.cli.convert:main"
-zipsr-calc = "zipsr_adamw.cli.calc:main"
 zipsr-export-delta = "zipsr_adamw.cli.export_delta:main"
 
 [project.urls]
@@ -117,7 +116,7 @@ markers = [
 [tool.ruff]
 target-version = "py310"
 line-length = 100
-src = ["src", "tests", "examples", "benchmarks", "scripts", "fuzz"]
+src = ["src", "tests", "examples", "benchmarks", "scripts", "fuzz", "tools/zipsr_calc"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

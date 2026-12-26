@@ -15,8 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CALC_PATH = REPO_ROOT / "src" / "zipsr_adamw" / "cli" / "calc.py"
 HTML_PATH = REPO_ROOT / "docs" / "calculator" / "index.html"
 
-from zipsr_adamw.cli import calc  # noqa: E402
-from zipsr_adamw.cli.calc_spec import (  # noqa: E402
+from zipsr_calc import calc  # noqa: E402
+from zipsr_calc.calc_spec import (  # noqa: E402
     RLFleetInput,
     rl_fleet_input_from_preset,
     size_rl_fleet,

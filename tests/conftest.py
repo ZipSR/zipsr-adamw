@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 
@@ -31,3 +32,7 @@ def repo_root(start: Path | None = None) -> Path:
 
 REPO_ROOT: Path = repo_root()
 SRC_ROOT: Path = REPO_ROOT / "src" / "zipsr_adamw"
+
+TOOLS_CALC_ROOT: Path = REPO_ROOT / "tools" / "zipsr_calc"
+if str(TOOLS_CALC_ROOT) not in sys.path:
+    sys.path.insert(0, str(TOOLS_CALC_ROOT))

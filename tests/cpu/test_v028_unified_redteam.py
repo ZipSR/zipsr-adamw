@@ -60,7 +60,7 @@ from zipsr_adamw.sync.delta_math import (
 from zipsr_adamw.sync.ring import (
     VersionedDeltaRing,
 )
-from zipsr_adamw.testing.backend_conformance import verify_backend_conformance
+from tests._helpers.backend_conformance import verify_backend_conformance
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

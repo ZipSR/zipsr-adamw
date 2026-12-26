@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 _TARGETS: tuple[tuple[str, str, str], ...] = (
     ("pyproject", "pyproject.toml", r'^version\s*=\s*"([^"]+)"'),
     ("init", "src/zipsr_adamw/__init__.py", r'^__version__\s*=\s*"([^"]+)"'),
-    ("calc_spec", "src/zipsr_adamw/cli/calc_spec.py", r'^ZIPSR_VERSION\s*=\s*"([^"]+)"'),
+    ("calc_spec", "tools/zipsr_calc/zipsr_calc/calc_spec.py", r'^ZIPSR_VERSION\s*=\s*"([^"]+)"'),
+    ("calc_pyproject", "tools/zipsr_calc/pyproject.toml", r'^version\s*=\s*"([^"]+)"'),
     ("citation", "CITATION.cff", r'^version:\s*"([^"]+)"'),
 )
 

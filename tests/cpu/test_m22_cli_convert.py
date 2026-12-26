@@ -33,11 +33,11 @@ import torch.nn as nn
 from zipsr_adamw import ZipSRAdamW
 from zipsr_adamw.cli.convert import (
     _assert_no_zipsr_keys,
-    _quantize_dyn4_sqrt_rtn_block,
 )
 from zipsr_adamw.cli.convert import (
     main as convert_main,
 )
+from zipsr_adamw.cli.convert_formats import _quantize_dyn4_sqrt_rtn_block
 from zipsr_adamw.quant import (
     DYN4_LEVELS_TUPLE,
     bf16_half_ulp_f32,

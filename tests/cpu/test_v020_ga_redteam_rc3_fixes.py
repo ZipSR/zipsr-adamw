@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import zipsr_adamw
-from zipsr_adamw.cli.calc import main as calc_main
+from zipsr_calc.calc import main as calc_main
 from zipsr_adamw.cli.convert import _dequantize_zipsr_state_entry
 from zipsr_adamw.cli.convert import main as convert_main
 from zipsr_adamw.controller import ZipsrEmb32StepController
