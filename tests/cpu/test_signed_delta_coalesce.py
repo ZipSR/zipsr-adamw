@@ -159,8 +159,8 @@ def test_negative_index_and_input_validation_fail_closed() -> None:
 def test_cpu_fallback_chunked_and_branch_table_backend_parity() -> None:
     gen = torch.Generator(device="cpu").manual_seed(0)
     idx = torch.randint(0, 64, (512,), generator=gen, dtype=torch.int32)
-    choices = torch.tensor([1, 65535, 2, 65534, 7, 65529], dtype=torch.uint16)
-    du = choices[torch.randint(0, choices.numel(), (512,), generator=gen)]
+    choices = torch.tensor([1, 65535, 2, 65534, 7, 65529], dtype=torch.int32)
+    du = choices[torch.randint(0, choices.numel(), (512,), generator=gen)].to(torch.uint16)
 
     _assert_matches_branch_table(idx, du)
     chunked = gpu_coalesce_chunked_streaming(idx, du, chunk_size=128)

@@ -35,7 +35,10 @@ import tokenize
 from pathlib import Path
 from typing import Any
 
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ALL_RULES: frozenset[str] = frozenset(
     {
@@ -65,6 +68,11 @@ REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
 )
 MEANINGFUL_TOKEN_TYPES: frozenset[int] = frozenset(
     {tokenize.NAME, tokenize.NUMBER, tokenize.OP, tokenize.STRING}
+    | {
+        getattr(tokenize, name)
+        for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END")
+        if hasattr(tokenize, name)
+    }
 )
 CONTROL_FLOW_NODES = (
     ast.If,

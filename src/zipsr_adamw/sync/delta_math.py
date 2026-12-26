@@ -267,9 +267,7 @@ def coalesce_signed_delta_patches(
         grouped.setdefault(p.name, []).append(p)
 
     merged: list[SparseTensorDelta] = []
-    input_entries = 0
-    unique_entries = 0
-    surviving_count = 0
+    input_entries = unique_entries = surviving_count = 0
     for name, grp in grouped.items():
         dev = grp[-1].indices_i32.device
         idx_parts = [p.indices_i32.detach().to(device=dev, dtype=torch.int64) for p in grp]
