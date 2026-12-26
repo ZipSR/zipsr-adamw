@@ -230,6 +230,9 @@ def _pick(
     )
 
 
+_NULLABLE_UNSET_KEYS: frozenset[str] = frozenset({"cautious_max_scale"})
+
+
 def resolve_optimizer_configs(
     *,
     profile: str | None,
@@ -282,7 +285,10 @@ def resolve_optimizer_configs(
     ps = PROFILE_SPECS[prof_key] if prof_key is not None else {}
 
     def _has(k: str) -> bool:
-        return flat.get(k, unset_token) is not unset_token and flat.get(k) is not None
+        val = flat.get(k, unset_token)
+        if val is unset_token:
+            return False
+        return True if k in _NULLABLE_UNSET_KEYS else (val is not None)
 
     lm, lc, le = (
         resolve_legacy_preset(

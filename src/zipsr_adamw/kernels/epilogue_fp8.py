@@ -39,6 +39,7 @@ from .backend import (
     triton,
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
+    warn_triton_dtype_fallback_once,
 )
 from .shells import (
     check_epilogue_supported,
@@ -387,6 +388,27 @@ def _supports_cuda_fp8_triton(device: torch.device) -> bool:
         return False
 
 
+def _warn_fp8_fallback(
+    dev: torch.device,
+    mode: str,
+    p_local: torch.Tensor,
+    g_local: torch.Tensor,
+    optimizer: Any | None,
+) -> None:
+    if optimizer is not None and not validate_triton_kernel_dtypes(p_local, g_local, strict=False):
+        warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=10)
+        return
+    tag = f"{dev.type}:{getattr(torch.version, 'hip', None)}:{mode}"
+    if tag not in _WARNED_FP8_FALLBACK_KEYS:
+        _WARNED_FP8_FALLBACK_KEYS.add(tag)
+        warnings.warn(
+            f"FP8/MXFP8 epilogue mode={mode!r} falling back to reference path on {dev} "
+            "(requires CUDA SM89+ with Triton float8e4nv).",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def launch_zipsr_fp8_epilogue_step(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -423,6 +445,7 @@ def launch_zipsr_fp8_epilogue_step(
     col_transposed: bool = True,
     swizzle_32_4_4: bool = False,
     cautious_max_scale: float | None = None,
+    optimizer: Any | None = None,
 ) -> str:
     """Launch fused single-pass FP8/MXFP8 epilogue shell (or CPU/eager fallback).
 
@@ -460,15 +483,7 @@ def launch_zipsr_fp8_epilogue_step(
 
     if not can_triton:
         if dev.type == "cuda" and bool(use_triton):
-            tag = f"{dev.type}:{getattr(torch.version, 'hip', None)}:{mode}"
-            if tag not in _WARNED_FP8_FALLBACK_KEYS:
-                _WARNED_FP8_FALLBACK_KEYS.add(tag)
-                warnings.warn(
-                    f"FP8/MXFP8 epilogue mode={mode!r} falling back to reference path on {dev} "
-                    "(requires CUDA SM89+ with Triton float8e4nv).",
-                    UserWarning,
-                    stacklevel=2,
-                )
+            _warn_fp8_fallback(dev, mode, p_local, g_local, optimizer)
         step_fp8_epilogue_cpu_ref(
             p_local, g_local, st, mode=mode, row_data=row_data, row_scale=row_scale,
             col_data=col_data, col_scale=col_scale, amax_buf=amax_buf,

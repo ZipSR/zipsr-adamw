@@ -312,7 +312,7 @@ def warn_triton_dtype_fallback_once(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
     *,
-    stacklevel: int = 4,
+    stacklevel: int = 6,
 ) -> None:
     """Emit at most one `UserWarning` per optimizer instance when Triton skips unsupported dtypes."""
     if getattr(optimizer, "_warned_dtype_fallback", False):

@@ -1,5 +1,17 @@
-# Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
-"""Layout bijections, reference quantizers, probes, and types for DirtyQuant-RL."""
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Layout bijections, reference quantizers, probes, and types for dirty-block requantization."""
 
 from __future__ import annotations
 
@@ -340,7 +352,7 @@ def patch_deepgemm_ue8m0_bytes_(
     untyped = v3.untyped_storage()
     off_b = int(v3.storage_offset()) * 4
     raw_u8 = torch.empty((), dtype=torch.uint8, device=packed_i32.device).set_(
-        untyped, off_b, (int(untyped.nbytes()) - off_b,)
+        untyped, off_b, (int(untyped.nbytes()) - off_b,), (1,)
     )
     b_s = v3.stride(0) if packed_i32.ndim == 3 else 0
     word_offs = b_ids * b_s + torch.div(k_ids, 4, rounding_mode="floor") * v3.stride(2) + r_ids

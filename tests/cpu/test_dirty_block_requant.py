@@ -1,5 +1,5 @@
 # Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
-"""Unit & stress tests (T1..T11) for DirtyQuant-RL dirty-block MXFP8/NVFP4 requantization."""
+"""Unit & stress tests (T1..T12) for dirty-block MXFP8/NVFP4 requantization."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pytest
 import torch
 import torch.nn as nn
 
-from zipsr_adamw.kernels.dirty_requant_triton import triton_dirty_requant_available
 from zipsr_adamw.kernels.epilogue_fp8 import swizzle_mxfp8_scales_32_4_4_ref
 from zipsr_adamw.sync.dirty_requant import (
     AnchorFullSyncRequired,
@@ -33,6 +32,7 @@ from zipsr_adamw.sync.dirty_requant import (
     swizzle_128x4_flat_index,
     unswizzle_128x4_flat_index,
 )
+from zipsr_adamw.sync.dirty_requant_triton import triton_dirty_requant_available
 from zipsr_adamw.sync.ring import SliceGuardTable
 
 _E2M1_TABLE = torch.tensor(
@@ -606,7 +606,7 @@ def test_triton_kernel_module_and_modal_script_contract() -> None:
         check=True,
     )
     payload = json.loads(proc.stdout)
-    assert payload["schema"] == "dirtyquant_rl_ab_v1"
+    assert payload["schema"] == "dirty_requant_ab_v1"
     assert payload["steps_completed"] == 2
     assert payload["no_pip_install_sgl_kernel"] is True
 
@@ -614,9 +614,9 @@ def test_triton_kernel_module_and_modal_script_contract() -> None:
 def test_nvfp4_negzero_signbit_parity_and_triton_ast() -> None:
     """T12: Verify Triton _quant_e2m1_codes uses IEEE bitcast signbit and -0.0 maps to 0x80."""
     repo_root = Path(__file__).resolve().parents[2]
-    triton_src = (
-        repo_root / "src" / "zipsr_adamw" / "kernels" / "dirty_requant_triton.py"
-    ).read_text(encoding="utf-8")
+    triton_src = (repo_root / "src" / "zipsr_adamw" / "sync" / "dirty_requant_triton.py").read_text(
+        encoding="utf-8"
+    )
     tree = ast.parse(triton_src)
     quant_fns = [
         node

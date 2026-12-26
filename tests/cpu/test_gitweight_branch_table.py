@@ -74,7 +74,7 @@ def _assert_bit_exact(
         )
 
 
-class TestGitWeightBranchTable(unittest.TestCase):
+class TestWeightBranchTable(unittest.TestCase):
     def test_ring_rollback_k_zero_ulp_edge_values(self) -> None:
         rng = torch.Generator().manual_seed(42)
         special = torch.tensor(

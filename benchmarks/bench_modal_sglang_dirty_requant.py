@@ -1,10 +1,9 @@
 # Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
-"""Modal 60-second Blackwell (1x B200) A/B benchmark for DirtyQuant-RL (Job C).
+"""Modal 60-second Blackwell (1x B200) A/B benchmark for dirty-block MXFP8/NVFP4 requantization.
 
-Uses official prebuilt `lmsysorg/sglang` Blackwell containers — NEVER runs
-`pip install sgl-kernel` (PyPI `sgl-kernel` is frozen at 0.3.21 and lacks modern
-Blackwell sm_100 kernels; building from source on B200 takes 10-20 min and blows
-the <= USD 2.00 budget).
+Uses official prebuilt `lmsysorg/sglang` Blackwell containers rather than compiling
+`sgl-kernel` from source (PyPI `sgl-kernel` is frozen at 0.3.21 and lacks modern
+Blackwell sm_100 kernels, whereas building from source takes 10-20 minutes).
 
 Container image selection (verified 2026-12-26 against Docker Hub / Registry v2):
   - cu130 (default, CUDA >= 13.0): lmsysorg/sglang:v1.0.0-cu130-runtime
@@ -17,10 +16,10 @@ Container image selection (verified 2026-12-26 against Docker Hub / Registry v2)
   - cu134 (host driver >= 610 only): lmsysorg/sglang:v1.0.1
 
 Usage:
-  # Zero-cost local CPU smoke test (validates A/B harness & JSON schema, USD 0.00):
+  # Local CPU smoke test (validates A/B harness & JSON schema without GPU):
   python3 benchmarks/bench_modal_sglang_dirty_requant.py --local-cpu-smoke
 
-  # Paid Modal 1x B200 run (ONLY when operator explicitly approves <= USD 2.00):
+  # Remote Modal 1x B200 run:
   modal run benchmarks/bench_modal_sglang_dirty_requant.py --image-tier cu130
 """
 
@@ -51,8 +50,6 @@ PREBUILT_SGLANG_IMAGES: dict[str, str] = {
 }
 
 MAX_BENCH_SECONDS = 60.0
-MODAL_B200_USD_PER_SEC = 0.002081
-HARD_BUDGET_CAP_USD = 2.00
 
 
 def _sync_device(device: torch.device) -> None:
@@ -70,7 +67,7 @@ def run_ab_benchmark(
     max_seconds: float = MAX_BENCH_SECONDS,
     use_triton: bool = True,
 ) -> dict[str, Any]:
-    """Compare Arm C0 (full requant + 5D swizzle) vs Arm C2 (DirtyQuant-RL in-place)."""
+    """Compare full requantization + 5D swizzle vs in-place dirty-block requantization."""
     if max_seconds > MAX_BENCH_SECONDS:
         raise ValueError(f"max_seconds={max_seconds} exceeds hard cap {MAX_BENCH_SECONDS}s")
     device = torch.device(device_str)
@@ -161,22 +158,22 @@ def run_ab_benchmark(
     mx_full_ms, mx_dirty_ms = med(t_mx_full), med(t_mx_dirty)
     fp4_full_ms, fp4_dirty_ms = med(t_fp4_full), med(t_fp4_dirty)
     return {
-        "schema": "dirtyquant_rl_ab_v1",
+        "schema": "dirty_requant_ab_v1",
         "device": device_str,
         "shape": [m, k],
         "flip_rate": flip_rate,
         "steps_completed": done_steps,
         "wall_s": round(wall_s, 3),
         "mxfp8": {
-            "arm_c0_full_ms": round(mx_full_ms, 3),
-            "arm_c2_dirty_ms": round(mx_dirty_ms, 3),
-            "speedup_c0_over_c2": round(mx_full_ms / max(mx_dirty_ms, 1e-6), 3),
+            "full_requant_ms": round(mx_full_ms, 3),
+            "dirty_requant_ms": round(mx_dirty_ms, 3),
+            "speedup_full_over_dirty": round(mx_full_ms / max(mx_dirty_ms, 1e-6), 3),
             "mean_clean_skip_ratio": round(mx_skip_sum / max(1, done_steps), 4),
         },
         "nvfp4": {
-            "arm_c0_full_ms": round(fp4_full_ms, 3),
-            "arm_c2_dirty_ms": round(fp4_dirty_ms, 3),
-            "speedup_c0_over_c2": round(fp4_full_ms / max(fp4_dirty_ms, 1e-6), 3),
+            "full_requant_ms": round(fp4_full_ms, 3),
+            "dirty_requant_ms": round(fp4_dirty_ms, 3),
+            "speedup_full_over_dirty": round(fp4_full_ms / max(fp4_dirty_ms, 1e-6), 3),
             "mean_clean_skip_ratio": round(fp4_skip_sum / max(1, done_steps), 4),
             "full_fallback_count": hyst.full_fallback_count,
             "fallback_rate": round(hyst.full_fallback_count / max(1, done_steps), 4),
@@ -195,7 +192,7 @@ def _build_modal_app() -> Any:
     image = modal.Image.from_registry(PREBUILT_SGLANG_IMAGES[tier]).add_local_python_source(
         "zipsr_adamw"
     )
-    app = modal.App("zipsr-dirtyquant-rl-b200-ab")
+    app = modal.App("zipsr-dirty-requant-b200-ab")
 
     @app.function(gpu="B200", image=image, timeout=180)
     def run_b200_ab(m: int = 4096, k: int = 4096, steps: int = 40) -> dict[str, Any]:
@@ -212,8 +209,8 @@ def _build_modal_app() -> Any:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="DirtyQuant-RL 60s Blackwell A/B harness.")
-    ap.add_argument("--local-cpu-smoke", action="store_true", help="Run USD 0.00 CPU smoke check.")
+    ap = argparse.ArgumentParser(description="Dirty-block MXFP8/NVFP4 60s Blackwell A/B harness.")
+    ap.add_argument("--local-cpu-smoke", action="store_true", help="Run local CPU smoke check.")
     ap.add_argument("--image-tier", choices=tuple(PREBUILT_SGLANG_IMAGES), default="cu130")
     ap.add_argument("--m", type=int, default=256)
     ap.add_argument("--k", type=int, default=512)
@@ -229,13 +226,11 @@ def main() -> None:
             use_triton=False,
         )
         out["selected_image"] = PREBUILT_SGLANG_IMAGES[args.image_tier]
-        out["estimated_b200_150s_usd"] = round(150.0 * MODAL_B200_USD_PER_SEC, 2)
         print(json.dumps(out, indent=2))
         return
     raise SystemExit(
-        "Refusing accidental Modal spend from plain python CLI. "
-        "Pass --local-cpu-smoke for USD 0.00 verification, or invoke via `modal run` "
-        f"with explicit operator budget approval (<= USD {HARD_BUDGET_CAP_USD:.2f})."
+        "Refusing accidental Modal launch from plain python CLI. "
+        "Pass --local-cpu-smoke for local CPU verification, or invoke via `modal run`."
     )
 
 

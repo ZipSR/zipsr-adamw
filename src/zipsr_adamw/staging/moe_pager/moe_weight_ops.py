@@ -447,6 +447,7 @@ def commit_pending_sparse_grad(
         num_stages=pager.base_optimizer.triton_num_stages,
         maxnreg=pager.base_optimizer.triton_maxnreg,
         waves_per_eu=pager.base_optimizer.triton_waves_per_eu,
+        cautious_max_scale=getattr(pager.base_optimizer, "cautious_max_scale", None),
         use_triton=(pager.base_optimizer.use_triton and is_accelerator_tensor(w_active)),
     )
 

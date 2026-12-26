@@ -219,6 +219,7 @@ def _step_moe_param_paged_impl(
             active_expert_mask=eff_mask,
             lr_scale=lr_scale,
             philox_rounds=self.base_optimizer.philox_rounds,
+            cautious_max_scale=getattr(self.base_optimizer, "cautious_max_scale", None),
             use_triton=False,
         )
         host_st["step"] = int(local_st.get("step", host_st.get("step", 0)))
@@ -298,6 +299,7 @@ def _step_moe_param_paged_impl(
         num_stages=self.base_optimizer.triton_num_stages,
         maxnreg=self.base_optimizer.triton_maxnreg,
         waves_per_eu=self.base_optimizer.triton_waves_per_eu,
+        cautious_max_scale=getattr(self.base_optimizer, "cautious_max_scale", None),
         use_triton=self.base_optimizer.use_triton,
     )
 

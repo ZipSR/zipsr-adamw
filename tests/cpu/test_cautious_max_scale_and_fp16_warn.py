@@ -628,3 +628,393 @@ def test_triton_offline_compile_cautious_max_scale_zero_spills() -> None:
             comp = triton.compile(src, target=target, options={"num_warps": 2, "num_stages": 1})
             spills, issues = scan_kernel_spills(comp)
             assert spills == 0 and not issues, f"cap={cap}@{target}: spills={spills} {issues}"
+
+
+def test_plugin_backend_fallback_and_triton_backend_step_single_cautious_max_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADAMW-P1-05: plugin backends fall back when cautious_max_scale is set; Triton backend forwards it."""
+    import zipsr_adamw.kernels.dispatch_mt as dispatch_mt_mod
+    import zipsr_adamw.kernels.plugin_api as plugin_api_mod
+    import zipsr_adamw.kernels.triton_v3 as triton_v3_mod
+
+    resolve_calls: list[int] = []
+
+    class _FakeShared:
+        def _resolve_plugin_for_call(self, *_a: Any, **_kw: Any) -> Any:
+            resolve_calls.append(1)
+            return None
+
+    monkeypatch.setattr(dispatch_ep_mod, "_mt_shared", lambda: _FakeShared())
+    monkeypatch.setattr(dispatch_mt_mod, "_mt_shared", lambda: _FakeShared())
+
+    p = nn.Parameter(torch.zeros(16, 16, dtype=torch.bfloat16))
+    g = torch.ones_like(p)
+    opt = ZipSRAdamW(
+        [p], lr=1e-3, min_numel=128, cautious_max_scale=4.0, quiet_startup_summary=True
+    )
+    opt._plugin_backend_active = True
+
+    # Single-tensor plugin path MUST fall back immediately when use_cautious=True & cap is set.
+    ok_single = dispatch_ep_mod.try_launch_plugin_single(
+        opt,
+        p,
+        p,
+        g,
+        {},
+        lr=1e-3,
+        b1=0.9,
+        b2=0.999,
+        eps=1e-8,
+        wd=0.0,
+        base_seed=0,
+        capturable=False,
+        eff_mode=1,
+        use_cautious=True,
+        lr_scale=None,
+    )
+    assert ok_single is False and len(resolve_calls) == 0
+
+    # Multi-tensor plugin path MUST likewise fall back without resolving external plugins.
+    m_item = {"p_local": p, "g_local": g, "eff_mode": 1, "use_cautious": True}
+    ok_mt = dispatch_mt_mod._try_dispatch_plugin_mt(
+        opt, [m_item], is_cap=False, dev=p.device, stream_key=0
+    )
+    assert ok_mt is False and len(resolve_calls) == 0
+
+    # When use_cautious=False, plugin resolution proceeds normally.
+    dispatch_ep_mod.try_launch_plugin_single(
+        opt,
+        p,
+        p,
+        g,
+        {},
+        lr=1e-3,
+        b1=0.9,
+        b2=0.999,
+        eps=1e-8,
+        wd=0.0,
+        base_seed=0,
+        capturable=False,
+        eff_mode=1,
+        use_cautious=False,
+        lr_scale=None,
+    )
+    assert len(resolve_calls) == 1
+
+    # TritonZipSRKernelBackend.step_single forwards cautious_max_scale on both normal & delta paths.
+    seen_single: list[float | None] = []
+    seen_delta: list[float | None] = []
+    monkeypatch.setattr(
+        triton_v3_mod,
+        "launch_zipsr_single_step",
+        lambda *_a, **kw: seen_single.append(kw.get("cautious_max_scale")),
+    )
+    monkeypatch.setattr(
+        "zipsr_adamw.core.runtime_hooks.get_delta_epilogue_launcher",
+        lambda: lambda *_a, **kw: seen_delta.append(kw.get("cautious_max_scale")),
+    )
+    bk = plugin_api_mod.TritonZipSRKernelBackend()
+    z_u8 = torch.zeros(128, dtype=torch.uint8)
+    z_f32 = torch.ones(2, dtype=torch.float32)
+    s0 = torch.tensor(1.0, dtype=torch.float32)
+    bk.step_single(
+        param=p,
+        grad=g,
+        m_q=z_u8,
+        v_q=z_u8,
+        m_scale=z_f32,
+        v_scale=z_f32,
+        kahan_i8=None,
+        lr_t=s0,
+        inv_bc1_t=s0,
+        inv_bc2_t=s0,
+        wd=0.0,
+        beta1=0.9,
+        beta2=0.999,
+        eps=1e-8,
+        seed_u64=1,
+        step_t=s0,
+        param_id=0,
+        weight_mode=1,
+        epilogue=0,
+        epilogue_buffers=None,
+        stream=None,
+        use_cautious=True,
+        m_nf4_sr=False,
+        cautious_max_scale=4.0,
+    )
+    bk.step_single(
+        param=p,
+        grad=g,
+        m_q=z_u8,
+        v_q=z_u8,
+        m_scale=z_f32,
+        v_scale=z_f32,
+        kahan_i8=None,
+        lr_t=s0,
+        inv_bc1_t=s0,
+        inv_bc2_t=s0,
+        wd=0.0,
+        beta1=0.9,
+        beta2=0.999,
+        eps=1e-8,
+        seed_u64=1,
+        step_t=s0,
+        param_id=0,
+        weight_mode=1,
+        epilogue=plugin_api_mod.EPILOGUE_DIRTY_XOR_DELTA,
+        epilogue_buffers=object(),
+        stream=None,
+        use_cautious=True,
+        m_nf4_sr=False,
+        cautious_max_scale=8.0,
+    )
+    assert seen_single == [4.0]
+    assert seen_delta == [8.0]
+
+
+def test_moe_pager_and_dual_paged_handle_forward_cautious_max_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADAMW-P1-06: ExpertPagedZipSR (CPU/GPU) and DualPagedMoEHandle pass cautious_max_scale."""
+    import ast
+    from pathlib import Path
+
+    from zipsr_adamw.staging.moe_pager import ExpertPagedZipSR
+    from zipsr_adamw.staging.moe_pager import expert_pager_step as eps_mod
+    from zipsr_adamw.staging.moe_pager import moe_weight_ops as mwo_mod
+
+    # Behavioral check on ExpertPagedZipSR CPU step.
+    seen_caps: list[float | None] = []
+    orig_moe = eps_mod.launch_zipsr_moe3d_step
+
+    def _spy_moe(*args: Any, **kwargs: Any) -> Any:
+        seen_caps.append(kwargs.get("cautious_max_scale"))
+        return orig_moe(*args, **kwargs)
+
+    monkeypatch.setattr(eps_mod, "launch_zipsr_moe3d_step", _spy_moe)
+
+    class _TinyMoE(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.experts = nn.Parameter(torch.randn(2, 16, 16, dtype=torch.bfloat16) * 0.05)
+
+    model = _TinyMoE()
+    base_opt = ZipSRAdamW(
+        [{"params": [model.experts], "moe_3d": True}],
+        lr=1e-2,
+        min_numel=128,
+        expert_chunked_3d=True,
+        lazy_expert_step=True,
+        cautious_max_scale=4.0,
+        use_triton=False,
+        quiet_startup_summary=True,
+    )
+    pager = ExpertPagedZipSR(base_opt, use_pin_memory=False)
+    model.experts.grad = torch.ones_like(model.experts)
+    pager.step()
+    assert seen_caps == [4.0]
+
+    # AST verification across all 3 launch_zipsr_moe3d_step call sites in staging/moe_pager.
+    for mod in (eps_mod, mwo_mod):
+        src = Path(mod.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        calls = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "launch_zipsr_moe3d_step"
+        ]
+        assert calls, f"No launch_zipsr_moe3d_step call in {mod.__name__}"
+        for call in calls:
+            kw_names = {kw.arg for kw in call.keywords}
+            assert "cautious_max_scale" in kw_names
+
+
+def test_builder_preset_fast_full_ft_and_nullable_config_conflict() -> None:
+    """ADAMW-P1-07 & ADAMW-P2-01: builder/preset/enable_fast_full_ft passthrough & None conflict."""
+    from zipsr_adamw import build_zipsr_adamw, build_zipsr_preset, enable_fast_full_ft
+
+    def _tiny_model() -> nn.Module:
+        return nn.Sequential(nn.Linear(128, 128, bias=False))
+
+    b_plain = build_zipsr_adamw(
+        _tiny_model(), cautious_max_scale=4.0, log_grouping_summary=False, use_triton=False
+    )
+    assert b_plain.optimizer.cautious_max_scale == 4.0
+
+    b_prof = build_zipsr_adamw(
+        _tiny_model(),
+        profile="llm_sft",
+        cautious_max_scale=4.0,
+        log_grouping_summary=False,
+        use_triton=False,
+    )
+    assert b_prof.optimizer.cautious_max_scale == 4.0
+
+    b_preset = build_zipsr_preset(
+        _tiny_model(),
+        "sft_low_forget",
+        cautious_max_scale=8.0,
+        log_grouping_summary=False,
+        use_triton=False,
+    )
+    assert b_preset.optimizer.cautious_max_scale == 8.0
+
+    b_ft = enable_fast_full_ft(
+        _tiny_model(),
+        preset="sft_low_forget",
+        use_liger=False,
+        cautious_max_scale=4.0,
+        log_grouping_summary=False,
+        use_triton=False,
+    )
+    assert b_ft.optimizer.cautious_max_scale == 4.0
+
+    # ADAMW-P2-01: explicit cautious_max_scale=None MUST conflict with PrecisionConfig(4.0).
+    p = nn.Parameter(torch.ones(16, 16, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="Conflicting cautious_max_scale"):
+        ZipSRAdamW(
+            [p],
+            precision=PrecisionConfig(cautious_max_scale=4.0),
+            cautious_max_scale=None,
+            quiet_startup_summary=True,
+        )
+    with pytest.raises(ValueError, match="Conflicting cautious_max_scale"):
+        build_zipsr_adamw(
+            _tiny_model(),
+            precision=PrecisionConfig(cautious_max_scale=4.0),
+            cautious_max_scale=None,
+            log_grouping_summary=False,
+        )
+    # Omitting cautious_max_scale inherits PrecisionConfig(4.0); matching None succeeds.
+    opt_inherit = ZipSRAdamW(
+        [p], precision=PrecisionConfig(cautious_max_scale=4.0), quiet_startup_summary=True
+    )
+    assert opt_inherit.cautious_max_scale == 4.0
+    opt_both_none = ZipSRAdamW(
+        [p],
+        precision=PrecisionConfig(cautious_max_scale=None),
+        cautious_max_scale=None,
+        quiet_startup_summary=True,
+    )
+    assert opt_both_none.cautious_max_scale is None
+
+
+def test_fp16_fallback_warning_single_instance_and_caller_stacklevel_all_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADAMW-P2-02: single-instance float16 warning & user caller stacklevel across dense/MoE/FP8/EMA."""
+    import types
+    from pathlib import Path
+
+    import zipsr_adamw.kernels.epilogue_delta_ema as ema_mod
+    import zipsr_adamw.kernels.epilogue_fp8 as fp8_mod
+    import zipsr_adamw.optim as optim_mod
+
+    this_file = Path(__file__).name
+    monkeypatch.setattr(optim_mod, "TRITON_ZIPSR_AVAILABLE", True)
+    monkeypatch.setattr(optim_mod, "is_triton_device", lambda _dev: True)
+    monkeypatch.setattr(dispatch_mod, "TRITON_ZIPSR_AVAILABLE", True)
+    monkeypatch.setattr(dispatch_mod, "is_triton_device", lambda _dev: True)
+    monkeypatch.setattr(ema_mod, "is_triton_device", lambda _dev: True)
+
+    # 1. Dense path points directly at caller (this test file), not optim.py.
+    p_d = nn.Parameter(torch.ones(16, 16, dtype=torch.float16))
+    opt_d = ZipSRAdamW(
+        [p_d],
+        lr=1e-2,
+        min_numel=128,
+        use_triton=True,
+        warn_untagged_params=False,
+        quiet_startup_summary=True,
+    )
+    with warnings.catch_warnings(record=True) as wd:
+        warnings.simplefilter("always")
+        p_d.grad = torch.ones_like(p_d)
+        opt_d.step()
+    fp16_d = [w for w in wd if "torch.float16" in str(w.message)]
+    assert len(fp16_d) == 1 and Path(fp16_d[0].filename).name == this_file
+
+    # 2. MoE 3D path points directly at caller (this test file), not optim.py.
+    p_m = nn.Parameter(torch.ones(2, 16, 16, dtype=torch.float16))
+    opt_m = ZipSRAdamW(
+        [{"params": [p_m], "moe_3d": True}],
+        lr=1e-2,
+        min_numel=128,
+        expert_chunked_3d=True,
+        use_triton=True,
+        warn_untagged_params=False,
+        quiet_startup_summary=True,
+    )
+    with warnings.catch_warnings(record=True) as wm:
+        warnings.simplefilter("always")
+        p_m.grad = torch.ones_like(p_m)
+        opt_m.step()
+    fp16_m = [w for w in wm if "torch.float16" in str(w.message)]
+    assert len(fp16_m) == 1 and Path(fp16_m[0].filename).name == this_file
+
+    # 3. Target-EMA epilogue: two independent optimizer instances each warn once & point at caller.
+    for _ in range(2):
+        p_e = nn.Parameter(torch.ones(16, 16, dtype=torch.float16))
+        t_e = nn.Parameter(torch.ones(16, 16, dtype=torch.float16))
+        opt_e = ZipSRAdamW(
+            [p_e],
+            lr=1e-2,
+            min_numel=128,
+            use_triton=True,
+            warn_untagged_params=False,
+            quiet_startup_summary=True,
+        )
+        opt_e._target_ema_targets[id(p_e)] = types.SimpleNamespace(
+            target_param=t_e,
+            tau_buf=torch.tensor(0.996),
+            target_mode="bf16_sr",
+            ensure_tgt_kahan=lambda: None,
+            fresh_step=0,
+        )
+        with warnings.catch_warnings(record=True) as we:
+            warnings.simplefilter("always")
+            for _s in range(2):
+                p_e.grad = torch.ones_like(p_e)
+                opt_e.step()
+        fp16_e = [w for w in we if "torch.float16" in str(w.message)]
+        assert len(fp16_e) == 1 and Path(fp16_e[0].filename).name == this_file
+
+    # 4. FP8 epilogue: direct optimizer-scoped float16 warning fires once per instance (not module-global).
+    fake_dev = types.SimpleNamespace(type="cuda")
+    fp8_dt = getattr(torch, "float8_e4m3fn", None)
+    if fp8_dt is not None:
+        p_f = torch.ones(2, 128, dtype=torch.float16)
+        g_f = torch.ones(2, 128, dtype=torch.float16)
+        row_d = torch.zeros(2, 128, dtype=fp8_dt)
+        row_s = torch.ones(2, dtype=torch.float32)
+
+        class _FakeCudaTensor:
+            def __init__(self, t: torch.Tensor) -> None:
+                self._t = t
+                self.device = fake_dev
+
+            def __getattr__(self, item: str) -> Any:
+                return getattr(self._t, item)
+
+        monkeypatch.setattr(fp8_mod, "step_fp8_epilogue_cpu_ref", lambda *_a, **_kw: None)
+        for _ in range(2):
+            o_fp8 = types.SimpleNamespace(_warned_dtype_fallback=False)
+            with warnings.catch_warnings(record=True) as wf:
+                warnings.simplefilter("always")
+                for _s in range(2):
+                    fp8_mod.launch_zipsr_fp8_epilogue_step(
+                        _FakeCudaTensor(p_f),  # type: ignore[arg-type]
+                        _FakeCudaTensor(g_f),  # type: ignore[arg-type]
+                        {},
+                        mode="fp8_rowwise",
+                        row_data=row_d,
+                        row_scale=row_s,
+                        use_triton=True,
+                        optimizer=o_fp8,
+                    )
+            fp16_f = [w for w in wf if "torch.float16" in str(w.message)]
+            assert len(fp16_f) == 1
