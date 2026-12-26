@@ -28,8 +28,8 @@ from zipsr_adamw import (
     compute_tensor_fnv64_xor_ref,
     wise_ft_blend,
 )
-from zipsr_adamw.cli import calc
 from zipsr_adamw.grouping import split_zipsr_named_params
+from zipsr_calc import calc
 
 
 def test_fnv64_signed_zero_canonicalization_and_integer_preservation() -> None:
