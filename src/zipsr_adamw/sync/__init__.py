@@ -19,12 +19,12 @@ import importlib
 from typing import Any
 
 __all__ = [
-    "FlattenedTensorMetadata", "SliceGuardTable", "SparseTensorDelta",
-    "VersionedDeltaRing", "ZipSRFlattenedTensorBucket", "ZipSRSparseWeightPatch",
+    "FlattenedTensorMetadata", "SignedCoalesceTelemetry", "SliceGuardTable", "SparseTensorDelta",
+    "VersionedDeltaRing", "WeightBranchTable", "ZipSRFlattenedTensorBucket", "ZipSRSparseWeightPatch",
     "ZipSRWeightSync", "apply_delta", "apply_vllm_sparse_patch", "apply_xor_delta_inplace",
-    "build_vllm_sparse_weight_patches", "default_moe_weight_mapper", "export_delta",
-    "merge_delta", "randomized_svd_lowrank", "sglang_zipsr_sparse_weight_loader",
-    "sr_cast_fp32_to_bf16", "validate_sparse_delta_layout",
+    "build_vllm_sparse_weight_patches", "coalesce_signed_deltas_with_telemetry",
+    "default_moe_weight_mapper", "export_delta", "merge_delta", "randomized_svd_lowrank",
+    "sglang_zipsr_sparse_weight_loader", "sr_cast_fp32_to_bf16", "validate_sparse_delta_layout",
 ]  # fmt: skip
 
 _MAP = {
@@ -35,6 +35,7 @@ _MAP = {
     ".ring": frozenset({"SliceGuardTable", "VersionedDeltaRing"}),
     ".bridges": frozenset({"apply_vllm_sparse_patch", "build_vllm_sparse_weight_patches", "default_moe_weight_mapper", "sglang_zipsr_sparse_weight_loader", "sr_cast_fp32_to_bf16"}),
     ".rlvr": frozenset({"ZipSRWeightSync"}),
+    ".branch_table": frozenset({"SignedCoalesceTelemetry", "WeightBranchTable", "coalesce_signed_deltas_with_telemetry"}),
 }  # fmt: skip
 
 
