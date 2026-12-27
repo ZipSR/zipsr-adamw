@@ -309,13 +309,13 @@ def test_colwise_nontransposed_swizzle_multitile_160x256() -> None:
     p0 = torch.randn(rows, cols, dtype=torch.bfloat16)
     g = torch.randn_like(p0) * 0.05
     p_lin, p_sw = p0.clone(), p0.clone()
-    r_d_lin = torch.zeros((rows, cols), dtype=torch.float8_e4m3fn)
+    r_d_lin = torch.zeros((rows, cols), dtype=torch.uint8).view(torch.float8_e4m3fn)
     r_s_lin = torch.zeros((rows, cols // 32), dtype=torch.uint8)
-    c_d_lin = torch.zeros((rows, cols), dtype=torch.float8_e4m3fn)
+    c_d_lin = torch.zeros((rows, cols), dtype=torch.uint8).view(torch.float8_e4m3fn)
     c_s_lin = torch.zeros((rows // 32, cols), dtype=torch.uint8)
-    r_d_sw = torch.zeros((rows, cols), dtype=torch.float8_e4m3fn)
+    r_d_sw = torch.zeros((rows, cols), dtype=torch.uint8).view(torch.float8_e4m3fn)
     r_s_sw = torch.full((256, 8), 0xEE, dtype=torch.uint8)
-    c_d_sw = torch.zeros((rows, cols), dtype=torch.float8_e4m3fn)
+    c_d_sw = torch.zeros((rows, cols), dtype=torch.uint8).view(torch.float8_e4m3fn)
     c_s_sw = torch.full((8, 256), 0xEE, dtype=torch.uint8)
     assert c_s_sw.numel() == 2048
 

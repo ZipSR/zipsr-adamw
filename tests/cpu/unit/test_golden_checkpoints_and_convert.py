@@ -970,15 +970,16 @@ def test_rt20_07_dcp_sidecar_roundtrip_and_dotted_fqn(tmp_path: Path) -> None:
     # Real dotted-FQN DCP directory must NOT crash KeyError('exp_avg').
     fqn_dir = tmp_path / "fqn_dcp"
     fqn_dir.mkdir()
-    dcp.save(
-        {
-            "state.layers.0.proj.weight.step": torch.tensor(3.0),
-            "state.layers.0.proj.weight.exp_avg": torch.randn(16, 16),
-            "state.layers.0.proj.weight.exp_avg_sq": torch.rand(16, 16),
-        },
-        storage_writer=dcp.FileSystemWriter(str(fqn_dir)),
-        no_dist=True,
-    )
+    fqn_payload = {
+        "state.layers.0.proj.weight.step": torch.tensor(3.0),
+        "state.layers.0.proj.weight.exp_avg": torch.randn(16, 16),
+        "state.layers.0.proj.weight.exp_avg_sq": torch.rand(16, 16),
+    }
+    fqn_writer = dcp.FileSystemWriter(str(fqn_dir))
+    try:
+        dcp.save(fqn_payload, storage_writer=fqn_writer, no_dist=True)
+    except TypeError:
+        dcp.save(fqn_payload, storage_writer=fqn_writer)
     out_fqn = tmp_path / "fqn_out.pt"
     assert convert_main(["from-adamw", "--in", str(fqn_dir), "--out", str(out_fqn), "--verify"]) == 0
     fqn_sd = torch.load(out_fqn, weights_only=False)
