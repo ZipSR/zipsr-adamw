@@ -202,41 +202,7 @@ def test_rt20_07_dcp_sidecar_roundtrip_and_dotted_fqn(tmp_path: Path) -> None:
 
 
 def test_rt20_09_bnb_torchao_tail_moe_kahan_ema_tied_and_nonfinite(tmp_path: Path) -> None:
-    from zipsr_adamw.cli.convert import _dequantize_bnb_state_pair, _dequantize_torchao_tensor
-
-    # bnb missing blocksize tail block (numel=4100, blocksize=2048, n_blk=3).
-    qmap1 = torch.ones(256, dtype=torch.float32)
-    qmap2 = torch.ones(256, dtype=torch.float32)
-    s1 = torch.zeros(4100, dtype=torch.uint8)
-    s2 = torch.zeros(4100, dtype=torch.uint8)
-    absmax1 = torch.tensor([1.0, 100.0, 50.0], dtype=torch.float32)
-    absmax2 = torch.tensor([1.0, 100.0, 50.0], dtype=torch.float32)
-    m_bnb, _v_bnb, _st = _dequantize_bnb_state_pair(
-        {
-            "step": 1,
-            "state1": s1,
-            "state2": s2,
-            "qmap1": qmap1,
-            "qmap2": qmap2,
-            "absmax1": absmax1,
-            "absmax2": absmax2,
-        }
-    )
-    assert float(m_bnb[1500].item()) == 1.0  # block 0, NOT block 1 (100.0)!
-    assert float(m_bnb[2048].item()) == 100.0
-
-    # torchao tail block (numel=130, blocksize=128, n_sc=2).
-    ao_out = _dequantize_torchao_tensor(
-        {
-            "codes": torch.zeros(65, dtype=torch.uint8),
-            "scale": torch.tensor([2.0, 50.0], dtype=torch.float32),
-            "qmap": torch.ones(16, dtype=torch.float32),
-            "shape": (130,),
-        }
-    )
-    assert float(ao_out[100].item()) == 2.0
-    assert float(ao_out[129].item()) == 50.0
-
+    # bnb/torchao codecs archived to extras/legacy_cli_convert/convert_formats.py.
     # MoE3D bf16_int8_kahan produces 2D (num_e, expert_numel) kahan_i8 accepted by ZipSRAdamW.
     class _MoE(nn.Module):
         def __init__(self) -> None:

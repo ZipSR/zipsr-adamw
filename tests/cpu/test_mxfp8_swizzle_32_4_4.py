@@ -30,12 +30,6 @@ from zipsr_adamw.kernels.epilogue_fp8 import (
     swizzle_mxfp8_scales_32_4_4_ref,
     unswizzle_mxfp8_scales_32_4_4_ref,
 )
-from zipsr_adamw.runtime.fp8_te import (
-    _bind_te_workspace,
-    _unswizzle_te_workspace,
-    attach_te_fp8_epilogue,
-    invalidate_te_fp8_targets,
-)
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -254,101 +248,6 @@ def test_colwise_nontransposed_swizzle_multitile_160x256() -> None:
     assert int((c_s_sw != 0).sum().item()) == int((c_s_lin != 0).sum().item())
 
 
-def test_swizzle_p2_extra_guards_and_forward_hooks() -> None:
-    _require_fp8()
-    p = torch.randn(64, 128, dtype=torch.bfloat16)
-    g = torch.randn_like(p) * 0.05
-    r_d = torch.zeros((64, 128), dtype=torch.float8_e4m3fn)
-    c_d = torch.zeros((64, 128), dtype=torch.float8_e4m3fn)
-
-    # m == 0 rejected in swizzle_mxfp8_scales_32_4_4_ref.
-    with pytest.raises(ValueError, match="non-empty"):
-        swizzle_mxfp8_scales_32_4_4_ref(torch.zeros((0, 4), dtype=torch.uint8))
-
-    # Non-contiguous scale buffer, bad col_scale numel/dtype in dual mode.
-    non_contig_sc = torch.zeros((4, 128), dtype=torch.uint8).t()
-    assert not non_contig_sc.is_contiguous()
-    with pytest.raises(ValueError, match="contiguous"):
-        launch_zipsr_fp8_epilogue_step(
-            p, g, {}, mode="mxfp8_ue8m0_rowwise", row_data=r_d,
-            row_scale=non_contig_sc, swizzle_32_4_4=True, use_triton=False,
-        )  # fmt: skip
-    with pytest.raises(ValueError, match="col_scale"):
-        launch_zipsr_fp8_epilogue_step(
-            p, g, {}, mode="mxfp8_ue8m0_dual", row_data=r_d,
-            row_scale=torch.zeros((128, 4), dtype=torch.uint8), col_data=c_d,
-            col_scale=torch.zeros((2, 128), dtype=torch.uint8), col_transposed=False,
-            swizzle_32_4_4=True, use_triton=False,
-        )  # fmt: skip
-    with pytest.raises(ValueError, match="col_scale"):
-        launch_zipsr_fp8_epilogue_step(
-            p, g, {}, mode="mxfp8_ue8m0_dual", row_data=r_d,
-            row_scale=torch.zeros((128, 4), dtype=torch.uint8), col_data=c_d,
-            col_scale=torch.zeros((4, 128), dtype=torch.int8), col_transposed=False,
-            swizzle_32_4_4=True, use_triton=False,
-        )  # fmt: skip
-
-    class _MockTELinear(nn.Module):
-        def __init__(self, ws: SimpleNamespace) -> None:
-            super().__init__()
-            self.weight = nn.Parameter(torch.randn(64, 128, dtype=torch.bfloat16))
-            self._fp8_workspaces = {"weight": ws}
-            self.seen_flags: list[Any] = []
-
-        def forward(self, x: torch.Tensor, is_first_microbatch: bool | None = None) -> torch.Tensor:
-            self.seen_flags.append(is_first_microbatch)
-            return x @ self.weight.t()
-
-    # Malformed 2D swizzled shapes (1, 512) and wrong transpose rejected fail-closed.
-    ws_flat2d = _make_swizzled_te_ws(64, 128, col_transposed=False)
-    ws_flat2d._rowwise_scale_inv = torch.zeros((1, 512), dtype=torch.uint8)
-    m_bad1 = _MockTELinear(ws_flat2d)
-    o_bad1 = ZipSRAdamW([m_bad1.weight], lr=1e-2, min_numel=128, use_triton=False, warn_untagged_params=False)  # fmt: skip
-    h_bad1 = attach_te_fp8_epilogue(m_bad1, o_bad1, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True)
-    assert h_bad1.targets[0].row_data is None and h_bad1.targets[0].swizzle_32_4_4 is False
-    h_bad1.detach()
-
-    ws_wrong_t = _make_swizzled_te_ws(64, 128, col_transposed=False)
-    ws_wrong_t._columnwise_scale_inv = torch.zeros((128, 4), dtype=torch.uint8)
-    m_bad2 = _MockTELinear(ws_wrong_t)
-    o_bad2 = ZipSRAdamW([m_bad2.weight], lr=1e-2, min_numel=128, use_triton=False, warn_untagged_params=False)  # fmt: skip
-    h_bad2 = attach_te_fp8_epilogue(m_bad2, o_bad2, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True)
-    assert h_bad2.targets[0].col_data is None and h_bad2.targets[0].swizzle_32_4_4 is False
-    h_bad2.detach()
-
-    # Full forward pre-hook lifecycle: mod(x) -> opt.step() -> mod(x), plus re-zero on invalidate.
-    ws_ok = _make_swizzled_te_ws(64, 128, col_transposed=False, sentinel=0xAA)
-    m_ok = _MockTELinear(ws_ok)
-    o_ok = ZipSRAdamW([m_ok.weight], lr=1e-2, min_numel=128, use_triton=False, warn_untagged_params=False)  # fmt: skip
-    h_ok = attach_te_fp8_epilogue(m_ok, o_ok, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True)
-    tgt = h_ok.targets[0]
-    x = torch.randn(2, 128, dtype=torch.bfloat16)
-    m_ok(x, is_first_microbatch=True).float().sum().backward()
-    assert m_ok.seen_flags[-1] is True
-    o_ok.step()
-    assert tgt.is_fresh(1)
-    assert tgt.row_scale is not None and tgt.col_scale is not None
-    r_snap = tgt.row_scale.clone()
-    c_snap = tgt.col_scale.clone()
-    assert int((r_snap != 0).sum().item()) > 0 and int((c_snap != 0).sum().item()) > 0
-    _ = m_ok(x, is_first_microbatch=True)
-    assert m_ok.seen_flags[-1] is False
-    assert torch.equal(tgt.row_scale, r_snap) and torch.equal(tgt.col_scale, c_snap)
-    # Invalidated target (fresh_step == -1) preserves live cached scales on is_first_microbatch=False
-    # (grad_accum mb1..k), and re-zeros padded scales on is_first_microbatch=True even with same data_ptr().
-    ws_ok._rowwise_scale_inv.fill_(0xBB)
-    ws_ok._columnwise_scale_inv.fill_(0xBB)
-    invalidate_te_fp8_targets(h_ok)
-    assert tgt.fresh_step == -1
-    _ = m_ok(x, is_first_microbatch=False)
-    assert m_ok.seen_flags[-1] is False
-    assert bool((ws_ok._rowwise_scale_inv == 0xBB).all())
-    assert bool((ws_ok._columnwise_scale_inv == 0xBB).all())
-    _ = m_ok(x, is_first_microbatch=True)
-    assert m_ok.seen_flags[-1] is True
-    assert bool((tgt.row_scale == 0).all()) and bool((tgt.col_scale == 0).all())
-    h_ok.detach()
-
 
 def test_swizzle_fail_closed_validations() -> None:
     _require_fp8()
@@ -371,75 +270,6 @@ def test_swizzle_fail_closed_validations() -> None:
             p, g, {}, mode="fp8_rowwise", row_data=r_d,
             row_scale=torch.ones(64, dtype=torch.float32), swizzle_32_4_4=True, use_triton=False,
         )  # fmt: skip
-
-    class _MockTE(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.weight = nn.Parameter(torch.randn(64, 128, dtype=torch.bfloat16))
-            self._fp8_workspaces = {"weight": _make_swizzled_te_ws(64, 128)}
-
-    mod = _MockTE()
-    opt = ZipSRAdamW([mod.weight], lr=1e-2, min_numel=128, use_triton=False)
-    with pytest.raises(ValueError, match="Cannot pass both"):
-        attach_te_fp8_epilogue(
-            mod, opt, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True, unswizzle_te_scales=True
-        )
-
-
-def test_te_v3_swizzle_bind_preserves_flag_removes_unswizzle_and_dispatches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _require_fp8()
-    rows, cols = 160, 128  # R % 128 != 0 and (R // 32) = 5 % 4 != 0 exercises padding zero-init
-    ws = _make_swizzled_te_ws(rows, cols, col_transposed=False, sentinel=0xAA)
-
-    class _MockTELinear(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.weight = nn.Parameter(torch.randn(rows, cols, dtype=torch.bfloat16))
-            self._fp8_workspaces = {"weight": ws}
-            self.seen_flags: list[Any] = []
-
-        def forward(self, x: torch.Tensor, is_first_microbatch: bool | None = None) -> torch.Tensor:
-            self.seen_flags.append(is_first_microbatch)
-            return x @ self.weight.t()
-
-    mod = _MockTELinear()
-    opt = ZipSRAdamW(
-        [mod.weight], lr=1e-2, min_numel=128, use_triton=False, warn_untagged_params=False
-    )
-    # Simulate an old _unswizzle_te_workspace callback attached before rebinding in swizzle mode.
-    h = attach_te_fp8_epilogue(mod, opt, mode="mxfp8_ue8m0_dual", unswizzle_te_scales=True)
-    tgt = h.targets[0]
-    assert _unswizzle_te_workspace in tgt._on_fresh
-    assert _bind_te_workspace(mod, tgt, swizzle_te_scales=True) is True
-    assert tgt.swizzle_32_4_4 is True
-    assert tgt.col_transposed is False
-    assert tgt._te_unswizzle_ws is None
-    assert _unswizzle_te_workspace not in tgt._on_fresh
-    assert tgt.row_scale is not None and tgt.row_scale.numel() == _cdiv(rows, 128) * 512
-    assert tgt.col_scale is not None and tgt.col_scale.numel() == _cdiv(cols, 128) * _cdiv(rows // 32, 4) * 512  # fmt: skip
-    assert bool((tgt.row_scale == 0).all()) and bool((tgt.col_scale == 0).all())
-    assert ws._with_gemm_swizzled_scales is True
-
-    captured: dict[str, Any] = {}
-    import zipsr_adamw.kernels.epilogue_fp8 as fp8_mod
-
-    orig_launch = fp8_mod.launch_zipsr_fp8_epilogue_step
-
-    def _spy(*args: Any, **kwargs: Any) -> str:
-        captured["swizzle_32_4_4"] = kwargs.get("swizzle_32_4_4")
-        captured["col_transposed"] = kwargs.get("col_transposed")
-        return orig_launch(*args, **kwargs)
-
-    monkeypatch.setattr(fp8_mod, "launch_zipsr_fp8_epilogue_step", _spy)
-    mod.weight.grad = torch.randn_like(mod.weight) * 0.05
-    opt.step()
-    assert captured["swizzle_32_4_4"] is True
-    assert captured["col_transposed"] is False
-    assert ws._with_gemm_swizzled_scales is True
-    assert tgt.is_fresh(1)
-    h.detach()
 
 
 @pytest.mark.parametrize(
@@ -468,40 +298,3 @@ def test_resolve_backend_profile_blackwell_num_stages(
         backend._BACKEND_PROFILE_CACHE.update(saved)
 
 
-def test_te_lazy_workspace_post_hook_preserves_live_scales() -> None:
-    if not hasattr(torch, "float8_e4m3fn"):
-        pytest.skip("torch.float8_e4m3fn unavailable")
-
-    class _LazyTELinear(nn.Module):
-        def __init__(self, rows: int, cols: int) -> None:
-            super().__init__()
-            self.weight = nn.Parameter(torch.randn(rows, cols, dtype=torch.bfloat16))
-            self._fp8_workspaces: dict[str, Any] = {}
-            self._rows, self._cols = rows, cols
-
-        def forward(self, x: torch.Tensor, is_first_microbatch: bool | None = None) -> torch.Tensor:
-            if "weight" not in self._fp8_workspaces:
-                self._fp8_workspaces["weight"] = _make_swizzled_te_ws(
-                    self._rows, self._cols, sentinel=0x7F
-                )
-            return x @ self.weight.t()
-
-    mod = _LazyTELinear(64, 128)
-    opt = ZipSRAdamW(mod, lr=1e-3, mode="bf16_sr_noeco", warn_untagged_params=False)
-    h = attach_te_fp8_epilogue(mod, opt, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True)
-    x = torch.randn(4, 128, dtype=torch.bfloat16)
-    mod(x)
-    ws = mod._fp8_workspaces["weight"]
-    assert bool((ws._rowwise_scale_inv == 0x7F).all())
-    assert bool((ws._columnwise_scale_inv == 0x7F).all())
-    h.detach()
-
-    mod2 = _LazyTELinear(64, 128)
-    opt2 = ZipSRAdamW(mod2, lr=1e-3, mode="bf16_sr_noeco", warn_untagged_params=False)
-    h2 = attach_te_fp8_epilogue(mod2, opt2, mode="mxfp8_ue8m0_dual", swizzle_te_scales=True)
-    ws2 = _make_swizzled_te_ws(64, 128, sentinel=0x7F)
-    mod2._fp8_workspaces["weight"] = ws2
-    mod2(x, is_first_microbatch=False)
-    assert bool((ws2._rowwise_scale_inv == 0x7F).all())
-    assert bool((ws2._columnwise_scale_inv == 0x7F).all())
-    h2.detach()

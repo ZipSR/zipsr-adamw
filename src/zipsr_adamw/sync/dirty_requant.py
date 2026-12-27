@@ -1,35 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Zero-fork SGLang BF16 -> MXFP8 / NVFP4 dirty-block incremental requantization.
-
-Preserves all underlying tensor data_ptr()s (CUDA Graph safe), derives dirty_block_ids
-directly from sparse EPILOGUE=4 changed indices with zero W_old shadow copy, supports
-CUTLASS/FlashInfer/SGLang 128x4 5D-Swizzle and DeepGEMM MN-major uint32 packing, enforces
-the NVFP4 [1.05x, 1.10x] global amax hysteresis + shrink_ratio=0.75 guard with atomic
-alpha = input_scale_2 * weight_scale_2 refresh on FULL_RESCALE_FALLBACK, and fails closed
-on unprobed/repacked layouts, SwiGLU interleaved weights, or fenced/stale CTRL-EPLB slices.
-"""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Zero-fork SGLang BF16 -> MXFP8 / NVFP4 dirty-block incremental requantization."""
 from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import Any
-
 import torch
 import torch.nn as nn
-
 from .delta_math import AnchorFullSyncRequired
 from .dirty_requant_layouts import (  # fmt: skip
     E8M0_MIN_SCALE,
@@ -80,7 +56,6 @@ from .dirty_requant_triton import (
     resolve_fp8_requant_cap,
     triton_dirty_requant_available,
 )
-
 __all__ = [
     "AnchorFullSyncRequired", "DirtyBlockMaskResult", "DirtyRequantTelemetry",
     "E8M0_MIN_SCALE", "F32_MIN_NORMAL", "F32_POW2_127", "FORBIDDEN_UNPROBED_LAYOUTS",
@@ -96,14 +71,11 @@ __all__ = [
     "swizzle_128x4_5d_tensor", "swizzle_128x4_flat_index", "swizzle_128x4_flat_indices",
     "unswizzle_128x4_flat_index",
 ]  # fmt: skip
-
 _LAYOUT_TO_TRITON_ID = {
     "row_major": LAYOUT_ROW_MAJOR,
     "flashinfer_128x4_5d": LAYOUT_FLASHINFER_5D,
     "deepgemm_mn_major_u32": LAYOUT_DEEPGEMM_MN_U32,
 }
-
-
 def _acquire_slice_guard(
     slice_guard_table: Any | None,
     slice_key: str | None,
@@ -126,8 +98,6 @@ def _acquire_slice_guard(
         from_ver=int(cur_ver),
         to_ver=int(cur_ver) + 1,
     )
-
-
 def _check_probe_gate(layout_kind: str, probe_result: ProbeVerificationResult | None) -> None:
     check_layout_supported(layout_kind)
     if probe_result is not None and (
@@ -136,8 +106,6 @@ def _check_probe_gate(layout_kind: str, probe_result: ProbeVerificationResult | 
         raise AnchorFullSyncRequired(
             f"index_probe_failed:{probe_result.reason}:mismatches={probe_result.mismatches}"
         )
-
-
 def _patch_deepgemm_mxfp8_scales_(
     target_scale_buf: torch.Tensor,
     coords: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -156,8 +124,6 @@ def _patch_deepgemm_mxfp8_scales_(
         else 0
     )
     return int(unch.sum().item()), written
-
-
 def _patch_mxfp8_scales_(
     layout_kind: QuantLayoutKind,
     target_scale_buf: torch.Tensor,
@@ -181,14 +147,10 @@ def _patch_mxfp8_scales_(
     if bool(chg.any().item()):
         s_flat[flat_phys[chg]] = new_exp[chg]
     return int(unch.sum().item()), int(chg.sum().item())
-
-
 def _empty_telemetry(
     fmt: RequantFormat, layout_kind: QuantLayoutKind, n_total: int
 ) -> DirtyRequantTelemetry:
     return DirtyRequantTelemetry(fmt, layout_kind, n_total, 0, 0, 1.0, False, 0)
-
-
 def _exec_mxfp8_dirty_blocks_(
     w_bf16_new: torch.Tensor,
     dm: DirtyBlockMaskResult,
@@ -248,8 +210,6 @@ def _exec_mxfp8_dirty_blocks_(
         False,
         int(new_q.numel()) + s_bytes,
     )
-
-
 def dirty_requant_mxfp8_inplace_(
     w_bf16_new: torch.Tensor,
     changed_flat_indices: torch.Tensor,
@@ -286,8 +246,6 @@ def dirty_requant_mxfp8_inplace_(
             canonical_scale_u8,
             use_triton,
         )
-
-
 def _refresh_nvfp4_alphas_(
     new_s2: float,
     input_scale_2: float | None,
@@ -324,8 +282,6 @@ def _refresh_nvfp4_alphas_(
             g1_up_a.data[expert_idx].fill_(float(input_scale_2) * up_s2)
         if g2_a is not None:
             g2_a.data[expert_idx].fill_(alpha_val)
-
-
 def _apply_nvfp4_full_rescale_(
     w_bf16_new: torch.Tensor,
     target_q_u8: torch.Tensor,
@@ -365,8 +321,6 @@ def _apply_nvfp4_full_rescale_(
         up_weight_scale_2,
     )
     return int(q_full.numel() + target_scale_swizzled.numel())
-
-
 def _patch_nvfp4_scales_(
     layout_kind: QuantLayoutKind,
     target_scale_swizzled: torch.Tensor,
@@ -388,8 +342,6 @@ def _patch_nvfp4_scales_(
     if bool(chg.any().item()):
         s3[coords[0][chg], coords[1][chg], coords[2][chg]] = new_s_u8[chg]
     return int(unch.sum().item()), int(chg.sum().item())
-
-
 def _should_trigger_full_rescale(
     w_bf16_new: torch.Tensor, dirty_amax: float, hyst_state: NVFP4HysteresisState
 ) -> bool:
@@ -401,8 +353,6 @@ def _should_trigger_full_rescale(
         full_amax = float(w_bf16_new.to(torch.float32).abs().amax().item())
         return full_amax < hyst_state.shrink_ratio * hyst_state.amax_ref
     return False
-
-
 def _exec_nvfp4_in_band_(
     w_bf16_new: torch.Tensor,
     dm: DirtyBlockMaskResult,
@@ -462,8 +412,6 @@ def _exec_nvfp4_in_band_(
         False,
         int(new_packed.numel()) + s_bytes,
     )
-
-
 def _run_nvfp4_guarded_(
     w_bf16_new: torch.Tensor,
     dm: DirtyBlockMaskResult,
@@ -514,8 +462,6 @@ def _run_nvfp4_guarded_(
         dims,
         opts["use_triton"],
     )
-
-
 def dirty_requant_nvfp4_inplace_(
     w_bf16_new: torch.Tensor,
     changed_flat_indices: torch.Tensor,
@@ -574,8 +520,6 @@ def dirty_requant_nvfp4_inplace_(
             (b, m, k // NVFP4_BLOCK_SIZE),
             opts,
         )
-
-
 def _resolve_opt_attr(model: nn.Module, dotted: str | None) -> torch.Tensor | None:
     if dotted is None:
         return None
@@ -583,16 +527,12 @@ def _resolve_opt_attr(model: nn.Module, dotted: str | None) -> torch.Tensor | No
     for seg in dotted.split("."):
         cur = getattr(cur, seg)
     return cur
-
-
 def _resolve_parent_and_attr(model: nn.Module, dotted: str) -> tuple[nn.Module, str]:
     parts = dotted.split(".")
     cur: nn.Module = model
     for seg in parts[:-1]:
         cur = getattr(cur, seg)
     return cur, parts[-1]
-
-
 def _apply_spec_for_layer(
     model: nn.Module, name: str, spec: LayerRequantSpec, tensors_map: dict[str, torch.Tensor]
 ) -> None:
@@ -648,13 +588,10 @@ def _apply_spec_for_layer(
         )
         return
     raise ValueError(f"Unknown RequantFormat: {spec.fmt!r}")
-
-
 def make_sglang_dirty_requant_custom_loader(
     registry: Mapping[str, LayerRequantSpec],
 ) -> Callable[[nn.Module, list[tuple[str, torch.Tensor]]], int]:
     """Return a zero-fork SGLang --custom-weight-loader callable (model, named_tensors) -> int."""
-
     def _custom_loader(model: nn.Module, named_tensors: list[tuple[str, torch.Tensor]]) -> int:
         tensors_map = dict(named_tensors)
         updated = 0
@@ -663,5 +600,4 @@ def make_sglang_dirty_requant_custom_loader(
                 _apply_spec_for_layer(model, name, spec, tensors_map)
                 updated += 1
         return updated
-
     return _custom_loader

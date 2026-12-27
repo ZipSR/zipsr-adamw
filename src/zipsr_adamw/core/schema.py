@@ -1,30 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Canonical Schema v2 state metadata, validation, serialization, and migration helpers."""
-
 from __future__ import annotations
-
 import copy
 import dataclasses
 import math
 import warnings
 from typing import Any
-
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-
 from ..quant import (
     WEIGHT_MODE_BF16_INT8_KAHAN,
     WEIGHT_MODE_BF16_RTN_ECO050,
@@ -36,23 +20,19 @@ from .primitives import unwrap_local
 from .runtime_hooks import get_logical_shape
 from .state_subclass import ZipSRState4Bit
 from .step_cpu import moe_expert_state_geometry
-
 ZIPSR_STATE_SCHEMA_VERSION: int = 2
-
 SUPPORTED_MODES: tuple[str, ...] = (
     "fp32_master",
     "bf16_sr_noeco",
     "bf16_int8_kahan",
     "bf16_rtn_eco050",
 )
-
 MODE_TO_INT: dict[str, int] = {
     "fp32_master": WEIGHT_MODE_FP32_MASTER,
     "bf16_sr_noeco": WEIGHT_MODE_BF16_SR_NOECO,
     "bf16_int8_kahan": WEIGHT_MODE_BF16_INT8_KAHAN,
     "bf16_rtn_eco050": WEIGHT_MODE_BF16_RTN_ECO050,
 }
-
 REQUIRED_META_KEYS: tuple[str, ...] = (
     "schema_version",
     "mode",
@@ -64,7 +44,6 @@ REQUIRED_META_KEYS: tuple[str, ...] = (
     "m_nf4_sr",
     "emb_state_fp32",
 )
-
 STATE_KEY_EXPECTED_DTYPES: dict[str, torch.dtype] = {
     "m_q": torch.uint8,
     "v_q": torch.uint8,
@@ -81,8 +60,6 @@ STATE_KEY_EXPECTED_DTYPES: dict[str, torch.dtype] = {
     "expert_steps": torch.int64,
     "expert_log_decay_acc": torch.float32,
 }
-
-
 def validate_group_hparams(group: dict[str, Any]) -> None:
     """Validate optimizer hyperparameters for a single param group."""
     lr = group["lr"]
@@ -93,7 +70,6 @@ def validate_group_hparams(group: dict[str, Any]) -> None:
             raise ValueError(f"Invalid learning rate: {float(lr.item())}")
     elif float(lr) < 0.0:
         raise ValueError(f"Invalid learning rate: {lr}")
-
     b1, b2 = group["betas"]
     if not (0.0 <= float(b1) < 1.0):
         raise ValueError(f"Invalid beta parameter at index 0: {b1}")
@@ -107,8 +83,6 @@ def validate_group_hparams(group: dict[str, Any]) -> None:
         raise ValueError(
             f"Unsupported per-group mode={group['mode']!r}; expected one of {SUPPORTED_MODES}"
         )
-
-
 def resolve_logical_param_shape(p: torch.Tensor) -> tuple[int, ...]:
     """Resolve local logical shape, honoring sentinel logical-shape registry metadata."""
     p_local = unwrap_local(p)
@@ -116,8 +90,6 @@ def resolve_logical_param_shape(p: torch.Tensor) -> tuple[int, ...]:
     if p_local.numel() == 0 and raw_log_sh:
         return tuple(int(d) for d in raw_log_sh)
     return tuple(int(d) for d in p_local.shape)
-
-
 def build_state_meta(
     *, mode: str, block_size: int, philox_rounds: int, use_l1_lut: bool, use_cautious: bool,
     cautious_2d_only: bool, m_nf4_sr: bool, emb_state_fp32: bool,
@@ -138,8 +110,6 @@ def build_state_meta(
         **({"cautious_max_scale": float(cautious_max_scale)} if cautious_max_scale is not None else {}),
         **({"fp32_island_cautious": bool(fp32_island_cautious)} if fp32_island_cautious is not None else {}),
     }  # fmt: skip
-
-
 def validate_state_meta(
     meta: dict[str, Any],
     expected: dict[str, Any],
@@ -185,8 +155,6 @@ def validate_state_meta(
             f"checkpoint={meta.get('fp32_island_cautious')!r} "
             f"vs optimizer={expected.get('fp32_island_cautious')!r}"
         )
-
-
 def validate_state_tensor_dtypes(state_map: dict[Any, dict[str, Any]]) -> None:
     """Validate dtypes of all state entries (plain tensors, DTensors, and `ZipSRState4Bit`)."""
     for pid, st in state_map.items():
@@ -214,8 +182,6 @@ def validate_state_tensor_dtypes(state_map: dict[Any, dict[str, Any]]) -> None:
                     f"State dtype mismatch for param {pid}[{k}]: "
                     f"got {v_local.dtype}, expected {expected}"
                 )
-
-
 def _assert_no_dataclasses(obj: Any, ctx: str) -> None:
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         raise ValueError(f"Custom dataclass {type(obj).__name__} forbidden inside {ctx}.")
@@ -225,8 +191,6 @@ def _assert_no_dataclasses(obj: Any, ctx: str) -> None:
     elif isinstance(obj, (list, tuple)):
         for i, v in enumerate(obj):
             _assert_no_dataclasses(v, f"{ctx}[{i}]")
-
-
 def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
     """Attach Schema v2 `zipsr_meta`, `ema_world_size`, and JSON-safe `param_shapes` metadata."""
     meta = optimizer._build_meta()
@@ -271,8 +235,6 @@ def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
     _assert_no_dataclasses(sd.get("param_groups", ()), "param_groups")
     sd["zipsr_meta"] = meta
     return sd
-
-
 def deserialize_load_state_dict(
     optimizer: Any,
     state_dict: dict[str, Any],
@@ -340,7 +302,6 @@ def deserialize_load_state_dict(
             UserWarning,
             stacklevel=3,
         )
-
     saved_groups = state_dict["param_groups"]
     if len(saved_groups) != len(optimizer.param_groups):
         raise ValueError(
@@ -354,15 +315,12 @@ def deserialize_load_state_dict(
         raise ValueError(
             f"loaded state dict param_group sizes {saved_lens} do not match live {param_lens}"
         )
-
     id_map: dict[Any, nn.Parameter] = {}
     for g_live, g_saved in zip(optimizer.param_groups, saved_groups, strict=True):
         for p_live, p_saved_id in zip(g_live["params"], g_saved["params"], strict=True):
             id_map[p_saved_id] = p_live
-
     saved_state = state_dict["state"]
     optimizer._validate_state_tensor_dtypes(saved_state)
-
     meta_shapes = meta.get("param_shapes", {}) if isinstance(meta, dict) else {}
     new_state: dict[nn.Parameter, dict[str, Any]] = {}
     for saved_pid, st_dict in saved_state.items():
@@ -432,11 +390,9 @@ def deserialize_load_state_dict(
             else:
                 loaded_entry[k] = copy.deepcopy(v)
         new_state[p_live] = loaded_entry
-
     optimizer.state.clear()
     for p_live, st_entry in new_state.items():
         optimizer.state[p_live] = st_entry
-
     if load_hparams:
         for g_live, g_saved in zip(optimizer.param_groups, saved_groups, strict=True):
             for k, v in g_saved.items():
@@ -450,7 +406,6 @@ def deserialize_load_state_dict(
                 else:
                     g_live[k] = copy.deepcopy(v)
             validate_group_hparams(g_live)
-
     optimizer._fp32_state_decision_cache.clear()
     optimizer._mt_cache.clear()
     host_step_map = getattr(optimizer, "_param_step_host", None)
@@ -460,8 +415,6 @@ def deserialize_load_state_dict(
     if fp8_reg:
         for _tgt in fp8_reg.values():
             _tgt.invalidate()
-
-
 def _validate_loaded_plain_state_shape(
     k: str,
     v_local: torch.Tensor,
@@ -551,8 +504,6 @@ def _validate_loaded_plain_state_shape(
                 f"State shape mismatch for param {saved_pid}[m_scale_i8]: "
                 f"got {tuple(v_local.shape)} for param shape {logical_shape}"
             )
-
-
 from .schema_migrate import (  # noqa: E402, F401
     _StateProbeStats,
     compute_state_probe_stats,

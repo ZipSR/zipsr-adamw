@@ -1,25 +1,9 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Grouped-3D MoE lazy weight-decay and CPU/eager reference step math."""
-
 from __future__ import annotations
-
 import math
 from typing import Any, cast
-
 import torch
-
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DYN4_LEVELS_TUPLE,
@@ -41,37 +25,25 @@ from ..quant import (
     quantize_m_sr_codes,
 )
 from .primitives import to_signed_i64, unwrap_local
-
 VALID_COLD_WD_POLICIES: tuple[str, ...] = ("lazy_exact", "skip")
 _EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
-
-
 def _sc():
     from . import step_cpu as _s
-
     return _s
-
-
 def validate_cold_wd_policy(policy: str) -> str:
     val = str(policy).strip().lower()
     if val not in VALID_COLD_WD_POLICIES:
         raise ValueError(f"Unsupported cold_wd_policy={policy!r}; expected {VALID_COLD_WD_POLICIES}")  # fmt: skip
     return val
-
-
 def normalize_active_expert_mask(mask_or_counts: torch.Tensor, n_slots: int, device: torch.device) -> torch.Tensor:  # fmt: skip
     """Normalize bool mask, uint8 mask, or `tokens_per_expert` counts to `[n_slots]` `uint8`."""
     if mask_or_counts.numel() != int(n_slots):
         raise ValueError(f"active_expert_mask length mismatch: got {mask_or_counts.numel()}, expected {n_slots}")  # fmt: skip
     return (mask_or_counts > 0).to(device=device, dtype=torch.uint8).reshape(int(n_slots))
-
-
 def compute_step_log_decay(lr_f: float, wd: float) -> float:
     """Return `log(1 - lr_f * wd)` using `log1p` (0.0 when inactive)."""
     prod = float(lr_f) * float(wd)
     return 0.0 if prod == 0.0 else (math.log1p(-prod) if prod < 1.0 else math.log(1e-30))
-
-
 def _apply_lazy_wd_to_row(p_row: torch.Tensor, factor: float, kahan_row: torch.Tensor | None = None) -> None:  # fmt: skip
     if kahan_row is not None and p_row.dtype == torch.bfloat16:
         wf, kp = p_row.to(dtype=torch.float32), kahan_row.to(dtype=torch.float32)
@@ -82,8 +54,6 @@ def _apply_lazy_wd_to_row(p_row: torch.Tensor, factor: float, kahan_row: torch.T
         p_row.copy_(w_bf)
     else:
         p_row.copy_((p_row.to(dtype=torch.float32) * factor).to(dtype=p_row.dtype))
-
-
 @torch.no_grad()
 def flush_lazy_expert_decay_state(param: torch.Tensor, state: dict[str, Any]) -> int:
     """Apply pending closed-form cold-expert weight decay catch-up before eval or save."""
@@ -109,8 +79,6 @@ def flush_lazy_expert_decay_state(param: torch.Tensor, state: dict[str, Any]) ->
             _apply_lazy_wd_to_row(p_2d[e_id], math.exp(delta), k_buf[e_id] if k_buf is not None else None)  # fmt: skip
             acc_loc[e_id], flushed = l_cur, flushed + 1
     return flushed
-
-
 def view_moe_experts_2d(tensor: torch.Tensor) -> tuple[torch.Tensor, int, int]:
     """Strict zero-copy view of a 3D `[E, O, I]` or 4D `[E, 2, F, D]` MoE tensor as `[E, expert_numel]`."""
     if tensor.ndim < 3:
@@ -128,8 +96,6 @@ def view_moe_experts_2d(tensor: torch.Tensor) -> tuple[torch.Tensor, int, int]:
             "before constructing ZipSRAdamW."
         ) from exc
     return v, num_experts, expert_numel
-
-
 def moe_expert_state_geometry(shape: tuple[int, ...] | torch.Size) -> tuple[int, int, int]:
     """Return `(num_experts, expert_numel, blocks_per_expert)` for a 3D/4D MoE weight shape."""
     if len(shape) < 3:
@@ -140,14 +106,10 @@ def moe_expert_state_geometry(shape: tuple[int, ...] | torch.Size) -> tuple[int,
         expert_numel *= int(dim)
     blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
     return num_experts, expert_numel, blocks_per_expert
-
-
 def derive_expert_seed(base_seed_u64: int, expert_id: int) -> int:
     """Deterministic per-expert 64-bit Philox key matching the Triton kernel bit-for-bit."""
     mask = 0xFFFFFFFFFFFFFFFF
     return ((int(base_seed_u64) & mask) ^ ((int(expert_id) * _EXPERT_SEED_MIX_U64) & mask)) & mask
-
-
 def detect_active_expert_mask(grad: torch.Tensor) -> torch.Tensor:
     """Zero-host-sync per-expert active mask `[E]` (`uint8`), catching non-zero, Inf, and NaN grads."""
     g_src = grad if grad.is_contiguous() else grad.contiguous()
@@ -155,8 +117,6 @@ def detect_active_expert_mask(grad: torch.Tensor) -> torch.Tensor:
     if g_2d.shape[1] == 0:
         return torch.zeros(g_2d.shape[0], dtype=torch.uint8, device=grad.device)
     return ((g_2d != 0).any(dim=1) | torch.isnan(g_2d).any(dim=1)).to(dtype=torch.uint8)
-
-
 def init_moe3d_expert_state(
     param: torch.Tensor,
     *,
@@ -192,8 +152,6 @@ def init_moe3d_expert_state(
     if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and param.dtype == torch.bfloat16:
         st["kahan_i8"] = torch.zeros((num_experts, expert_numel), dtype=torch.int8, device=dev)
     return st
-
-
 def _deq_expert_mv(
     m_q: torch.Tensor,
     m_sc: torch.Tensor,
@@ -208,8 +166,6 @@ def _deq_expert_mv(
         dequantize_table_block128(m_q.reshape(-1), m_sc, nf4_tbl, padded_numel, block_size=bs),
         dequantize_table_block128(v_q.reshape(-1), v_sc, dyn4_tbl, padded_numel, block_size=bs),
     )
-
-
 def _moe3d_expert_step_math(
     w_raw: torch.Tensor,
     g_raw: torch.Tensor,
@@ -256,7 +212,6 @@ def _moe3d_expert_step_math(
     den = sqrt_v_bc2 + eps
     inv_den = 1.0 / den
     upd = (m_new * inv_bc1) * inv_den
-
     if use_cautious:
         m_b = m_new.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
         g_b = g_pad.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
@@ -266,18 +221,15 @@ def _moe3d_expert_step_math(
         v_cnt = torch.clamp(v_b.sum(dim=1, keepdim=True), min=1.0)
         c_scale = torch.clamp(v_cnt / act, max=float(cautious_max_scale)) if cautious_max_scale is not None else (v_cnt / act)  # fmt: skip
         upd = (upd.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE) * cm * c_scale).reshape(-1)
-
     r0, r1, r2, r3 = philox4x32(e_seed, pair_offs, step_counter=step_arg, n_rounds=philox_rounds)
     is_cap = isinstance(lr_f, torch.Tensor)
     k_new_out: torch.Tensor | None = None
-
     def _ideal(w_base: torch.Tensor) -> torch.Tensor:
         w_dec = (w_base * catchup_f) * decay_f
         if is_cap:
             assert nz_lr_t is not None
             return torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec)
         return (w_dec - lr_f * upd) if float(lr_f) != 0.0 else w_dec
-
     if weight_mode == WEIGHT_MODE_FP32_MASTER:
         w_out = _ideal(w_pad)[:expert_numel].to(dtype=out_dtype)
         m_store = m_new
@@ -330,7 +282,6 @@ def _moe3d_expert_step_math(
             m_store = (m_new + torch.clamp(fb, min=-cap, max=cap)) * valid_1d
         else:
             m_store = m_new
-
     m_2d = m_store.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
     v_2d = v_new.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
     m_sc_new = torch.clamp(m_2d.abs().amax(dim=1), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
@@ -339,7 +290,6 @@ def _moe3d_expert_step_math(
     inv_v_sc = (1.0 / v_sc_new).view(blocks_per_expert, 1)
     scale_sqrt_bc2 = (torch.sqrt(v_sc_new) * inv_sqrt_bc2).view(blocks_per_expert, 1)
     inv_scale_sqrt_bc2 = 1.0 / torch.clamp(scale_sqrt_bc2, min=1e-30)
-
     if m_stochastic:
         um = (
             torch.stack((r3 & 0xFFFF, (r3 >> 16) & 0xFFFF), dim=1)
@@ -350,7 +300,6 @@ def _moe3d_expert_step_math(
         q_m = quantize_m_sr_codes(m_2d, inv_m_sc, um, m_codebook)
     else:
         q_m = quantize_m_rtn_codes(m_2d, inv_m_sc, m_codebook)
-
     uv = (
         torch.stack(((r1 >> 8) & 0xFFFFFF, (r2 >> 8) & 0xFFFFFF), dim=1)
         .reshape(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE)
@@ -377,8 +326,6 @@ def _moe3d_expert_step_math(
     m_q_new = pack_uint4(q_m).view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE // 2)
     v_q_new = pack_uint4(q_v).view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE // 2)
     return w_out, m_q_new, v_q_new, m_sc_new, v_sc_new, k_new_out
-
-
 @torch.no_grad()
 def _step_moe3d_cpu_ref_capturable(
     p_2d: torch.Tensor, g_src: torch.Tensor, g_2d: torch.Tensor, state: dict[str, Any], *,
@@ -401,8 +348,6 @@ def _step_moe3d_cpu_ref_capturable(
         cold_wd_policy=cold_wd_policy, cautious_max_scale=cautious_max_scale,
     ))
     # fmt: on
-
-
 def _run_moe3d_cpu_ref(
     p_2d: torch.Tensor, g_src: torch.Tensor, g_2d: torch.Tensor, state: dict[str, Any], *,
     num_experts: int, expert_numel: int, lr: float | torch.Tensor, beta1: float, beta2: float,
@@ -563,8 +508,6 @@ def _run_moe3d_cpu_ref(
         return active_and_sc.sum()
     state["step"] = int(step_cur or 0) + 1
     return updated
-
-
 @torch.no_grad()
 def step_moe3d_cpu_ref(
     param: torch.Tensor, grad: torch.Tensor, state: dict[str, Any], *,
@@ -599,8 +542,6 @@ def step_moe3d_cpu_ref(
         cold_wd_policy=cold_wd_policy, cautious_max_scale=cautious_max_scale,
     )
     # fmt: on
-
-
 def flush_fp32_foreach_bucket(items: list[dict[str, Any]], *, philox_rounds: int) -> None:
     """Vectorize FP32-state non-cautious updates (FP32 and batched BF16-SR) via `torch._foreach_*`."""
     first = items[0]
@@ -612,7 +553,6 @@ def flush_fp32_foreach_bucket(items: list[dict[str, Any]], *, philox_rounds: int
     bc2 = 1.0 - (b2**step_next)
     inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
     step_size = lr_f / max(bc1, 1e-30)
-
     ps = [it["p_local"] for it in items]
     gs = [
         it["g_local"]
@@ -622,7 +562,6 @@ def flush_fp32_foreach_bucket(items: list[dict[str, Any]], *, philox_rounds: int
     ]
     ms = [unwrap_local(it["st"]["exp_avg"]) for it in items]
     vs = [unwrap_local(it["st"]["exp_avg_sq"]) for it in items]
-
     torch._foreach_mul_(ms, b1)
     torch._foreach_add_(ms, gs, alpha=1.0 - b1)
     torch._foreach_mul_(vs, b2)
@@ -630,14 +569,12 @@ def flush_fp32_foreach_bucket(items: list[dict[str, Any]], *, philox_rounds: int
     denoms = torch._foreach_sqrt(vs)
     torch._foreach_mul_(denoms, inv_sqrt_bc2)
     torch._foreach_add_(denoms, eps)
-
     if eff_mode == WEIGHT_MODE_FP32_MASTER:
         if wd != 0.0 and lr_f != 0.0:
             torch._foreach_mul_(ps, 1.0 - lr_f * wd)
         if lr_f != 0.0:
             torch._foreach_addcdiv_(ps, ms, denoms, value=-step_size)
         return
-
     w_f32s = [p.reshape(-1).to(dtype=torch.float32) for p in ps]
     if wd != 0.0 and lr_f != 0.0:
         torch._foreach_mul_(w_f32s, 1.0 - lr_f * wd)

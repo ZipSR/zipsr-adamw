@@ -1,23 +1,17 @@
-# Copyright 2026 ZipSR-AdamW Authors
-# Licensed under the Apache License, Version 2.0 (the "License"); see LICENSE for details.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Typed immutable configs, unified `PROFILE_SPECS`, fail-fast validator, and startup summary."""
-
 from __future__ import annotations
-
 import logging
 import math
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-
 import torch
 import torch.distributed as dist
-
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL, DEFAULT_PHILOX_ROUNDS
 from .grouping_policy import normalize_emb_state_mode
 from .primitives import unwrap_local
-
 _STARTUP_LOGGER = logging.getLogger("zipsr_adamw")
 _SUPPORTED_MODES: tuple[str, ...] = (
     "fp32_master",
@@ -26,19 +20,15 @@ _SUPPORTED_MODES: tuple[str, ...] = (
     "bf16_rtn_eco050",
 )
 _VALID_HW_SR: tuple[Any, ...] = ("auto", True, False)
-
-
 @dataclass(frozen=True, slots=True)
 class PrecisionConfig:
     """Immutable precision config (instance attr only; never inside optimizer state/meta).
-
     `cautious_max_scale`: optional cap on the per-block cautious rescale factor
     `block_size / max(sum(m*g > 0), 1)`. `None` (default) preserves unbounded
     Cautious AdamW bit-exact parity. For sparse/RL/noisy fine-tuning, `4.0`
     (exact `2^-2` floor, ~2.08e-9 false-clip rate at p=0.50; `8.0` optional;
     avoid `2.0` which clips ~46.5% of healthy blocks) is recommended.
     """
-
     mode: str = "bf16_sr_noeco"
     m_codebook: str = "nf4"
     m_nf4_sr: bool = False
@@ -52,12 +42,9 @@ class PrecisionConfig:
     block_size: int = ADAMW4BIT_BLOCK_SIZE
     min_numel: int = ADAMW4BIT_MIN_NUMEL
     philox_rounds: int = DEFAULT_PHILOX_ROUNDS
-
-
 @dataclass(frozen=True, slots=True)
 class KernelConfig:
     """Immutable kernel execution config (instance attr only; never inside state/meta)."""
-
     backend: str | None = "triton"
     use_triton: bool = True
     use_l1_lut: bool = True
@@ -70,17 +57,12 @@ class KernelConfig:
     mt_max_numel: int | None = None
     mt_cache_max_entries: int = 128
     use_hw_bf16_sr: str | bool = "auto"
-
-
 @dataclass(frozen=True, slots=True)
 class MoEConfig:
     """Immutable grouped-3D MoE config (instance attr only; never inside state/meta)."""
-
     expert_chunked_3d: bool = False
     lazy_expert_step: bool = False
     cold_wd_policy: str = "lazy_exact"
-
-
 PROFILE_SPECS: dict[str, dict[str, Any]] = {
     "llm_pretrain": {
         "mode": "bf16_sr_noeco",
@@ -125,8 +107,6 @@ PROFILE_SPECS: dict[str, dict[str, Any]] = {
         "philox_rounds": 7,
     },
 }
-
-
 def _validate_cautious_max_scale(val: float | None) -> float | None:
     if val is None:
         return None
@@ -136,16 +116,12 @@ def _validate_cautious_max_scale(val: float | None) -> float | None:
     if not math.isfinite(fval) or fval < 1.0:
         raise ValueError(f"cautious_max_scale must be finite and >= 1.0, got {val!r}")
     return fval
-
-
 def _validate_fp32_island_cautious(val: Any) -> bool | None:
     if val is None:
         return None
     if not isinstance(val, bool):
         raise ValueError(f"fp32_island_cautious must be bool or None, got {val!r}")
     return val
-
-
 def resolve_fp32_island_cautious(
     optimizer: Any,
     p: torch.Tensor,
@@ -163,8 +139,6 @@ def resolve_fp32_island_cautious(
             and id(p) not in optimizer.exempt_cautious_param_ids
         )
     return bool(optimizer._should_apply_cautious(p, group))
-
-
 def validate_config_matrix(
     *,
     mode: str | None = None,
@@ -237,8 +211,6 @@ def validate_config_matrix(
         )
     if capturable and (cpu_offload or expert_pager or not plugin_supports_negative_lr_skip):
         raise ValueError("capturable=True incompatible with offload/pager or unsupported plugin.")
-
-
 def _pick(
     name: str,
     flat: Any,
@@ -256,11 +228,7 @@ def _pick(
         if has_flat
         else (cfg_val if has_cfg else (prof_val if prof_val is not None else default))
     )
-
-
 _NULLABLE_UNSET_KEYS: frozenset[str] = frozenset({"cautious_max_scale", "fp32_island_cautious"})
-
-
 def resolve_optimizer_configs(
     *,
     profile: str | None,
@@ -311,13 +279,11 @@ def resolve_optimizer_configs(
     if prof_key is not None and prof_key not in PROFILE_SPECS:
         raise ValueError(f"Unsupported profile={profile!r}; expected one of {tuple(PROFILE_SPECS)}")
     ps = PROFILE_SPECS[prof_key] if prof_key is not None else {}
-
     def _has(k: str) -> bool:
         val = flat.get(k, unset_token)
         if val is unset_token:
             return False
         return True if k in _NULLABLE_UNSET_KEYS else (val is not None)
-
     lm, lc, le = (
         resolve_legacy_preset(
             preset,
@@ -328,7 +294,6 @@ def resolve_optimizer_configs(
         if preset is not None
         else (None, None, None)
     )
-
     def _p(k: str, d: Any, pv: Any = None) -> Any:
         return _pick(
             k,
@@ -339,7 +304,6 @@ def resolve_optimizer_configs(
             has_cfg=precision is not None,
             has_flat=_has(k),
         )
-
     def _k(k: str, fk: str, d: Any) -> Any:
         return _pick(
             fk,
@@ -350,7 +314,6 @@ def resolve_optimizer_configs(
             has_cfg=kernel is not None,
             has_flat=_has(fk),
         )
-
     def _m(k: str, d: Any) -> Any:
         return _pick(
             k,
@@ -361,7 +324,6 @@ def resolve_optimizer_configs(
             has_cfg=moe is not None,
             has_flat=_has(k),
         )
-
     mode = _p("mode", "bf16_sr_noeco", lm if lm is not None else ps.get("mode"))
     emb_raw = _p("emb_state_mode", "4bit", le if le is not None else ps.get("emb_state_mode"))
     use_emb_arg = (
@@ -458,8 +420,6 @@ def resolve_optimizer_configs(
         else float(ps.get("default_weight_decay", 0.01))
     )
     return p_cfg, k_cfg, m_cfg, prof_key or preset, eff_wd, is_emb_fp32
-
-
 def _is_fp32_state_readonly(opt: Any, p: torch.Tensor, g: dict[str, Any]) -> bool:
     pl = unwrap_local(p)
     if (
@@ -476,8 +436,6 @@ def _is_fp32_state_readonly(opt: Any, p: torch.Tensor, g: dict[str, Any]) -> boo
     if opt._should_use_moe3d(p, g) and int(p.numel()) >= opt.min_numel:
         return False
     return int(p.numel()) < opt.min_numel or (int(pl.numel()) % opt.block_size != 0)
-
-
 def format_startup_summary(
     optimizer: Any, *, profile_name: str | None, max_ratio: float = 0.05
 ) -> tuple[str, str, str]:
@@ -529,8 +487,6 @@ def format_startup_summary(
         f"ZipSRAdamW memory estimate: weights={w_g:.2f} GiB + opt_state={s_g:.2f} GiB = {w_g + s_g:.2f} GiB persistent ({bpp:.2f} B/p vs 12.00 B/p FP32, {12.0 / max(bpp, 1e-6):.2f}x)",
         f"ZipSRAdamW top FP32-2D: {top_str} | guard<={100.0 * max_ratio:.1f}% [{'OK' if e_ratio <= max_ratio else 'WARN'}]",
     )
-
-
 def emit_startup_summary(
     optimizer: Any, *, profile_name: str | None, quiet: bool = False, max_ratio: float = 0.05
 ) -> tuple[str, str, str] | None:
@@ -544,8 +500,6 @@ def emit_startup_summary(
     for ln in lines:
         _STARTUP_LOGGER.info(ln)
     return lines
-
-
 def warn_mps_fallback_once(optimizer: Any) -> bool:
     """Warn once per optimizer if any param sits on Apple MPS (redirecting to `zipsr-mlx`)."""
     if getattr(optimizer, "_warned_mps_fallback", False):
@@ -562,8 +516,6 @@ def warn_mps_fallback_once(optimizer: Any) -> bool:
         )
         return True
     return False
-
-
 __all__ = [
     "PROFILE_SPECS",
     "KernelConfig",

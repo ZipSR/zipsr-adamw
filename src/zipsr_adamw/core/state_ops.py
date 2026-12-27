@@ -1,37 +1,16 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """ATen dispatch-table ops for `ZipSRState4Bit` tensor subclass."""
-
 from __future__ import annotations
-
 import math
 import sys
 from collections.abc import Sequence
 from typing import Any
-
 import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
-
 aten = torch.ops.aten
-
-
 def _ss():
     from . import state_subclass as _s
-
     return _s
-
-
 def _op_copy_(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor:
     dst, src = args[0], args[1]
     non_blocking = bool(kwargs.get("non_blocking", False))
@@ -53,8 +32,6 @@ def _op_copy_(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
         dst.copy_(src.dequantize(dtype=dst.dtype), non_blocking=non_blocking)
         return dst
     raise NotImplementedError(f"Unsupported copy_ types: {type(dst)}, {type(src)}")
-
-
 def _op_to_copy(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]
     device = kwargs.get("device", x.codes.device)
@@ -66,13 +43,9 @@ def _op_to_copy(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, 
         codes, scale, kind=x.kind, shape=x._shape, block_size=x.block_size, dtype=app_dtype
     )
     return return_and_correct_aliasing(func, args, kwargs, out)
-
-
 def _op_lerp_scalar(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     unwrapped = [a.dequantize() if isinstance(a, _ss().ZipSRState4Bit) else a for a in args]
     return func(*unwrapped, **kwargs)
-
-
 def _resolve_view_shape(orig_numel: int, raw_shape: Sequence[int]) -> torch.Size:
     """Resolve any same-numel shape tuple (supporting at most one `-1` dimension)."""
     shape_list = [int(s) for s in raw_shape]
@@ -107,8 +80,6 @@ def _resolve_view_shape(orig_numel: int, raw_shape: Sequence[int]) -> torch.Size
         if math.prod(shape_list) != orig_numel:
             raise ValueError(f"Shape {tuple(shape_list)} is invalid for input of size {orig_numel}")
     return torch.Size(shape_list)
-
-
 def _op_view(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]
     orig_numel = math.prod(x._shape) if len(x._shape) > 0 else 0
@@ -117,8 +88,6 @@ def _op_view(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any
         x.codes, x.scale, kind=x.kind, shape=out_shape, block_size=x.block_size, dtype=x.dtype
     )
     return return_and_correct_aliasing(func, args, kwargs, out)
-
-
 def _op_empty_like(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]
     dev = kwargs.get("device", x.codes.device)
@@ -127,8 +96,6 @@ def _op_empty_like(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[st
     return _ss().ZipSRState4Bit.zeros(
         x._shape, kind=x.kind, device=dev, dtype=app_dtype, block_size=x.block_size
     )
-
-
 def _op_new_empty(
     func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> torch.Tensor:
@@ -143,8 +110,6 @@ def _op_new_empty(
             size_t, kind=x.kind, device=dev, dtype=app_dtype, block_size=x.block_size
         )
     return torch.empty(size_t, dtype=app_dtype, device=dev)
-
-
 def _op_cat(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor:
     tensors = list(args[0])
     dim = int(args[1]) if len(args) > 1 else int(kwargs.get("dim", 0))
@@ -187,8 +152,6 @@ def _op_cat(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
         return cat_t
     unwrapped = [t.dequantize() if isinstance(t, _ss().ZipSRState4Bit) else t for t in tensors]
     return torch.cat(unwrapped, dim=dim)
-
-
 def _op_detach_alias(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]
     out = _ss().ZipSRState4Bit(
@@ -200,8 +163,6 @@ def _op_detach_alias(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[
         dtype=x.dtype,
     )
     return return_and_correct_aliasing(func, args, kwargs, out)
-
-
 def _op_clone(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]
     return _ss().ZipSRState4Bit(
@@ -212,8 +173,6 @@ def _op_clone(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
         block_size=x.block_size,
         dtype=x.dtype,
     )
-
-
 def _op_contiguous(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]
     return _ss().ZipSRState4Bit(
@@ -224,8 +183,6 @@ def _op_contiguous(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[st
         block_size=x.block_size,
         dtype=x.dtype,
     )
-
-
 def _op_equal(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
     a, b = args[0], args[1]
     if not (isinstance(a, _ss().ZipSRState4Bit) and isinstance(b, _ss().ZipSRState4Bit)):
@@ -238,16 +195,11 @@ def _op_equal(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
         and bool(torch.equal(a.codes, b.codes))
         and bool(torch.equal(a.scale, b.scale))
     )
-
-
 def _op_is_pinned(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
     x: Any = args[0]
     return bool(x.codes.is_pinned() and x.scale.is_pinned())
-
-
 def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor:
     """Slice `ZipSRState4Bit` losslessly on block-aligned `dim=0`, or via dequant-requant on `dim!=0`.
-
     - `dim=0, step=1`: zero-copy lossless view when aligned to `block_size=128`; fails closed
       with `ValueError('not aligned')` on unaligned `dim=0` cuts.
     - `dim!=0` or `step!=1` (e.g., 2D TP `RowwiseParallel` `Shard(1)`): explicit lossy
@@ -261,7 +213,6 @@ def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
     start_raw = args[2] if len(args) > 2 else 0
     end_raw = args[3] if len(args) > 3 else sys.maxsize
     step = int(args[4]) if len(args) > 4 else 1
-
     if dim != 0 or step != 1:
         dim_sz = x._shape[dim]
         start = 0 if start_raw is None else int(start_raw)
@@ -274,7 +225,6 @@ def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
                 sliced, kind=x.kind, block_size=x.block_size, dtype=x.dtype
             )
         return sliced
-
     dim0 = x._shape[0]
     start = 0 if start_raw is None else int(start_raw)
     end = dim0 if end_raw is None else int(end_raw)
@@ -284,7 +234,6 @@ def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
         end += dim0
     start = max(0, min(start, dim0))
     end = max(start, min(end, dim0))
-
     row_stride = math.prod(x._shape[1:]) if len(x._shape) > 1 else 1
     bs = x.block_size
     if (start * row_stride) % bs != 0 or (end * row_stride) % bs != 0:
@@ -306,8 +255,6 @@ def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
         dtype=x.dtype,
     )
     return return_and_correct_aliasing(func, args, kwargs, out)
-
-
 def _split_by_ranges(
     x: Any, types: Any, dim: int, ranges: list[tuple[int, int]]
 ) -> tuple[torch.Tensor, ...]:
@@ -315,8 +262,6 @@ def _split_by_ranges(
         sizes = [en - st for st, en in ranges]
         return tuple(torch.split(x.dequantize(), sizes, dim=dim))
     return tuple(_op_slice(aten.slice.Tensor, types, (x, dim, st, en, 1), {}) for st, en in ranges)
-
-
 def _op_split(
     func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[torch.Tensor, ...]:
@@ -333,8 +278,6 @@ def _op_split(
         return (x.clone(),)
     ranges = [(st, min(st + split_size, dim_sz)) for st in range(0, dim_sz, split_size)]
     return _split_by_ranges(x, types, dim, ranges)
-
-
 def _op_split_with_sizes(
     func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[torch.Tensor, ...]:
@@ -353,8 +296,6 @@ def _op_split_with_sizes(
         ranges.append((pos, pos + s))
         pos += s
     return _split_by_ranges(x, types, dim, ranges)
-
-
 def _op_c10d_forward(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]
     tail = args[1:]
@@ -368,13 +309,10 @@ def _op_c10d_forward(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[
     return _ss().ZipSRState4Bit(
         codes, scale, kind=x.kind, shape=new_shape, block_size=x.block_size, dtype=x.dtype
     )
-
-
 def _op_constant_pad_nd(
     func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> torch.Tensor:
     """Pad `ZipSRState4Bit` losslessly on block-128-aligned trailing `dim=0` zero pads.
-
     Enables uneven `DTensor(ZipSRState4Bit).full_tensor()` collectives (e.g., `[191, 128]`
     sharded as `[96, 128]` and `[95, 128]`). Uses `0x77` for `nf4` (`NF4[7] == 0.0`) and
     `0x00` for `dyn4` (`DYN4[0] == 0.0`) with `scale=1e-12` so padded rows dequantize to
@@ -386,7 +324,6 @@ def _op_constant_pad_nd(
         float(args[2]) if len(args) > 2 and args[2] is not None else float(kwargs.get("value", 0.0))
     )
     ndim = len(x._shape)
-
     if len(pad) % 2 == 0 and len(pad) <= 2 * ndim and pad_val == 0.0 and ndim >= 1:
         dim_pads: list[tuple[int, int]] = [(0, 0)] * ndim
         for i in range(0, len(pad), 2):
@@ -423,7 +360,6 @@ def _op_constant_pad_nd(
                 block_size=bs,
                 dtype=x.dtype,
             )
-
     padded = torch.nn.functional.pad(
         x.dequantize(), pad, mode="constant", value=pad_val
     ).contiguous()
@@ -432,8 +368,6 @@ def _op_constant_pad_nd(
             padded, kind=x.kind, block_size=x.block_size, dtype=x.dtype
         )
     return padded
-
-
 def _register_builtin_ops(ZipSRState4Bit: type[Any]) -> None:
     ZipSRState4Bit.register_aten(aten.copy_.default)(_op_copy_)
     ZipSRState4Bit.register_aten(aten._to_copy.default)(_op_to_copy)
@@ -453,7 +387,6 @@ def _register_builtin_ops(ZipSRState4Bit: type[Any]) -> None:
     ZipSRState4Bit.register_aten(aten.split.Tensor)(_op_split)
     ZipSRState4Bit.register_aten(aten.split_with_sizes.default)(_op_split_with_sizes)
     ZipSRState4Bit.register_aten(aten.constant_pad_nd.default)(_op_constant_pad_nd)
-
     try:
         import torch.distributed._functional_collectives  # noqa: F401
     except Exception:

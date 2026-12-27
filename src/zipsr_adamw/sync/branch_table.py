@@ -1,29 +1,9 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Sidecar zero-`W_old` weight branch ledger and `+1/-1` ULP cancellation telemetry.
-
-Extends `VersionedDeltaRing` with LCA branch checkout and exact `du in {1, 65535}`
-cancellation telemetry without mutating `_ring` linear order or `SparseTensorDelta`.
-"""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Sidecar zero-`W_old` weight branch ledger and `+1/-1` ULP cancellation telemetry."""
 from __future__ import annotations
-
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-
 import torch
-
 from zipsr_adamw.core.primitives import bf16_to_mono_u16
 from zipsr_adamw.sync.delta_math import (
     DELTA_MODE_SIGNED_ULP_MOD16,
@@ -38,26 +18,19 @@ from zipsr_adamw.sync.delta_math import (
     mono_u16_to_bf16_u16,
 )
 from zipsr_adamw.sync.ring import VersionedDeltaRing
-
 _MOD16_MASK: int = 0xFFFF
 _UNIT_POS_U16: int = 1
 _UNIT_NEG_U16: int = 0xFFFF
 _VALID_COALESCE_BACKENDS: frozenset[str] = frozenset({"cpu", "auto", "gpu"})
-
 BranchRef = int | str | tuple[str, int]
-
-
 @dataclass(frozen=True)
 class SignedCoalesceTelemetry:
     """Signed Z/65536Z coalescing result enriched with exact `+1/-1` ULP telemetry."""
-
     result: CoalescedSignedDeltaResult
     exact_plus1_minus1_cancels: int
     unit_step_entries: int
     unit_pair_cancels: int
     exact_plus1_minus1_cancel_rate: float
-
-
 def _group_signed_patches(
     patches: Iterable[SparseTensorDelta],
 ) -> dict[str, list[SparseTensorDelta]]:
@@ -76,8 +49,6 @@ def _group_signed_patches(
         )
         grouped.setdefault(p.name, []).append(p)
     return grouped
-
-
 def _concat_tensor_entries(
     name: str, grp: Sequence[SparseTensorDelta]
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -93,8 +64,6 @@ def _concat_tensor_entries(
     if all_idx.numel() > 0 and int(all_idx.min().item()) < 0:
         raise ValueError(f"Negative index in signed delta patch for {name!r}.")
     return all_idx, all_du
-
-
 def _count_unit_cancellations(
     n_uniq: int,
     inv: torch.Tensor,
@@ -118,8 +87,6 @@ def _count_unit_cancellations(
     exact_p1m1 = int(pure_zero.sum().item())
     unit_pairs = int(torch.minimum(c_p1, c_m1).sum().item())
     return exact_p1m1, unit_entries, unit_pairs
-
-
 def _build_surviving_patch(
     name: str,
     uniq_idx: torch.Tensor,
@@ -132,8 +99,6 @@ def _build_surviving_patch(
         return None, 0
     surv_du = net[nz].to(torch.uint16)
     return SparseTensorDelta(name, surv_idx, surv_du, DELTA_MODE_SIGNED_ULP_MOD16), n_s
-
-
 def _validate_coalesce_backend(backend: str) -> str:
     if backend not in _VALID_COALESCE_BACKENDS:
         raise ValueError(
@@ -141,13 +106,10 @@ def _validate_coalesce_backend(backend: str) -> str:
             f"{sorted(_VALID_COALESCE_BACKENDS)}."
         )
     return backend
-
-
 def _coalesce_single_tensor_gpu(
     name: str, grp: Sequence[SparseTensorDelta]
 ) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
     from .signed_delta_coalesce import gpu_coalesce_signed_ulp_u16
-
     dev = grp[-1].indices_i32.device
     all_idx = torch.cat(
         [p.indices_i32.detach().to(device=dev, dtype=torch.int32) for p in grp],
@@ -166,8 +128,6 @@ def _coalesce_single_tensor_gpu(
         SparseTensorDelta(name, res[0], res[1], DELTA_MODE_SIGNED_ULP_MOD16) if n_s > 0 else None
     )
     return patch, (n_in, res[2], n_s, res[3], res[4], res[5])
-
-
 def _coalesce_single_tensor(
     name: str, grp: Sequence[SparseTensorDelta]
 ) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
@@ -184,21 +144,15 @@ def _coalesce_single_tensor(
     u_stats = _count_unit_cancellations(n_u, inv, all_du, nz)
     patch, n_s = _build_surviving_patch(name, uniq_idx, net, nz)
     return patch, (int(all_idx.numel()), n_u, n_s, u_stats[0], u_stats[1], u_stats[2])
-
-
 def _dispatch_coalesce_tensor(
     name: str, grp: Sequence[SparseTensorDelta], backend: str
 ) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
     if backend == "gpu" or (backend == "auto" and any(p.indices_i32.is_cuda for p in grp)):
         return _coalesce_single_tensor_gpu(name, grp)
     return _coalesce_single_tensor(name, grp)
-
-
 def _accumulate_stats(totals: list[int], stats: tuple[int, int, int, int, int, int]) -> None:
     for idx in range(6):
         totals[idx] += stats[idx]
-
-
 def coalesce_signed_deltas_with_telemetry(
     patches: Iterable[SparseTensorDelta],
     *,
@@ -234,8 +188,6 @@ def coalesce_signed_deltas_with_telemetry(
         unit_pair_cancels=totals[5],
         exact_plus1_minus1_cancel_rate=(totals[3] / totals[1]) if totals[1] > 0 else 0.0,
     )
-
-
 def _apply_unique_signed_ulp_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> int:
     """Apply a coalesced unique-index signed-ULP patch in-place without re-sorting."""
     if patch.indices_i32.numel() == 0:
@@ -249,8 +201,6 @@ def _apply_unique_signed_ulp_inplace(target: torch.Tensor, patch: SparseTensorDe
         new_i16 = mono_u16_to_bf16_u16(new_mono).view(torch.int16)
         flat_i16.index_copy_(0, idx64, new_i16)
     return int(idx64.numel())
-
-
 def _apply_checkout_patches(
     patches: Sequence[SparseTensorDelta],
     target_params: Mapping[str, torch.Tensor],
@@ -262,8 +212,6 @@ def _apply_checkout_patches(
         _validate_index_bounds(p.indices_i32, target_params[p.name].numel(), p.name)
     for p in patches:
         _apply_unique_signed_ulp_inplace(target_params[p.name], p)
-
-
 @dataclass
 class _BranchEntry:
     tag: str
@@ -271,31 +219,23 @@ class _BranchEntry:
     fork_ver: int
     head_ver: int
     records: list[DeltaRecord]
-
-
 class WeightBranchTable:
     """Sidecar zero-`W_old` weight branch ledger anchored on a `VersionedDeltaRing`."""
-
     TRUNK: str = "main"
-
     def __init__(self, ring: VersionedDeltaRing) -> None:
         self._ring = ring
         self._branches: dict[str, _BranchEntry] = {}
-
     @property
     def ring(self) -> VersionedDeltaRing:
         return self._ring
-
     def list_branches(self) -> tuple[str, ...]:
         return (self.TRUNK, *sorted(self._branches.keys()))
-
     def branch_head(self, tag: str) -> int:
         if tag == self.TRUNK:
             return self._ring.train_ver
         if tag not in self._branches:
             raise KeyError(f"Unknown branch tag {tag!r}.")
         return self._branches[tag].head_ver
-
     def branch(
         self, tag: str, *, version: int | None = None, parent: str = "main"
     ) -> tuple[str, int]:
@@ -310,7 +250,6 @@ class WeightBranchTable:
             raise ValueError(f"Fork version {fv} out of parent {parent!r} span [{lo}, {hi}].")
         self._branches[clean] = _BranchEntry(clean, parent, fv, fv, [])
         return clean, fv
-
     def append_branch_step(
         self, tag: str, patches: Sequence[SparseTensorDelta], *, clone: bool = True
     ) -> DeltaRecord:
@@ -340,7 +279,6 @@ class WeightBranchTable:
         entry.records.append(rec)
         entry.head_ver = fv + 1
         return rec
-
     def _resolve_ref(self, ref: BranchRef) -> tuple[str, int]:
         if isinstance(ref, int):
             tag, v = self.TRUNK, int(ref)
@@ -353,7 +291,6 @@ class WeightBranchTable:
         if v < lo or v > hi:
             raise ValueError(f"Version {v} outside branch {tag!r} span [{lo}, {hi}].")
         return tag, v
-
     def _lineage(self, tag: str, ver: int) -> list[tuple[str, int, int]]:
         chain: list[tuple[str, int, int]] = []
         cur_tag, cur_v = tag, ver
@@ -366,7 +303,6 @@ class WeightBranchTable:
         chain.append((self.TRUNK, 0, cur_v))
         chain.reverse()
         return chain
-
     def lca(self, from_ref: BranchRef, to_ref: BranchRef) -> tuple[str, int]:
         """Return exact lowest common ancestor `(branch_tag, version)` of two refs."""
         a_chain = self._lineage(*self._resolve_ref(from_ref))
@@ -380,7 +316,6 @@ class WeightBranchTable:
             if seg_a[2] != seg_b[2]:
                 break
         return lca_tag, lca_ver
-
     def _span_records(self, tag: str, v_from: int, v_to: int) -> tuple[DeltaRecord, ...]:
         if v_from == v_to:
             return ()
@@ -392,7 +327,6 @@ class WeightBranchTable:
                 "branch_span_incomplete", worker_ver=v_from, target_ver=v_to
             )
         return tuple(out)
-
     def _path_from_lca(
         self,
         lca_tag: str,
@@ -410,7 +344,6 @@ class WeightBranchTable:
             for rec in self._span_records(seg_tag, start_v, seg_end):
                 patches.extend(rec.patches)
         return patches
-
     def coalesce_signed_deltas_telemetry(
         self, v_from: int, v_to: int, *, tag: str = "main", backend: str = "cpu"
     ) -> SignedCoalesceTelemetry:
@@ -422,7 +355,6 @@ class WeightBranchTable:
             to_ver=v_to,
             backend=backend,
         )
-
     def checkout_delta(
         self,
         from_ver: BranchRef,
@@ -444,7 +376,6 @@ class WeightBranchTable:
         if target_params is not None:
             _apply_checkout_patches(telemetry.result.patches, target_params)
         return telemetry
-
     def host_memory_bytes(self) -> int:
         """Exact byte footprint of sparse delta indices and u16 values across trunk and branches."""
         recs = list(self._ring.retained_records())
@@ -453,8 +384,6 @@ class WeightBranchTable:
         return sum(
             p.indices_i32.numel() * 4 + p.values_u16.numel() * 2 for r in recs for p in r.patches
         )
-
-
 __all__ = [
     "BranchRef",
     "SignedCoalesceTelemetry",

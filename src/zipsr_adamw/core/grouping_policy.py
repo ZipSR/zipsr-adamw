@@ -1,38 +1,20 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Declarative structure-first `GroupingPolicy` and data-only `ArchProfile` registry (`R5`).
-
 Stage 1 classifies parameters structurally via module type, tensor rank, and numel thresholds.
 Stage 2 applies data-only `ArchProfile` token globs (built-ins: `llm_dense`, `vlm`,
 `dit_diffusion`, `vla_robotics`, `moe`, `ssm`, and union `default`). Custom profiles can be
 registered in <= 5 lines via `register_arch_profile(ArchProfile(...))` or `from_json(...)`.
 """
-
 from __future__ import annotations
-
 import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
 import torch
 import torch.nn as nn
-
 from .primitives import unwrap_local as _unwrap_local
-
 CONV_MODULES = (nn.Conv1d, nn.Conv2d, nn.Conv3d)
 _NORM_TYPES: tuple[type[nn.Module], ...] = tuple(
     t
@@ -57,8 +39,6 @@ _ADALN_CLASS_SUBSTRINGS: tuple[str, ...] = (
     "RMSNormZero",
     "LayerNormContinuous",
 )
-
-
 def _orig_class_names(module: nn.Module) -> tuple[str, ...]:
     """Unwrap FSDP2 dynamic `FSDP<Orig>` subclasses by walking `__mro__`."""
     out: list[str] = []
@@ -70,8 +50,6 @@ def _orig_class_names(module: nn.Module) -> tuple[str, ...]:
             continue
         out.append(cname)
     return tuple(out) or (type(module).__name__,)
-
-
 def _dedup_tuple(*parts: Sequence[str]) -> tuple[str, ...]:
     seen: set[str] = set()
     out: list[str] = []
@@ -82,12 +60,9 @@ def _dedup_tuple(*parts: Sequence[str]) -> tuple[str, ...]:
                 seen.add(s)
                 out.append(s)
     return tuple(out)
-
-
 @dataclass(frozen=True)
 class ArchProfile:
     """Data-only architecture classification profile loaded from Python or JSON."""
-
     name: str
     embed_module_tokens: tuple[str, ...] = ()
     direct_embed_param_tokens: tuple[str, ...] = ()
@@ -110,7 +85,6 @@ class ArchProfile:
     cautious_exempt_tokens: tuple[str, ...] = ()
     default_conv_fp32_max_numel: int | None = 65536
     default_adaln_fp32_max_numel: int | None = 1_048_576
-
     @classmethod
     def from_json(cls, source: str | Path | Mapping[str, Any]) -> ArchProfile:
         """Construct an `ArchProfile` from a JSON file path, JSON string, or mapping."""
@@ -144,8 +118,6 @@ class ArchProfile:
             if key in data:
                 kw[key] = None if data[key] is None else int(data[key])
         return cls(**kw)
-
-
 def merge_arch_profiles(name: str, profiles: Sequence[ArchProfile]) -> ArchProfile:
     """Merge multiple `ArchProfile` instances preserving insertion order."""
     return ArchProfile(
@@ -172,8 +144,6 @@ def merge_arch_profiles(name: str, profiles: Sequence[ArchProfile]) -> ArchProfi
         non_moe_3d_reject_tokens=_dedup_tuple(*(p.non_moe_3d_reject_tokens for p in profiles)),
         cautious_exempt_tokens=_dedup_tuple(*(p.cautious_exempt_tokens for p in profiles)),
     )
-
-
 _BUILTIN_PROFILES_DATA: dict[str, dict[str, Any]] = json.loads(
     Path(__file__).with_name("arch_profiles.json").read_text(encoding="utf-8")
 )
@@ -182,8 +152,6 @@ _PROFILE_REGISTRY: dict[str, ArchProfile] = {
 }
 _DEFAULT_PROFILE = merge_arch_profiles("default", tuple(_PROFILE_REGISTRY.values()))
 _PROFILE_REGISTRY["default"] = _DEFAULT_PROFILE
-
-
 def register_arch_profile(profile: ArchProfile, *, overwrite: bool = True) -> None:
     """Register a custom `ArchProfile` in the global grouping profile registry."""
     key = str(profile.name).strip()
@@ -192,8 +160,6 @@ def register_arch_profile(profile: ArchProfile, *, overwrite: bool = True) -> No
     if not overwrite and key in _PROFILE_REGISTRY:
         raise ValueError(f"ArchProfile {key!r} is already registered.")
     _PROFILE_REGISTRY[key] = profile
-
-
 def get_arch_profile(name: str = "default") -> ArchProfile:
     """Fetch a registered `ArchProfile` by name (raises `KeyError` if missing)."""
     key = str(name).strip()
@@ -202,17 +168,12 @@ def get_arch_profile(name: str = "default") -> ArchProfile:
             f"Unknown ArchProfile {name!r}; registered: {sorted(_PROFILE_REGISTRY.keys())}"
         )
     return _PROFILE_REGISTRY[key]
-
-
 def list_arch_profiles() -> tuple[str, ...]:
     """Return sorted names of all registered `ArchProfile` entries."""
     return tuple(sorted(_PROFILE_REGISTRY.keys()))
-
-
 @dataclass(frozen=True, slots=True)
 class GroupingPolicy:
     """Declarative two-stage parameter grouping policy (structure first, profile globs second)."""
-
     profile: str | ArchProfile = "default"
     conv_fp32_max_numel: int | None = 65536
     adaln_fp32_max_numel: int | None = 1_048_576
@@ -225,14 +186,12 @@ class GroupingPolicy:
     no_decay_1d: bool = True
     promote_ssm_conv_fp32: bool = False
     exempt_cautious_patterns: tuple[str, ...] | None = None
-
     def resolve_profile(self) -> ArchProfile:
         return (
             self.profile
             if isinstance(self.profile, ArchProfile)
             else get_arch_profile(self.profile)
         )
-
     def split_model(
         self,
         model: nn.Module,
@@ -246,7 +205,6 @@ class GroupingPolicy:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
         """Apply this policy to `model` and return `(quant_groups, fp32_groups, emb_ids, norm_ids)`."""
         from ..grouping import split_zipsr_param_groups
-
         prof = self.resolve_profile()
         pats = (
             self.exempt_cautious_patterns
@@ -274,21 +232,15 @@ class GroupingPolicy:
             param_overrides=param_overrides,
             profile=prof,
         )
-
-
 _SSM_CONTEXT_TOKENS: frozenset[str] = frozenset({"mamba", "ssm", "mixer", "deltanet", "gdn", "linear_attn"})  # fmt: skip
 _MOE_ROUTER_CONTEXT_TOKENS: frozenset[str] = frozenset({"moe", "experts", "routed_experts", "block_sparse_moe", "sparse_moe", "feed_forward", "mlp"})  # fmt: skip
 _SSM_TIER2_TOKENS: tuple[str, ...] = ("conv1d", "q_conv1d", "k_conv1d", "v_conv1d", "in_proj_a", "in_proj_b", "a_proj", "b_proj")  # fmt: skip
-
-
 def is_ssm_fp32_param_name(name: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     """Match Tier-1 SSM/GDN/Mamba2 scalars (`a_log`, `dt_bias`, and context-scoped `.d`)."""
     if name_matches_segments(name, profile.ssm_fp32_tokens):
         return True
     segs = tuple(s for s in str(name).lower().split(".") if s)
     return bool(segs and segs[-1] == "d" and any(s in _SSM_CONTEXT_TOKENS for s in segs[:-1]))
-
-
 def is_moe_router_param_name(name: str) -> bool:
     """Match Tier-1 MoE router params without catching dense MLP `gate_proj` weights."""
     segs = tuple(s for s in str(name).lower().split(".") if s)
@@ -297,8 +249,6 @@ def is_moe_router_param_name(name: str) -> bool:
     if len(segs) >= 2 and segs[-2] == "router" and segs[-1] in ("weight", "bias"):
         return True
     return bool(len(segs) >= 3 and segs[-2] == "gate" and segs[-1] in ("weight", "bias") and any(s in _MOE_ROUTER_CONTEXT_TOKENS for s in segs[:-2]))  # fmt: skip
-
-
 def is_moe_router_2d_param(name: str, param: torch.Tensor) -> bool:
     """Match 2D `[E, d]` MoE `gate`/`router` weights for FP32 promotion and Cautious exemption."""
     if param.ndim != 2 or min(int(param.shape[0]), int(param.shape[1])) > 256:
@@ -311,13 +261,9 @@ def is_moe_router_2d_param(name: str, param: torch.Tensor) -> bool:
     if segs[-1] == "router" or (segs[-1] == "gate" and any(s in _MOE_ROUTER_CONTEXT_TOKENS for s in segs[:-1])):  # fmt: skip
         return True
     return is_moe_router_param_name(name)
-
-
 def is_ssm_tier2_param_name(name: str) -> bool:
     """Match Tier-2 SSM conv1d / narrow gating projections (default FP32 state, opt-in FP32 weight)."""
     return name_matches_segments(name, _SSM_TIER2_TOKENS)
-
-
 def name_matches_segments(name: str, patterns: Sequence[str]) -> bool:
     """Exact dot-separated segment slice matching (never raw substring on `'gate'`)."""
     segs = tuple(seg for seg in str(name).lower().split(".") if seg)
@@ -330,22 +276,14 @@ def name_matches_segments(name: str, patterns: Sequence[str]) -> bool:
                 if segs[i : i + m] == pat_segs:
                     return True
     return False
-
-
 def is_conv_segment(seg: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     s = seg.lower()
     return s in profile.conv_name_tokens or s.endswith(profile.conv_suffixes)
-
-
 def is_inside_repeating_block(name: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     return any(seg in profile.repeating_block_tokens for seg in str(name).lower().split("."))
-
-
 def is_adaln_module(module: nn.Module, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     toks = _dedup_tuple(_ADALN_CLASS_SUBSTRINGS, profile.adaln_class_prefixes)
     return any(cname.lstrip("_").startswith(tok) for cname in _orig_class_names(module) for tok in toks)  # fmt: skip
-
-
 def is_1d_norm_module(module: nn.Module, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     if isinstance(module, _NORM_TYPES):
         return True
@@ -353,32 +291,24 @@ def is_1d_norm_module(module: nn.Module, profile: ArchProfile = _DEFAULT_PROFILE
         if cls_name in profile.norm_class_names or "RMSNorm" in cls_name or "LayerNorm" in cls_name:
             return True
     return False
-
-
 def is_embedding_module(
     module: nn.Module, name: str = "", profile: ArchProfile = _DEFAULT_PROFILE
 ) -> bool:
     if isinstance(module, nn.Embedding):
         return True
     return bool(name) and name_matches_segments(name, profile.embed_module_tokens)
-
-
 def is_modality_fp32_param_name(name: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     if name_matches_segments(name, profile.modality_fp32_tokens):
         return True
     return not is_inside_repeating_block(name, profile) and name_matches_segments(
         name, profile.head_only_modality_fp32_tokens
     )
-
-
 def is_norm_param_name(name: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     if name_matches_segments(name, profile.norm_name_tokens):
         return True
     segs = tuple(seg for seg in str(name).lower().split(".") if seg)
     cand = segs[-2:] if len(segs) >= 2 else segs
     return any(seg.endswith(profile.norm_suffixes) for seg in cand)
-
-
 def is_conv_param_name(
     name: str, param: torch.Tensor, profile: ArchProfile = _DEFAULT_PROFILE
 ) -> bool:
@@ -407,8 +337,6 @@ def is_conv_param_name(
         and segs[-2] not in ("in_proj", "out_proj")
         and any(is_conv_segment(seg, profile) for seg in segs[:-1])
     )
-
-
 def is_moe_grouped_tensor(
     name: str,
     param: torch.Tensor,
@@ -442,8 +370,6 @@ def is_moe_grouped_tensor(
     if any(seg.startswith(profile.moe_grouped_prefixes) for seg in segs):
         return True
     return any(seg in profile.moe_grouped_leaf_tokens for seg in segs[-2:])
-
-
 def name_matches_exempt_cautious(
     name: str, patterns: Sequence[str], profile: ArchProfile = _DEFAULT_PROFILE
 ) -> bool:
@@ -462,8 +388,6 @@ def name_matches_exempt_cautious(
         and segs[-1] in ("weight", "bias")
         and is_conv_segment(segs[-2], profile)
     )
-
-
 def collect_module_maps(
     model: nn.Module, profile: ArchProfile = _DEFAULT_PROFILE
 ) -> tuple[dict[int, nn.Module], set[int], set[int]]:
@@ -481,10 +405,7 @@ def collect_module_maps(
             if is_conv_mod:
                 conv_ids.add(pid)
     return param_module_map, conv_ids, adaln_ids
-
-
 EMB_ROWV_BLOCK_C: int = 128
-
 SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("4bit", "fp32", "row_v_int8_m")
 EMB_STATE_MODE_ALIASES: dict[str, str] = {
     "row_v_fp32_m_int8": "row_v_int8_m",
@@ -496,8 +417,6 @@ RLVR_PRESET_DEFAULTS: dict[str, Any] = {
     "use_cautious": False,
     "emb_state_mode": "row_v_int8_m",
 }
-
-
 def normalize_emb_state_mode(
     emb_state_mode: str | None,
     *,
@@ -519,8 +438,6 @@ def normalize_emb_state_mode(
             f"emb_state_mode={emb_state_mode!r}"
         )
     return canonical, (canonical == "fp32")
-
-
 def resolve_preset(
     preset: str | None,
     *,
@@ -545,8 +462,6 @@ def resolve_preset(
         RLVR_PRESET_DEFAULTS["use_cautious"] if use_cautious is None else bool(use_cautious),
         RLVR_PRESET_DEFAULTS["emb_state_mode"] if emb_state_mode is None else emb_state_mode,
     )
-
-
 __all__ = [
     "CONV_MODULES", "EMB_ROWV_BLOCK_C", "EMB_STATE_MODE_ALIASES", "RLVR_PRESET_DEFAULTS",
     "SUPPORTED_EMB_STATE_MODES", "SUPPORTED_PRESETS", "ArchProfile", "GroupingPolicy",

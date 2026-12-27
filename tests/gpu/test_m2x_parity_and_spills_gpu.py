@@ -28,7 +28,7 @@ from zipsr_adamw.cli.convert import main as convert_main
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
-from zipsr_adamw.kernels.muon_int8 import (
+from zipsr_adamw.integrations.muon_int8_triton import (
     _muon_bf16_sr_writeback_kernel,
     _muon_int8_momentum_prepare_kernel,
     launch_muon_bf16_sr_writeback,

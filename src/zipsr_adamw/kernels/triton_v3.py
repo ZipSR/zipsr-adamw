@@ -1,28 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Thin launcher & compatibility shim over the unified single Triton device core (`R1`).
-
 All GPU step math lives strictly in `zipsr_adamw.kernels.step_device` and the
 addressing shells live in `zipsr_adamw.kernels.shells`.
 """
-
 from __future__ import annotations
-
 from typing import Any
-
 import torch
-
 from ..core.primitives import to_signed_i64
 from ..core.primitives import unwrap_local as _unwrap_plain_tensor
 from ..quant import ADAMW4BIT_BLOCK_SIZE
@@ -86,7 +69,6 @@ from .step_device import (
 from .step_device import (
     _zipsr_adamw_block_step_device as _zipsr_v3_tile_update,
 )
-
 __all__ = [
     "BackendProfile", "DEFAULT_BLOCKS_PER_PROGRAM", "TRITON_ZIPSR_AVAILABLE",
     "WEIGHT_MODE_BF16_INT8_KAHAN", "WEIGHT_MODE_BF16_RTN_ECO050", "WEIGHT_MODE_BF16_SR_NOECO",
@@ -103,16 +85,10 @@ __all__ = [
     "triton_launch_kwargs", "validate_triton_kernel_dtypes",
     "zipsr_adamw_4bit_multitensor_v3_kernel", "zipsr_adamw_4bit_single_v3_kernel",
 ]  # fmt: skip
-
-
 def _supports_hip_launch_kwarg(kernel_fn: Any, name: str) -> bool:
     return _backend._supports_hip_launch_kwarg(kernel_fn, name, available=TRITON_ZIPSR_AVAILABLE)
-
-
 def _supports_maxnreg(kernel_fn: Any) -> bool:
     return _backend._supports_maxnreg(kernel_fn, available=TRITON_ZIPSR_AVAILABLE)
-
-
 def triton_launch_kwargs(
     device: torch.device | str,
     *,
@@ -131,8 +107,6 @@ def triton_launch_kwargs(
         kernel_fn=kernel_fn,
         available=TRITON_ZIPSR_AVAILABLE,
     )
-
-
 def launch_zipsr_single_step(
     p: torch.Tensor,
     g: torch.Tensor,
@@ -190,7 +164,6 @@ def launch_zipsr_single_step(
     v_q_plain = _unwrap_plain_tensor(v_q)
     v_sc_plain = _unwrap_plain_tensor(v_scale)
     validate_triton_kernel_dtypes(p_plain, g_plain, strict=True)
-
     n_el = p_plain.numel()
     if n_el == 0 or (n_el % ADAMW4BIT_BLOCK_SIZE) != 0:
         raise ValueError(
@@ -214,7 +187,6 @@ def launch_zipsr_single_step(
     )
     if kahan is not None and k_plain.numel() != n_el:
         raise ValueError(f"Kahan buffer numel mismatch: expected {n_el}, got {k_plain.numel()}.")
-
     has_lr_scale = lr_scale is not None
     lr_scale_t = (
         lr_scale.to(device=p_plain.device, dtype=torch.float32).reshape(())
@@ -272,7 +244,6 @@ def launch_zipsr_single_step(
             normalize_cautious_max_scale(cautious_max_scale),
         )  # fmt: skip
         return
-
     if int(epilogue) == EPILOGUE_MONITOR:
         grid = (triton.cdiv(n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp),)
         zipsr_adamw_4bit_single_v3_kernel[grid](
@@ -306,8 +277,6 @@ def launch_zipsr_single_step(
         eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
         normalize_cautious_max_scale(cautious_max_scale),
     )  # fmt: skip
-
-
 def launch_zipsr_multitensor_step(
     bucket: dict[str, Any],
     *,
@@ -364,7 +333,6 @@ def launch_zipsr_multitensor_step(
                 cautious_max_scale=cautious_max_scale,
             )  # fmt: skip
         return
-
     if not TRITON_ZIPSR_AVAILABLE:
         raise RuntimeError("Triton is not installed; use the PyTorch CPU/eager fallback.")
     is_cap = bool(capturable)

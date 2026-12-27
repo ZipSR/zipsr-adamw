@@ -1,25 +1,10 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """CLI entrypoint for `zipsr-export-delta` (export and apply/merge checkpoint deltas)."""
-
 from __future__ import annotations
-
 import argparse
 import json
 import sys
 from collections.abc import Sequence
-
 _DELTA_FORMATS: tuple[str, ...] = (
     "peft-lora",
     "diffusers-lora",
@@ -29,8 +14,6 @@ _DELTA_FORMATS: tuple[str, ...] = (
     "lora-sparse",
 )
 _COMFY_PREFIXES: tuple[str, ...] = ("flux", "flux2", "wan", "sdxl", "dit")
-
-
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="zipsr-export-delta",
@@ -132,13 +115,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow unsafe weights_only=False loading for legacy .pt checkpoints.",
     )
     return p
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     from ..sync.checkpoint_delta import apply_delta, export_delta
-
     if args.apply:
         if not args.delta:
             parser.error("--delta is required when --apply is set.")
@@ -162,7 +142,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         return 0
-
     if not args.ft:
         parser.error("--ft is required in export mode (or pass --apply).")
     targets = (
@@ -201,7 +180,5 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     print(json.dumps(summary, indent=2))
     return 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

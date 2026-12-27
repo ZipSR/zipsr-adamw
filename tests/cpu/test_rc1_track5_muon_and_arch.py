@@ -217,9 +217,6 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
     assert "ZipSRWeightSync" in zipsr_adamw._COMPAT_EXPORTS
     assert hasattr(zipsr_adamw, "ZipSRWeightSync")
     for sym in (
-        "DualPagedMoEHandle",
-        "ExpertLRUCache",
-        "attach_dual_paged_moe_hooks",
         "sr_cast_fp32_to_bf16",
         "default_moe_weight_mapper",
         "FlattenedTensorMetadata",
@@ -229,7 +226,7 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
         assert sym in zipsr_adamw._COMPAT_EXPORTS
         assert hasattr(zipsr_adamw, sym)
 
-    import zipsr_adamw.kernels.muon_int8 as muon_k
+    import zipsr_adamw.integrations.muon_int8_triton as muon_k
 
     for ksym in (
         "MUON_INT8_BLOCK_SIZE",
@@ -258,7 +255,7 @@ def test_rt20_19_lazy_imports_and_public_all_exports(tmp_path: Path) -> None:
     env["PYTHONPATH"] = os.pathsep.join([str(stub_dir), src_dir])
     code = (
         "import sys; "
-        "import zipsr_adamw, zipsr_adamw.integrations, zipsr_adamw.staging.adapters.axolotl; "
+        "import zipsr_adamw, zipsr_adamw.integrations; "
         "assert 'axolotl' not in sys.modules; "
         "assert 'torchao' not in sys.modules; "
         "print('LAZY_OK', len(zipsr_adamw.__all__))"

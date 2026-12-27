@@ -20,7 +20,7 @@ import threading
 import pytest
 import torch
 
-from zipsr_adamw.integrations.muon_ref import _muon_bf16_sr_writeback_ref
+from zipsr_adamw.integrations.muon_int8_triton import _muon_bf16_sr_writeback_ref
 from zipsr_adamw.kernels import epilogue_delta_ema as tde
 from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, scan_kernel_spills
 from zipsr_adamw.kernels.epilogue_delta_ema import (
@@ -30,7 +30,7 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     DeltaBuffers,
     allocate_delta_buffers,
 )
-from zipsr_adamw.kernels.muon_int8 import (
+from zipsr_adamw.integrations.muon_int8_triton import (
     MUON_INT8_BLOCK_SIZE,
     _muon_bf16_sr_writeback_kernel,
     launch_muon_bf16_sr_writeback,

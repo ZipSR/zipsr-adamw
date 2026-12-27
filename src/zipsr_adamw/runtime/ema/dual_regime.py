@@ -1,26 +1,10 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Pure-Python dual-regime KKT tail-averaging solver and hysteresis tail-switch controller."""
-
 from __future__ import annotations
-
 import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
-
-
 def _sr_variance_proxy(rho: float | None) -> float:
     """Bounded Bernoulli BF16-SR variance factor `<= 0.25` (constant `0.25` when `rho` absent)."""
     if rho is None:
@@ -31,8 +15,6 @@ def _sr_variance_proxy(rho: float | None) -> float:
     if not math.isfinite(r_f) or r_f < 0.0:
         raise ValueError(f"rho must be finite and >= 0.0, got {rho!r}.")
     return min(r_f * max(1.0 - r_f, 0.25), 0.25)
-
-
 def _validate_kkt_inputs(
     etas: Iterable[float],
     rhos: Iterable[float] | None,
@@ -63,8 +45,6 @@ def _validate_kkt_inputs(
             if not math.isfinite(r_v) or r_v < 0.0:
                 raise ValueError(f"All rhos must be finite and >= 0.0, got {r_v!r}.")
     return eta_list, rho_list, float(lambda_sr), float(kappa_d), int(bisection_iters)
-
-
 def _bisect_kkt_threshold(
     b_vals: list[float], v_vals: list[float], kap_f: float, n_it: int
 ) -> float:
@@ -75,7 +55,6 @@ def _bisect_kkt_threshold(
             if rem > 0.0:
                 acc += (rem * b_i) / v_i
         return c_val - kap_f * acc
-
     lo, hi = 0.0, 1.0
     while _g(hi) < 0.0:
         hi *= 2.0
@@ -88,8 +67,6 @@ def _bisect_kkt_threshold(
         else:
             hi = mid
     return 0.5 * (lo + hi)
-
-
 def _build_dual_regime_bv(
     eta_list: list[float], rho_list: list[float] | None, lam_f: float
 ) -> tuple[list[float], list[float]]:
@@ -106,8 +83,6 @@ def _build_dual_regime_bv(
         for i in range(t_len)
     ]
     return b_vals, v_vals
-
-
 def solve_dual_regime_kkt(
     etas: Iterable[float],
     rhos: Iterable[float] | None = None,
@@ -123,16 +98,12 @@ def solve_dual_regime_kkt(
     b_vals, v_vals = _build_dual_regime_bv(eta_list, rho_list, lam_f)
     c_star = _bisect_kkt_threshold(b_vals, v_vals, kap_f, n_it)
     return _normalize_kkt(b_vals, v_vals, c_star), c_star
-
-
 def _normalize_kkt(b_vals: list[float], v_vals: list[float], c_star: float) -> list[float]:
     u_vals = [max(0.0, 1.0 - c_star * b_i) / v_i for b_i, v_i in zip(b_vals, v_vals, strict=True)]
     u_sum = sum(u_vals)
     if not (math.isfinite(u_sum) and u_sum > 0.0):
         raise ValueError(f"Dual-regime KKT normalization invalid: u_sum={u_sum!r}.")
     return [u / u_sum for u in u_vals]
-
-
 def solve_dual_regime_weights(
     etas: Iterable[float],
     rhos: Iterable[float] | None = None,
@@ -146,8 +117,6 @@ def solve_dual_regime_weights(
         etas, rhos, lambda_sr=lambda_sr, kappa_d=kappa_d, bisection_iters=bisection_iters
     )
     return weights
-
-
 def _swa_dual_regime_sr_weight(
     _update_idx: int,
     _progress: float | None,
@@ -172,12 +141,9 @@ def _swa_dual_regime_sr_weight(
     if not (math.isfinite(denom) and denom > 0.0):
         raise ValueError(f"swa_weight_mode='dual_regime_sr' denominator invalid: {denom!r}.")
     return 1.0 / denom
-
-
 @dataclass
 class TailSwitchController:
     """CPU-only hysteresis state machine switching `IDLE <-> TAIL_ACTIVE` from Slot-11 `rho_t`."""
-
     lambda_sr: float = 0.04
     rho_enter: float = 0.50
     rho_exit: float = 0.65
@@ -189,7 +155,6 @@ class TailSwitchController:
     rho_hat: float | None = None
     consec_count: int = 0
     events: list[dict[str, Any]] = field(default_factory=list)
-
     def __post_init__(self) -> None:
         self.patience = max(1, int(self.patience))
         if not (0.0 <= self.rho_enter < self.rho_exit and math.isfinite(self.rho_exit)):
@@ -202,7 +167,6 @@ class TailSwitchController:
             raise ValueError(
                 f"Invalid tail_ema_alpha={self.ema_alpha!r} or dual_regime_lambda_sr={self.lambda_sr!r}."
             )
-
     def observe(
         self,
         rho_t: float | None,
@@ -248,12 +212,9 @@ class TailSwitchController:
                 {"event": "TAIL_ACTIVE->IDLE", "step": step, "rho_hat": self.rho_hat}
             )
         return self.state
-
-
 def reset_ema_tail_window(ema: Any) -> None:
     """Clear host-side EMA/SWA/window tail accumulators (`0 B` GPU VRAM)."""
     from .aggregators import PolyakWindowAggregator, WeightedSWAAggregator
-
     ema.wait()
     ema.num_updates = 0
     agg = ema._aggregator
@@ -270,23 +231,17 @@ def reset_ema_tail_window(ema: Any) -> None:
         agg.window_nonfinite.clear()
         return
     import torch
-
     from ...core.primitives import unwrap_local
-
     with torch.no_grad():
         for name, p in ema._params_by_name.items():
             p_loc = unwrap_local(p)
             if p_loc.numel() > 0 and name in agg.shadows:
                 agg.shadows[name].copy_(p_loc.detach().to(device="cpu", dtype=torch.float32))
-
-
 class DualRegimeTailMixin:
     """Mixin adding Slot-11 hysteresis auto tail-switch while keeping `HostPolyakEMA` slim."""
-
     _tail_ctrl: TailSwitchController | None
     call_count: int
     _last_step: int
-
     def enable_auto_tail_switch(
         self,
         *,
@@ -307,26 +262,20 @@ class DualRegimeTailMixin:
             tail_ema_alpha,
         )
         return self
-
     @property
     def tail_state(self) -> str:
         return "MANUAL" if self._tail_ctrl is None else self._tail_ctrl.state
-
     @property
     def tail_active(self) -> bool:
         return True if self._tail_ctrl is None else self._tail_ctrl.active
-
     @property
     def rho_hat(self) -> float | None:
         return None if self._tail_ctrl is None else self._tail_ctrl.rho_hat
-
     @property
     def tail_switch_events(self) -> list[dict[str, Any]]:
         return [] if self._tail_ctrl is None else self._tail_ctrl.events
-
     def reset_tail_window(self) -> None:
         reset_ema_tail_window(self)
-
     def observe_tail_telemetry(
         self, rho_t: float | None, sub_ulp_ratio: float | None = None, *, step: int | None = None
     ) -> str:
@@ -335,7 +284,6 @@ class DualRegimeTailMixin:
         return self._tail_ctrl.observe(
             rho_t, sub_ulp_ratio, step=step, on_reset=self.reset_tail_window
         )
-
     def _gate_tail_update(
         self, step: int | None, rho_t: float | None, sub_ulp_ratio: float | None
     ) -> tuple[bool, float | None, float]:

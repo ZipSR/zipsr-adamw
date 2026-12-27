@@ -34,14 +34,14 @@ from zipsr_adamw.kernels.plugin_api import (
     unregister_kernel_backend,
 )
 from zipsr_adamw.quant import NF4_LEVELS_TUPLE
-from zipsr_adamw.runtime.fp8_cache import (
+from zipsr_adamw.runtime.epilogue_plugins import (
     attach_torchao_fp8_epilogue,
 )
 from zipsr_adamw.runtime.fp8_te import (
     attach_te_fp8_epilogue,
 )
 from zipsr_adamw.runtime.presets import FastFullFTBundle
-from zipsr_adamw.runtime.target_ema import attach_target_encoder_ema_epilogue
+from zipsr_adamw.runtime.epilogue_plugins import attach_target_encoder_ema_epilogue
 from zipsr_adamw.sync.bridges import (
     apply_vllm_sparse_patch,
     build_vllm_sparse_patch_payload,

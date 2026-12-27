@@ -1,47 +1,20 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Core trainer bridges and optimizer factories (Accelerate, HF Trainer, TailSwitch, TorchTitan)."""
-
 from __future__ import annotations
-
 import math
-import re
 import warnings
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
-
 import torch
 import torch.nn as nn
-
 from ..controller import ZipsrEmb32StepController
 from ..core.primitives import is_dtensor as _is_dtensor
-from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, split_zipsr_param_groups
+from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
 from ..losses.chunked_ce import _is_plain_linear, chunked_linear_cross_entropy
 from ..optim import ZipSRAdamW
-from ..quant import ADAMW4BIT_BLOCK_SIZE
 from ..runtime.builder import build_zipsr_adamw
-
-
 class AccelerateZipSRBridge:
-    """Thin adapter connecting `accelerate.Accelerator` to `ZipsrEmb32StepController`.
-
-    Avoids dropped sync-step gradients, clips `_transient_grad_overrides` in-place via
-    `controller.clip_grads()`, and fails closed if multi-process transient FP32 accumulation
-    is enabled without `DDPTransientFP32GradController` (`P0-05`).
-    """
-
+    """Thin adapter connecting `accelerate.Accelerator` to `ZipsrEmb32StepController`."""
     def __init__(
         self,
         accelerator: Any,
@@ -57,14 +30,11 @@ class AccelerateZipSRBridge:
         self.controller = controller
         self.max_grad_norm = max_grad_norm
         self._last_norm: torch.Tensor | None = None
-
     @property
     def sync_gradients(self) -> bool:
         return bool(getattr(self.accelerator, "sync_gradients", True))
-
     def _num_processes(self) -> int:
         return int(getattr(self.accelerator, "num_processes", 1) or 1)
-
     def _guard_multiprocess_transient(self) -> None:
         if (
             self.controller is not None
@@ -77,7 +47,6 @@ class AccelerateZipSRBridge:
                 "requires DDPTransientFP32GradController so no_sync() microsteps are not mixed "
                 "with an already all-reduced sync microstep gradient."
             )
-
     def clip_grad_norm_(self, max_norm: float | None = None) -> torch.Tensor | None:
         """Clip gradients (including BF16 `_transient_grad_overrides`) when `sync_gradients=True`."""
         if not self.sync_gradients:
@@ -106,13 +75,11 @@ class AccelerateZipSRBridge:
         else:
             self._last_norm = torch.nn.utils.clip_grad_norm_(params, float(cap))
         return self._last_norm
-
     def after_backward(self) -> None:
         """Fold native grads into transient FP32 buffer on every microstep (incl. sync step)."""
         if self.controller is not None and self.controller.use_transient_fp32_grad:
             self._guard_multiprocess_transient()
             self.controller.accumulate_from_native_grads(clear_native_grads=not self.sync_gradients)
-
     def step(self, *, max_norm: float | None = None, set_to_none: bool = True) -> bool:
         """Clip and step optimizer strictly on `sync_gradients=True` boundaries."""
         if not self.sync_gradients:
@@ -126,18 +93,9 @@ class AccelerateZipSRBridge:
         if self.controller is not None:
             self.controller.release_transient_grads(clear_native_grads=set_to_none)
         return True
-
-
 _WARNED_SOFTCAP_FALLBACK: set[int] = set()
-
-
 def resolve_base_and_lm_head(model: nn.Module) -> tuple[nn.Module, nn.Linear] | None:
-    """Unwrap DDP/FSDP2/PEFT wrappers to locate `(backbone, lm_head)` without allocating logits.
-
-    Fails closed (returns `None`) for custom/non-Linear heads (including PEFT `lora.Linear` and
-    quantized heads), sharded `DTensor` `lm_head.weight`, or models declaring
-    `final_logit_softcapping` or non-unit `logit_scale` / `logits_scaling`.
-    """
+    """Unwrap DDP/FSDP2/PEFT wrappers to locate `(backbone, lm_head)` without allocating ..."""
     raw = model.module if hasattr(model, "module") else model
     if hasattr(raw, "get_base_model") and callable(raw.get_base_model):
         inner = raw.get_base_model()
@@ -177,8 +135,6 @@ def resolve_base_and_lm_head(model: nn.Module) -> tuple[nn.Module, nn.Linear] | 
             )
         return None
     return backbone, lm_head
-
-
 def compute_chunked_ce_loss(
     model: nn.Module,
     inputs: dict[str, Any],
@@ -210,15 +166,11 @@ def compute_chunked_ce_loss(
         chunk_size=chunk_size,
         reduction="mean",
     )
-
-
 class ZipSRTrainerMixin:
     """Shared HF `Trainer` / `LLaMA-Factory` mixin attaching `ZipSRAdamW` + optional chunked CE."""
-
     zipsr_optimizer_overrides: dict[str, Any] | None = None
     zipsr_chunked_ce: bool = False
     zipsr_chunked_ce_chunk_size: int = 2048
-
     def create_optimizer(self) -> Any:
         if getattr(self, "optimizer", None) is None:
             factory = ZipSROptimizerFactory(
@@ -231,7 +183,6 @@ class ZipSRTrainerMixin:
             )
             self.optimizer = factory(self.model, self.args)  # type: ignore[attr-defined]
         return self.optimizer
-
     def compute_loss(
         self,
         model: nn.Module,
@@ -254,8 +205,6 @@ class ZipSRTrainerMixin:
             return_outputs=return_outputs,
             num_items_in_batch=num_items_in_batch,
         )
-
-
 def make_zipsr_factory(
     model: nn.Module | None = None,
     *,
@@ -287,14 +236,7 @@ def make_zipsr_factory(
     expert_chunked_3d: bool = False,
     lazy_expert_step: bool = True,
 ) -> tuple[type[ZipSRAdamW], dict[str, Any]] | ZipSRAdamW:
-    """Build a model-aware `ZipSRAdamW`, or return `(ZipSRAdamW, kwargs)` when `model is None`.
-
-    IMPORTANT: Hugging Face `Trainer(optimizer_cls_and_kwargs=...)` passes neither `model` nor
-    parameter names to `Optimizer.__init__`, so `model=None` cannot promote embeddings/norms to
-    FP32 or exempt embeddings/routers/untied `lm_head` from Cautious masking by name. For full
-    Emb32/LN32 and untied-head protection, pass `optimizers=(make_zipsr_factory(model, ...), None)`
-    or override `Trainer.create_optimizer(self)` (`P0-06`).
-    """
+    """Build a model-aware `ZipSRAdamW`, or return `(ZipSRAdamW, kwargs)` when `model is ..."""
     kwargs: dict[str, Any] = {
         "mode": mode,
         "lr": float(lr),
@@ -327,7 +269,6 @@ def make_zipsr_factory(
             stacklevel=2,
         )
         return ZipSRAdamW, kwargs
-
     bundle = build_zipsr_adamw(
         model,
         promote_embeddings=promote_embeddings,
@@ -341,18 +282,10 @@ def make_zipsr_factory(
         **kwargs,
     )
     return bundle.optimizer
-
-
 class ZipSROptimizerFactory:
-    """Axolotl / custom-builder double-call factory (`cls()(model, training_args, **kwargs)`).
-
-    Do NOT pass `ZipSROptimizerFactory` as `optimizer_cls` to HF `Trainer(optimizer_cls_and_kwargs=...)`:
-    HF passes a `list[dict]` of parameter groups instead of an `nn.Module`.
-    """
-
+    """Axolotl / custom-builder double-call factory (`cls()(model, training_args, **kwarg..."""
     def __init__(self, **defaults: Any) -> None:
         self._defaults = dict(defaults)
-
     def __call__(
         self,
         model: nn.Module,
@@ -389,24 +322,16 @@ class ZipSROptimizerFactory:
             **cfg,
         )
         return bundle.optimizer
-
-
 if TYPE_CHECKING:
-
     class _BaseTrainerCallback:
         pass
 else:
     try:
         from transformers import TrainerCallback as _BaseTrainerCallback
     except ImportError:
-
         class _BaseTrainerCallback:
             """Fallback base when `transformers` is not installed."""
-
-
 _ALLOWED_TARGET_MODES: tuple[str, ...] = ("bf16_sr_noeco", "bf16_int8_kahan")
-
-
 def _validate_opt_bound(name: str, val: float | None, *, allow_zero: bool, allow_one: bool) -> float | None:  # fmt: skip
     if val is None:
         return None
@@ -420,8 +345,6 @@ def _validate_opt_bound(name: str, val: float | None, *, allow_zero: bool, allow
         hi_br = "]" if allow_one else ")"
         raise ValueError(f"{name} must be finite in {lo_br}0.0, 1.0{hi_br}, got {val!r}.")
     return f_val
-
-
 def _unwrap_zipsr_optimizer(optimizer: Any) -> Any | None:
     """Walk Accelerate / FSDP / offload wrappers (cycle-safe) to find switchable ZipSR optimizer."""
     cur = optimizer
@@ -438,8 +361,6 @@ def _unwrap_zipsr_optimizer(optimizer: Any) -> Any | None:
                 break
         cur = nxt
     return None
-
-
 def _read_current_lr(lr_scheduler: Any, optimizer: Any) -> float | None:
     raw: Any = None
     if lr_scheduler is not None and callable(getattr(lr_scheduler, "get_last_lr", None)):
@@ -457,16 +378,8 @@ def _read_current_lr(lr_scheduler: Any, optimizer: Any) -> float | None:
         return None
     f_val = float(raw.item()) if callable(getattr(raw, "item", None)) else float(raw)
     return f_val if (math.isfinite(f_val) and f_val >= 0.0) else None
-
-
 class ZipSRTailSwitchCallback(_BaseTrainerCallback):
-    """Idempotent WSD cooldown mode-switcher & optional `HostPolyakEMA` tail driver.
-
-    `switch_at_fraction` and `switch_at_lr_ratio` combine via logical `OR` semantics:
-    the first trigger satisfied after warmup switches `opt.mode` once. `_peak_lr` is
-    tracked purely in memory (not serialized into trainer checkpoints).
-    """
-
+    """Idempotent WSD cooldown mode-switcher & optional `HostPolyakEMA` tail driver."""
     def __init__(
         self,
         target_mode: str = "bf16_int8_kahan",
@@ -502,7 +415,6 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
         self._monitor_hits: int = 0
         self._last_monitor_step: float | None = None
         self.last_switch_report: dict[str, Any] | None = None
-
     def _check_monitor_trigger(self, opt: Any, progress: float | None, max_steps: int) -> bool:
         if self.switch_at_sub_ulp_ratio is None and self.switch_at_flip_ratio_below is None:
             return False
@@ -533,7 +445,6 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
         )
         self._monitor_hits = (self._monitor_hits + 1) if (hit_sub or hit_flip) else 0
         return self._monitor_hits >= self.monitor_patience
-
     def on_step_end(
         self,
         args: Any,
@@ -551,7 +462,6 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
         cur_lr = _read_current_lr(lr_scheduler, opt if opt is not None else optimizer)
         if cur_lr is not None and cur_lr > self._peak_lr:
             self._peak_lr = cur_lr
-
         if opt is not None and not self._switched:
             if opt.mode == self.target_mode:
                 self._switched = True
@@ -562,7 +472,6 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
                 if by_frac or by_lr or by_monitor:
                     self.last_switch_report = opt.switch_mode(self.target_mode)
                     self._switched = True
-
         if self.ema is not None and step >= 1:
             in_window = self.ema_start_fraction is None or (progress is not None and progress >= self.ema_start_fraction)  # fmt: skip
             lr_max = self._peak_lr if self._peak_lr > 0.0 else None
@@ -574,219 +483,12 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
             if in_window and progress_ok and lr_ok:
                 self.ema.update(step=step, progress=progress, lr=cur_lr, lr_max=lr_max)
         return control
-
-
-def _check_supported_accelerator() -> None:
-    if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "current_accelerator"):
-        acc = torch.accelerator.current_accelerator()
-        if acc is not None and acc.type not in ("cuda", "xpu", "cpu"):
-            raise RuntimeError(
-                f"ZipSRTitanOptimizer currently supports 'cuda' (incl. ROCm), 'xpu', and 'cpu', got {acc.type!r}. "
-                "For Apple Silicon MPS, install `pip install zipsr-mlx`."
-            )
-
-
-@dataclass(kw_only=True, slots=True)
-class ZipSRTitanConfig:
-    """Configuration mirroring TorchTitan `BaseOptimizer.Config`."""
-
-    pattern: str = ".*"
-    lr: float = 3e-4
-    betas: tuple[float, float] = (0.9, 0.95)
-    eps: float = 1e-8
-    weight_decay: float = 0.1
-    mode: str = "bf16_sr_noeco"
-    use_cautious: bool = True
-    cautious_2d_only: bool = True
-    exempt_cautious_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
-    promote_embeddings: bool = True
-    promote_norms: bool = True
-    m_nf4_sr: bool = False
-    emb_state_fp32: bool = False
-    eco_ef_gain: float | None = None
-    eco_ef_cap: float = 0.15
-    use_l1_lut: bool = True
-    use_triton: bool = True
-    capturable: bool = False
-    global_seed: int = 0
-    state_format: str = "auto"
-    block_size: int = ADAMW4BIT_BLOCK_SIZE
-    expert_chunked_3d: bool = False
-    lazy_expert_step: bool = True
-
-    def build(
-        self,
-        *,
-        params: Iterable[dict[str, Any]] | Iterable[torch.Tensor],
-        parallelism_context: Any | None = None,
-    ) -> ZipSRTitanOptimizer:
-        return ZipSRTitanOptimizer(
-            self,
-            params=params,
-            parallelism_context=parallelism_context,
-        )
-
-
-class ZipSRTitanOptimizer(ZipSRAdamW):
-    """`ZipSRAdamW` subclass conforming to TorchTitan's `BaseOptimizer` duck-type protocol."""
-
-    Config = ZipSRTitanConfig
-
-    def __init__(
-        self,
-        config: ZipSRTitanConfig,
-        *,
-        params: Iterable[dict[str, Any]] | Iterable[torch.Tensor],
-        parallelism_context: Any | None = None,
-    ) -> None:
-        _check_supported_accelerator()
-        self.config = config
-        self.parallelism_context = parallelism_context
-        rank = 0
-        sharded = False
-        if parallelism_context is not None:
-            rank = int(getattr(parallelism_context, "global_rank", 0) or 0)
-            sharded = bool(getattr(parallelism_context, "is_sharded", False))
-
-        super().__init__(
-            params,
-            lr=config.lr,
-            betas=config.betas,
-            eps=config.eps,
-            weight_decay=config.weight_decay,
-            mode=config.mode,
-            block_size=config.block_size,
-            use_cautious=config.use_cautious,
-            cautious_2d_only=config.cautious_2d_only,
-            m_nf4_sr=config.m_nf4_sr,
-            emb_state_fp32=config.emb_state_fp32,
-            eco_ef_gain=config.eco_ef_gain,
-            eco_ef_cap=config.eco_ef_cap,
-            use_triton=config.use_triton,
-            use_l1_lut=config.use_l1_lut,
-            capturable=config.capturable,
-            global_seed=config.global_seed,
-            sharded_optimizer=sharded,
-            rank=rank,
-            state_format=config.state_format,
-            expert_chunked_3d=config.expert_chunked_3d,
-            lazy_expert_step=config.lazy_expert_step,
-        )
-
-    def load_state_dict(
-        self,
-        state_dict: dict[str, Any],
-        *,
-        load_hparams: bool = False,
-        strict_meta: bool = False,
-        allow_dcp_stripped: bool = True,
-        _map_device: torch.device | None = None,
-    ) -> None:
-        """Default to TorchTitan `#6663` semantics (`load_hparams=False`, `strict_meta=False`)."""
-        super().load_state_dict(
-            state_dict,
-            load_hparams=load_hparams,
-            strict_meta=strict_meta,
-            allow_dcp_stripped=allow_dcp_stripped,
-            _map_device=_map_device,
-        )
-
-    def init_optim_state(self) -> None:
-        """Zero-step state materialization without bumping `step` (safe under `capturable=True`)."""
-        for g in self.param_groups:
-            cap = bool(g.get("capturable", self.capturable))
-            for p in g["params"]:
-                if p not in self.state or len(self.state[p]) == 0:
-                    use_fp32 = self._should_use_fp32_state(p, g)
-                    self.state[p] = self._init_param_state(
-                        p, g, use_fp32_state=use_fp32, capturable=cap
-                    )
-
-    def clip_grad_norm_4d(
-        self,
-        max_norm: float,
-        *,
-        norm_type: float = 2.0,
-        pp_mesh: Any | None = None,
-        foreach: bool | None = True,
-        error_if_nonfinite: bool = False,
-    ) -> torch.Tensor:
-        """Clip gradients across `HSDP + TP + EP + PP` meshes without replica double-counting."""
-        from ..distributed.mesh_ddp import clip_grad_norm_4d_mesh
-
-        params = [p for g in self.param_groups for p in g["params"]]
-        return clip_grad_norm_4d_mesh(
-            params,
-            max_norm,
-            norm_type=norm_type,
-            pp_mesh=pp_mesh,
-            foreach=foreach,
-            error_if_nonfinite=error_if_nonfinite,
-        )
-
-
-def clip_grad_norm_4d_mesh(*args: Any, **kwargs: Any) -> torch.Tensor:
-    """Lazy forwarding helper exposing `distributed.mesh4d.clip_grad_norm_4d_mesh`."""
-    from ..distributed.mesh_ddp import clip_grad_norm_4d_mesh as _impl
-
-    return _impl(*args, **kwargs)
-
-
-def match_titan_param_group(
-    model: torch.nn.Module,
-    config: ZipSRTitanConfig,
-) -> list[dict[str, Any]]:
-    """Split parameters matching `config.pattern` via `split_zipsr_param_groups`.
-
-    Returns a list of tagged parameter groups (`zipsr_emb`, `zipsr_norm`, `fp32_state`,
-    `cautious_exempt`, `param_names`, and `weight_decay=0.0` on 1D/norms/biases).
-    """
-    regex = re.compile(config.pattern)
-    matched_ids = {
-        id(p) for name, p in model.named_parameters() if p.requires_grad and regex.search(name)
-    }
-    if not matched_ids:
-        raise ValueError(f"ZipSRTitanConfig pattern {config.pattern!r} matched 0 parameters.")
-
-    quant_groups, fp32_groups, _emb_ids, _norm_ids = split_zipsr_param_groups(
-        model,
-        lr=config.lr,
-        weight_decay=config.weight_decay,
-        betas=config.betas,
-        eps=config.eps,
-        promote_embeddings=config.promote_embeddings,
-        promote_norms=config.promote_norms,
-        promote_dtypes=False,
-        emb_state_fp32=config.emb_state_fp32,
-        exempt_cautious_patterns=config.exempt_cautious_patterns,
-        block_size=config.block_size,
-    )
-    out: list[dict[str, Any]] = []
-    for grp in quant_groups + fp32_groups:
-        kept_params: list[torch.nn.Parameter] = []
-        kept_names: list[str] = []
-        for p, name in zip(grp["params"], grp["param_names"], strict=True):
-            if id(p) in matched_ids:
-                kept_params.append(p)
-                kept_names.append(name)
-        if kept_params:
-            g_copy = dict(grp)
-            g_copy["params"] = kept_params
-            g_copy["param_names"] = kept_names
-            out.append(g_copy)
-    return out
-
-
 __all__ = [
     "AccelerateZipSRBridge",
     "ZipSROptimizerFactory",
     "ZipSRTailSwitchCallback",
-    "ZipSRTitanConfig",
-    "ZipSRTitanOptimizer",
     "ZipSRTrainerMixin",
-    "clip_grad_norm_4d_mesh",
     "compute_chunked_ce_loss",
     "make_zipsr_factory",
-    "match_titan_param_group",
     "resolve_base_and_lm_head",
 ]

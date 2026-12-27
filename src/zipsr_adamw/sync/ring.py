@@ -1,28 +1,12 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Versioned delta ring buffer and CTRL-EPLB `SliceGuardTable` fencing."""
-
 from __future__ import annotations
-
 import threading
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
-
 import torch
-
 from .delta_math import (
     _VALID_DELTA_MODES,
     CHECKPOINT_LAYOUT,
@@ -45,12 +29,9 @@ from .delta_math import (
     compute_layout_signature,
     invert_sparse_delta,
 )
-
-
 @dataclass(frozen=True)
 class ExpertSliceGuard:
     """Immutable per-slice CTRL-EPLB guard matching `formal/AsyncDeltaSync.tla` (`LSI`)."""
-
     slice_key: str
     layer_name: str
     logical_expert_id: int
@@ -60,7 +41,6 @@ class ExpertSliceGuard:
     epoch_token: int
     data_ptr: int
     state: str = SLICE_GUARD_OPEN
-
     def __post_init__(self) -> None:
         if self.state not in (SLICE_GUARD_OPEN, SLICE_GUARD_FENCED):
             raise ValueError(
@@ -76,7 +56,6 @@ class ExpertSliceGuard:
             raise ValueError(
                 f"slice_offset/slice_numel must be >= 0, got ({self.slice_offset}, {self.slice_numel})."
             )
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "slice_key": str(self.slice_key),
@@ -89,11 +68,8 @@ class ExpertSliceGuard:
             "data_ptr": int(self.data_ptr),
             "state": str(self.state),
         }
-
-
 class _LockedSliceApplyContext:
     """Atomic validate-then-apply context manager holding `SliceGuardTable._lock`."""
-
     def __init__(
         self,
         table: SliceGuardTable,
@@ -113,7 +89,6 @@ class _LockedSliceApplyContext:
         self._from_ver = int(from_ver)
         self._to_ver = int(to_ver)
         self._guard: ExpertSliceGuard | None = None
-
     def __enter__(self) -> ExpertSliceGuard:
         self._table._lock.acquire()
         try:
@@ -130,28 +105,18 @@ class _LockedSliceApplyContext:
         except BaseException:
             self._table._lock.release()
             raise
-
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
             if exc_type is None:
                 self._table._slice_vers[self._slice_key] = self._to_ver
         finally:
             self._table._lock.release()
-
-
 class SliceGuardTable:
-    """Thread-safe per-slice EPLB fence & epoch registry (`SetGuard` / `LinearizableSliceInvariant`).
-
-    Caller-lock contract: for atomic validate-then-apply on a live tensor buffer, wrap
-    the mutation inside `with table.locked_slice_apply(...):` so `_lock` spans both the
-    guard check and the in-place write before `_slice_vers` advances.
-    """
-
+    """Thread-safe per-slice EPLB fence & epoch registry (`SetGuard` / `LinearizableSlice..."""
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._guards: dict[str, ExpertSliceGuard] = {}
         self._slice_vers: dict[str, int] = {}
-
     def _assert_disjoint_locked(
         self, slice_key: str, *, physical_slot_id: int, data_ptr: int
     ) -> None:
@@ -171,7 +136,6 @@ class SliceGuardTable:
                     worker_ver=ver,
                     target_ver=ver,
                 )
-
     def register_slice(
         self,
         slice_key: str,
@@ -214,19 +178,15 @@ class SliceGuardTable:
             self._guards[guard.slice_key] = guard
             self._slice_vers[guard.slice_key] = int(slice_ver)
             return guard
-
     def get_guard(self, slice_key: str) -> ExpertSliceGuard | None:
         with self._lock:
             return self._guards.get(str(slice_key))
-
     def get_slice_ver(self, slice_key: str) -> int | None:
         with self._lock:
             return self._slice_vers.get(str(slice_key))
-
     def snapshot_guards(self) -> tuple[ExpertSliceGuard, ...]:
         with self._lock:
             return tuple(self._guards[k] for k in sorted(self._guards))
-
     def set_guard(
         self,
         slice_key: str,
@@ -349,7 +309,6 @@ class SliceGuardTable:
             elif key not in self._slice_vers:
                 self._slice_vers[key] = 0
             return guard
-
     def release_guard(
         self,
         slice_key: str,
@@ -419,7 +378,6 @@ class SliceGuardTable:
             if slice_ver is not None:
                 self._slice_vers[key] = int(slice_ver)
             return guard
-
     def compute_layout_signature_v3(
         self,
         layer_names: Iterable[str] | None = None,
@@ -460,7 +418,6 @@ class SliceGuardTable:
             base_sig["slice_guards"] = guard_entries
             base_sig["slice_table_hash"] = _fnv1a64_hex(slice_digest_items)
             return base_sig
-
     def validate_slice_delta(
         self,
         slice_key: str,
@@ -518,7 +475,6 @@ class SliceGuardTable:
             if advance:
                 self._slice_vers[key] = tv
             return guard
-
     def locked_slice_apply(
         self,
         slice_key: str,
@@ -539,11 +495,8 @@ class SliceGuardTable:
             from_ver=from_ver,
             to_ver=to_ver,
         )
-
-
 class VersionedDeltaRing:
     """Bounded FIFO delta ring enforcing `AsyncDeltaSync.tla` contiguity and anchor fallback."""
-
     def __init__(self, capacity: int) -> None:
         cap = int(capacity)
         if cap <= 0:
@@ -551,7 +504,6 @@ class VersionedDeltaRing:
         self.capacity = cap
         self.train_ver: int = 0
         self._ring: deque[DeltaRecord] = deque()
-
     def push(
         self,
         patches: Iterable[SparseTensorDelta],
@@ -593,10 +545,8 @@ class VersionedDeltaRing:
         while self._ring and (self._ring[0].from_ver + self.capacity) < self.train_ver:
             self._ring.popleft()
         return rec
-
     def retained_records(self) -> tuple[DeltaRecord, ...]:
         return tuple(self._ring)
-
     def plan_sync(
         self,
         worker_ver: int,
@@ -636,7 +586,6 @@ class VersionedDeltaRing:
         if cursor != self.train_ver:
             return "anchor_full_sync", ()
         return "sparse_deltas", tuple(seq)
-
     def _collect_contiguous_span(self, v_from: int, v_to: int) -> tuple[DeltaRecord, ...]:
         vf = int(v_from)
         vt = int(v_to)
@@ -664,7 +613,6 @@ class VersionedDeltaRing:
         if cursor != vt:
             raise AnchorFullSyncRequired("ring_incomplete", worker_ver=cursor, target_ver=vt)
         return tuple(seq)
-
     def rollback_to(
         self,
         target_version: int,
@@ -699,7 +647,6 @@ class VersionedDeltaRing:
                 else:
                     apply_xor_delta_inplace(tgt, p)
         return tuple(inv_patches)
-
     def rollback(
         self,
         k: int,
@@ -713,7 +660,6 @@ class VersionedDeltaRing:
         if steps < 0 or steps > cur_v:
             raise ValueError(f"Invalid rollback steps k={steps} for current_version={cur_v}.")
         return self.rollback_to(cur_v - steps, current_version=cur_v, target_params=target_params)
-
     def coalesce_signed_deltas(self, v_from: int, v_to: int) -> CoalescedSignedDeltaResult:
         """Merge contiguous signed Z/65536Z deltas `[v_from, v_to]` without `W_old`."""
         span = self._collect_contiguous_span(v_from, v_to)

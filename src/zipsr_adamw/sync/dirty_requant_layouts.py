@@ -1,33 +1,15 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Layout bijections, reference quantizers, probes, and types for dirty-block requantization."""
-
 from __future__ import annotations
-
 import hashlib
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
-
 import torch
-
 from .delta_math import AnchorFullSyncRequired
-
 QuantLayoutKind = Literal["row_major", "flashinfer_128x4_5d", "deepgemm_mn_major_u32"]
 RequantFormat = Literal["mxfp8", "nvfp4"]
-
 SUPPORTED_LAYOUT_KINDS: frozenset[str] = frozenset(
     {"row_major", "flashinfer_128x4_5d", "deepgemm_mn_major_u32"}
 )
@@ -41,7 +23,6 @@ FORBIDDEN_UNPROBED_LAYOUTS: frozenset[str] = frozenset(
         "w4a16_repacked",
     }
 )
-
 MXFP8_BLOCK_SIZE = 32
 NVFP4_BLOCK_SIZE = 16
 FP8_E4M3FN_MAX = 448.0
@@ -52,8 +33,6 @@ E8M0_MIN_SCALE = 5.877471754111438e-39
 F32_POW2_127 = 1.7014118346046923e38
 HYSTERESIS_MIN = 1.05
 HYSTERESIS_MAX = 1.10
-
-
 @dataclass(frozen=True)
 class DirtyBlockMaskResult:
     block_size: int
@@ -62,8 +41,6 @@ class DirtyBlockMaskResult:
     n_total_blocks: int
     n_dirty_blocks: int
     clean_skip_ratio: float
-
-
 @dataclass
 class NVFP4HysteresisState:
     amax_ref: float
@@ -74,7 +51,6 @@ class NVFP4HysteresisState:
     shrink_ratio: float = 0.75
     max_steps_without_refresh: int = 0
     full_fallback_count: int = 0
-
     def __post_init__(self) -> None:
         h = float(self.headroom_factor)
         if not math.isfinite(h) or h < HYSTERESIS_MIN or h > HYSTERESIS_MAX:
@@ -94,8 +70,6 @@ class NVFP4HysteresisState:
         elif self.amax_ref == 0.0:
             self.amax_cap = 0.0
             self.weight_scale_2 = 1.0
-
-
 @dataclass(frozen=True)
 class ProbeVerificationResult:
     ok: bool
@@ -104,8 +78,6 @@ class ProbeVerificationResult:
     mismatches: int
     probe_digest: str
     reason: str = "ok"
-
-
 @dataclass(frozen=True)
 class DirtyRequantTelemetry:
     fmt: RequantFormat
@@ -116,8 +88,6 @@ class DirtyRequantTelemetry:
     clean_skip_ratio: float
     triggered_full_rescale: bool
     bytes_written: int
-
-
 @dataclass(frozen=True)
 class LayerRequantSpec:
     fmt: RequantFormat
@@ -140,8 +110,6 @@ class LayerRequantSpec:
     expert_idx: int | None = None
     up_weight_scale_2: float | None = None
     use_triton: bool = False
-
-
 def validate_logical_shape(shape: tuple[int, ...], block_size: int) -> tuple[int, int, int]:
     """Return canonical (B, M, K) for 2D [M, K] or 3D [E, M, K] shapes."""
     if len(shape) == 2:
@@ -155,15 +123,11 @@ def validate_logical_shape(shape: tuple[int, ...], block_size: int) -> tuple[int
     if k % block_size != 0:
         raise ValueError(f"Inner dim K={k} must be divisible by block_size={block_size}")
     return b, m, k
-
-
 def require_fp8_e4m3fn() -> torch.dtype:
     dt = getattr(torch, "float8_e4m3fn", None)
     if dt is None:
         raise RuntimeError("torch.float8_e4m3fn is required for MXFP8/NVFP4 quantization")
     return dt
-
-
 def require_fp8_e4m3fnuz() -> torch.dtype:
     dt = getattr(torch, "float8_e4m3fnuz", None)
     if dt is None:
@@ -171,8 +135,6 @@ def require_fp8_e4m3fnuz() -> torch.dtype:
             "torch.float8_e4m3fnuz is required for CDNA3 (gfx94*) MXFP8 quantization"
         )
     return dt
-
-
 def derive_dirty_block_ids(
     changed_flat_indices: torch.Tensor,
     shape: tuple[int, ...],
@@ -202,8 +164,6 @@ def derive_dirty_block_ids(
         n_dirty_blocks=n_dirty,
         clean_skip_ratio=1.0 - (n_dirty / max(1, n_total)),
     )
-
-
 def materialize_dirty_block_mask(result: DirtyBlockMaskResult) -> torch.Tensor:
     """Expand DirtyBlockMaskResult into a boolean mask [M, K_s] or [E, M, K_s]."""
     k_s = result.shape[-1] // result.block_size
@@ -213,24 +173,18 @@ def materialize_dirty_block_mask(result: DirtyBlockMaskResult) -> torch.Tensor:
     if result.n_dirty_blocks > 0:
         mask[result.dirty_block_ids] = True
     return mask.view(result.shape[:-1] + (k_s,))
-
-
 def decode_block_ids(
     dirty_block_ids: torch.Tensor, m: int, k_s: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     k_ids = dirty_block_ids % k_s
     row_all = torch.div(dirty_block_ids, k_s, rounding_mode="floor")
     return torch.div(row_all, m, rounding_mode="floor"), row_all % m, k_ids
-
-
 def swizzle_128x4_flat_index(r: int, k: int, m: int, k_s: int, *, b: int = 0) -> int:
     """Exact forward closed-form bijection (b, r, k) -> flat_phys for 128x4 5D-Swizzle."""
     nrb, ncb = (m + 127) // 128, (k_s + 3) // 4
     tile_id = (r // 128) * ncb + (k // 4)
     in_tile = (r % 32) * 16 + ((r % 128) // 32) * 4 + (k % 4)
     return b * (nrb * ncb * 512) + tile_id * 512 + in_tile
-
-
 def swizzle_128x4_flat_indices(
     b_ids: torch.Tensor, r_ids: torch.Tensor, k_ids: torch.Tensor, m: int, k_s: int
 ) -> torch.Tensor:
@@ -241,8 +195,6 @@ def swizzle_128x4_flat_indices(
     quad_r = torch.div(r_ids % 128, 32, rounding_mode="floor")
     in_tile = (r_ids % 32) * 16 + quad_r * 4 + (k_ids % 4)
     return b_ids * (nrb * ncb * 512) + (rb * ncb + kb) * 512 + in_tile
-
-
 def unswizzle_128x4_flat_index(phys: int, m: int, k_s: int) -> tuple[int, int, int]:
     """Exact inverse closed-form bijection flat_phys -> (b, r, k) for 128x4 5D-Swizzle."""
     ncb = (k_s + 3) // 4
@@ -250,8 +202,6 @@ def unswizzle_128x4_flat_index(phys: int, m: int, k_s: int) -> tuple[int, int, i
     tile_id, in_t = divmod(rem_b, 512)
     rb, kb = divmod(tile_id, ncb)
     return b, rb * 128 + ((in_t % 16) // 4) * 32 + (in_t // 16), kb * 4 + (in_t % 4)
-
-
 def swizzle_128x4_5d_tensor(scale_log: torch.Tensor) -> torch.Tensor:
     """Reference 128x4 5D-Swizzle transform for 2D [M, K_s] or 3D [B, M, K_s] tensors."""
     squeeze_out = scale_log.ndim == 2
@@ -265,8 +215,6 @@ def swizzle_128x4_5d_tensor(scale_log: torch.Tensor) -> torch.Tensor:
     out = pad.view(b, nrb, 4, 32, ncb, 4).permute(0, 1, 4, 3, 2, 5).contiguous()
     out = out.view(b, nrb * 128, ncb * 4)
     return out.squeeze(0) if squeeze_out else out
-
-
 def _compute_mxfp8_inv_scale(
     exp_i: torch.Tensor, is_zero: torch.Tensor, is_sub: torch.Tensor
 ) -> torch.Tensor:
@@ -275,8 +223,6 @@ def _compute_mxfp8_inv_scale(
     inv_s = torch.where(exp_i == 254, torch.full_like(inv_norm, E8M0_MIN_SCALE), inv_norm)
     inv_s = torch.where(is_sub & ~is_zero, torch.full_like(inv_norm, F32_POW2_127), inv_s)
     return torch.where(is_zero, torch.zeros_like(inv_norm), inv_s)
-
-
 def _mxfp8_dtype_max(fp8_dtype: torch.dtype | None) -> tuple[torch.dtype, float]:
     fn_dt, fnuz_dt = require_fp8_e4m3fn(), getattr(torch, "float8_e4m3fnuz", None)
     if fp8_dtype is None or fp8_dtype == fn_dt:
@@ -284,8 +230,6 @@ def _mxfp8_dtype_max(fp8_dtype: torch.dtype | None) -> tuple[torch.dtype, float]
     if fnuz_dt is not None and fp8_dtype == fnuz_dt:
         return fnuz_dt, 240.0
     raise ValueError(f"Unsupported MXFP8 dtype={fp8_dtype!r}")
-
-
 def quantize_mxfp8_block32_ref(
     blocks_f32: torch.Tensor,
     *,
@@ -307,8 +251,6 @@ def quantize_mxfp8_block32_ref(
     return torch.clamp(blocks_f32 * inv_s.unsqueeze(-1), min=-fp8_max, max=fp8_max).to(
         fp8_dt
     ), exp_i.to(dtype=torch.uint8)
-
-
 def quantize_mxfp8_full_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Full-tensor MXFP8 quantization reference returning (q_fp8, canonical_scale_u8)."""
     b, m, k = validate_logical_shape(tuple(w_bf16.shape), MXFP8_BLOCK_SIZE)
@@ -318,12 +260,8 @@ def quantize_mxfp8_full_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.T
     return q_fp8.reshape(w_bf16.shape).contiguous(), exp_u8.reshape(
         w_bf16.shape[:-1] + (k_s,)
     ).contiguous()
-
-
 def get_tma_aligned_size(x: int, alignment_elems: int = 4) -> int:
     return ((int(x) + alignment_elems - 1) // alignment_elems) * alignment_elems
-
-
 def _pack_u8_quads_le_i32(src: torch.Tensor) -> torch.Tensor:
     b, m, k_s = int(src.shape[0]), int(src.shape[1]), int(src.shape[2])
     k_quads = (k_s + 3) // 4
@@ -331,8 +269,6 @@ def _pack_u8_quads_le_i32(src: torch.Tensor) -> torch.Tensor:
     pad_k[:, :, :k_s].copy_(src)
     q = pad_k.view(b, m, k_quads, 4).to(dtype=torch.int64)
     return (q[..., 0] | (q[..., 1] << 8) | (q[..., 2] << 16) | (q[..., 3] << 24)).to(torch.int32)
-
-
 def pack_4xe8m0_to_u32_mn_major(
     scale_u8: torch.Tensor, aligned_mn: int | None = None
 ) -> torch.Tensor:
@@ -353,8 +289,6 @@ def pack_4xe8m0_to_u32_mn_major(
     storage[:, :, :m].copy_(packed.permute(0, 2, 1))
     mn_view = storage.permute(0, 2, 1)[:, :m, :]
     return mn_view.squeeze(0) if scale_u8.ndim == 2 else mn_view
-
-
 def patch_deepgemm_ue8m0_bytes_(
     packed_i32: torch.Tensor,
     b_ids: torch.Tensor,
@@ -382,8 +316,6 @@ def patch_deepgemm_ue8m0_bytes_(
     byte_offs = word_offs * 4 + (k_ids % 4)
     raw_u8[byte_offs] = new_e8m0_u8.to(dtype=torch.uint8)
     return int(byte_offs.numel())
-
-
 def _quantize_e2m1_ties_to_even(x: torch.Tensor) -> torch.Tensor:
     sign_bit = torch.where(
         torch.signbit(x),
@@ -404,8 +336,6 @@ def _quantize_e2m1_ties_to_even(x: torch.Tensor) -> torch.Tensor:
         cond = (ax >= thresh) if inclusive else (ax > thresh)
         mag = torch.where(cond, torch.full_like(mag, code), mag)
     return sign_bit | mag
-
-
 def quantize_nvfp4_block16_ref(
     blocks_f32: torch.Tensor, weight_scale_2: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -426,8 +356,6 @@ def quantize_nvfp4_block16_ref(
     codes = _quantize_e2m1_ties_to_even(v * inv_denom.unsqueeze(-1))
     packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(dtype=torch.uint8)
     return packed, s_blk
-
-
 def quantize_nvfp4_full_ref(
     w_bf16: torch.Tensor, weight_scale_2: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -440,8 +368,6 @@ def quantize_nvfp4_full_ref(
         packed.reshape(w_bf16.shape[:-1] + (k // 2,)).contiguous(),
         s_blk.reshape(w_bf16.shape[:-1] + (k_s,)).contiguous(),
     )
-
-
 def init_nvfp4_hysteresis_state(
     w_bf16: torch.Tensor,
     *,
@@ -457,13 +383,9 @@ def init_nvfp4_hysteresis_state(
         shrink_ratio=shrink_ratio,
         max_steps_without_refresh=max_steps_without_refresh,
     )
-
-
 def check_layout_supported(layout_kind: str) -> None:
     if layout_kind in FORBIDDEN_UNPROBED_LAYOUTS or layout_kind not in SUPPORTED_LAYOUT_KINDS:
         raise AnchorFullSyncRequired(f"unsupported_or_repacked_layout:{layout_kind}")
-
-
 def _fail_probe(
     layout_kind: str, shape: tuple[int, ...], tag: str, reason: str
 ) -> ProbeVerificationResult:
@@ -471,8 +393,6 @@ def _fail_probe(
     return ProbeVerificationResult(
         False, str(layout_kind), tuple(int(d) for d in shape), 1, digest, reason
     )
-
-
 def _compare_probe_layout(
     layout_kind: str, probe_in: torch.Tensor, probe_log: torch.Tensor, probe_phys: torch.Tensor
 ) -> tuple[int, str]:
@@ -490,8 +410,6 @@ def _compare_probe_layout(
         return mm, ("swizzle_128x4_5d_mismatch" if mm else "ok")
     mm = int((probe_phys.reshape(-1) != probe_log.reshape(-1)).sum().item())
     return mm, ("deepgemm_mn_major_mismatch" if mm else "ok")
-
-
 def run_layout_index_probe(
     shape: tuple[int, ...],
     layout_kind: str,

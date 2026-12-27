@@ -41,7 +41,7 @@ from zipsr_adamw.kernels.backend import (
     normalize_cautious_max_scale,
     warn_triton_dtype_fallback_once,
 )
-from zipsr_adamw.kernels.epilogue_delta_ema import step_target_ema_eager
+from zipsr_adamw.runtime.epilogue_plugins import step_target_ema_eager
 from zipsr_adamw.kernels.epilogue_fp8 import step_fp8_epilogue_cpu_ref
 from zipsr_adamw.quant import (
     GUARDED_ABSMAX_EPS,

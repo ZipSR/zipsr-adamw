@@ -32,7 +32,7 @@ from zipsr_adamw.distributed.async_dcp import AsyncZipSRCheckpointAdapter
 from zipsr_adamw.kernels import backend
 from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.runtime import NonFiniteGradGuard, attach_nonfinite_grad_guard
-from zipsr_adamw.runtime.fp8_cache import (
+from zipsr_adamw.runtime.epilogue_plugins import (
     attach_torchao_fp8_epilogue,
 )
 from zipsr_adamw.runtime.fp8_te import (

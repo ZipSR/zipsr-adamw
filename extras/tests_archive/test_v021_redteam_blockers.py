@@ -54,7 +54,7 @@ from zipsr_adamw.losses import (
     chunked_per_token_logps_and_entropy,
 )
 from zipsr_adamw.monitor import CallbackSink
-from zipsr_adamw.runtime.fp8_cache import (
+from zipsr_adamw.runtime.epilogue_plugins import (
     FP8EpilogueTarget,
     _current_param_step,
     attach_torchao_fp8_epilogue,

@@ -1,39 +1,13 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Drop-in Muon + `ZipSRAdamW` auxiliary optimizer wrapper.
-
-Reuses `zipsr_adamw.grouping` dot-separated segment matching:
-  - Hidden 2D weight matrices (excluding embeddings, `lm_head`, routers / `mlp.gate`,
-    LoRA adapters `lora_a`/`lora_b`, SSM `a_log`/`dt_bias`, 1D norms/biases/scalars,
-    and 3D+ tensors) route to the primary Muon update (user-supplied `muon_optimizer`
-    OR built-in zero-dependency 5-step Newton-Schulz orthogonalization reference).
-  - Dense SwiGLU `mlp.gate_proj` stays on the primary Muon path while `mlp.gate` / `router`
-    route to `ZipSRAdamW`.
-  - All auxiliary parameters route to `ZipSRAdamW` (default `emb_state_fp32=False`,
-    `cautious_2d_only=True`). Supports pure-2D / LoRA-only models (`aux_optimizer=None`).
-"""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Drop-in Muon + `ZipSRAdamW` auxiliary optimizer wrapper."""
 from __future__ import annotations
-
 import warnings
+import copy
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any
-
 import torch
 import torch.nn as nn
-
 from ..core.grouping_policy import (
     CONV_MODULES,
     is_1d_norm_module,
@@ -43,6 +17,8 @@ from ..core.grouping_policy import (
     is_ssm_fp32_param_name,
 )
 from ..core.primitives import unwrap_local as _unwrap_local
+from .muon_int8_triton import MUON_INT8_BLOCK_SIZE, decode_e8m0_to_f32, encode_f32_to_e8m0
+from .muon_ortho import wrap_normuon_v_dtensor
 from ..grouping import (
     _DIRECT_EMBED_PARAM_TOKENS,
     _EMBED_NAME_TOKENS,
@@ -54,13 +30,10 @@ from ..grouping import (
     promote_embeddings_and_norms_to_fp32,
     split_zipsr_param_groups,
 )
-
 _VALID_MUON_MOMENTUM_MODES: tuple[str, ...] = ("fp32", "int8_block128")
 _VALID_MUON_WEIGHT_MODES: tuple[str, ...] = ("fp32", "bf16_sr")
 _VALID_MUON_SCALE_DTYPES: tuple[str, ...] = ("fp32", "e8m0")
 _VALID_MUON_ADJUST_LR_MODES: tuple[str, ...] = ("match_shape", "moonlight", "none")
-
-
 def _wrap_row_state_dtensor(
     local_t: torch.Tensor,
     p: torch.Tensor,
@@ -70,7 +43,6 @@ def _wrap_row_state_dtensor(
     if not (hasattr(p, "device_mesh") and hasattr(p, "placements")):
         return local_t
     from torch.distributed.tensor import DTensor
-
     placements = p.placements
     shard_dims = [int(pl.dim) for pl in placements if type(pl).__name__ == "Shard"]
     if is_scale and any(d != 0 for d in shard_dims):
@@ -100,8 +72,6 @@ def _wrap_row_state_dtensor(
         shape=g_shape,
         stride=g_stride,
     ).to(p.device)
-
-
 def _all_gather_and_ortho(
     upd_local: torch.Tensor,
     p: torch.Tensor,
@@ -114,7 +84,6 @@ def _all_gather_and_ortho(
         placements = p.placements
         if any(type(pl).__name__ == "Shard" for pl in placements):
             from torch.distributed.tensor import DTensor, Replicate
-
             mesh = p.device_mesh
             g_shape = torch.Size(tuple(int(d) for d in p.shape))
             g_stride = (max(1, int(g_shape[1])), 1)
@@ -139,15 +108,11 @@ def _all_gather_and_ortho(
             ).redistribute(mesh, placements)
             return ortho_dt.to_local().contiguous()
     return newton_schulz_5(upd_local, steps=ns_steps, compute_dtype=compute_dtype)
-
-
 class _MuonLiveStateDict(defaultdict[torch.Tensor, Any]):
     """Persistent `defaultdict` backing `MuonWithZipSRAux.state` so external writes survive."""
-
     def __init__(self, owner: Any) -> None:
         super().__init__(dict)
         self._owner = owner
-
     def _sources(self) -> list[dict[torch.Tensor, dict[str, Any]]]:
         srcs: list[dict[torch.Tensor, dict[str, Any]]] = []
         ext = self._owner.external_muon
@@ -161,14 +126,12 @@ class _MuonLiveStateDict(defaultdict[torch.Tensor, Any]):
         if aux is not None:
             srcs.append(aux.state)
         return srcs
-
     def _muon_target(self) -> dict[torch.Tensor, dict[str, Any]] | None:
         ext = self._owner.external_muon
         if ext is not None:
             ext_st = getattr(ext, "state", None)
             return ext_st if isinstance(ext_st, dict) else None
         return self._owner.muon_state
-
     def _merged_keys(self) -> dict[torch.Tensor, dict[str, Any]]:
         out: dict[torch.Tensor, dict[str, Any]] = {}
         for s in self._sources():
@@ -176,24 +139,20 @@ class _MuonLiveStateDict(defaultdict[torch.Tensor, Any]):
         for k, v in dict.items(self):
             out[k] = v
         return out
-
     def __contains__(self, key: object) -> bool:
         if dict.__contains__(self, key):
             return True
         return any(key in s for s in self._sources())
-
     def __getitem__(self, key: Any) -> Any:
         for s in self._sources():
             if key in s:
                 return s[key]
         return dict.__getitem__(self, key)
-
     def get(self, key: Any, default: Any = None) -> Any:
         for s in self._sources():
             if key in s:
                 return s[key]
         return dict.get(self, key, default)
-
     def __setitem__(self, key: Any, value: Any) -> None:
         muon_pids = {id(p) for g in self._owner._muon_groups for p in g["params"]}
         if id(key) in muon_pids:
@@ -208,29 +167,21 @@ class _MuonLiveStateDict(defaultdict[torch.Tensor, Any]):
                 aux.state[key] = value
                 return
         dict.__setitem__(self, key, value)
-
     def setdefault(self, key: Any, default: Any = None) -> Any:
         if key in self:
             return self[key]
         self[key] = default
         return self[key]
-
     def items(self) -> Any:
         return self._merged_keys().items()
-
     def values(self) -> Any:
         return self._merged_keys().values()
-
     def keys(self) -> Any:
         return self._merged_keys().keys()
-
     def __iter__(self) -> Any:
         return iter(self._merged_keys())
-
     def __len__(self) -> int:
         return len(self._merged_keys())
-
-
 _MUON_EXCLUDED_EXTRA_PATTERNS: tuple[str, ...] = (
     "lora_a",
     "lora_b",
@@ -257,8 +208,6 @@ _HARD_EMBED_TOKENS: tuple[str, ...] = tuple(
 _TOP_OUTPUT_PARENTS: frozenset[str] = frozenset(
     {"model", "transformer", "backbone", "language_model"}
 )
-
-
 def _is_final_output_head(name: str) -> bool:
     segs = [s for s in str(name).lower().split(".") if s]
     if segs in (["output"], ["output", "weight"], ["output", "bias"]):
@@ -269,8 +218,6 @@ def _is_final_output_head(name: str) -> bool:
         and segs[1] == "output"
         and segs[2] in ("weight", "bias")
     )
-
-
 def _is_hard_muon_excluded_name(name: str, param: torch.Tensor | None = None) -> bool:
     """Un-clearable name exclusions (independent of exempt_patterns=())."""
     low = str(name).lower()
@@ -285,8 +232,6 @@ def _is_hard_muon_excluded_name(name: str, param: torch.Tensor | None = None) ->
     if param is not None and is_moe_router_2d_param(low, _unwrap_local(param)):
         return True
     return _name_matches_patterns(low, _HARD_EMBED_TOKENS)
-
-
 def _collect_structural_muon_exclusions(model: nn.Module) -> set[int]:
     """Collect IDs of params owned by Embedding, Norm, AdaLN, or Conv modules (un-clearable)."""
     excluded: set[int] = set()
@@ -298,8 +243,6 @@ def _collect_structural_muon_exclusions(model: nn.Module) -> set[int]:
             for p in module.parameters(recurse=True):
                 excluded.add(id(p))
     return excluded
-
-
 def newton_schulz_5(
     grad: torch.Tensor,
     *,
@@ -307,11 +250,7 @@ def newton_schulz_5(
     eps: float = 1e-7,
     compute_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Zero-dependency quintic Newton-Schulz orthogonalization (`G -> ~U V^T`).
-
-    Runs polynomial GEMMs in `bfloat16` when `grad.dtype == torch.bfloat16` (or explicit
-    `compute_dtype`) after FP32 Frobenius norm scaling for numerical stability.
-    """
+    """Zero-dependency quintic Newton-Schulz orthogonalization (`G -> ~U V^T`)."""
     if grad.ndim != 2:
         raise ValueError(f"newton_schulz_5 expects a 2D tensor, got shape {tuple(grad.shape)}")
     a, b, c = 3.4445, -4.7750, 2.0315
@@ -333,14 +272,10 @@ def newton_schulz_5(
     if transposed:
         x = x.t()
     return x.to(dtype=orig_dtype).contiguous()
-
-
 def _is_muon_excluded_name(name: str, pats: Sequence[str]) -> bool:
     if _name_matches_exempt_cautious(name, pats):
         return True
     return _name_matches_patterns(name, _MUON_EXCLUDED_EXTRA_PATTERNS)
-
-
 def split_muon_and_zipsr_param_groups(
     model: nn.Module,
     *,
@@ -358,11 +293,7 @@ def split_muon_and_zipsr_param_groups(
     promote_dtypes: bool = True,
     exempt_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
-    """Partition `model` into `(muon_groups, zipsr_aux_groups, emb_ids, norm_ids)`.
-
-    Excludes embeddings, norms, `router`/`mlp.gate`, LoRA (`lora_a`/`lora_b`), and SSM
-    `a_log`/`dt_bias` from Muon routing while keeping dense SwiGLU `mlp.gate_proj` in Muon.
-    """
+    """Partition `model` into `(muon_groups, zipsr_aux_groups, emb_ids, norm_ids)`."""
     eff_aux_wd = float(weight_decay if aux_weight_decay is None else aux_weight_decay)
     before_dtypes = {
         id(p): p.dtype for p in model.parameters() if p.requires_grad and p.is_floating_point()
@@ -396,7 +327,6 @@ def split_muon_and_zipsr_param_groups(
                 UserWarning,
                 stacklevel=2,
             )
-
     pats = tuple(exempt_patterns)
     hard_ids = _collect_structural_muon_exclusions(model)
     alias_names: dict[int, list[str]] = defaultdict(list)
@@ -407,7 +337,6 @@ def split_muon_and_zipsr_param_groups(
         pid = id(p)
         alias_names[pid].append(name)
         param_by_id.setdefault(pid, p)
-
     muon_params: list[nn.Parameter] = []
     muon_names: list[str] = []
     muon_ids: set[int] = set()
@@ -427,7 +356,6 @@ def split_muon_and_zipsr_param_groups(
             muon_params.append(p)
             muon_names.append(names_for_p[0])
             muon_ids.add(pid)
-
     # R-P1-1: preserve promote_embeddings/promote_norms safety tags in aux groups without recasting.
     q_groups, f_groups, _, _ = split_zipsr_param_groups(
         model,
@@ -454,7 +382,6 @@ def split_muon_and_zipsr_param_groups(
             g_out["param_names"] = kept_n
             g_out["is_muon"] = False
             aux_groups.append(g_out)
-
     muon_groups: list[dict[str, Any]] = []
     if muon_params:
         muon_groups.append(
@@ -470,3 +397,80 @@ def split_muon_and_zipsr_param_groups(
             }
         )
     return muon_groups, aux_groups, emb_ids, norm_ids
+def _place_state(t: torch.Tensor, p_live: nn.Parameter, *, is_scale: bool = False) -> torch.Tensor:
+    cloned = t.to(device=p_live.device).clone()
+    return cloned if hasattr(t, "device_mesh") else _wrap_row_state_dtensor(cloned, p_live, is_scale=is_scale)  # fmt: skip
+def _attach_normuon(
+    entry: dict[str, Any], st_saved: dict[str, Any], p_live: nn.Parameter
+) -> dict[str, Any]:
+    nv = st_saved.get("normuon_v")
+    if isinstance(nv, torch.Tensor):
+        cloned = nv.to(device=p_live.device).clone()
+        entry["normuon_v"] = cloned if hasattr(nv, "device_mesh") else wrap_normuon_v_dtensor(cloned, p_live)  # fmt: skip
+    return entry
+def _quant_buf_to_int8(
+    buf_f32: torch.Tensor, scale_dtype: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = buf_f32.shape
+    n_blk = (cols + MUON_INT8_BLOCK_SIZE - 1) // MUON_INT8_BLOCK_SIZE
+    pad = n_blk * MUON_INT8_BLOCK_SIZE - cols
+    m_blk = (torch.nn.functional.pad(buf_f32, (0, pad)) if pad else buf_f32).view(rows, n_blk, MUON_INT8_BLOCK_SIZE)  # fmt: skip
+    amax = m_blk.abs().amax(dim=-1)
+    is_zero = amax == 0.0
+    if scale_dtype == "e8m0":
+        e8_u8, s_eff = encode_f32_to_e8m0(torch.where(is_zero, torch.ones_like(amax), amax / 127.0))  # fmt: skip
+        s_store = torch.where(is_zero, torch.full_like(e8_u8, 127), e8_u8)
+        s_eff = torch.where(is_zero, torch.ones_like(s_eff), s_eff)
+    else:
+        s_eff = torch.where(is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30))
+        s_store = s_eff
+    q_blk = torch.clamp(torch.round(torch.clamp(m_blk / s_eff.view(rows, n_blk, 1), -127.0, 127.0)), -127.0, 127.0).to(dtype=torch.int8)  # fmt: skip
+    return q_blk.reshape(rows, n_blk * MUON_INT8_BLOCK_SIZE)[:, :cols].contiguous(), s_store.contiguous()  # fmt: skip
+def _dequant_int8_to_f32(mq_loc: torch.Tensor, ms_raw: torch.Tensor) -> torch.Tensor:
+    s_f32 = decode_e8m0_to_f32(ms_raw) if ms_raw.dtype == torch.uint8 else ms_raw.to(dtype=torch.float32)  # fmt: skip
+    rows, cols = mq_loc.shape
+    n_blk = ms_raw.shape[1]
+    pad = n_blk * MUON_INT8_BLOCK_SIZE - cols
+    mq_pad = torch.nn.functional.pad(mq_loc, (0, pad)) if pad else mq_loc
+    return (mq_pad.view(rows, n_blk, MUON_INT8_BLOCK_SIZE) * s_f32.view(rows, n_blk, 1)).reshape(rows, n_blk * MUON_INT8_BLOCK_SIZE)[:, :cols].contiguous()  # fmt: skip
+def convert_loaded_muon_entry(
+    p_live: nn.Parameter,
+    st_saved: dict[str, Any],
+    *,
+    momentum_mode: str,
+    scale_dtype: str,
+) -> dict[str, Any]:
+    """Convert legacy / mismatched Muon state entries & re-wrap DTensors (preserving normuon_v)."""
+    if momentum_mode == "int8_block128" and "momentum_buffer" in st_saved and "m_q" not in st_saved:
+        buf_f32 = _unwrap_local(st_saved["momentum_buffer"]).to(device=p_live.device, dtype=torch.float32)  # fmt: skip
+        if buf_f32.ndim != 2:
+            raise ValueError(f"Cannot convert non-2D momentum_buffer shape {tuple(buf_f32.shape)}")
+        mq_loc, s_store = _quant_buf_to_int8(buf_f32, scale_dtype)
+        return _attach_normuon(
+            {"step": int(st_saved.get("step", 0)), "m_q": _place_state(mq_loc, p_live), "m_scale": _place_state(s_store, p_live, is_scale=True)},
+            st_saved, p_live,
+        )  # fmt: skip
+    if momentum_mode == "fp32" and "m_q" in st_saved and "momentum_buffer" not in st_saved:
+        mq_loc = _unwrap_local(st_saved["m_q"]).to(device=p_live.device, dtype=torch.float32)
+        buf_f32 = _dequant_int8_to_f32(mq_loc, _unwrap_local(st_saved["m_scale"]).to(device=p_live.device))  # fmt: skip
+        entry: dict[str, Any] = {"momentum_buffer": _place_state(buf_f32, p_live)}
+        if "step" in st_saved:
+            entry["step"] = int(st_saved["step"])
+        return _attach_normuon(entry, st_saved, p_live)
+    if momentum_mode == "int8_block128" and "m_q" in st_saved and "m_scale" in st_saved:
+        ms_src = _unwrap_local(st_saved["m_scale"])
+        want_u8 = scale_dtype == "e8m0"
+        if want_u8 and ms_src.dtype != torch.uint8:
+            mq_loc = _unwrap_local(st_saved["m_q"]).to(device=p_live.device, dtype=torch.float32)
+            buf = _dequant_int8_to_f32(mq_loc, ms_src.to(device=p_live.device))
+            mq_out, s_store = _quant_buf_to_int8(buf, "e8m0")
+            entry = {"m_q": _place_state(mq_out, p_live), "m_scale": _place_state(s_store, p_live, is_scale=True)}  # fmt: skip
+            if "step" in st_saved:
+                entry["step"] = int(st_saved["step"])
+            return _attach_normuon(entry, st_saved, p_live)
+        if (not want_u8) and ms_src.dtype == torch.uint8:
+            s_dec = decode_e8m0_to_f32(ms_src.to(device=p_live.device)).contiguous()
+            out_dec = {k: (_place_state(s_dec, p_live, is_scale=True) if k == "m_scale" else (_place_state(v, p_live) if isinstance(v, torch.Tensor) else copy.deepcopy(v))) for k, v in st_saved.items() if k != "normuon_v"}  # fmt: skip
+            return _attach_normuon(out_dec, st_saved, p_live)
+    out = {k: (_place_state(v, p_live, is_scale=(k == "m_scale")) if isinstance(v, torch.Tensor) else copy.deepcopy(v)) for k, v in st_saved.items() if k != "normuon_v"}  # fmt: skip
+    return _attach_normuon(out, st_saved, p_live)

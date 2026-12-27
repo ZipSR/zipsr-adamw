@@ -1,28 +1,12 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Zero-VRAM pinned-host anchor (`HostAnchorW0`), proximal pull, and `WiSE-FT` weight blending."""
-
 from __future__ import annotations
-
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
-
 import torch
 import torch.nn as nn
-
 from .core.primitives import unwrap_local
 from .core.runtime_hooks import (
     ParamStepStats,
@@ -43,32 +27,31 @@ from .quant import (
     philox4x32,
     quantize_nf4_block128,
 )
-
 AnchorStorageDType = Literal["bf16", "nf4_block128"]
 WiseFTMode = Literal["linear", "slerp"]
-
-
 def _is_excluded(name: str, exclude_patterns: Sequence[str] | None) -> bool:
     if not exclude_patterns:
         return False
     return any(pat in name for pat in exclude_patterns)
-
-
 def _safe_pin(t: torch.Tensor) -> torch.Tensor:
     from .runtime.host_dma import safe_pin_memory
-
     return safe_pin_memory(t, enabled=True)
-
-
+def _validate_anchor_init(storage_dtype: str, anchor_decay: float, pull_every: int, staging_chunk_mb: float) -> None:
+    if storage_dtype not in ("bf16", "nf4_block128"):
+        raise ValueError(f"Unsupported storage_dtype={storage_dtype!r}; expected 'bf16' or 'nf4_block128'.")
+    if anchor_decay < 0.0 or not math.isfinite(anchor_decay):
+        raise ValueError(f"anchor_decay must be finite and >= 0, got {anchor_decay}")
+    if pull_every < 1:
+        raise ValueError(f"pull_every must be >= 1, got {pull_every}")
+    if staging_chunk_mb <= 0.0:
+        raise ValueError(f"staging_chunk_mb must be > 0, got {staging_chunk_mb}")
+def _resolve_param_local(param: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    p_local = unwrap_local(param)
+    if p_local.numel() == 0 and isinstance(hw := get_host_weight(param), torch.Tensor) and hw.numel() > 0:
+        return unwrap_local(hw), True
+    return p_local, False
 class HostAnchorW0:
-    """Read-only host-resident initial weight anchor (`0 B` persistent GPU VRAM).
-
-    Applies every-`K`-step proximal L2-SP pulls toward `W_0`:
-      `w <- w - clamp(lr * anchor_decay * pull_every, 0, 1) * (w - w0)`
-    using chunked staging, unbiased Philox BF16 stochastic rounding, and Kahan residual
-    folding when `kahan_i8` exists in optimizer state.
-    """
-
+    """Read-only host-resident initial weight anchor (`0 B` persistent GPU VRAM)."""
     def __init__(
         self,
         model: nn.Module,
@@ -83,86 +66,44 @@ class HostAnchorW0:
         sr_seed: int = 0,
         skip_cold_experts: bool = True,
     ) -> None:
-        if storage_dtype not in ("bf16", "nf4_block128"):
-            raise ValueError(
-                f"Unsupported storage_dtype={storage_dtype!r}; expected 'bf16' or 'nf4_block128'."
-            )
-        if anchor_decay < 0.0 or not math.isfinite(anchor_decay):
-            raise ValueError(f"anchor_decay must be finite and >= 0, got {anchor_decay}")
-        if pull_every < 1:
-            raise ValueError(f"pull_every must be >= 1, got {pull_every}")
-        if staging_chunk_mb <= 0.0:
-            raise ValueError(f"staging_chunk_mb must be > 0, got {staging_chunk_mb}")
-
-        self.storage_dtype: AnchorStorageDType = storage_dtype
-        self.anchor_decay = float(anchor_decay)
-        self.pull_every = int(pull_every)
-        self.anchor_2d_only = bool(anchor_2d_only)
-        self.pin_anchor = bool(pin_anchor)
-        self.skip_cold_experts = bool(skip_cold_experts)
-        self.staging_chunk_elems = max(
-            ADAMW4BIT_BLOCK_SIZE, int(staging_chunk_mb * 1024 * 1024) // 4
-        )
-        self.sr_seed = int(sr_seed)
-        self._step_count: int = 0
+        _validate_anchor_init(storage_dtype, anchor_decay, pull_every, staging_chunk_mb)
+        self.storage_dtype, self.anchor_decay, self.pull_every = storage_dtype, float(anchor_decay), int(pull_every)
+        self.anchor_2d_only, self.pin_anchor, self.skip_cold_experts = bool(anchor_2d_only), bool(pin_anchor), bool(skip_cold_experts)
+        self.staging_chunk_elems = max(ADAMW4BIT_BLOCK_SIZE, int(staging_chunk_mb * 1024 * 1024) // 4)
+        self.sr_seed, self._step_count = int(sr_seed), 0
         self._hook_handle: Any | None = None
         self._attached_opt_ref: Any = None
-
         self._names_by_pid: dict[int, str] = {}
         self._params_by_name: dict[str, nn.Parameter] = {}
         self._shapes: dict[str, tuple[int, ...]] = {}
         self._numels: dict[str, int] = {}
         self._bf16_anchors: dict[str, torch.Tensor] = {}
         self._nf4_anchors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        self._nf4_codebook_cpu: torch.Tensor | None = (
-            make_codebook_tensor(NF4_LEVELS_TUPLE, "cpu")
-            if storage_dtype == "nf4_block128"
-            else None
-        )
-
+        self._nf4_codebook_cpu = make_codebook_tensor(NF4_LEVELS_TUPLE, "cpu") if storage_dtype == "nf4_block128" else None
+        self._snapshot_model_anchors(model, exclude_patterns)
+    def _snapshot_model_anchors(self, model: nn.Module, exclude_patterns: Sequence[str] | None) -> None:
         seen_ptrs: set[int] = set()
         for name, param in model.named_parameters(remove_duplicate=False):
-            if not param.requires_grad:
+            if not param.requires_grad or _is_excluded(name, exclude_patterns):
                 continue
-            if _is_excluded(name, exclude_patterns):
+            p_loc = _resolve_param_local(param)[0]
+            if (self.anchor_2d_only and p_loc.ndim < 2) or p_loc.numel() == 0 or not p_loc.is_floating_point():
                 continue
-            p_local = unwrap_local(param)
-            if p_local.numel() == 0:
-                hw = get_host_weight(param)
-                if isinstance(hw, torch.Tensor) and hw.numel() > 0:
-                    p_local = unwrap_local(hw)
-            if self.anchor_2d_only and p_local.ndim < 2:
-                continue
-            if p_local.numel() == 0 or not p_local.is_floating_point():
-                continue
-            ptr = int(p_local.data_ptr())
-            if ptr in seen_ptrs:
+            if (ptr := int(p_loc.data_ptr())) in seen_ptrs:
                 continue
             seen_ptrs.add(ptr)
-
-            self._names_by_pid[id(param)] = name
-            self._params_by_name[name] = param
-            self._shapes[name] = tuple(int(d) for d in p_local.shape)
-            self._numels[name] = int(p_local.numel())
-
-            if storage_dtype == "bf16":
-                snap = p_local.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().clone()
+            self._names_by_pid[id(param)], self._params_by_name[name] = name, param
+            self._shapes[name], self._numels[name] = tuple(int(d) for d in p_loc.shape), int(p_loc.numel())
+            if self.storage_dtype == "bf16":
+                snap = p_loc.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().clone()
                 self._bf16_anchors[name] = _safe_pin(snap) if self.pin_anchor else snap
             else:
-                packed, scale = quantize_nf4_block128(
-                    p_local.detach().to(device="cpu", dtype=torch.float32),
-                    block_size=ADAMW4BIT_BLOCK_SIZE,
-                )
-                packed = _safe_pin(packed) if self.pin_anchor else packed
-                scale = _safe_pin(scale) if self.pin_anchor else scale
-                self._nf4_anchors[name] = (packed, scale)
-
+                pk, sc = quantize_nf4_block128(p_loc.detach().to(device="cpu", dtype=torch.float32), block_size=ADAMW4BIT_BLOCK_SIZE)
+                self._nf4_anchors[name] = (_safe_pin(pk), _safe_pin(sc)) if self.pin_anchor else (pk, sc)
     def tracked_names(self) -> list[str]:
         return list(self._params_by_name.keys())
-
     def total_tracked_params(self) -> int:
         return sum(self._numels.values())
-
     def host_bytes(self) -> int:
         total = 0
         for t in self._bf16_anchors.values():
@@ -171,15 +112,12 @@ class HostAnchorW0:
             total += int(packed.numel() * packed.element_size())
             total += int(scale.numel() * scale.element_size())
         return total
-
     def gpu_persistent_bytes(self) -> int:
         """Anchor tensors live strictly on CPU/pinned host RAM (`0 B` persistent GPU VRAM)."""
         return 0
-
     def bytes_per_param(self) -> float:
         n = self.total_tracked_params()
         return (self.host_bytes() / n) if n > 0 else 0.0
-
     def get_w0_cpu(self, name: str, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """Materialize a single parameter's anchor tensor on CPU."""
         if name not in self._shapes:
@@ -197,19 +135,14 @@ class HostAnchorW0:
             block_size=ADAMW4BIT_BLOCK_SIZE,
         )
         return vals.reshape(shape).to(dtype=dtype).contiguous()
-
     def attach(self, optimizer: Any) -> Any:
         """Register an optimizer `step_post_hook` invoking `apply_pull` every `pull_every` steps."""
         self.detach()
-
         def _post_hook(opt: Any, _args: Any, _kwargs: Any) -> None:
             self.apply_pull(opt, force=False)
-
         self._hook_handle = optimizer.register_step_post_hook(_post_hook)
         return self._hook_handle
-
     name: str = "host_anchor_w0"
-
     def detach(self) -> None:
         if self._hook_handle is not None:
             self._hook_handle.remove()
@@ -221,20 +154,16 @@ class HostAnchorW0:
             if isinstance(plugins, dict) and plugins.get(self.name) is self:
                 plugins.pop(self.name, None)
         self._attached_opt_ref = None
-
     def on_attach(self, optimizer: Any) -> None:
         """Attach via `ZipSRPlugin` (dispatched at outer `step()` boundary)."""
         import weakref
-
         self.detach()
         try:
             self._attached_opt_ref = weakref.ref(optimizer)
         except TypeError:
             self._attached_opt_ref = lambda: optimizer
-
     def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
         del optimizer, step_ctx
-
     def on_param_post_step(
         self,
         optimizer: Any,
@@ -243,19 +172,16 @@ class HostAnchorW0:
         stats: ParamStepStats | None,
     ) -> None:
         del optimizer, param, group, stats
-
     def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
         if step_ctx.has_nonfinite:
             return
         self.apply_pull(optimizer, force=False)
-
     def on_detach(self, optimizer: Any) -> None:
         del optimizer
         if self._hook_handle is not None:
             self._hook_handle.remove()
             self._hook_handle = None
         self._attached_opt_ref = None
-
     def close(self) -> None:
         """Detach hooks and release all host anchor tensors and param references (`RT1-18`)."""
         self.detach()
@@ -265,7 +191,6 @@ class HostAnchorW0:
         self._names_by_pid.clear()
         self._shapes.clear()
         self._numels.clear()
-
     def state_dict(self) -> dict[str, Any]:
         """Return portable CPU state dict for checkpoint/resume (`RT1-18`)."""
         return {
@@ -284,7 +209,6 @@ class HostAnchorW0:
                 for k, (p, s) in self._nf4_anchors.items()
             },
         }
-
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore `HostAnchorW0` metadata and CPU anchor buffers (`RT1-18`)."""
         sd_dtype = str(state_dict.get("storage_dtype", self.storage_dtype))
@@ -317,7 +241,6 @@ class HostAnchorW0:
                 )
                 for k, (p, s) in state_dict["nf4_anchors"].items()
             }
-
     def _w0_chunk_f32(self, name: str, start: int, end: int, device: torch.device) -> torch.Tensor:
         if self.storage_dtype == "bf16":
             flat = self._bf16_anchors[name].reshape(-1)
@@ -340,7 +263,62 @@ class HostAnchorW0:
         )
         local_off = start - b0 * ADAMW4BIT_BLOCK_SIZE
         return chunk_f32[local_off : local_off + (end - start)].to(device=device)
-
+    def _pull_ranges_for_param(self, p_local: torch.Tensor, st: Mapping[str, Any]) -> tuple[list[tuple[int, int]], int]:
+        numel = int(p_local.numel())
+        if not (self.skip_cold_experts and p_local.ndim in (3, 4) and isinstance(st.get("expert_steps"), torch.Tensor)):
+            return [(0, numel)], 0
+        es_cpu = unwrap_local(st["expert_steps"]).detach().to(device="cpu").reshape(-1)
+        num_e = int(p_local.shape[0])
+        if int(es_cpu.numel()) != num_e:
+            return [(0, numel)], 0
+        e_ne = numel // max(1, num_e)
+        active = [int(e) for e in torch.nonzero(es_cpu > 0, as_tuple=False).reshape(-1).tolist() if 0 <= int(e) < num_e]
+        return [(e * e_ne, (e + 1) * e_ne) for e in active], num_e - len(active)
+    def _pull_chunk(self, param: nn.Parameter, name: str, p_flat: torch.Tensor, kahan_flat: torch.Tensor | None, start: int, end: int, alpha_pull: float, dtype: torch.dtype) -> int:
+        dev = p_flat.device
+        w_c = p_flat[start:end].to(dtype=torch.float32)
+        if kahan_flat is not None and dtype == torch.bfloat16:
+            w_c = w_c + (kahan_flat[start:end].to(device=dev, dtype=torch.float32) / 127.0) * bf16_half_ulp_f32(w_c)
+        w_new = w_c - alpha_pull * (w_c - self._w0_chunk_f32(name, start, end, dev))
+        if not bool(torch.isfinite(w_new).all().item()):
+            return 1
+        if dtype != torch.bfloat16:
+            p_flat[start:end].copy_(w_new.to(dtype=dtype))
+            return 0
+        if kahan_flat is not None:
+            w_bf = w_new.to(dtype=torch.bfloat16)
+            w_bf_f = w_bf.to(dtype=torch.float32)
+            p_flat[start:end].copy_(w_bf)
+            kahan_flat[start:end].copy_(pack_kahan_i8_rtn(w_new - w_bf_f, bf16_half_ulp_f32(w_bf_f)))
+            return 0
+        from .core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
+        p_seed = derive_hsdp_sr_seed(int(self.sr_seed), int(self._step_count), name, extract_dtensor_shard_coord(param))
+        r0 = philox4x32(p_seed, torch.arange(start, end, dtype=torch.int64, device=dev), step_counter=int(self._step_count), n_rounds=DEFAULT_PHILOX_ROUNDS)[0]
+        p_flat[start:end].copy_(fp32_to_bf16_sr_u16(w_new, r0 & 0xFFFF))
+        return 0
+    def _pull_one_param(self, optimizer: Any, param: nn.Parameter, alpha_pull: float, chunk_step: int, state_maps: tuple[Any, Any], cleared_box: list[bool]) -> tuple[int, int, int]:
+        name = self._names_by_pid.get(id(param))
+        if name is None:
+            return 0, 0, 0
+        p_loc, from_hw = _resolve_param_local(param)
+        if not p_loc.is_floating_point() or p_loc.numel() == 0:
+            return 0, 0, 0
+        st = state_maps[0].get(param) or (state_maps[1].get(param) if isinstance(state_maps[1], Mapping) else None) or {}
+        if from_hw and not cleared_box[0] and hasattr(optimizer, "flush_async"):
+            optimizer.flush_async()
+        ranges, cold_skip = self._pull_ranges_for_param(p_loc, st)
+        if not ranges:
+            return 0, 0, cold_skip
+        k_raw = st.get("kahan_i8")
+        k_flat = unwrap_local(k_raw).reshape(-1) if isinstance(k_raw, torch.Tensor) and int(k_raw.numel()) == int(p_loc.numel()) else None
+        p_flat, nf_skip = p_loc.reshape(-1), 0
+        for rs, re in ranges:
+            for start in range(rs, re, chunk_step):
+                nf_skip += self._pull_chunk(param, name, p_flat, k_flat, start, min(re, start + chunk_step), alpha_pull, p_loc.dtype)
+        if from_hw and not cleared_box[0]:
+            _clear_pager_caches((optimizer,))
+            cleared_box[0] = True
+        return 1, nf_skip, cold_skip
     @torch.no_grad()
     def apply_pull(self, optimizer: Any, *, force: bool = False) -> dict[str, Any]:
         """Execute proximal L2-SP pull toward `W_0` if due (or when `force=True`)."""
@@ -350,293 +328,90 @@ class HostAnchorW0:
                 return {"pulled": False, "step": self._step_count, "n_params": 0}
         if self.anchor_decay == 0.0:
             return {"pulled": False, "step": self._step_count, "n_params": 0}
-
-        n_params = 0
-        nonfinite_skipped = 0
-        cold_experts_skipped = 0
+        chunk_step = max(ADAMW4BIT_BLOCK_SIZE, (self.staging_chunk_elems // ADAMW4BIT_BLOCK_SIZE) * ADAMW4BIT_BLOCK_SIZE)
+        state_maps, cleared_box = (getattr(optimizer, "state", {}), getattr(optimizer, "host_state", None)), [False]
+        n_params = nf_skip = cold_skip = 0
         alphas: list[float] = []
-        chunk_step = max(
-            ADAMW4BIT_BLOCK_SIZE,
-            (self.staging_chunk_elems // ADAMW4BIT_BLOCK_SIZE) * ADAMW4BIT_BLOCK_SIZE,
-        )
-        host_state_map = getattr(optimizer, "host_state", None)
-        opt_state_map = getattr(optimizer, "state", {})
-        cleared_lru = False
-
-        for _p_idx, group in enumerate(optimizer.param_groups):
+        for group in optimizer.param_groups:
             lr_raw = group.get("lr", 0.0)
-            lr_eff = float(lr_raw.item()) if isinstance(lr_raw, torch.Tensor) else float(lr_raw)
-            raw_alpha = lr_eff * self.anchor_decay * float(self.pull_every)
-            if not math.isfinite(raw_alpha) or raw_alpha <= 0.0:
+            raw_a = (float(lr_raw.item()) if isinstance(lr_raw, torch.Tensor) else float(lr_raw)) * self.anchor_decay * float(self.pull_every)
+            if not math.isfinite(raw_a) or raw_a <= 0.0:
                 continue
-            alpha_pull = min(1.0, raw_alpha)
+            alpha_pull = min(1.0, raw_a)
             for param in group["params"]:
-                name = self._names_by_pid.get(id(param))
-                if name is None:
-                    continue
-                p_local = unwrap_local(param)
-                from_host_weight = False
-                if p_local.numel() == 0:
-                    hw = get_host_weight(param)
-                    if isinstance(hw, torch.Tensor) and hw.numel() > 0:
-                        p_local = unwrap_local(hw)
-                        from_host_weight = True
-                if not p_local.is_floating_point() or p_local.numel() == 0:
-                    continue
-                dev = p_local.device
-                numel = int(p_local.numel())
-                p_flat = p_local.reshape(-1)
-                st = opt_state_map.get(param, None)
-                if st is None and isinstance(host_state_map, Mapping):
-                    st = host_state_map.get(param, None)
-                if not isinstance(st, Mapping):
-                    st = {}
-                if from_host_weight and not cleared_lru and hasattr(optimizer, "flush_async"):
-                    optimizer.flush_async()
-                kahan_raw = st.get("kahan_i8")
-                kahan_flat = (
-                    unwrap_local(kahan_raw).reshape(-1)
-                    if isinstance(kahan_raw, torch.Tensor) and int(kahan_raw.numel()) == numel
-                    else None
-                )
-                if (
-                    self.skip_cold_experts
-                    and p_local.ndim in (3, 4)
-                    and isinstance(st.get("expert_steps"), torch.Tensor)
-                ):
-                    es_cpu = unwrap_local(st["expert_steps"]).detach().to(device="cpu").reshape(-1)
-                    num_e = int(p_local.shape[0])
-                    if int(es_cpu.numel()) == num_e:
-                        expert_numel = numel // max(1, num_e)
-                        active_eids = [
-                            int(e)
-                            for e in torch.nonzero(es_cpu > 0, as_tuple=False).reshape(-1).tolist()
-                            if 0 <= int(e) < num_e
-                        ]
-                        cold_experts_skipped += num_e - len(active_eids)
-                        if not active_eids:
-                            continue
-                        pull_ranges = [
-                            (e * expert_numel, (e + 1) * expert_numel) for e in active_eids
-                        ]
-                    else:
-                        pull_ranges = [(0, numel)]
-                else:
-                    pull_ranges = [(0, numel)]
-
-                for r_start, r_end in pull_ranges:
-                    for start in range(r_start, r_end, chunk_step):
-                        end = min(r_end, start + chunk_step)
-                        w0_c = self._w0_chunk_f32(name, start, end, dev)
-                        w_c = p_flat[start:end].to(dtype=torch.float32)
-                        if kahan_flat is not None and p_local.dtype == torch.bfloat16:
-                            hu_cur = bf16_half_ulp_f32(w_c)
-                            k_loc = kahan_flat[start:end].to(device=dev, dtype=torch.float32)
-                            w_c = w_c + (k_loc / 127.0) * hu_cur
-                        w_new = w_c - alpha_pull * (w_c - w0_c)
-                        if not bool(torch.isfinite(w_new).all().item()):
-                            nonfinite_skipped += 1
-                            continue
-                        if p_local.dtype == torch.bfloat16:
-                            if kahan_flat is not None:
-                                w_bf16 = w_new.to(dtype=torch.bfloat16)
-                                w_bf16_f32 = w_bf16.to(dtype=torch.float32)
-                                k_new = pack_kahan_i8_rtn(
-                                    w_new - w_bf16_f32, bf16_half_ulp_f32(w_bf16_f32)
-                                )
-                                p_flat[start:end].copy_(w_bf16)
-                                kahan_flat[start:end].copy_(k_new)
-                            else:
-                                from .core.primitives import (
-                                    derive_hsdp_sr_seed,
-                                    extract_dtensor_shard_coord,
-                                )
-
-                                ctr = torch.arange(start, end, dtype=torch.int64, device=dev)
-                                shard_coord = extract_dtensor_shard_coord(param)
-                                p_seed = derive_hsdp_sr_seed(
-                                    int(self.sr_seed),
-                                    int(self._step_count),
-                                    name,
-                                    shard_coord,
-                                )
-                                r0, _r1, _r2, _r3 = philox4x32(
-                                    p_seed,
-                                    ctr,
-                                    step_counter=int(self._step_count),
-                                    n_rounds=DEFAULT_PHILOX_ROUNDS,
-                                )
-                                r16 = r0 & 0xFFFF
-                                p_flat[start:end].copy_(fp32_to_bf16_sr_u16(w_new, r16))
-                        else:
-                            p_flat[start:end].copy_(w_new.to(dtype=p_local.dtype))
-
-                if from_host_weight and not cleared_lru:
-                    lru = getattr(optimizer, "_lru_cache", None)
-                    if lru is not None and hasattr(lru, "clear"):
-                        lru.clear()
-                    bwd_pin = getattr(optimizer, "_bwd_weight_pin", None)
-                    if bwd_pin is not None and hasattr(bwd_pin, "clear"):
-                        bwd_pin.clear()
-                    cleared_lru = True
-                n_params += 1
-                alphas.append(alpha_pull)
-
-        return {
-            "pulled": True,
-            "step": self._step_count,
-            "n_params": n_params,
-            "alpha_min": min(alphas) if alphas else 0.0,
-            "alpha_max": max(alphas) if alphas else 0.0,
-            "nonfinite_skipped": nonfinite_skipped,
-            "cold_experts_skipped": cold_experts_skipped,
-        }
-
-
-def _slerp_rows_f32(
-    w0_f32: torch.Tensor,
-    wft_f32: torch.Tensor,
-    alpha: float,
-    *,
-    eps: float = 1e-8,
-    collinear_cos: float = 0.9995,
-) -> tuple[torch.Tensor, int, int]:
+                dn, dnf, dcold = self._pull_one_param(optimizer, param, alpha_pull, chunk_step, state_maps, cleared_box)
+                n_params, nf_skip, cold_skip = n_params + dn, nf_skip + dnf, cold_skip + dcold
+                if dn:
+                    alphas.append(alpha_pull)
+        return {"pulled": True, "step": self._step_count, "n_params": n_params, "alpha_min": min(alphas) if alphas else 0.0, "alpha_max": max(alphas) if alphas else 0.0, "nonfinite_skipped": nf_skip, "cold_experts_skipped": cold_skip}
+def _slerp_rows_f32(w0_f32: torch.Tensor, wft_f32: torch.Tensor, alpha: float, *, eps: float = 1e-8, collinear_cos: float = 0.9995) -> tuple[torch.Tensor, int, int]:
     """Row-wise SLERP with smooth linear fallback when `cos(theta) > 0.9995` or norm <= `eps`."""
-    orig_shape = w0_f32.shape
     rows_0 = w0_f32.reshape(1, -1) if w0_f32.ndim <= 1 else w0_f32.reshape(int(w0_f32.shape[0]), -1)
-    rows_ft = (
-        wft_f32.reshape(1, -1) if wft_f32.ndim <= 1 else wft_f32.reshape(int(wft_f32.shape[0]), -1)
-    )
-    n0 = torch.linalg.norm(rows_0, dim=1, keepdim=True)
-    n1 = torch.linalg.norm(rows_ft, dim=1, keepdim=True)
-    safe_n0 = torch.clamp(n0, min=eps)
-    safe_n1 = torch.clamp(n1, min=eps)
-    u0 = rows_0 / safe_n0
-    u1 = rows_ft / safe_n1
+    rows_ft = wft_f32.reshape(1, -1) if wft_f32.ndim <= 1 else wft_f32.reshape(int(wft_f32.shape[0]), -1)
+    n0, n1 = torch.linalg.norm(rows_0, dim=1, keepdim=True), torch.linalg.norm(rows_ft, dim=1, keepdim=True)
+    u0, u1 = rows_0 / torch.clamp(n0, min=eps), rows_ft / torch.clamp(n1, min=eps)
     cos_t = torch.clamp((u0 * u1).sum(dim=1, keepdim=True), -1.0, 1.0)
-    use_linear = (cos_t.abs() > float(collinear_cos)) | (n0 <= float(eps)) | (n1 <= float(eps))
-
+    use_lin = (cos_t.abs() > float(collinear_cos)) | (n0 <= float(eps)) | (n1 <= float(eps))
     theta = torch.acos(torch.clamp(cos_t, -1.0 + 1e-7, 1.0 - 1e-7))
     sin_t = torch.clamp(torch.sin(theta), min=float(eps))
-    s0 = torch.sin((1.0 - alpha) * theta) / sin_t
-    s1 = torch.sin(alpha * theta) / sin_t
-    dir_mix = s0 * u0 + s1 * u1
-    norm_mix = (1.0 - alpha) * n0 + alpha * n1
-    slerp_out = dir_mix * norm_mix
-    lin_out = (1.0 - alpha) * rows_0 + alpha * rows_ft
-
-    blended = torch.where(use_linear, lin_out, slerp_out).reshape(orig_shape)
-    n_lin = int(use_linear.sum().item())
-    n_slerp = int(use_linear.numel()) - n_lin
-    return blended, n_slerp, n_lin
-
-
+    slerp_out = ((torch.sin((1.0 - alpha) * theta) / sin_t) * u0 + (torch.sin(alpha * theta) / sin_t) * u1) * ((1.0 - alpha) * n0 + alpha * n1)
+    n_lin = int(use_lin.sum().item())
+    return torch.where(use_lin, (1.0 - alpha) * rows_0 + alpha * rows_ft, slerp_out).reshape(w0_f32.shape), int(use_lin.numel()) - n_lin, n_lin
+def _load_w0_tensor_for_blend(name: str, w0_source: HostAnchorW0 | Mapping[str, torch.Tensor] | str | Path, state_src: Mapping[str, torch.Tensor] | None) -> torch.Tensor | None:
+    if isinstance(w0_source, HostAnchorW0):
+        return w0_source.get_w0_cpu(name, dtype=torch.float32) if name in w0_source._shapes else None
+    assert state_src is not None
+    return state_src[name].detach().to(device="cpu", dtype=torch.float32) if name in state_src else None
+def _clear_pager_caches(objs: Sequence[Any]) -> None:
+    for pg in objs:
+        for attr in ("_lru_cache", "_bwd_weight_pin"):
+            box = getattr(pg, attr, None)
+            if box is not None and hasattr(box, "clear"):
+                box.clear()
+def _blend_one_param(name: str, p_loc: torch.Tensor, w0_cpu: torch.Tensor, a: float, mode: WiseFTMode, eps: float) -> tuple[int, int]:
+    w0_dev = w0_cpu.to(device=p_loc.device, dtype=torch.float32)
+    if tuple(w0_dev.shape) != tuple(p_loc.shape):
+        raise ValueError(f"Shape mismatch blending {name!r}: anchor {tuple(w0_dev.shape)} vs model {tuple(p_loc.shape)}")
+    wft_f32 = p_loc.detach().to(dtype=torch.float32)
+    if mode == "linear":
+        p_loc.copy_(((1.0 - a) * w0_dev + a * wft_f32).to(dtype=p_loc.dtype))
+        return 0, 0
+    blended, s_rows, l_rows = _slerp_rows_f32(w0_dev, wft_f32, a, eps=eps)
+    p_loc.copy_(blended.to(dtype=p_loc.dtype))
+    return s_rows, l_rows
 @torch.no_grad()
-def wise_ft_blend(
-    model: nn.Module,
-    w0_source: HostAnchorW0 | Mapping[str, torch.Tensor] | str | Path,
-    *,
-    alpha: float = 0.5,
-    mode: WiseFTMode = "linear",
-    eps: float = 1e-8,
-    exclude_patterns: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """In-place zero-extra-VRAM `WiSE-FT` blend between `W_0` and `model` weights.
-
-    `alpha=0.0` restores pure `W_0`; `alpha=1.0` keeps pure fine-tuned `model`.
-    Supports `mode='linear'` and row-wise `mode='slerp'` (with `cos(theta) > 0.9995`
-    collinear fallback to linear).
-    """
+def wise_ft_blend(model: nn.Module, w0_source: HostAnchorW0 | Mapping[str, torch.Tensor] | str | Path, *, alpha: float = 0.5, mode: WiseFTMode = "linear", eps: float = 1e-8, exclude_patterns: Sequence[str] | None = None) -> dict[str, Any]:
+    """In-place zero-extra-VRAM `WiSE-FT` blend between `W_0` and `model` weights."""
     if not math.isfinite(alpha) or not (0.0 <= float(alpha) <= 1.0):
         raise ValueError(f"alpha must be finite and in [0, 1], got {alpha}")
     if mode not in ("linear", "slerp"):
         raise ValueError(f"Unsupported mode={mode!r}; expected 'linear' or 'slerp'.")
-
     state_src: Mapping[str, torch.Tensor] | None = None
     if not isinstance(w0_source, HostAnchorW0):
-        if isinstance(w0_source, Mapping):
-            state_src = w0_source
-        else:
-            from .sync.checkpoint_delta import load_state_dict_source
-
-            state_src = load_state_dict_source(w0_source)
-
-    a = float(alpha)
-    n_blended = 0
-    n_skipped = 0
-    n_slerp_rows = 0
-    n_linear_fallback_rows = 0
-    seen_ptrs: set[int] = set()
-
+        from .sync.checkpoint_delta import load_state_dict_source
+        state_src = w0_source if isinstance(w0_source, Mapping) else load_state_dict_source(w0_source)
     pagers = [pg for pg in (get_expert_pager(model), get_layer_pager(model)) if pg is not None]
     for pg in pagers:
         if hasattr(pg, "flush_async"):
             pg.flush_async()
-
+    a, seen, n_b, n_s, n_sr, n_lr = float(alpha), set(), 0, 0, 0, 0
     for name, param in model.named_parameters(remove_duplicate=False):
-        if _is_excluded(name, exclude_patterns):
-            n_skipped += 1
+        p_loc = _resolve_param_local(param)[0]
+        if _is_excluded(name, exclude_patterns) or not p_loc.is_floating_point() or p_loc.numel() == 0:
+            n_s += 1
             continue
-        p_local = unwrap_local(param)
-        if p_local.numel() == 0:
-            hw = get_host_weight(param)
-            if isinstance(hw, torch.Tensor) and hw.numel() > 0:
-                p_local = unwrap_local(hw)
-        if not p_local.is_floating_point() or p_local.numel() == 0:
-            n_skipped += 1
+        if (ptr := int(p_loc.data_ptr())) in seen:
             continue
-        ptr = int(p_local.data_ptr())
-        if ptr in seen_ptrs:
+        w0_cpu = _load_w0_tensor_for_blend(name, w0_source, state_src)
+        if w0_cpu is None:
+            n_s += 1
             continue
-
-        if isinstance(w0_source, HostAnchorW0):
-            if name not in w0_source._shapes:
-                n_skipped += 1
-                continue
-            w0_cpu = w0_source.get_w0_cpu(name, dtype=torch.float32)
-        else:
-            assert state_src is not None
-            if name not in state_src:
-                n_skipped += 1
-                continue
-            w0_cpu = state_src[name].detach().to(device="cpu", dtype=torch.float32)
-
-        w0_dev = w0_cpu.to(device=p_local.device, dtype=torch.float32)
-        if tuple(w0_dev.shape) != tuple(p_local.shape):
-            raise ValueError(
-                f"Shape mismatch blending {name!r}: anchor {tuple(w0_dev.shape)} "
-                f"vs model {tuple(p_local.shape)}"
-            )
-        wft_f32 = p_local.detach().to(dtype=torch.float32)
-        if mode == "linear":
-            blended = (1.0 - a) * w0_dev + a * wft_f32
-        else:
-            blended, s_rows, l_rows = _slerp_rows_f32(w0_dev, wft_f32, a, eps=eps)
-            n_slerp_rows += s_rows
-            n_linear_fallback_rows += l_rows
-        p_local.copy_(blended.to(dtype=p_local.dtype))
-        seen_ptrs.add(ptr)
-        n_blended += 1
-
-    if n_blended > 0:
-        for pg in pagers:
-            lru = getattr(pg, "_lru_cache", None)
-            if lru is not None and hasattr(lru, "clear"):
-                lru.clear()
-            bwd_pin = getattr(pg, "_bwd_weight_pin", None)
-            if bwd_pin is not None and hasattr(bwd_pin, "clear"):
-                bwd_pin.clear()
-
-    return {
-        "mode": mode,
-        "alpha": a,
-        "n_blended": n_blended,
-        "n_skipped": n_skipped,
-        "n_slerp_rows": n_slerp_rows,
-        "n_linear_fallback_rows": n_linear_fallback_rows,
-    }
-
-
+        sr, lr = _blend_one_param(name, p_loc, w0_cpu, a, mode, eps)
+        seen.add(ptr)
+        n_b, n_sr, n_lr = n_b + 1, n_sr + sr, n_lr + lr
+    if n_b > 0:
+        _clear_pager_caches(pagers)
+    return {"mode": mode, "alpha": a, "n_blended": n_b, "n_skipped": n_s, "n_slerp_rows": n_sr, "n_linear_fallback_rows": n_lr}
 __all__ = [
     "AnchorStorageDType",
     "HostAnchorW0",

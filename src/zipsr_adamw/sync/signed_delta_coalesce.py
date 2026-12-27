@@ -1,68 +1,35 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Layer-1 GPU sparse signed-ULP delta coalescing (`gpu_coalesce_signed_ulp_u16`).
-
-Implements portable CUDA/ROCm radix-sort + fused Triton uint32 segment reduction
-and `+1/-1` cancellation telemetry (zero uint16 overflow past 65535 hot-index
-updates), with fail-closed bit-exact CPU fallback when inputs are non-CUDA,
-exceed 64M entries, or Triton is unavailable.
-"""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Layer-1 GPU sparse signed-ULP delta coalescing (`gpu_coalesce_signed_ulp_u16`)."""
 from __future__ import annotations
-
 import importlib
 import logging
 from typing import Any
-
 import torch
-
 _LOG = logging.getLogger(__name__)
 _MAX_GPU_ENTRIES: int = 64_000_000
 _MOD16_MASK: int = 0xFFFF
 _TRITON_BLOCK: int = 1024
 _LAST_FALLBACK_REASON: str | None = None
-
 triton: Any
 tl: Any
 try:
     triton = importlib.import_module("triton")
     tl = importlib.import_module("triton.language")
-
     _HAS_TRITON = True
 except Exception:  # pragma: no cover - CPU-only environments
     triton = None
     tl = None
     _HAS_TRITON = False
-
 CoalesceTuple = tuple[torch.Tensor, torch.Tensor, int, int, int, int]
-
-
 def triton_signed_coalesce_available() -> bool:
     """Return True when Triton is importable and a CUDA/ROCm device is active."""
     return bool(_HAS_TRITON and torch.cuda.is_available())
-
-
 def get_last_fallback_reason() -> str | None:
     """Return the fallback reason recorded by the most recent coalesce call."""
     return _LAST_FALLBACK_REASON
-
-
 def _set_fallback_reason(reason: str | None) -> None:
     global _LAST_FALLBACK_REASON
     _LAST_FALLBACK_REASON = reason
-
-
 def _empty_coalesce_result(dev: torch.device) -> CoalesceTuple:
     return (
         torch.empty((0,), dtype=torch.int32, device=dev),
@@ -72,8 +39,6 @@ def _empty_coalesce_result(dev: torch.device) -> CoalesceTuple:
         0,
         0,
     )
-
-
 def _cpu_unit_telemetry(
     n_u: int,
     inv: torch.Tensor,
@@ -91,8 +56,6 @@ def _cpu_unit_telemetry(
     exact_p1m1 = int(((~nz) & (c_other == 0) & (c_p1 > 0) & (c_m1 > 0)).sum().item())
     unit_pairs = int(torch.minimum(c_p1, c_m1).sum().item())
     return exact_p1m1, unit_entries, unit_pairs
-
-
 def _cpu_ref_coalesce(
     all_idx_i32: torch.Tensor,
     all_du_u16: torch.Tensor,
@@ -118,8 +81,6 @@ def _cpu_ref_coalesce(
         stats[1],
         stats[2],
     )
-
-
 def _validate_coalesce_inputs(all_idx_i32: torch.Tensor, all_du_u16: torch.Tensor) -> None:
     if all_idx_i32.ndim != 1 or all_du_u16.ndim != 1:
         raise ValueError("all_idx_i32 and all_du_u16 must be 1D tensors.")
@@ -133,10 +94,7 @@ def _validate_coalesce_inputs(all_idx_i32: torch.Tensor, all_du_u16: torch.Tenso
         raise ValueError(f"Expected uint16 deltas, got {all_du_u16.dtype}.")
     if all_idx_i32.device != all_du_u16.device:
         raise ValueError(f"Device mismatch: {all_idx_i32.device} vs {all_du_u16.device}.")
-
-
 if _HAS_TRITON:
-
     @triton.jit
     def _seg_head_and_singleton_kernel(
         s_idx_ptr,
@@ -152,7 +110,6 @@ if _HAS_TRITON:
         prev = tl.load(s_idx_ptr + prev_offs, mask=m, other=-1)
         is_head = (offs == 0) | (cur != prev)
         tl.store(head_ptr + offs, is_head.to(tl.int32), mask=m)
-
     @triton.jit
     def _scatter_u32_fast_kernel(
         s_idx_ptr,
@@ -178,26 +135,21 @@ if _HAS_TRITON:
         next_is_h = (offs == (n - 1)) | (tl.load(head_ptr + next_offs, mask=m, other=1) != 0)
         is_single = m & is_h & next_is_h
         is_multi = m & (~is_single)
-
         idx_val = tl.load(s_idx_ptr + offs, mask=m & is_h, other=0)
         tl.store(uniq_idx_ptr + sid, idx_val, mask=m & is_h)
-
         p = tl.load(perm_ptr + offs, mask=m, other=0)
         du = tl.load(all_du_ptr + p, mask=m, other=0).to(tl.uint32)
         p1 = (du == 1).to(tl.uint32)
         m1 = (du == 65535).to(tl.uint32)
         oth = ((du != 1) & (du != 65535)).to(tl.uint32)
-
         tl.store(sum_du_ptr + sid, du, mask=is_single)
         tl.store(c_p1_ptr + sid, p1, mask=is_single)
         tl.store(c_m1_ptr + sid, m1, mask=is_single)
         tl.store(c_oth_ptr + sid, oth, mask=is_single)
-
         tl.atomic_add(sum_du_ptr + sid, du, mask=is_multi)
         tl.atomic_add(c_p1_ptr + sid, p1, mask=is_multi)
         tl.atomic_add(c_m1_ptr + sid, m1, mask=is_multi)
         tl.atomic_add(c_oth_ptr + sid, oth, mask=is_multi)
-
     @triton.jit
     def _finalize_telemetry_kernel(
         sum_du_ptr,
@@ -217,24 +169,20 @@ if _HAS_TRITON:
         cp1 = tl.load(c_p1_ptr + offs, mask=m, other=0)
         cm1 = tl.load(c_m1_ptr + offs, mask=m, other=0)
         coth = tl.load(c_oth_ptr + offs, mask=m, other=0)
-
         net = sdu & 0xFFFF
         nz = net != 0
         tl.store(net_u16_ptr + offs, net.to(tl.uint16), mask=m)
         tl.store(keep_ptr + offs, nz.to(tl.int8), mask=m)
-
         pure_zero = m & (~nz) & (coth == 0) & (cp1 > 0) & (cm1 > 0)
         u_ent = tl.where(m, (cp1 + cm1).to(tl.int64), 0)
         u_pair = tl.where(m, tl.minimum(cp1, cm1).to(tl.int64), 0)
         e_p1m1 = tl.where(pure_zero, tl.full([BLOCK], 1, tl.int64), 0)
-
         s_ep = tl.sum(e_p1m1, axis=0)
         s_ue = tl.sum(u_ent, axis=0)
         s_up = tl.sum(u_pair, axis=0)
         tl.atomic_add(totals_i64_ptr + 0, s_ep)
         tl.atomic_add(totals_i64_ptr + 1, s_ue)
         tl.atomic_add(totals_i64_ptr + 2, s_up)
-
     @triton.jit
     def _reduce_runs_coalesced_int_kernel(
         s_idx_ptr,
@@ -259,21 +207,17 @@ if _HAS_TRITON:
         next_offs = tl.minimum(offs + 1, n - 1)
         next_is_h = (offs == (n - 1)) | (tl.load(head_ptr + next_offs, mask=m, other=1) != 0)
         is_single = m & is_h & next_is_h
-
         idx_val = tl.load(s_idx_ptr + offs, mask=m & is_h, other=0)
         tl.store(uniq_idx_ptr + sid, idx_val, mask=m & is_h)
-
         p = tl.load(perm_ptr + offs, mask=m, other=0)
         du = tl.load(all_du_ptr + p, mask=m, other=0).to(tl.uint32)
         p1 = (du == 1).to(tl.uint32)
         m1 = (du == 65535).to(tl.uint32)
         oth = ((du != 1) & (du != 65535)).to(tl.uint32)
-
         tl.store(sum_du_ptr + sid, du, mask=is_single)
         tl.store(c_p1_ptr + sid, p1, mask=is_single)
         tl.store(c_m1_ptr + sid, m1, mask=is_single)
         tl.store(c_oth_ptr + sid, oth, mask=is_single)
-
         sid_first = tl.load(seg_id_ptr + pid * BLOCK, mask=(pid * BLOCK) < n, other=0)
         valid_cnt = tl.sum(m.to(tl.int32), axis=0)
         all_same = (tl.sum((m & (sid == sid_first)).to(tl.int32), axis=0) == valid_cnt) & (
@@ -290,8 +234,6 @@ if _HAS_TRITON:
             tl.atomic_add(c_p1_ptr + sid, p1, mask=is_multi)
             tl.atomic_add(c_m1_ptr + sid, m1, mask=is_multi)
             tl.atomic_add(c_oth_ptr + sid, oth, mask=is_multi)
-
-
 def _gpu_sort_and_segment(
     idx_c: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
@@ -307,8 +249,6 @@ def _gpu_sort_and_segment(
     n_u = int(seg_id[-1].item())
     seg_id.sub_(1)
     return s_idx, perm, head, seg_id, n_u, grid_n
-
-
 def _alloc_reduce_buffers(
     n_u: int, dev: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -319,8 +259,6 @@ def _alloc_reduce_buffers(
         torch.zeros((n_u,), dtype=torch.uint32, device=dev),
         torch.zeros((n_u,), dtype=torch.uint32, device=dev),
     )
-
-
 def _gpu_reduce_segments(
     sorted_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int],
     du_c: torch.Tensor,
@@ -346,8 +284,6 @@ def _gpu_reduce_segments(
         num_warps=4,
     )
     return bufs
-
-
 def _gpu_finalize_and_compact(
     reduced: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     n_u: int,
@@ -380,8 +316,6 @@ def _gpu_finalize_and_compact(
         int(t_cpu[1]),
         int(t_cpu[2]),
     )
-
-
 def gpu_coalesce_signed_ulp_u16(
     all_idx_i32: torch.Tensor,
     all_du_u16: torch.Tensor,
@@ -405,14 +339,11 @@ def gpu_coalesce_signed_ulp_u16(
     if not _HAS_TRITON:
         _set_fallback_reason("triton_unavailable")
         return _cpu_ref_coalesce(all_idx_i32, all_du_u16)
-
     sorted_state = _gpu_sort_and_segment(all_idx_i32.contiguous())
     reduced = _gpu_reduce_segments(
         sorted_state, all_du_u16.contiguous(), hot_index_safe=hot_index_safe
     )
     return _gpu_finalize_and_compact(reduced, sorted_state[4])
-
-
 def _coalesce_index_bucket(
     idx_c: torch.Tensor,
     du_c: torch.Tensor,
@@ -423,8 +354,6 @@ def _coalesce_index_bucket(
     if not bool(mask.any().item()):
         return None
     return gpu_coalesce_signed_ulp_u16(idx_c[mask], du_c.view(torch.int16)[mask].view(torch.uint16))
-
-
 def _stream_index_buckets(
     idx_c: torch.Tensor,
     du_c: torch.Tensor,
@@ -452,8 +381,6 @@ def _stream_index_buckets(
         totals[2],
         totals[3],
     )
-
-
 def gpu_coalesce_chunked_streaming(
     all_idx_i32: torch.Tensor,
     all_du_u16: torch.Tensor,
@@ -471,8 +398,6 @@ def gpu_coalesce_chunked_streaming(
         raise ValueError("Negative index in signed delta patch.")
     n_b = max(1, (int(idx_c.numel()) + int(chunk_size) - 1) // int(chunk_size))
     return _stream_index_buckets(idx_c, all_du_u16.contiguous(), int(idx_c.max().item()), n_b)
-
-
 __all__ = [
     "CoalesceTuple",
     "get_last_fallback_reason",

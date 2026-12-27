@@ -1,26 +1,10 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Multi-tensor bucket cache and plugin/Triton MT dispatch helpers."""
-
 from __future__ import annotations
-
 import math
 from collections import OrderedDict
 from typing import Any
-
 import torch
-
 from ..core.primitives import to_signed_i64, unwrap_local
 from ..core.runtime_hooks import (
     active_monitor_step,
@@ -37,14 +21,9 @@ from .plugin_api import (
     filter_opt_kwargs,
 )
 from .step_device import EPILOGUE_MONITOR
-
-
 def _mt_shared():
     from . import dispatch as _d
-
     return _d
-
-
 def build_or_get_mt_bucket(
     mt_cache: OrderedDict[Any, Any],
     mt_cache_max_entries: int,
@@ -172,8 +151,6 @@ def build_or_get_mt_bucket(
     while len(mt_cache) > mt_cache_max_entries:
         mt_cache.popitem(last=False)
     return bucket, True
-
-
 def _try_dispatch_plugin_mt(
     optimizer: Any,
     m_items: list[dict[str, Any]],
@@ -393,8 +370,6 @@ def _try_dispatch_plugin_mt(
         for it in m_items:
             record_optimizer_step_stats(optimizer.monitor, step=m_step, st=it.get("st"))
     return True
-
-
 def flush_mt_buckets(
     optimizer: Any,
     mt_buckets: dict[tuple[Any, ...], list[dict[str, Any]]],
@@ -541,8 +516,6 @@ def flush_mt_buckets(
             m_step = active_monitor_step(optimizer)
             for it in m_items:
                 record_optimizer_step_stats(optimizer.monitor, step=m_step, st=it.get("st"))
-
-
 def enqueue_mt_if_eligible(
     optimizer: Any,
     mt_buckets: dict[tuple[Any, ...], list[dict[str, Any]]],

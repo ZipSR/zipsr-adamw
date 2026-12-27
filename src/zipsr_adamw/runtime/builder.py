@@ -1,29 +1,13 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Turnkey `ZipSRBundle` and `build_zipsr_adamw` factory."""
-
 from __future__ import annotations
-
 import logging
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-
 import torch
 import torch.nn as nn
-
 from ..controller import DEFAULT_TRANSIENT_FP32_MIN_GA, ZipsrEmb32StepController
 from ..core.config import KernelConfig, MoEConfig, PrecisionConfig, resolve_optimizer_configs
 from ..core.grouping_policy import is_inside_repeating_block as _is_inside_repeating_block
@@ -41,18 +25,13 @@ from ..grouping import (
     split_zipsr_named_params,
     split_zipsr_param_groups,
 )
-
 if TYPE_CHECKING:
     from ..optim import ZipSRAdamW
-
 _GROUPING_LOGGER = logging.getLogger("zipsr_adamw")
 _UNSET: Any = object()
-
-
 @dataclass
 class ZipSRBundle:
     """Turnkey bundle returned by `build_zipsr_adamw` / `build_zipsr_preset`."""
-
     optimizer: ZipSRAdamW
     controller: ZipsrEmb32StepController | None
     ddp_controller: DDPTransientFP32GradController | None
@@ -62,119 +41,137 @@ class ZipSRBundle:
     target_ema_handle: Any | None = None
     anchor: Any | None = None
     grouping_summary: dict[str, Any] = field(default_factory=dict)
-
-
 def _collapse_param_pattern(name: str) -> str:
     if not name:
         return "<unnamed>"
     return ".".join("N" if seg.isdigit() else seg for seg in str(name).split("."))
-
-
+def _classify_fp32_param(name: str, p: torch.Tensor, pid: int, is_emb: bool, is_norm: bool, adaln_ids: set[int], conv_ids: set[int]) -> str:
+    if is_emb:
+        return "embeddings"
+    if name and _name_matches_patterns(name, _SSM_FP32_TOKENS):
+        return "ssm"
+    if pid in adaln_ids:
+        return "adaln"
+    if is_norm:
+        return "norms"
+    if pid in conv_ids or (name and _is_conv_param_name(name, p)):
+        return "conv"
+    if name and is_modality_fp32_param_name(name):
+        return "modality"
+    return "other"
+def _cast_quant_groups_to_bf16(
+    groups: Sequence[Mapping[str, Any]], mode: str, emb_ids: set[int], norm_ids: set[int],
+    extra_skip: set[int] = frozenset(), warn: bool = False,
+) -> None:
+    cast_count, has_bf16 = 0, False
+    for grp in groups:
+        if bool(grp.get("fp32_state", False)) or str(grp.get("mode", mode)) == "fp32_master":
+            continue
+        p_names = grp.get("param_names") or [""] * len(grp["params"])
+        for name, p in zip(p_names, grp["params"], strict=True):
+            if name and (_name_matches_patterns(name, ("lora_a", "lora_b")) or is_modality_fp32_param_name(name)):
+                continue
+            p_loc = unwrap_local(p)
+            if not (p_loc.is_floating_point() and p_loc.ndim >= 2):
+                continue
+            if p_loc.dtype == torch.float32 and id(p) not in emb_ids and id(p) not in norm_ids and id(p) not in extra_skip:
+                p.data = p.data.to(dtype=torch.bfloat16)
+                cast_count += 1
+                has_bf16 = True
+            elif p_loc.dtype == torch.bfloat16:
+                has_bf16 = True
+    if warn and (cast_count > 0 or has_bf16) and (emb_ids or norm_ids):
+        warnings.warn(f"build_zipsr_adamw cast {cast_count} 2D parameter(s) to BF16 while keeping promoted embeddings/norms in FP32. Run forward passes under torch.amp.autocast(..., dtype=torch.bfloat16) or pass cast_2d_to_bf16=False to avoid mixed-dtype Linear errors.", UserWarning, stacklevel=3)
+def _emit_grouping_logs(summary: dict[str, Any], mode: str, fp32_warn_threshold: float) -> None:
+    _GROUPING_LOGGER.info(
+        "ZipSR grouping (mode=%s, trainable=%d): quant_4bit=%d (%.2f%%), row_v_int8_m=%d (%.2f%%), fp32_state=%d (%.2f%%)",
+        mode, summary["total_trainable_params"], summary["quant_4bit_params"], summary["quant_4bit_fraction"] * 100.0,
+        summary["row_v_int8_m_params"], summary["row_v_int8_m_fraction"] * 100.0, summary["fp32_state_params"], summary["fp32_state_fraction"] * 100.0,
+    )
+    bd = summary["fp32_breakdown"]
+    _GROUPING_LOGGER.info("ZipSR fp32 breakdown: embeddings=%d, norms=%d, ssm=%d, adaln=%d, conv=%d, modality=%d, other=%d", bd["embeddings"], bd["norms"], bd["ssm"], bd["adaln"], bd["conv"], bd["modality"], bd["other"])
+    top_str = ", ".join(f"{it['pattern']}(n={it['count']}, {it['params']} params, {it['fraction'] * 100.0:.2f}%)" for it in summary["top_fp32_patterns"]) if summary["top_fp32_patterns"] else "none"
+    _GROUPING_LOGGER.info("ZipSR top fp32 patterns: %s", top_str)
+    if float(fp32_warn_threshold) > 0.0 and mode != "fp32_master" and summary["total_trainable_params"] > 0 and summary["fp32_state_fraction"] > float(fp32_warn_threshold):
+        top_w = ", ".join(f"{it['pattern']} ({it['params']} params, {it['fraction'] * 100.0:.2f}%)" for it in summary["top_fp32_patterns"])
+        warnings.warn(f"ZipSR FP32-state trainable parameters are {summary['fp32_state_fraction'] * 100.0:.2f}% ({summary['fp32_state_params']}/{summary['total_trainable_params']}), exceeding fp32_warn_threshold={float(fp32_warn_threshold) * 100.0:.1f}%. Top FP32 patterns: {top_w or 'none'}.", UserWarning, stacklevel=3)
+def _collect_unfreeze_targets(model: nn.Module, module_or_prefix: nn.Module | str | Iterable[nn.Parameter], existing_ids: set[int]) -> list[tuple[str, nn.Parameter]]:
+    is_str = isinstance(module_or_prefix, str)
+    target_ids = set() if is_str else {id(p) for p in (module_or_prefix.parameters() if isinstance(module_or_prefix, nn.Module) else module_or_prefix)}
+    matched: list[tuple[str, nn.Parameter]] = []
+    seen: set[int] = set()
+    for name, p in model.named_parameters(remove_duplicate=False):
+        pid = id(p)
+        hit = (name == module_or_prefix or name.startswith(module_or_prefix)) if is_str else (pid in target_ids)
+        if hit and pid not in seen:
+            seen.add(pid)
+            if not p.requires_grad:
+                p.requires_grad_(True)
+            if pid not in existing_ids:
+                matched.append((str(name), p))
+    return matched
+def _promote_adaln_in_groups(q_grps: list[dict[str, Any]], f_grps: list[dict[str, Any]], promo_ids: set[int]) -> list[dict[str, Any]]:
+    split_q: list[dict[str, Any]] = []
+    for grp in q_grps:
+        hits = [id(p) in promo_ids for p in grp["params"]]
+        if any(hits) and not all(hits):
+            p_names = grp.get("param_names") or [""] * len(grp["params"])
+            ada_p, ada_n, reg_p, reg_n = [], [], [], []
+            for p_obj, nm, is_a in zip(grp["params"], p_names, hits, strict=False):
+                (ada_p if is_a else reg_p).append(p_obj)
+                (ada_n if is_a else reg_n).append(nm)
+            if reg_p:
+                split_q.append({**grp, "params": reg_p, "param_names": reg_n})
+            f_grps.append({**grp, "params": ada_p, "param_names": ada_n, "zipsr_norm": True, "fp32_state": True, "cautious_exempt": True, "weight_decay": 0.0})
+        else:
+            if any(hits):
+                grp.update({"zipsr_norm": True, "fp32_state": True, "cautious_exempt": True, "weight_decay": 0.0})
+            split_q.append(grp)
+    for grp in f_grps:
+        if any(id(p) in promo_ids for p in grp["params"]):
+            grp.update({"zipsr_norm": True, "fp32_state": True, "cautious_exempt": True, "weight_decay": 0.0})
+    return split_q
 def _compute_grouping_summary(
-    groups: Sequence[Mapping[str, Any]],
-    *,
-    mode: str,
-    adaln_ids: set[int],
-    conv_ids: set[int],
+    groups: Sequence[Mapping[str, Any]], *, mode: str, adaln_ids: set[int], conv_ids: set[int]
 ) -> dict[str, Any]:
     seen_ids: set[int] = set()
-    total_params = 0
-    quant_params = 0
-    quant_tensors = 0
-    rowv_params = 0
-    rowv_tensors = 0
-    fp32_params = 0
-    fp32_tensors = 0
-    fp32_breakdown: dict[str, int] = {
-        "embeddings": 0,
-        "norms": 0,
-        "ssm": 0,
-        "adaln": 0,
-        "conv": 0,
-        "modality": 0,
-        "other": 0,
-    }
+    counts = {"total": 0, "q_p": 0, "q_t": 0, "r_p": 0, "r_t": 0, "f_p": 0, "f_t": 0}
+    bd = {"embeddings": 0, "norms": 0, "ssm": 0, "adaln": 0, "conv": 0, "modality": 0, "other": 0}
     fp32_patterns: dict[str, list[int]] = {}
-
     for grp in groups:
-        params = grp["params"]
-        p_names = grp.get("param_names") or [""] * len(params)
-        is_fp32_grp_state = (
-            bool(grp.get("fp32_state", False)) or str(grp.get("mode", mode)) == "fp32_master"
-        )
-        is_emb_grp = bool(grp.get("zipsr_emb", False))
-        is_norm_grp = bool(grp.get("zipsr_norm", False))
-        is_rowv_grp = bool(grp.get("emb_row_v_int8_m", False))
+        params, p_names = grp["params"], (grp.get("param_names") or [""] * len(grp["params"]))
+        is_f = bool(grp.get("fp32_state", False)) or str(grp.get("mode", mode)) == "fp32_master"
+        is_e, is_n, is_r = bool(grp.get("zipsr_emb", False)), bool(grp.get("zipsr_norm", False)), bool(grp.get("emb_row_v_int8_m", False))
         for name, p in zip(p_names, params, strict=True):
-            if not p.requires_grad:
+            if not p.requires_grad or id(p) in seen_ids:
                 continue
-            pid = id(p)
-            if pid in seen_ids:
-                continue
-            seen_ids.add(pid)
-            p_loc = unwrap_local(p)
-            n_elem = int(p_loc.numel())
-            total_params += n_elem
-            if is_fp32_grp_state:
-                fp32_params += n_elem
-                fp32_tensors += 1
-                if is_emb_grp:
-                    fp32_breakdown["embeddings"] += n_elem
-                elif name and _name_matches_patterns(name, _SSM_FP32_TOKENS):
-                    fp32_breakdown["ssm"] += n_elem
-                elif pid in adaln_ids:
-                    fp32_breakdown["adaln"] += n_elem
-                elif is_norm_grp:
-                    fp32_breakdown["norms"] += n_elem
-                elif pid in conv_ids or (name and _is_conv_param_name(name, p)):
-                    fp32_breakdown["conv"] += n_elem
-                elif name and is_modality_fp32_param_name(name):
-                    fp32_breakdown["modality"] += n_elem
-                else:
-                    fp32_breakdown["other"] += n_elem
-                pat = _collapse_param_pattern(name)
-                entry = fp32_patterns.get(pat)
-                if entry is None:
-                    fp32_patterns[pat] = [1, n_elem]
-                else:
-                    entry[0] += 1
-                    entry[1] += n_elem
-            elif is_rowv_grp:
-                rowv_params += n_elem
-                rowv_tensors += 1
+            seen_ids.add(id(p))
+            n_el = int(unwrap_local(p).numel())
+            counts["total"] += n_el
+            if is_f:
+                counts["f_p"] += n_el
+                counts["f_t"] += 1
+                bd[_classify_fp32_param(name, p, id(p), is_e, is_n, adaln_ids, conv_ids)] += n_el
+                ent = fp32_patterns.setdefault(_collapse_param_pattern(name), [0, 0])
+                ent[0] += 1
+                ent[1] += n_el
+            elif is_r:
+                counts["r_p"] += n_el
+                counts["r_t"] += 1
             else:
-                quant_params += n_elem
-                quant_tensors += 1
-
-    denom = float(total_params)
-    top_patterns = [
-        {
-            "pattern": pat,
-            "count": cnt,
-            "params": p_cnt,
-            "fraction": (p_cnt / denom) if total_params > 0 else 0.0,
-        }
-        for pat, (cnt, p_cnt) in sorted(
-            fp32_patterns.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0])
-        )[:3]
-    ]
+                counts["q_p"] += n_el
+                counts["q_t"] += 1
+    denom = float(counts["total"])
+    top_p = [{"pattern": pat, "count": c, "params": pc, "fraction": (pc / denom) if counts["total"] > 0 else 0.0} for pat, (c, pc) in sorted(fp32_patterns.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))[:3]]
     return {
-        "mode": str(mode),
-        "total_trainable_params": total_params,
-        "quant_4bit_params": quant_params,
-        "quant_4bit_tensors": quant_tensors,
-        "quant_4bit_fraction": (quant_params / denom) if total_params > 0 else 0.0,
-        "row_v_int8_m_params": rowv_params,
-        "row_v_int8_m_tensors": rowv_tensors,
-        "row_v_int8_m_fraction": (rowv_params / denom) if total_params > 0 else 0.0,
-        "fp32_state_params": fp32_params,
-        "fp32_state_tensors": fp32_tensors,
-        "fp32_state_fraction": (fp32_params / denom) if total_params > 0 else 0.0,
-        "fp32_breakdown": fp32_breakdown,
-        "top_fp32_patterns": top_patterns,
+        "mode": str(mode), "total_trainable_params": counts["total"], "quant_4bit_params": counts["q_p"], "quant_4bit_tensors": counts["q_t"],
+        "quant_4bit_fraction": (counts["q_p"] / denom) if counts["total"] > 0 else 0.0,
+        "row_v_int8_m_params": counts["r_p"], "row_v_int8_m_tensors": counts["r_t"],
+        "row_v_int8_m_fraction": (counts["r_p"] / denom) if counts["total"] > 0 else 0.0,
+        "fp32_state_params": counts["f_p"], "fp32_state_tensors": counts["f_t"],
+        "fp32_state_fraction": (counts["f_p"] / denom) if counts["total"] > 0 else 0.0,
+        "fp32_breakdown": bd, "top_fp32_patterns": top_p,
     }
-
-
 def build_zipsr_adamw(
     model: nn.Module,
     *,
@@ -251,11 +248,9 @@ def build_zipsr_adamw(
         raise ValueError(
             "use_ddp_transient_hook=True cannot be combined with step_in_backward=True."
         )
-
     from ..core.grouping_policy import normalize_emb_state_mode, resolve_preset
     from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
     from ..optim import ZipSRAdamW as _ZipSRAdamWCls
-
     p_cfg: PrecisionConfig | None = None
     k_cfg: KernelConfig | None = None
     m_cfg: MoEConfig | None = None
@@ -293,7 +288,6 @@ def build_zipsr_adamw(
         )
         mode, use_cautious = mode_res, use_cautious_res
         weight_decay = 0.1 if weight_decay is _UNSET else float(weight_decay)
-
     pats = (
         DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
         if exempt_cautious_patterns is None
@@ -317,111 +311,16 @@ def build_zipsr_adamw(
         param_overrides=param_overrides,
     )
     if mode != "fp32_master" and cast_2d_to_bf16:
-        cast_count = 0
-        has_bf16_linear = False
-        for grp in quant_groups:
-            if bool(grp.get("fp32_state", False)):
-                continue
-            grp_mode = str(grp.get("mode", mode))
-            if grp_mode == "fp32_master":
-                continue
-            p_names = grp.get("param_names") or [""] * len(grp["params"])
-            for name, p in zip(p_names, grp["params"], strict=True):
-                if name and (
-                    _name_matches_patterns(name, ("lora_a", "lora_b"))
-                    or is_modality_fp32_param_name(name)
-                ):
-                    continue
-                p_loc = unwrap_local(p)
-                if (
-                    p_loc.is_floating_point()
-                    and p_loc.dtype == torch.float32
-                    and p_loc.ndim >= 2
-                    and id(p) not in emb_ids
-                    and id(p) not in norm_ids
-                ):
-                    p.data = p.data.to(dtype=torch.bfloat16)
-                    cast_count += 1
-                    has_bf16_linear = True
-                elif (
-                    p_loc.is_floating_point() and p_loc.dtype == torch.bfloat16 and p_loc.ndim >= 2
-                ):
-                    has_bf16_linear = True
-        if (cast_count > 0 or has_bf16_linear) and (emb_ids or norm_ids):
-            warnings.warn(
-                f"build_zipsr_adamw cast {cast_count} 2D parameter(s) to BF16 while keeping "
-                "promoted embeddings/norms in FP32. Run forward passes under "
-                "torch.amp.autocast(..., dtype=torch.bfloat16) or pass cast_2d_to_bf16=False "
-                "to avoid mixed-dtype Linear errors.",
-                UserWarning,
-                stacklevel=2,
-            )
-
+        _cast_quant_groups_to_bf16(quant_groups, mode, emb_ids, norm_ids, warn=True)
     exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats)
     all_groups = quant_groups + fp32_groups
     _param_mod_map, conv_ids, adaln_ids = _collect_module_maps(model)
-    grouping_summary = _compute_grouping_summary(
-        all_groups,
-        mode=mode,
-        adaln_ids=adaln_ids,
-        conv_ids=conv_ids,
-    )
+    grouping_summary = _compute_grouping_summary(all_groups, mode=mode, adaln_ids=adaln_ids, conv_ids=conv_ids)
     if log_grouping_summary:
-        _GROUPING_LOGGER.info(
-            "ZipSR grouping (mode=%s, trainable=%d): quant_4bit=%d (%.2f%%), "
-            "row_v_int8_m=%d (%.2f%%), fp32_state=%d (%.2f%%)",
-            mode,
-            grouping_summary["total_trainable_params"],
-            grouping_summary["quant_4bit_params"],
-            grouping_summary["quant_4bit_fraction"] * 100.0,
-            grouping_summary["row_v_int8_m_params"],
-            grouping_summary["row_v_int8_m_fraction"] * 100.0,
-            grouping_summary["fp32_state_params"],
-            grouping_summary["fp32_state_fraction"] * 100.0,
-        )
-        bd = grouping_summary["fp32_breakdown"]
-        _GROUPING_LOGGER.info(
-            "ZipSR fp32 breakdown: embeddings=%d, norms=%d, ssm=%d, adaln=%d, "
-            "conv=%d, modality=%d, other=%d",
-            bd["embeddings"],
-            bd["norms"],
-            bd["ssm"],
-            bd["adaln"],
-            bd["conv"],
-            bd["modality"],
-            bd["other"],
-        )
-        top_str = (
-            ", ".join(
-                f"{item['pattern']}(n={item['count']}, {item['params']} params, "
-                f"{item['fraction'] * 100.0:.2f}%)"
-                for item in grouping_summary["top_fp32_patterns"]
-            )
-            if grouping_summary["top_fp32_patterns"]
-            else "none"
-        )
-        _GROUPING_LOGGER.info("ZipSR top fp32 patterns: %s", top_str)
-
-    if (
-        float(fp32_warn_threshold) > 0.0
-        and mode != "fp32_master"
-        and grouping_summary["total_trainable_params"] > 0
-        and grouping_summary["fp32_state_fraction"] > float(fp32_warn_threshold)
-    ):
-        top_warn = ", ".join(
-            f"{item['pattern']} ({item['params']} params, {item['fraction'] * 100.0:.2f}%)"
-            for item in grouping_summary["top_fp32_patterns"]
-        )
-        warnings.warn(
-            f"ZipSR FP32-state trainable parameters are "
-            f"{grouping_summary['fp32_state_fraction'] * 100.0:.2f}% "
-            f"({grouping_summary['fp32_state_params']}/{grouping_summary['total_trainable_params']}), "
-            f"exceeding fp32_warn_threshold={float(fp32_warn_threshold) * 100.0:.1f}%. "
-            f"Top FP32 patterns: {top_warn or 'none'}.",
-            UserWarning,
-            stacklevel=2,
-        )
-
+        _emit_grouping_logs(grouping_summary, mode, fp32_warn_threshold)
+    if not log_grouping_summary and float(fp32_warn_threshold) > 0.0 and mode != "fp32_master" and grouping_summary["total_trainable_params"] > 0 and grouping_summary["fp32_state_fraction"] > float(fp32_warn_threshold):
+        top_w = ", ".join(f"{it['pattern']} ({it['params']} params, {it['fraction'] * 100.0:.2f}%)" for it in grouping_summary["top_fp32_patterns"])
+        warnings.warn(f"ZipSR FP32-state trainable parameters are {grouping_summary['fp32_state_fraction'] * 100.0:.2f}% ({grouping_summary['fp32_state_params']}/{grouping_summary['total_trainable_params']}), exceeding fp32_warn_threshold={float(fp32_warn_threshold) * 100.0:.1f}%. Top FP32 patterns: {top_w or 'none'}.", UserWarning, stacklevel=2)
     if p_cfg is not None and k_cfg is not None and m_cfg is not None:
         optimizer = _ZipSRAdamWCls(
             all_groups,
@@ -481,7 +380,6 @@ def build_zipsr_adamw(
             warn_non_multiple=warn_non_multiple,
             quiet_startup_summary=True,
         )
-
     ddp_ctl: DDPTransientFP32GradController | None = None
     if use_ddp_transient_hook:
         ddp_ctl = DDPTransientFP32GradController(
@@ -503,7 +401,6 @@ def build_zipsr_adamw(
             if use_transient_fp32_grad == "auto"
             else None,
         )
-
     step_ctl: ZipsrEmb32StepController | None = None
     if create_step_controller:
         step_ctl = ZipsrEmb32StepController(
@@ -523,7 +420,6 @@ def build_zipsr_adamw(
             monitor=monitor,
         )
         optimizer._step_controller = step_ctl
-
     return ZipSRBundle(
         optimizer=optimizer,
         controller=step_ctl,
@@ -532,8 +428,6 @@ def build_zipsr_adamw(
         norm_param_ids=norm_ids,
         grouping_summary=grouping_summary,
     )
-
-
 def unfreeze_module_for_zipsr(
     model: nn.Module,
     module_or_prefix: nn.Module | str | Iterable[nn.Parameter],
@@ -557,161 +451,31 @@ def unfreeze_module_for_zipsr(
     scheduler: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Hot-unfreeze a frozen submodule or prefix and append tagged ZipSR param groups."""
-    existing_ids = set(optimizer._param_index_cache.keys())
-    matched: list[tuple[str, nn.Parameter]] = []
-    seen: set[int] = set()
-    if isinstance(module_or_prefix, nn.Module):
-        target_ids = {id(p) for p in module_or_prefix.parameters()}
-        for name, p in model.named_parameters(remove_duplicate=False):
-            pid = id(p)
-            if pid in target_ids and pid not in seen:
-                seen.add(pid)
-                if not p.requires_grad:
-                    p.requires_grad_(True)
-                if pid not in existing_ids:
-                    matched.append((str(name), p))
-    elif isinstance(module_or_prefix, str):
-        prefix = module_or_prefix
-        for name, p in model.named_parameters(remove_duplicate=False):
-            pid = id(p)
-            if (name == prefix or name.startswith(prefix)) and pid not in seen:
-                seen.add(pid)
-                if not p.requires_grad:
-                    p.requires_grad_(True)
-                if pid not in existing_ids:
-                    matched.append((str(name), p))
-    else:
-        target_ids = {id(p) for p in module_or_prefix}
-        for name, p in model.named_parameters(remove_duplicate=False):
-            pid = id(p)
-            if pid in target_ids and pid not in seen:
-                seen.add(pid)
-                if not p.requires_grad:
-                    p.requires_grad_(True)
-                if pid not in existing_ids:
-                    matched.append((str(name), p))
-
+    matched = _collect_unfreeze_targets(model, module_or_prefix, set(optimizer._param_index_cache.keys()))
     if not matched:
         return []
-
     base_lr = float(optimizer.defaults["lr"]) if lr is None else float(lr)
-    base_wd = (
-        float(optimizer.defaults["weight_decay"]) if weight_decay is None else float(weight_decay)
-    )
-    base_betas = (
-        tuple(optimizer.defaults["betas"]) if betas is None else (float(betas[0]), float(betas[1]))
-    )
+    base_wd = float(optimizer.defaults["weight_decay"]) if weight_decay is None else float(weight_decay)
+    base_betas = tuple(optimizer.defaults["betas"]) if betas is None else (float(betas[0]), float(betas[1]))
     base_eps = float(optimizer.defaults["eps"]) if eps is None else float(eps)
-
     param_module_map, conv_ids, adaln_ids = _collect_module_maps(model)
-    promo_adaln_ids = {
-        id(p)
-        for nm, p in matched
-        if id(p) in adaln_ids
-        and not (
-            adaln_fp32_max_numel is not None
-            and _is_inside_repeating_block(nm)
-            and p.ndim >= 2
-            and int(p.numel()) >= int(adaln_fp32_max_numel)
-        )
-    }
+    promo_adaln_ids = {id(p) for nm, p in matched if id(p) in adaln_ids and not (adaln_fp32_max_numel is not None and _is_inside_repeating_block(nm) and p.ndim >= 2 and int(p.numel()) >= int(adaln_fp32_max_numel))}
     q_grps, f_grps, emb_ids, norm_ids = split_zipsr_named_params(
-        matched,
-        lr=base_lr,
-        weight_decay=base_wd,
-        betas=base_betas,
-        eps=base_eps,
-        promote_embeddings=True,
-        promote_norms=True,
-        emb_state_fp32=optimizer.emb_state_fp32,
-        emb_state_mode=optimizer.emb_state_mode,
-        conv_fp32_max_numel=conv_fp32_max_numel,
-        adaln_fp32_max_numel=adaln_fp32_max_numel,
-        lr_rules=lr_rules,
-        param_overrides=param_overrides,
-        param_module_map=param_module_map,
-        conv_ids=conv_ids,
-        adaln_ids=adaln_ids,
+        matched, lr=base_lr, weight_decay=base_wd, betas=base_betas, eps=base_eps,
+        promote_embeddings=True, promote_norms=True, emb_state_fp32=optimizer.emb_state_fp32,
+        emb_state_mode=optimizer.emb_state_mode, conv_fp32_max_numel=conv_fp32_max_numel,
+        adaln_fp32_max_numel=adaln_fp32_max_numel, lr_rules=lr_rules, param_overrides=param_overrides,
+        param_module_map=param_module_map, conv_ids=conv_ids, adaln_ids=adaln_ids,
     )
-    # RT1-11/RT2-27: promote only non-giant AdaLayerNorm* descendants without tainting shared buckets.
-    split_q: list[dict[str, Any]] = []
-    for grp in q_grps:
-        if any(id(p) in promo_adaln_ids for p in grp["params"]) and not all(
-            id(p) in promo_adaln_ids for p in grp["params"]
-        ):
-            p_names = grp.get("param_names") or [""] * len(grp["params"])
-            ada_p: list[torch.nn.Parameter] = []
-            ada_n: list[str] = []
-            reg_p: list[torch.nn.Parameter] = []
-            reg_n: list[str] = []
-            for p_obj, nm in zip(grp["params"], p_names, strict=False):
-                if id(p_obj) in promo_adaln_ids:
-                    ada_p.append(p_obj)
-                    ada_n.append(nm)
-                else:
-                    reg_p.append(p_obj)
-                    reg_n.append(nm)
-            if reg_p:
-                reg_grp = dict(grp)
-                reg_grp["params"] = reg_p
-                reg_grp["param_names"] = reg_n
-                split_q.append(reg_grp)
-            ada_grp = dict(grp)
-            ada_grp["params"] = ada_p
-            ada_grp["param_names"] = ada_n
-            ada_grp["zipsr_norm"] = True
-            ada_grp["fp32_state"] = True
-            ada_grp["cautious_exempt"] = True
-            ada_grp["weight_decay"] = 0.0
-            f_grps.append(ada_grp)
-        else:
-            if any(id(p) in promo_adaln_ids for p in grp["params"]):
-                grp["zipsr_norm"] = True
-                grp["fp32_state"] = True
-                grp["cautious_exempt"] = True
-                grp["weight_decay"] = 0.0
-            split_q.append(grp)
-    q_grps = split_q
-    for grp in f_grps:
-        if any(id(p) in promo_adaln_ids for p in grp["params"]):
-            grp["zipsr_norm"] = True
-            grp["fp32_state"] = True
-            grp["cautious_exempt"] = True
-            grp["weight_decay"] = 0.0
-
+    q_grps = _promote_adaln_in_groups(q_grps, f_grps, promo_adaln_ids)
     if optimizer.mode != "fp32_master" and cast_2d_to_bf16:
-        for grp in q_grps:
-            if (
-                bool(grp.get("fp32_state", False))
-                or str(grp.get("mode", optimizer.mode)) == "fp32_master"
-            ):
-                continue
-            p_names = grp.get("param_names") or [""] * len(grp["params"])
-            for name, p in zip(p_names, grp["params"], strict=True):
-                if name and (
-                    _name_matches_patterns(name, ("lora_a", "lora_b"))
-                    or is_modality_fp32_param_name(name)
-                ):
-                    continue
-                p_loc = unwrap_local(p)
-                if (
-                    p_loc.is_floating_point()
-                    and p_loc.dtype == torch.float32
-                    and p_loc.ndim >= 2
-                    and id(p) not in emb_ids
-                    and id(p) not in norm_ids
-                    and id(p) not in promo_adaln_ids
-                ):
-                    p.data = p.data.to(dtype=torch.bfloat16)
-
+        _cast_quant_groups_to_bf16(q_grps, optimizer.mode, emb_ids, norm_ids, extra_skip=promo_adaln_ids, warn=False)
     appended: list[dict[str, Any]] = []
     for grp in q_grps + f_grps:
         optimizer.add_param_group(grp)
         appended.append(optimizer.param_groups[-1])
-
     if ema is not None and hasattr(ema, "register_module"):
         ema.register_module(matched)
-
     new_params = [p for _n, p in matched]
     if controller is not None:
         if hasattr(controller, "register_params"):
@@ -723,7 +487,6 @@ def unfreeze_module_for_zipsr(
                 UserWarning,
                 stacklevel=2,
             )
-
     if scheduler is not None and hasattr(scheduler, "base_lrs"):
         if len(scheduler.base_lrs) < len(optimizer.param_groups):
             warnings.warn(

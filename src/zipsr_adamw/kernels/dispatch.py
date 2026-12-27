@@ -1,30 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Parameter-group resolution, state initialization, plugin/MoE3D/MT dispatch, and bucket cache."""
-
 from __future__ import annotations
-
 import logging
 import math
 import os
 import warnings
 from collections.abc import Iterable
 from typing import Any, cast
-
 import torch
 import torch.nn as nn
-
 from ..core.config import resolve_fp32_island_cautious
 from ..core.primitives import (  # fmt: skip
     has_non_dim0_shard,
@@ -61,8 +45,6 @@ from .plugin_api import (
     resolve_kernel_backend,
 )
 from .step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
-
-
 def _looks_untagged_model(tensors: list[Any]) -> bool:
     if len(tensors) >= 2:
         return True
@@ -70,8 +52,6 @@ def _looks_untagged_model(tensors: list[Any]) -> bool:
         p0 = tensors[0]
         return p0.ndim == 2 and p0.shape[0] >= 16384 and p0.shape[0] >= 4 * p0.shape[1]
     return False
-
-
 def _sync_host_step_counter(optimizer: Any, p: torch.Tensor, st: dict[str, Any]) -> int:
     sv = st.get("step", 0)
     host_map = getattr(optimizer, "_param_step_host", None)
@@ -91,8 +71,6 @@ def _sync_host_step_counter(optimizer: Any, p: torch.Tensor, st: dict[str, Any])
         fresh = int(sv)
     host_map[id(p)] = fresh
     return fresh
-
-
 def _opt_kernel_kw(optimizer: Any) -> dict[str, Any]:
     return {
         "eco_ef_gain": optimizer.eco_ef_gain,
@@ -104,8 +82,6 @@ def _opt_kernel_kw(optimizer: Any) -> dict[str, Any]:
         "num_stages": optimizer.triton_num_stages,
         "cautious_max_scale": getattr(optimizer, "cautious_max_scale", None),
     }
-
-
 def _run_fp32_item(optimizer: Any, it: dict[str, Any], *, lr: Any, use_cautious: bool) -> None:
     optimizer._step_fp32_state_param(
         it["p_local"], it["g_local"], it["st"], lr=lr, b1=it["b1"], b2=it["b2"],
@@ -113,8 +89,6 @@ def _run_fp32_item(optimizer: Any, it: dict[str, Any], *, lr: Any, use_cautious:
         base_seed=it["base_seed"], group=it["group"],
     )  # fmt: skip
     apply_target_ema_fp32_param(optimizer, it.get("p"), it["p_local"])
-
-
 def _is_cuda_capturing(dev: torch.device) -> bool:
     if dev.type == "cuda" and torch.cuda.is_available():
         try:
@@ -122,8 +96,6 @@ def _is_cuda_capturing(dev: torch.device) -> bool:
         except Exception:
             return False
     return False
-
-
 def _active_monitor_buffers(optimizer: Any, dev: torch.device, *, is_cap: bool) -> tuple[int, torch.Tensor | None, torch.Tensor | None]:  # fmt: skip
     if is_cap or _is_cuda_capturing(dev):
         return EPILOGUE_NONE, None, None
@@ -137,8 +109,6 @@ def _active_monitor_buffers(optimizer: Any, dev: torch.device, *, is_cap: bool) 
     if ring.device != dev or counts.device != dev:
         return EPILOGUE_NONE, None, None
     return EPILOGUE_MONITOR, ring[slot_i], counts[slot_i]
-
-
 def init_kernel_backend_state(optimizer: Any, kernel_backend: str | ZipSRKernelBackend | None) -> None:  # fmt: skip
     """Resolve `kernel_backend` once at `__init__` (P1 instance > P2 str > P3 env var)."""
     optimizer._plugin_explicit_instance = None
@@ -188,8 +158,6 @@ def init_kernel_backend_state(optimizer: Any, kernel_backend: str | ZipSRKernelB
         optimizer._plugin_backend_active = False
         return
     optimizer._plugin_backend_active = True
-
-
 def _resolve_plugin_for_call(
     optimizer: Any, *, dev: torch.device, eff_mode: int, epilogue: int,
     p_dtype: torch.dtype, g_dtype: torch.dtype, use_cautious: bool,
@@ -227,8 +195,6 @@ def _resolve_plugin_for_call(
             )
     cache[ckey] = res
     return res
-
-
 def _get_plugin_scalar_slot(optimizer: Any, dev: torch.device, slot_key: Any) -> tuple[torch.Tensor, ...]:  # fmt: skip
     key = (str(dev), slot_key)
     buf = optimizer._plugin_scalar_bufs.get(key)
@@ -240,8 +206,6 @@ def _get_plugin_scalar_slot(optimizer: Any, dev: torch.device, slot_key: Any) ->
         buf = torch.empty(4, dtype=torch.float32, device=dev)
         optimizer._plugin_scalar_bufs[key] = buf
     return buf, buf[0].squeeze(), buf[1].squeeze(), buf[2].squeeze(), buf[3].squeeze()
-
-
 def _fill_plugin_scalars(
     optimizer: Any, dev: torch.device, slot_key: Any, *, lr: float | torch.Tensor,
     prev_step_val: int | torch.Tensor, b1: float, b2: float, capturable: bool,
@@ -279,8 +243,6 @@ def _fill_plugin_scalars(
     ibc2_t.copy_(torch.rsqrt(bc2_t))
     st_pre_t.copy_(st_dev)
     return lr_t, ibc1_t, ibc2_t, st_pre_t, ok_lr
-
-
 def check_dtensor_block_aligned(p: torch.Tensor, p_local: torch.Tensor, block_size: int) -> bool:
     """Return True iff DTensor placements (incl. `_StridedShard`) stay block-size aligned."""
     g_shape = tuple(int(s) for s in p.shape)
@@ -293,8 +255,6 @@ def check_dtensor_block_aligned(p: torch.Tensor, p_local: torch.Tensor, block_si
             if (other_prod % block_size) != 0 or (s_dim == len(g_shape) - 1 and (int(p_local.shape[s_dim]) % block_size) != 0):  # fmt: skip
                 return False
     return True
-
-
 def resolve_init_param_groups(
     params: nn.Module | Iterable[torch.Tensor] | Iterable[tuple[str, torch.Tensor]] | Iterable[dict[str, Any]],
     *, lr: float | torch.Tensor, weight_decay: float, betas: tuple[float, float], eps: float,
@@ -341,8 +301,6 @@ def resolve_init_param_groups(
                 )  # fmt: skip
                 return params_list, True
     return params_list, False
-
-
 def validate_add_param_group_dtensor(optimizer: Any, pg_in: dict[str, Any]) -> None:
     """Handle `state_format='auto'` DTensor upgrade or fail closed after packed state exists."""
     if getattr(optimizer, "state_format", None) != "packed":
@@ -357,8 +315,6 @@ def validate_add_param_group_dtensor(optimizer: Any, pg_in: dict[str, Any]) -> N
                 "Cannot add DTensor parameters after packed GPU optimizer state is already "
                 "populated; pass state_format='subclass' at Phase 1 initialization."
             )
-
-
 def record_odd_dim_fp32_fallback(optimizer: Any, p: torch.Tensor, n_local: int) -> None:
     """Record odd-dim (`numel % block_size != 0`) FP32 fallback according to `warn_non_multiple`."""
     pid, p_local = id(p), unwrap_local(p)
@@ -372,8 +328,6 @@ def record_odd_dim_fp32_fallback(optimizer: Any, p: torch.Tensor, n_local: int) 
             f"block_size={optimizer.block_size}; falling back to FP32 optimizer state.",
             UserWarning, stacklevel=4,
         )  # fmt: skip
-
-
 def flush_odd_dim_fp32_summary(optimizer: Any) -> None:
     """Emit at most one summary log/warning for odd-dim FP32 fallbacks per optimizer."""
     if getattr(optimizer, "_odd_dim_summary_emitted", False):
@@ -391,8 +345,6 @@ def flush_odd_dim_fp32_summary(optimizer: Any) -> None:
         warnings.warn(msg, UserWarning, stacklevel=3)
     elif mode == "summary":
         logging.getLogger("zipsr_adamw").debug(msg)
-
-
 def enqueue_fp32_step_item(
     optimizer: Any, fp32_foreach_buckets: dict[Any, list[dict[str, Any]]],
     fp32_fallback_items: list[dict[str, Any]], p: torch.Tensor, p_local: torch.Tensor,
@@ -415,8 +367,6 @@ def enqueue_fp32_step_item(
         fp32_foreach_buckets.setdefault(fkey, []).append({"p": p, "p_local": p_local, "g_local": g_local, "st": st, "b1": b1, "b2": b2, "eps": eps, "wd": wd, "lr_f": float(lr), "step_next": step_next, "eff_mode": eff_mode, "base_seed": base_seed, "group": group})  # fmt: skip
     else:
         fp32_fallback_items.append({"p": p, "p_local": p_local, "g_local": g_local, "st": st, "lr": lr, "b1": b1, "b2": b2, "eps": eps, "wd": wd, "use_cautious": use_cautious, "base_seed": base_seed, "group": group})  # fmt: skip
-
-
 def flush_fp32_buckets(
     optimizer: Any, fp32_foreach_buckets: dict[Any, list[dict[str, Any]]],
     fp32_fallback_items: list[dict[str, Any]],
@@ -433,8 +383,6 @@ def flush_fp32_buckets(
                 apply_target_ema_fp32_param(optimizer, it.get("p"), it["p_local"])
     for fb in fp32_fallback_items:
         _run_fp32_item(optimizer, fb, lr=fb["lr"], use_cautious=fb["use_cautious"])
-
-
 def should_use_emb_rowv(optimizer: Any, p: torch.Tensor, group: dict[str, Any]) -> bool:
     """Return True iff `p` should use `row_v_int8_m` (`Shard(1)`/`_StridedShard` fall back to FP32)."""
     want = bool(group.get("emb_row_v_int8_m", False)) or (
@@ -446,8 +394,6 @@ def should_use_emb_rowv(optimizer: Any, p: torch.Tensor, group: dict[str, Any]) 
     if p_local.ndim < 2 or int(p_local.numel()) == 0:
         return False
     return not (is_dtensor(p) and has_non_dim0_shard(getattr(p, "placements", ())))
-
-
 def step_emb_rowv_param(
     optimizer: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor,
     st: dict[str, Any], *, lr: float | torch.Tensor, b1: float, b2: float, eps: float,
@@ -456,7 +402,6 @@ def step_emb_rowv_param(
 ) -> None:  # fmt: skip
     """Dispatch a `row_v_int8_m` embedding step unwrapping any `Shard(0)` DTensor state."""
     _, launch_emb_rowv_int8_m_step = get_emb_rowv_ops()
-
     eff_mode = optimizer._effective_weight_mode(p_local, group)
     entry = getattr(optimizer, "_param_index_cache", {}).get(id(p))
     base_seed = optimizer._derive_seed(p, group or (entry[0] if entry else {}), entry[1] if entry else 0, entry[2] if entry else 0, 0)  # fmt: skip
@@ -470,8 +415,6 @@ def step_emb_rowv_param(
     )  # fmt: skip
     st["step"] = local_st["step"]
     optimizer._param_step_host[id(p)] = int(optimizer._param_step_host.get(id(p), 0)) + 1
-
-
 def maybe_step_emb_rowv(
     optimizer: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor,
     group: dict[str, Any], st: dict[str, Any], lr_scale: torch.Tensor | None = None,
@@ -487,8 +430,6 @@ def maybe_step_emb_rowv(
         group=group,
     )  # fmt: skip
     return True
-
-
 def init_param_state(
     p: torch.Tensor, group: dict[str, Any], *, use_fp32_state: bool, capturable: bool,
     eff_mode: int, block_size: int, state_format: str, use_moe3d: bool, use_emb_rowv: bool = False,
@@ -499,7 +440,6 @@ def init_param_state(
     step_val: int | torch.Tensor = torch.zeros((), dtype=torch.float32, device=dev) if capturable else 0  # fmt: skip
     if use_emb_rowv:
         init_emb_rowv_state, _ = get_emb_rowv_ops()
-
         est = init_emb_rowv_state(p_local, capturable=capturable, block_c=block_size)
         if is_dtensor(p):
             gv = int(p.shape[0])
@@ -549,8 +489,6 @@ def init_param_state(
     if eff_mode == WEIGHT_MODE_BF16_INT8_KAHAN:
         st["kahan_i8"] = wrap_like_dtensor(torch.zeros(p_local.shape, dtype=torch.int8, device=dev), p) if is_dtensor(p) else torch.zeros(numel, dtype=torch.int8, device=dev)  # fmt: skip
     return st
-
-
 def _should_use_moe3d_triton(optimizer: Any, p_local: torch.Tensor, g_local: torch.Tensor) -> bool:
     if not (optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"):
         return False
@@ -562,8 +500,6 @@ def _should_use_moe3d_triton(optimizer: Any, p_local: torch.Tensor, g_local: tor
         warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=7)
         return False
     return True
-
-
 def run_moe3d_step(
     optimizer: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor,
     group: dict[str, Any], st: dict[str, Any], p_idx: int, global_p_idx: int, *,
@@ -583,7 +519,6 @@ def run_moe3d_step(
         raw_ext_mask = group.get("tokens_per_expert")
     if raw_ext_mask is not None:
         from ..core.step_cpu import normalize_active_expert_mask
-
         active_mask: torch.Tensor | None = normalize_active_expert_mask(
             raw_ext_mask, int(p_local.shape[0]), p_local.device
         )
@@ -591,7 +526,6 @@ def run_moe3d_step(
         active_mask = detect_active_expert_mask(g_local) if (mon_on and optimizer.lazy_expert_step) else None  # fmt: skip
     _, mon_row, mon_cnt = _active_monitor_buffers(optimizer, p_local.device, is_cap=use_cap)
     from ..kernels.triton_moe3d import launch_zipsr_moe3d_step
-
     kkw = _opt_kernel_kw(optimizer)
     m_cb = kkw.pop("m_codebook")
     launch_zipsr_moe3d_step(
@@ -618,8 +552,6 @@ def run_moe3d_step(
         k_new = moe_step_st["kahan_i8"]
         st["kahan_i8"] = wrap_like_dtensor(k_new, p, shape=(int(p.shape[0]),) + tuple(k_new.shape[1:])) if is_dtensor(p) else k_new  # fmt: skip
     return active_mask
-
-
 from .dispatch_epilogue import (  # noqa: E402, F401
     apply_target_ema_fp32_param,
     extract_q_state,

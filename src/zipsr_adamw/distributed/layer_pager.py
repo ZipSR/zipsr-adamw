@@ -1,41 +1,12 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""MegaTrain-orthogonal layer-streaming trainer/optimizer wrapper (`LayerPagedZipSR`).
-
-Replaces MegaTrain's `12.0 B/p` FP32 CPU master + FP32 AdamW host pool with ZipSR's
-masterless `2.0 B/p` BF16 weights + `1.0625 B/p` 4-bit NF4/Dyn4 host states (`3.0625 B/p`,
-`3.92x` smaller on trunk), while retaining `Emb32`/`LN32` in FP32 and enforcing all
-`RT20-01`..`RT20-05` safety invariants:
-  - Deferred updates only (`post_accumulate_grad_hook` -> `step()`; never inside `.backward()`
-    or `torch.autograd.grad(y.sum(), x)`).
-  - Supports `lr_scale=0.0` skip and `lr == 0.0 and weight_decay == 0.0` `NaN` guard.
-  - Supports `checkpoint(..., use_reentrant=False)` and `use_reentrant=True`; `torch.no_grad()`
-    eval forwards never poison checkpoint/training caches.
-  - Full `state_dict()` / `load_state_dict()` lifecycle (`assign=True` rejected fail-closed),
-    `zero_grad()`, `detach_layer_hooks()`, and fail-closed `DistributedDataParallel` guard.
-"""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""MegaTrain-orthogonal layer-streaming trainer/optimizer wrapper (`LayerPagedZipSR`)."""
 from __future__ import annotations
-
 import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
 from typing import Any
-
 import torch
 import torch.nn as nn
-
 from ..core.primitives import get_device_module
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.runtime_hooks import (
@@ -61,87 +32,88 @@ from .layer_pager_hooks import (
     _attach_layers_impl,
     _dedup_layers,
     _discover_transformer_layers,
-    _PagedLayerRecord,
-    _step_paged_param_impl,
-)
-from .pager_helpers import (
     _state_dict_to_device,
     _state_dict_to_host,
+    _step_paged_param_impl,
     _tensor_bytes_and_pinned,
 )
-
 _MEGATRAIN_FP32_BPP: float = 12.0  # 4.0 FP32 master + 4.0 m + 4.0 v
 _ZIPSR_TRUNK_BPP: float = 3.0625  # 2.0 BF16 SR weight + 1.0625 NF4/Dyn4 state
 _HOST_RAM_GUARD_FRACTION: float = 0.85
-
-
-def estimate_megatrain_vs_zipsr_host_ram(
-    num_params_b: float,
-    *,
-    host_ram_gb: float = 176.0,
-    gpu_vram_gb: float = 96.0,
-    emb_share: float = 0.02,
-    pinned_overhead_gb: float = 6.0,
-) -> dict[str, Any]:
-    """Compare MegaTrain FP32 CPU master host RAM vs ZipSR masterless host pool.
-
-    Uses decimal GB (`1e9` bytes per billion parameters, so `B/p == GB / B-param`) to match
-    server RAM capacities (e.g., `176 GB` host RAM on a `96 GB` single-GPU node).
-    Reserves `pinned_overhead_gb` headroom before computing `fits_*` and `max_params_b_*`.
-
-    Model assumptions:
-      - MegaTrain baseline: `12.0 B/p` (`4.0` FP32 master + `4.0` `m` + `4.0` `v`).
-      - ZipSR host pool: `(1 - emb_share) * 3.0625 + emb_share * 12.0` B/p
-        (`2.0` BF16 SR weight + `1.0625` 4-bit NF4/Dyn4 state on trunk; FP32 `Emb32` protected).
-    """
-    n_b = float(num_params_b)
-    h_gb = float(host_ram_gb)
-    g_gb = float(gpu_vram_gb)
-    e_share = float(emb_share)
-    ov_gb = float(pinned_overhead_gb)
-    if n_b <= 0.0:
-        raise ValueError(f"num_params_b must be > 0, got {num_params_b}")
-    if h_gb <= 0.0:
-        raise ValueError(f"host_ram_gb must be > 0, got {host_ram_gb}")
-    if g_gb < 0.0:
-        raise ValueError(f"gpu_vram_gb must be >= 0, got {gpu_vram_gb}")
-    if not (0.0 <= e_share <= 1.0):
-        raise ValueError(f"emb_share must be in [0.0, 1.0], got {emb_share}")
-    if ov_gb < 0.0:
-        raise ValueError(f"pinned_overhead_gb must be >= 0, got {pinned_overhead_gb}")
-
-    usable_gb = max(0.0, h_gb - ov_gb)
-    zipsr_eff_bpp = (1.0 - e_share) * _ZIPSR_TRUNK_BPP + e_share * _MEGATRAIN_FP32_BPP
-    megatrain_fp32_gb = n_b * _MEGATRAIN_FP32_BPP
-    zipsr_host_gb = n_b * zipsr_eff_bpp
-    compression_ratio = megatrain_fp32_gb / max(zipsr_host_gb, 1e-12)
-    max_params_b_megatrain = usable_gb / _MEGATRAIN_FP32_BPP
-    max_params_b_zipsr = usable_gb / zipsr_eff_bpp
-
+def estimate_megatrain_vs_zipsr_host_ram(num_params_b: float, *, host_ram_gb: float = 176.0, gpu_vram_gb: float = 96.0, emb_share: float = 0.02, pinned_overhead_gb: float = 6.0) -> dict[str, Any]:
+    """Compare MegaTrain FP32 CPU master host RAM vs ZipSR masterless host pool."""
+    if float(num_params_b) <= 0.0 or float(host_ram_gb) <= 0.0 or float(gpu_vram_gb) < 0.0 or float(pinned_overhead_gb) < 0.0 or not (0.0 <= float(emb_share) <= 1.0):
+        raise ValueError(f"Invalid host RAM estimator args: n={num_params_b}, host={host_ram_gb}, gpu={gpu_vram_gb}, emb={emb_share}, ov={pinned_overhead_gb}")
+    usable_gb = max(0.0, float(host_ram_gb) - float(pinned_overhead_gb))
+    eff_bpp = (1.0 - float(emb_share)) * _ZIPSR_TRUNK_BPP + float(emb_share) * _MEGATRAIN_FP32_BPP
+    mt_gb, z_gb = float(num_params_b) * _MEGATRAIN_FP32_BPP, float(num_params_b) * eff_bpp
     return {
-        "num_params_b": n_b,
-        "host_ram_gb": h_gb,
-        "gpu_vram_gb": g_gb,
-        "usable_host_ram_gb": usable_gb,
-        "megatrain_fp32_gb": megatrain_fp32_gb,
-        "zipsr_host_gb": zipsr_host_gb,
-        "fits_megatrain": bool(megatrain_fp32_gb <= usable_gb),
-        "fits_zipsr": bool(zipsr_host_gb <= usable_gb),
-        "compression_ratio": compression_ratio,
-        "max_params_b_megatrain": max_params_b_megatrain,
-        "max_params_b_zipsr": max_params_b_zipsr,
+        "num_params_b": float(num_params_b), "host_ram_gb": float(host_ram_gb), "gpu_vram_gb": float(gpu_vram_gb),
+        "usable_host_ram_gb": usable_gb, "megatrain_fp32_gb": mt_gb, "zipsr_host_gb": z_gb,
+        "fits_megatrain": bool(mt_gb <= usable_gb), "fits_zipsr": bool(z_gb <= usable_gb),
+        "compression_ratio": mt_gb / max(z_gb, 1e-12),
+        "max_params_b_megatrain": usable_gb / _MEGATRAIN_FP32_BPP, "max_params_b_zipsr": usable_gb / eff_bpp,
     }
-
-
+def _check_consumer_host_ram(model: nn.Module, mode: str, emb_state_mode: str, meminfo_path: str, opt_kw: dict[str, Any]) -> None:
+    avail_bytes = _read_proc_mem_available_bytes(meminfo_path)
+    if avail_bytes is None:
+        raise MemoryError(f"Unable to parse MemAvailable (kB) from {meminfo_path!r} while check_host_ram=True. Pass check_host_ram=False to bypass explicitly.")
+    seen_ids: set[int] = set()
+    demote = bool(opt_kw.get("demote_to_bf16", True))
+    emb_fp32 = bool(opt_kw.get("emb_state_fp32", str(emb_state_mode).strip().lower() == "fp32"))
+    state_bpp = 2.0625 if mode == "bf16_int8_kahan" else 1.0625
+    req_bytes = 0
+    for p in model.parameters():
+        if id(p) in seen_ids:
+            continue
+        seen_ids.add(id(p))
+        w_bpp = 4.0 if mode == "fp32_master" else (float(p.element_size()) if not demote else 2.0)
+        p_s_bpp = 8.0 if (emb_fp32 and p.ndim == 2 and p.shape[0] > 0) else state_bpp
+        req_bytes += int(math.ceil(int(p.numel()) * (w_bpp + (p_s_bpp if p.ndim >= 2 else 8.0))))
+    if req_bytes > int(avail_bytes * _HOST_RAM_GUARD_FRACTION):
+        raise MemoryError(f"Estimated host pool ({req_bytes / float(1024**3):.2f} GiB) exceeds 85% of available host RAM ({avail_bytes / float(1024**3):.2f} GiB from {meminfo_path}). Reduce model size, set mode='bf16_sr_noeco', pass pin_memory=False, or free host RAM.")
+def _collect_eligible_paged_ids(model: nn.Module, raw_layers: list[nn.Module], groups: list[dict[str, Any]], min_numel: int) -> set[int]:
+    total_refs: dict[int, int] = {}
+    for _n, p in model.named_parameters(remove_duplicate=False):
+        total_refs[id(p)] = total_refs.get(id(p), 0) + 1
+    layer_refs: dict[int, int] = {}
+    for mod in raw_layers:
+        for _n, p in mod.named_parameters(remove_duplicate=False):
+            layer_refs[id(p)] = layer_refs.get(id(p), 0) + 1
+    eligible: set[int] = set()
+    for g in groups:
+        if g.get("zipsr_emb") or g.get("zipsr_norm") or g.get("fp32_state") or g.get("cautious_exempt"):
+            continue
+        for p in g["params"]:
+            if p.requires_grad and p.is_floating_point() and p.ndim >= 2 and p.numel() >= min_numel and p.numel() % ADAMW4BIT_BLOCK_SIZE == 0 and total_refs.get(id(p), 0) == layer_refs.get(id(p), 0):
+                eligible.add(id(p))
+    return eligible
+def _restore_paged_param_data(p: nn.Parameter, hw: torch.Tensor) -> None:
+    tgt = p.device
+    if tgt.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, _tot_b = torch.cuda.mem_get_info(tgt)
+            if int(hw.numel() * hw.element_size()) + 256 * 1024 * 1024 > int(free_b):
+                tgt = torch.device("cpu")
+        except Exception:
+            tgt = torch.device("cpu")
+    try:
+        p.data = hw.detach().to(device=tgt, dtype=hw.dtype).contiguous()
+    except RuntimeError:
+        p.data = hw.detach().cpu().contiguous()
+    clear_logical_shape(p)
+    clear_host_weight(p)
+def _compute_host_state_bytes(host_state: dict[Any, Any], host_weights: dict[Any, Any]) -> tuple[int, int]:
+    skip = ("step", "ema_grad_norm", "ema_norm_step", "ema_world_size")
+    tot = paged = 0
+    for p, st in host_state.items():
+        pb = sum(_tensor_bytes_and_pinned(v)[0] for k, v in st.items() if k not in skip)
+        tot += pb
+        if p in host_weights:
+            paged += pb
+    return tot, paged
 class LayerPagedZipSR(torch.optim.Optimizer):
-    """Stream transformer layers from 4KB-aligned host slabs with ZipSR masterless BF16 + 4-bit state.
-
-    Eligible 2D trunk weights inside managed layers are stored persistently in host RAM as
-    masterless BF16 (`2.0 B/p`, or original dtype when `demote_to_bf16=False`) while their
-    live `nn.Parameter.data` holds a `0`-element device sentinel. Embeddings (`Emb32`) and
-    1D norms (`LN32`) remain resident in FP32.
-    """
-
+    """Stream transformer layers from 4KB-aligned host slabs with ZipSR masterless BF16 +..."""
     def __init__(
         self,
         model: nn.Module,
@@ -172,7 +144,6 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         else:
             raw_layers = _discover_transformer_layers(model, dedup=False)
         layer_list = _dedup_layers(raw_layers)
-
         self.model = model
         self.use_pin_memory = bool(pin_memory)
         self.prefetch_depth = max(1, int(prefetch_depth))
@@ -181,7 +152,6 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self.auto_checkpoint = bool(auto_checkpoint)
         self._slab_pool = _AlignedSlabPool(prefetch_depth=max(2, self.prefetch_depth))
         self._copy_streams: dict[tuple[str, int], list[Any]] = {}
-
         quant_groups, fp32_groups, _emb_ids, _norm_ids = split_zipsr_param_groups(
             model,
             lr=lr,
@@ -200,8 +170,11 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         optimizer_kwargs.setdefault("min_numel", self.min_numel)
         optimizer_kwargs.setdefault("use_triton", True)
         self.base_optimizer = ZipSRAdamW(all_groups, mode=mode, **optimizer_kwargs)
-
-        # Initialize PyTorch Optimizer registries without re-running add_param_group().
+        self._init_pager_registries()
+        self._attach_layers(layer_list, _collect_eligible_paged_ids(model, raw_layers, self.base_optimizer.param_groups, self.min_numel))
+        self.base_optimizer._rebuild_param_index_cache()
+        set_layer_pager(model, self)
+    def _init_pager_registries(self) -> None:
         self._optimizer_step_pre_hooks: OrderedDict[int, Any] = OrderedDict()
         self._optimizer_step_post_hooks: OrderedDict[int, Any] = OrderedDict()
         self._optimizer_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
@@ -212,192 +185,60 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self._step_supports_amp_scaling = False
         if hasattr(self, "_patch_step_function"):
             self._patch_step_function()
-
         self.host_state: defaultdict[torch.Tensor, Any] = defaultdict(dict)
-        self.host_weights: dict[nn.Parameter, torch.Tensor] = {}
-        self._host_weight_raws: dict[nn.Parameter, torch.Tensor] = {}
-        self._host_weight_pinned: dict[nn.Parameter, bool] = {}
-        self._orig_meta: dict[nn.Parameter, tuple[torch.device, torch.dtype, tuple[int, ...]]] = {}
-        self._pending_grads: dict[torch.Tensor, torch.Tensor] = {}
-        self._staged_grads: dict[torch.Tensor, list[torch.Tensor]] = {}
-        self._ckpt_layers: set[int] = set()
-        self._fwd_seen_layers: set[int] = set()
-        self._active_fwd_tokens: set[int] = set()
-        self._next_fwd_tok: int = 0
-        self._unckpt_fwd_layers: set[int] = set()
-        self._warned_unckpt: bool = False
-        self._bwd_weight_pin: dict[int, dict[nn.Parameter, torch.Tensor]] = {}
-        self.max_pinned_layers_seen: int = 0
-        self.bwd_pin_hits: int = 0
-        self.bytes_transferred_h2d: int = 0
-        self.bytes_transferred_d2h: int = 0
-        self._layer_records: list[_PagedLayerRecord] = []
-        self._detached: bool = False
-
-        # Build eligibility lookup from grouped flags (never page Emb32/LN32/exempt/conv).
-        total_ref_count: dict[int, int] = {}
-        for _n, p in model.named_parameters(remove_duplicate=False):
-            total_ref_count[id(p)] = total_ref_count.get(id(p), 0) + 1
-        layer_ref_count: dict[int, int] = {}
-        for mod in raw_layers:
-            for _n, p in mod.named_parameters(remove_duplicate=False):
-                layer_ref_count[id(p)] = layer_ref_count.get(id(p), 0) + 1
-
-        eligible_ids: set[int] = set()
-        for g in self.base_optimizer.param_groups:
-            if (
-                g.get("zipsr_emb")
-                or g.get("zipsr_norm")
-                or g.get("fp32_state")
-                or g.get("cautious_exempt")
-            ):
-                continue
-            for p in g["params"]:
-                pid = id(p)
-                if (
-                    p.requires_grad
-                    and p.is_floating_point()
-                    and p.ndim >= 2
-                    and p.numel() >= self.min_numel
-                    and p.numel() % ADAMW4BIT_BLOCK_SIZE == 0
-                    and total_ref_count.get(pid, 0) == layer_ref_count.get(pid, 0)
-                ):
-                    eligible_ids.add(pid)
-
-        self._attach_layers(layer_list, eligible_ids)
-        self.base_optimizer._rebuild_param_index_cache()
-        set_layer_pager(model, self)
-
+        self.host_weights, self._host_weight_raws, self._host_weight_pinned, self._orig_meta = {}, {}, {}, {}
+        self._pending_grads, self._staged_grads, self._bwd_weight_pin = {}, {}, {}
+        self._ckpt_layers, self._fwd_seen_layers, self._active_fwd_tokens, self._unckpt_fwd_layers = set(), set(), set(), set()
+        self._next_fwd_tok = self.max_pinned_layers_seen = self.bwd_pin_hits = 0
+        self.bytes_transferred_h2d = self.bytes_transferred_d2h = 0
+        self._layer_records, self._warned_unckpt, self._detached = [], False, False
     @classmethod
     def for_consumer_gpu(
-        cls,
-        model: nn.Module,
-        *,
-        vram_gb: float = 24.0,
-        lr: float = 1e-5,
-        weight_decay: float = 0.0,
-        mode: str = "bf16_int8_kahan",
-        emb_state_mode: str = "row_v_int8_m",
-        pin_memory: bool = True,
-        check_host_ram: bool = True,
-        meminfo_path: str = "/proc/meminfo",
-        **optimizer_kwargs: Any,
+        cls, model: nn.Module, *, vram_gb: float = 24.0, lr: float = 1e-5, weight_decay: float = 0.0,
+        mode: str = "bf16_int8_kahan", emb_state_mode: str = "row_v_int8_m", pin_memory: bool = True,
+        check_host_ram: bool = True, meminfo_path: str = "/proc/meminfo", **optimizer_kwargs: Any,
     ) -> LayerPagedZipSR:
-        """Configure `LayerPagedZipSR` for a single consumer GPU VRAM budget (`16` / `24` GB).
-
-        Enables non-reentrant gradient checkpointing when supported, sizes `prefetch_depth`
-        (`1` for `<= 12 GB`, `2` otherwise), sets `emb_state_mode="row_v_int8_m"` by default,
-        and fails closed with `MemoryError` when estimated host pool bytes exceed `85%` of
-        `MemAvailable` parsed from `meminfo_path`.
-        """
+        """Configure `LayerPagedZipSR` for a single consumer GPU VRAM budget (`16` / `24` GB)."""
         budget = float(vram_gb)
         if not math.isfinite(budget) or budget <= 0.0:
             raise ValueError(f"vram_gb must be finite and > 0, got {vram_gb}")
-
         if check_host_ram:
-            avail_bytes = _read_proc_mem_available_bytes(meminfo_path)
-            if avail_bytes is None:
-                raise MemoryError(
-                    f"Unable to parse MemAvailable (kB) from {meminfo_path!r} while "
-                    "check_host_ram=True. Pass check_host_ram=False to bypass explicitly."
-                )
-            seen_ids: set[int] = set()
-            demote_flag = bool(optimizer_kwargs.get("demote_to_bf16", True))
-            emb_is_fp32 = bool(
-                optimizer_kwargs.get(
-                    "emb_state_fp32", str(emb_state_mode).strip().lower() == "fp32"
-                )
-            )
-            state_bpp = 2.0625 if mode == "bf16_int8_kahan" else 1.0625
-            required_bytes = 0
-            for p in model.parameters():
-                pid = id(p)
-                if pid in seen_ids:
-                    continue
-                seen_ids.add(pid)
-                numel = int(p.numel())
-                if mode == "fp32_master":
-                    w_bpp = 4.0
-                elif not demote_flag:
-                    w_bpp = float(p.element_size())
-                else:
-                    w_bpp = 2.0
-                p_s_bpp = 8.0 if (emb_is_fp32 and p.ndim == 2 and p.shape[0] > 0) else state_bpp
-                required_bytes += int(
-                    math.ceil(numel * (w_bpp + (p_s_bpp if p.ndim >= 2 else 8.0)))
-                )
-            limit_bytes = int(avail_bytes * _HOST_RAM_GUARD_FRACTION)
-            if required_bytes > limit_bytes:
-                req_gb = required_bytes / float(1024**3)
-                avail_gb = avail_bytes / float(1024**3)
-                raise MemoryError(
-                    f"Estimated host pool ({req_gb:.2f} GiB) exceeds 85% of available "
-                    f"host RAM ({avail_gb:.2f} GiB from {meminfo_path}). Reduce model size, "
-                    f"set mode='bf16_sr_noeco', pass pin_memory=False, or free host RAM."
-                )
-
+            _check_consumer_host_ram(model, mode, emb_state_mode, meminfo_path, optimizer_kwargs)
         prefetch_depth = int(optimizer_kwargs.pop("prefetch_depth", 1 if budget <= 12.0 else 2))
-        auto_checkpoint = bool(optimizer_kwargs.pop("auto_checkpoint", True))
-        demote_to_bf16 = bool(optimizer_kwargs.pop("demote_to_bf16", True))
-        enable_hf_ckpt = bool(optimizer_kwargs.pop("enable_hf_checkpointing", auto_checkpoint))
-        emb_state_fp32 = bool(
-            optimizer_kwargs.pop("emb_state_fp32", str(emb_state_mode).strip().lower() == "fp32")
-        )
+        auto_ckpt = bool(optimizer_kwargs.pop("auto_checkpoint", True))
+        demote = bool(optimizer_kwargs.pop("demote_to_bf16", True))
+        enable_hf_ckpt = bool(optimizer_kwargs.pop("enable_hf_checkpointing", auto_ckpt))
+        emb_fp32 = bool(optimizer_kwargs.pop("emb_state_fp32", str(emb_state_mode).strip().lower() == "fp32"))
         layers = optimizer_kwargs.pop("layers", None)
-
-        if auto_checkpoint and enable_hf_ckpt:
-            ckpt_fn = getattr(model, "gradient_checkpointing_enable", None)
-            if callable(ckpt_fn):
-                try:
-                    ckpt_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
-                except TypeError:
-                    ckpt_fn()
-
-        return cls(
-            model,
-            layers=layers,
-            lr=lr,
-            weight_decay=weight_decay,
-            mode=mode,
-            pin_memory=pin_memory,
-            prefetch_depth=prefetch_depth,
-            demote_to_bf16=demote_to_bf16,
-            auto_checkpoint=auto_checkpoint,
-            emb_state_fp32=emb_state_fp32,
-            emb_state_mode=emb_state_mode,
-            **optimizer_kwargs,
-        )
-
+        if auto_ckpt and enable_hf_ckpt and callable(ckpt_fn := getattr(model, "gradient_checkpointing_enable", None)):
+            try:
+                ckpt_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
+            except TypeError:
+                ckpt_fn()
+        return cls(model, layers=layers, lr=lr, weight_decay=weight_decay, mode=mode, pin_memory=pin_memory, prefetch_depth=prefetch_depth, demote_to_bf16=demote, auto_checkpoint=auto_ckpt, emb_state_fp32=emb_fp32, emb_state_mode=emb_state_mode, **optimizer_kwargs)
     @property
     def param_groups(self) -> list[dict[str, Any]]:
         return self.base_optimizer.param_groups
-
     @param_groups.setter
     def param_groups(self, value: list[dict[str, Any]]) -> None:
         self.base_optimizer.param_groups = value
-
     @property
     def defaults(self) -> dict[str, Any]:
         return self.base_optimizer.defaults
-
     @defaults.setter
     def defaults(self, value: dict[str, Any]) -> None:
         self.base_optimizer.defaults = value
-
     @property
     def state(self) -> defaultdict[torch.Tensor, Any]:
         return self.host_state
-
     @state.setter
     def state(self, value: defaultdict[torch.Tensor, Any]) -> None:
         self.host_state = value
-
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         """Delegate `add_param_group` to `base_optimizer` while rejecting `capturable=True` (`RT021-05`)."""
         if bool(param_group.get("capturable", False)):
             raise ValueError("LayerPagedZipSR does not support capturable=True param groups.")
         self.base_optimizer.add_param_group(param_group)
-
     def _get_copy_streams(self, device: torch.device) -> list[Any]:
         mod = get_device_module(device)
         idx = int(device.index if device.index is not None else mod.current_device())
@@ -407,7 +248,6 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             streams = [create_device_stream(device) for _ in range(max(2, self.prefetch_depth))]
             self._copy_streams[key] = streams
         return streams
-
     def _sync_host_weight_pin(self, p: nn.Parameter, target_device: torch.device) -> torch.Tensor:
         hw = self.host_weights[p]
         is_accel = target_device.type in ("cuda", "xpu")
@@ -436,77 +276,44 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 self._bwd_weight_pin.clear()
             return new_hw
         return hw
-
-    def _materialize_param_for_forward(
-        self,
-        layer_id: int,
-        param: nn.Parameter,
-        *,
-        compute_dtype: torch.dtype,
-        grad_enabled_outer: bool,
-        slot_hint: int,
-        is_recompute: bool = False,
-    ) -> torch.Tensor:
-        if is_recompute:
-            pin_map = self._bwd_weight_pin.get(layer_id)
-            if pin_map is not None and param in pin_map:
-                cached_w = pin_map[param]
-                if cached_w.dtype == compute_dtype:
-                    return cached_w
-        orig_dev, _orig_dt, _orig_shape = self._orig_meta[param]
-        target_dev = param.device if param.device.type != "cpu" else orig_dev
+    def _copy_hw_to_device_slot(self, hw: torch.Tensor, target_dev: torch.device, compute_dtype: torch.dtype, slot_hint: int) -> torch.Tensor:
+        s_idx, h_slot, d_slot = self._slab_pool.acquire_slot(target_dev, self._slab_pool.estimate_packed_bytes([(hw.dtype, hw.shape)]), slot_idx=slot_hint, need_device=True, use_pin_memory=self.use_pin_memory)
+        assert d_slot is not None
+        h_slot.view(hw.dtype, hw.shape).copy_(hw)
+        mod, streams = get_device_module(target_dev), self._get_copy_streams(target_dev)
+        st_s, cur_s = streams[s_idx % len(streams)], mod.current_stream(target_dev)
+        with mod.stream(st_s):
+            d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
+            ev = create_device_event(target_dev, device_mod=mod)
+            ev.record(st_s)
+        h_slot.event = ev
+        cur_s.wait_event(ev)
+        d_v = d_slot.view(hw.dtype, hw.shape)
+        w_out = d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
+        ev_use = create_device_event(target_dev, device_mod=mod)
+        ev_use.record(cur_s)
+        d_slot.event = ev_use
+        return w_out
+    def _materialize_param_for_forward(self, layer_id: int, param: nn.Parameter, *, compute_dtype: torch.dtype, grad_enabled_outer: bool, slot_hint: int, is_recompute: bool = False) -> torch.Tensor:
+        if is_recompute and (pm := self._bwd_weight_pin.get(layer_id)) is not None and param in pm and pm[param].dtype == compute_dtype:
+            return pm[param]
+        target_dev = param.device if param.device.type != "cpu" else self._orig_meta[param][0]
         hw = self._sync_host_weight_pin(param, target_dev)
-        nbytes = int(hw.numel() * hw.element_size())
-        self.bytes_transferred_h2d += nbytes
+        self.bytes_transferred_h2d += int(hw.numel() * hw.element_size())
         if target_dev.type not in ("cuda", "xpu"):
             w_out = hw.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else hw.clone()
         else:
-            need_bytes = self._slab_pool.estimate_packed_bytes([(hw.dtype, hw.shape)])
-            s_idx, h_slot, d_slot = self._slab_pool.acquire_slot(
-                target_dev,
-                need_bytes,
-                slot_idx=slot_hint,
-                need_device=True,
-                use_pin_memory=self.use_pin_memory,
-            )
-            assert d_slot is not None
-            h_v = h_slot.view(hw.dtype, hw.shape)
-            d_v = d_slot.view(hw.dtype, hw.shape)
-            h_v.copy_(hw)
-            mod = get_device_module(target_dev)
-            st_stream = self._get_copy_streams(target_dev)[
-                s_idx % len(self._get_copy_streams(target_dev))
-            ]
-            cur_stream = mod.current_stream(target_dev)
-            with mod.stream(st_stream):
-                d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-                ev = create_device_event(target_dev, device_mod=mod)
-                ev.record(st_stream)
-            # Track H2D event on host slab slot so acquire_slot waits before reuse (P0-8/RT2-05).
-            h_slot.event = ev
-            cur_stream.wait_event(ev)
-            # Clone out of the ring slot so subsequent layer prefetches never corrupt saved weights.
-            w_out = (
-                d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
-            )
-            ev_use = create_device_event(target_dev, device_mod=mod)
-            ev_use.record(cur_stream)
-            d_slot.event = ev_use
+            w_out = self._copy_hw_to_device_slot(hw, target_dev, compute_dtype, slot_hint)
         if grad_enabled_outer and is_recompute:
-            pin_map = self._bwd_weight_pin.setdefault(layer_id, {})
-            pin_map[param] = w_out
-            if len(self._bwd_weight_pin) > self.max_pinned_layers_seen:
-                self.max_pinned_layers_seen = len(self._bwd_weight_pin)
+            self._bwd_weight_pin.setdefault(layer_id, {})[param] = w_out
+            self.max_pinned_layers_seen = max(self.max_pinned_layers_seen, len(self._bwd_weight_pin))
         return w_out
-
     def _stage_param_grad(self, param: nn.Parameter, grad: torch.Tensor) -> None:
         self._staged_grads.setdefault(param, []).append(
             grad.detach().to(device="cpu", dtype=torch.float32)
         )
-
     def _attach_layers(self, *args: Any, **kwargs: Any) -> Any:
         return _attach_layers_impl(self, *args, **kwargs)
-
     def _clear_transient_state(self, *, clear_pending: bool) -> None:
         self._ckpt_layers.clear()
         self._fwd_seen_layers.clear()
@@ -516,7 +323,6 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self._staged_grads.clear()
         if clear_pending:
             self._pending_grads.clear()
-
     def clip_grad_norm_(self, max_norm: float) -> torch.Tensor:
         """Compute global L2 norm across live `p.grad` and staged host `_pending_grads`, clipping in-place."""
         mn = float(max_norm)
@@ -541,14 +347,11 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             for t in grads:
                 t.mul_(coef)
         return total_norm
-
     def flush_async(self) -> None:
         self._slab_pool.flush_async()
-
     def zero_grad(self, set_to_none: bool = True) -> None:
         self.base_optimizer.zero_grad(set_to_none=set_to_none)
         self._clear_transient_state(clear_pending=True)
-
     def _ensure_host_state(
         self,
         param_key: nn.Parameter,
@@ -579,10 +382,8 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         )
         self.host_state[param_key] = new_host
         return new_host
-
     def _step_paged_param(self, *args: Any, **kwargs: Any) -> Any:
         return _step_paged_param_impl(self, *args, **kwargs)
-
     def _step_resident_param(
         self,
         p: nn.Parameter,
@@ -608,7 +409,6 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             finally:
                 self.base_optimizer.state.pop(p, None)
             return
-
         capturable = bool(group.get("capturable", self.base_optimizer.capturable))
         dev_st = _state_dict_to_device(host_st, p.device, capturable=capturable)
         lr_sc_dev = lr_scale.to(device=p.device) if isinstance(lr_scale, torch.Tensor) else lr_scale
@@ -630,13 +430,15 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         finally:
             self.base_optimizer.state.pop(p, None)
             self.base_optimizer._mt_cache.clear()
-
-    def step(
-        self,
-        closure: Callable[[], Any] | None = None,
-        *,
-        lr_scale: torch.Tensor | float | None = None,
-    ) -> Any:
+    def _step_one_group_param(self, p: nn.Parameter, group: dict[str, Any], local_idx: int, global_idx: int, active: bool, lr_sc_t: torch.Tensor | None, scale_val: float) -> None:
+        if p in self.host_weights:
+            g_host = self._pending_grads.pop(p, None)
+            self._staged_grads.pop(p, None)
+            if g_host is not None and active:
+                self._step_paged_param(p, g_host, group, local_idx, global_idx, lr_scale=lr_sc_t, scale_val=scale_val)
+        elif p.grad is not None and active:
+            self._step_resident_param(p, group, local_idx, global_idx, lr_scale=lr_sc_t)
+    def step(self, closure: Callable[[], Any] | None = None, *, lr_scale: torch.Tensor | float | None = None) -> Any:
         """Apply deferred ZipSR updates on paged host slabs and resident parameters."""
         if self._detached:
             raise RuntimeError("LayerPagedZipSR has been closed/detached.")
@@ -644,74 +446,24 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-
-        if lr_scale is not None:
-            if isinstance(lr_scale, torch.Tensor):
-                scale_val = float(lr_scale.item())
-                lr_sc_t: torch.Tensor | None = lr_scale
-            else:
-                scale_val = float(lr_scale)
-                lr_sc_t = torch.tensor(scale_val, dtype=torch.float32)
-        else:
-            scale_val = 1.0
-            lr_sc_t = None
-
+        scale_val = 1.0 if lr_scale is None else float(lr_scale.item() if isinstance(lr_scale, torch.Tensor) else lr_scale)
+        lr_sc_t = None if lr_scale is None else (lr_scale if isinstance(lr_scale, torch.Tensor) else torch.tensor(scale_val, dtype=torch.float32))
         with torch.no_grad():
-            global_idx = 0
+            g_idx = 0
             for group in self.base_optimizer.param_groups:
                 lr_raw = group["lr"]
-                lr_f = (
-                    float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
-                )
-                wd_f = float(group["weight_decay"])
-                for local_idx, p in enumerate(group["params"]):
-                    if p in self.host_weights:
-                        g_host = self._pending_grads.pop(p, None)
-                        self._staged_grads.pop(p, None)
-                        if (
-                            g_host is not None
-                            and scale_val != 0.0
-                            and not (lr_f == 0.0 and wd_f == 0.0)
-                        ):
-                            self._step_paged_param(
-                                p,
-                                g_host,
-                                group,
-                                local_idx,
-                                global_idx,
-                                lr_scale=lr_sc_t,
-                                scale_val=scale_val,
-                            )
-                    else:
-                        if (
-                            p.grad is not None
-                            and scale_val != 0.0
-                            and not (lr_f == 0.0 and wd_f == 0.0)
-                        ):
-                            self._step_resident_param(
-                                p,
-                                group,
-                                local_idx,
-                                global_idx,
-                                lr_scale=lr_sc_t,
-                            )
-                    global_idx += 1
-
-        # Drop any leftover staged grads (e.g. from an earlier `torch.autograd.grad(y.sum(), x)`).
+                lr_f = float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
+                active = scale_val != 0.0 and not (lr_f == 0.0 and float(group["weight_decay"]) == 0.0)
+                for l_idx, p in enumerate(group["params"]):
+                    self._step_one_group_param(p, group, l_idx, g_idx, active, lr_sc_t, scale_val)
+                    g_idx += 1
         self._clear_transient_state(clear_pending=True)
-        plugins = getattr(self.base_optimizer, "_plugins", None)
-        if plugins:
-            self.base_optimizer._global_step = (
-                int(getattr(self.base_optimizer, "_global_step", 0)) + 1
-            )
-            step_ctx = StepContext(
-                step=int(self.base_optimizer._global_step),
-                loss=float(loss) if isinstance(loss, (int, float)) else None,
-            )
-            for _plugin in list(plugins.values()):
-                _plugin.on_step_post(self, step_ctx)
+        if (plugins := getattr(self.base_optimizer, "_plugins", None)):
+            self.base_optimizer._global_step = int(getattr(self.base_optimizer, "_global_step", 0)) + 1
+            step_ctx = StepContext(step=int(self.base_optimizer._global_step), loss=float(loss) if isinstance(loss, (int, float)) else None)
+            for plugin in list(plugins.values()):
+                plugin.on_step_post(self, step_ctx)
         return loss
-
     def state_dict(self) -> dict[str, Any]:
         """Return full optimizer state dict sourced from `self.host_state`."""
         self.flush_async()
@@ -722,7 +474,6 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         finally:
             self.base_optimizer.state = saved
         return sd
-
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Load optimizer state dict back into host memory (clearing transient caches)."""
         self.flush_async()
@@ -738,7 +489,6 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             )
         self.base_optimizer.state.clear()
         self.base_optimizer._mt_cache.clear()
-
     def detach_layer_hooks(self) -> None:
         """Restore live full-shape tensors safely (CPU fallback on VRAM pressure) and unwrap hooks."""
         if self._detached:
@@ -748,30 +498,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
             self.flush_async()
         finally:
             try:
-                for rec in reversed(self._layer_records):
-                    rec.module.forward = rec.orig_forward
-                    for h in (rec.sd_hook_handle, rec.ld_hook_handle, rec.ld_post_hook_handle):
-                        if h is not None:
-                            h.remove()
-                    for gh in rec.grad_hook_handles:
-                        gh.remove()
-                for p, hw in list(self.host_weights.items()):
-                    tgt = p.device
-                    if tgt.type == "cuda" and torch.cuda.is_available():
-                        try:
-                            free_b, _tot_b = torch.cuda.mem_get_info(tgt)
-                            if int(hw.numel() * hw.element_size()) + 256 * 1024 * 1024 > int(
-                                free_b
-                            ):
-                                tgt = torch.device("cpu")
-                        except Exception:
-                            tgt = torch.device("cpu")
-                    try:
-                        p.data = hw.detach().to(device=tgt, dtype=hw.dtype).contiguous()
-                    except RuntimeError:
-                        p.data = hw.detach().cpu().contiguous()
-                    clear_logical_shape(p)
-                    clear_host_weight(p)
+                self._unwrap_and_restore_records()
             finally:
                 self._layer_records.clear()
                 self.host_weights.clear()
@@ -781,70 +508,39 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 self._slab_pool.close()
                 self.base_optimizer._mt_cache.clear()
                 clear_layer_pager(self.model, expected=self)
-
+    def _unwrap_and_restore_records(self) -> None:
+        for rec in reversed(self._layer_records):
+            rec.module.forward = rec.orig_forward
+            for h in (rec.sd_hook_handle, rec.ld_hook_handle, rec.ld_post_hook_handle, *rec.grad_hook_handles):
+                if h is not None:
+                    h.remove()
+        for p, hw in list(self.host_weights.items()):
+            _restore_paged_param_data(p, hw)
     def close(self) -> None:
         """Idempotently detach hooks, restore weights, and release pinned/device slab pools."""
         self.detach_layer_hooks()
-
     def __enter__(self) -> LayerPagedZipSR:
         return self
-
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         del exc_type, exc, tb
         self.close()
-
     def report_host_vs_device_bytes(self) -> dict[str, Any]:
         """Return honest host vs device memory accounting across all paged and resident parameters."""
-        host_weight_bytes = sum(
-            int(hw.numel() * hw.element_size()) for hw in self.host_weights.values()
-        )
-        num_paged_params = sum(int(hw.numel()) for hw in self.host_weights.values())
-        host_state_bytes = 0
-        paged_host_state_bytes = 0
-        for p, st in self.host_state.items():
-            p_bytes = 0
-            for k, v in st.items():
-                if k in ("step", "ema_grad_norm", "ema_norm_step", "ema_world_size"):
-                    continue
-                nb, _pin = _tensor_bytes_and_pinned(v)
-                p_bytes += nb
-            host_state_bytes += p_bytes
-            if p in self.host_weights:
-                paged_host_state_bytes += p_bytes
-        slab_host_bytes = int(self._slab_pool.host_bytes())
-        host_total_bytes = host_weight_bytes + host_state_bytes + slab_host_bytes
-
-        cpu_resident_param_bytes = 0
-        device_resident_bytes = int(self._slab_pool.device_bytes())
-        seen_res: set[int] = set()
-        for _n, p in self.model.named_parameters(remove_duplicate=False):
-            pid = id(p)
-            if pid in seen_res:
-                continue
-            seen_res.add(pid)
-            p_nb = int(p.numel() * p.element_size())
-            if p.device.type == "cpu":
-                cpu_resident_param_bytes += p_nb
-            else:
-                device_resident_bytes += p_nb
-
-        megatrain_fp32_equiv_bytes = num_paged_params * 12
-        paged_total_bytes = host_weight_bytes + paged_host_state_bytes
-        total_host_bpp = float(paged_total_bytes) / float(max(num_paged_params, 1))
-        host_compression_ratio = float(megatrain_fp32_equiv_bytes) / float(
-            max(paged_total_bytes, 1)
-        )
+        host_w_b = sum(int(hw.numel() * hw.element_size()) for hw in self.host_weights.values())
+        num_paged = sum(int(hw.numel()) for hw in self.host_weights.values())
+        host_st_b, paged_st_b = _compute_host_state_bytes(self.host_state, self.host_weights)
+        slab_h_b = int(self._slab_pool.host_bytes())
+        uniq_ps = list({id(p): p for _n, p in self.model.named_parameters(remove_duplicate=False)}.values())
+        cpu_res_b = sum(int(p.numel() * p.element_size()) for p in uniq_ps if p.device.type == "cpu")
+        dev_res_b = int(self._slab_pool.device_bytes()) + sum(int(p.numel() * p.element_size()) for p in uniq_ps if p.device.type != "cpu")
+        paged_tot_b = host_w_b + paged_st_b
         return {
-            "host_weight_bytes": int(host_weight_bytes),
-            "host_state_bytes": int(host_state_bytes),
-            "slab_host_bytes": int(slab_host_bytes),
-            "host_total_bytes": int(host_total_bytes),
-            "cpu_resident_param_bytes": int(cpu_resident_param_bytes),
-            "device_resident_bytes": int(device_resident_bytes),
-            "total_host_bpp": total_host_bpp,
-            "megatrain_fp32_equiv_bytes": int(megatrain_fp32_equiv_bytes),
-            "host_compression_ratio": host_compression_ratio,
-            "num_paged_layers": len(self._layer_records),
-            "num_paged_params": int(num_paged_params),
+            "host_weight_bytes": int(host_w_b), "host_state_bytes": int(host_st_b),
+            "slab_host_bytes": slab_h_b, "host_total_bytes": int(host_w_b + host_st_b + slab_h_b),
+            "cpu_resident_param_bytes": cpu_res_b, "device_resident_bytes": dev_res_b,
+            "total_host_bpp": float(paged_tot_b) / float(max(num_paged, 1)),
+            "megatrain_fp32_equiv_bytes": int(num_paged * 12),
+            "host_compression_ratio": float(num_paged * 12) / float(max(paged_tot_b, 1)),
+            "num_paged_layers": len(self._layer_records), "num_paged_params": int(num_paged),
             "states_initialized": bool(len(self.host_state) > 0),
         }

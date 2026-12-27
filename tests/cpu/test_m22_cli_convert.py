@@ -37,7 +37,7 @@ from zipsr_adamw.cli.convert import (
 from zipsr_adamw.cli.convert import (
     main as convert_main,
 )
-from zipsr_adamw.cli.convert_formats import _quantize_dyn4_sqrt_rtn_block
+from zipsr_adamw.cli.convert_io import _quantize_dyn4_sqrt_rtn_block
 from zipsr_adamw.quant import (
     DYN4_LEVELS_TUPLE,
     bf16_half_ulp_f32,
@@ -232,86 +232,6 @@ def test_adamw_roundtrip_and_dry_run_streaming(
         assert st["exp_avg"].dtype == torch.float32
         _ = pid
 
-
-def test_from_bnb_and_from_torchao_zero_omitting_qmap(tmp_path: Path) -> None:
-    # Mock bitsandbytes state1/state2/absmax1/absmax2/qmap1/qmap2 with tail slice (numel=4100).
-    numel = 4100
-    bs = 2048
-    n_blk = (numel + bs - 1) // bs
-    qmap1 = torch.linspace(-1.0, 1.0, 256)
-    qmap2 = torch.linspace(0.0, 1.0, 256)
-    s1 = torch.randint(0, 256, (numel,), dtype=torch.uint8)
-    s2 = torch.randint(0, 256, (numel,), dtype=torch.uint8)
-    absmax1 = torch.tensor([0.5, 1.0, 0.2], dtype=torch.float32)
-    absmax2 = torch.tensor([0.01, 0.04, 0.02], dtype=torch.float32)
-    assert absmax1.numel() == n_blk
-    bnb_sd = {
-        "state": {
-            0: {
-                "step": 12,
-                "state1": s1,
-                "state2": s2,
-                "absmax1": absmax1,
-                "absmax2": absmax2,
-                "qmap1": qmap1,
-                "qmap2": qmap2,
-                "blocksize": bs,
-            }
-        },
-        "param_groups": [
-            {"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
-        ],
-    }
-    bnb_in = tmp_path / "bnb.pt"
-    bnb_out = tmp_path / "bnb_zipsr.pt"
-    torch.save(bnb_sd, bnb_in)
-    assert convert_main(["from-bnb", "--in", str(bnb_in), "--out", str(bnb_out), "--verify"]) == 0
-    z_bnb = torch.load(bnb_out, map_location="cpu", weights_only=False)
-    assert z_bnb["state"][0]["step"] == 12
-    assert torch.isfinite(
-        z_bnb["state"][0]["exp_avg"]
-    ).all()  # 4100 % 128 != 0 -> FP32 state preserved!
-
-    # Mock torchao OptimState4bit with zero-omitting qmap linspace(0, 1, 17)[1:].
-    n_ao = 4096
-    bs_ao = 128
-    qmap_signed = torch.linspace(-1.0, 1.0, 16)
-    qmap_zero_omit = torch.linspace(0.0, 1.0, 17)[1:]
-    assert float(qmap_zero_omit[0].item()) > 0.0
-    hi = torch.randint(0, 16, (n_ao // 2,), dtype=torch.uint8)
-    lo = torch.randint(0, 16, (n_ao // 2,), dtype=torch.uint8)
-    codes = (hi << 4) | lo
-    ao_sd = {
-        "state": {
-            0: {
-                "step": torch.tensor(9.0),
-                "exp_avg": {
-                    "codes": codes,
-                    "scale": torch.full((n_ao // bs_ao,), 0.2, dtype=torch.float32),
-                    "qmap": qmap_signed,
-                    "shape": (64, 64),
-                },
-                "exp_avg_sq": {
-                    "codes": codes,
-                    "scale": torch.full((n_ao // bs_ao,), 0.05, dtype=torch.float32),
-                    "qmap": qmap_zero_omit,
-                    "shape": (64, 64),
-                },
-            }
-        },
-        "param_groups": [
-            {"params": [0], "lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
-        ],
-    }
-    ao_in = tmp_path / "ao.pt"
-    ao_out = tmp_path / "ao_zipsr.pt"
-    torch.save(ao_sd, ao_in)
-    assert convert_main(["from-torchao", "--in", str(ao_in), "--out", str(ao_out), "--verify"]) == 0
-    z_ao = torch.load(ao_out, map_location="cpu", weights_only=False)
-    assert z_ao["state"][0]["step"] == 9
-    assert z_ao["state"][0]["m_q"].shape == (n_ao // 2,)
-    assert z_ao["state"][0]["v_scale"].shape == (n_ao // 128,)
-    assert (z_ao["state"][0]["v_scale"] > 0.0).all()
 
 
 def test_kahan_folding_and_export_hf_zero_residue(tmp_path: Path) -> None:
@@ -632,5 +552,5 @@ def test_cli_subprocess_help() -> None:
         text=True,
         check=True,
     )
-    for sub in ("from-adamw", "from-bnb", "from-torchao", "to-adamw", "export-hf"):
+    for sub in ("from-adamw", "to-adamw", "export-hf"):
         assert sub in proc.stdout

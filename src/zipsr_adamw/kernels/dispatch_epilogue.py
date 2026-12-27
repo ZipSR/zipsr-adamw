@@ -1,25 +1,9 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Single-tensor launcher and FP8/Target-EMA epilogue dispatch helpers."""
-
 from __future__ import annotations
-
 import warnings
 from typing import Any
-
 import torch
-
 from ..core.primitives import unwrap_local
 from ..core.runtime_hooks import (
     get_fp8_epilogue_launcher,
@@ -39,14 +23,9 @@ from .plugin_api import (
     filter_opt_kwargs,
 )
 from .step_device import EPILOGUE_MONITOR
-
-
 def _mt_shared():
     from . import dispatch as _d
-
     return _d
-
-
 def extract_q_state(st: dict[str, Any], state_format: str) -> tuple[torch.Tensor, ...]:
     """Return `(m_q, m_scale, v_q, v_scale)` for packed or `ZipSRState4Bit` subclass state."""
     if state_format == "subclass":
@@ -57,8 +36,6 @@ def extract_q_state(st: dict[str, Any], state_format: str) -> tuple[torch.Tensor
             )
         return m_obj.codes, m_obj.scale, v_obj.codes, v_obj.scale
     return st["m_q"], st["m_scale"], st["v_q"], st["v_scale"]
-
-
 def try_launch_plugin_single(
     optimizer: Any,
     p: torch.Tensor,
@@ -158,8 +135,6 @@ def try_launch_plugin_single(
             int(st["step"].item() if isinstance(st["step"], torch.Tensor) else st["step"]) + 1
         )
     return True
-
-
 def try_launch_triton_single(
     optimizer: Any,
     p: torch.Tensor,
@@ -281,8 +256,6 @@ def try_launch_triton_single(
         **extra,
     )
     return True
-
-
 def maybe_dispatch_fp8_epilogue(
     optimizer: Any,
     p: torch.Tensor,
@@ -315,7 +288,6 @@ def maybe_dispatch_fp8_epilogue(
             "Invariant violated: FP8/MXFP8 epilogue reached step_dispatch with m_codebook != 'nf4'."
         )
     launch_zipsr_fp8_epilogue_step = get_fp8_epilogue_launcher()
-
     kkw = _mt_shared()._opt_kernel_kw(optimizer)
     kkw.pop("m_codebook")
     status = launch_zipsr_fp8_epilogue_step(
@@ -357,8 +329,6 @@ def maybe_dispatch_fp8_epilogue(
         target.update_delayed_scale_from_amax()
     target.mark_fresh(_mt_shared()._sync_host_step_counter(optimizer, p, st))
     return True
-
-
 def apply_target_ema_fp32_param(
     optimizer: Any,
     p: torch.Tensor | None,
@@ -386,7 +356,6 @@ def apply_target_ema_fp32_param(
     elif t_loc.dtype == torch.bfloat16:
         from ..core.primitives import derive_hsdp_sr_seed, extract_dtensor_shard_coord
         from ..quant import bf16_half_ulp_f32, fp32_to_bf16_sr_u16, pack_kahan_i8_rtn, philox4x32
-
         step_val = int(getattr(optimizer, "_global_step", 0))
         fqn = get_param_name(p, optimizer) or str(getattr(target, "name", "") or id(p))
         p_seed = derive_hsdp_sr_seed(
@@ -435,8 +404,6 @@ def apply_target_ema_fp32_param(
                 t_loc,
             )
         )
-
-
 def maybe_dispatch_target_ema_epilogue(
     optimizer: Any,
     p: torch.Tensor,
@@ -465,7 +432,6 @@ def maybe_dispatch_target_ema_epilogue(
             "Invariant violated: Target-EMA epilogue reached step_dispatch with m_codebook != 'nf4'."
         )
     launch_zipsr_target_ema_step = get_target_ema_launcher()
-
     kkw = _mt_shared()._opt_kernel_kw(optimizer)
     kkw.pop("m_codebook")
     _backend, tk_out = launch_zipsr_target_ema_step(
@@ -482,8 +448,6 @@ def maybe_dispatch_target_ema_epilogue(
         target.tgt_kahan = tk_out
     target.fresh_step = _mt_shared()._sync_host_step_counter(optimizer, p, st)
     return True
-
-
 def maybe_dispatch_any_epilogue(
     optimizer: Any,
     p: torch.Tensor,

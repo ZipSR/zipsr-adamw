@@ -39,7 +39,7 @@ from zipsr_adamw.kernels.epilogue_fp8 import (
     validate_fp8_epilogue_shape,
 )
 from zipsr_adamw.optim import ZipSRAdamW
-from zipsr_adamw.runtime.fp8_cache import (
+from zipsr_adamw.runtime.epilogue_plugins import (
     FP8EpilogueTarget,
     attach_torchao_fp8_epilogue,
     make_precomputed_fp8_weight_cls,

@@ -31,11 +31,11 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.integrations.muon_ref import (
+from zipsr_adamw.integrations.muon_int8_triton import (
     _muon_bf16_sr_writeback_ref,
     _muon_int8_prepare_ref,
 )
-from zipsr_adamw.kernels.muon_int8 import (
+from zipsr_adamw.integrations.muon_int8_triton import (
     MUON_INT8_BLOCK_SIZE,
     compute_muon_trunk_bytes_per_param,
     decode_e8m0_to_f32,
@@ -401,7 +401,11 @@ def _ftz_f32(x: torch.Tensor) -> torch.Tensor:
 def test_muon_int8_e8m0_ftz_safe_encode_and_readback_golden_vectors() -> None:
     """Verify FTZ-safe E8M0 exp==0 encode/readback matches 5/5 golden vectors without inf/NaN."""
     src_path = (
-        Path(__file__).resolve().parents[2] / "src" / "zipsr_adamw" / "kernels" / "muon_int8.py"
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "zipsr_adamw"
+        / "integrations"
+        / "muon_int8_triton.py"
     )
     src_txt = src_path.read_text(encoding="utf-8")
     code_only = "\n".join(ln.split("#", 1)[0] for ln in src_txt.splitlines())

@@ -259,8 +259,8 @@ print("EPILOGUE_UNREG_OK")
     reg_probe = r"""
 import sys
 sys.path[:0] = [sys.argv[1]]
-import zipsr_adamw.runtime.fp8_cache
-import zipsr_adamw.runtime.target_ema
+import zipsr_adamw.runtime.epilogue_plugins
+import zipsr_adamw.runtime.epilogue_plugins
 from zipsr_adamw.core.runtime_hooks import get_fp8_epilogue_launcher, get_target_ema_launcher
 assert callable(get_fp8_epilogue_launcher())
 assert callable(get_target_ema_launcher())

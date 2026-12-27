@@ -1,31 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Row-FP32 `v_row[V]` + block-128 symmetric INT8 `m` embedding optimizer kernel.
-
 Achieves `1.032 B/p` (`4/d + 1 + 4/128` B/p) on large vocab / PLE tables with full
 FP32 dynamic range for row-level second moments and safe 64-bit indexing for `>2.14B`-element
 embedding tensors (e.g. `[262144, 8960]`).
 """
-
 from __future__ import annotations
-
 import math
 from typing import Any
-
 import torch
 import torch.nn.functional as F
-
 from ..core.grouping_policy import (
     EMB_ROWV_BLOCK_C,
     EMB_STATE_MODE_ALIASES,
@@ -40,8 +23,6 @@ from ..core.runtime_hooks import register_emb_rowv_ops
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
 from .step_device import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
-
-
 def init_emb_rowv_state(
     p_local: torch.Tensor,
     *,
@@ -64,8 +45,6 @@ def init_emb_rowv_state(
         "m_q_i8": torch.zeros((v_dim, d_dim), dtype=torch.int8, device=dev),
         "m_scale_i8": torch.zeros((v_dim, n_blk), dtype=torch.float32, device=dev),
     }
-
-
 @_triton_jit
 def _emb_row_v_fp32_m_int8_kernel(
     p_ptr,
@@ -113,7 +92,6 @@ def _emb_row_v_fp32_m_int8_kernel(
         & (lr_f >= 0.0)
     ):
         return
-
     r = tl.program_id(0).to(tl.int64)
     # Safe 64-bit promotion (Triton specializes scalar args == 1 as Python int).
     rows_64 = tl.zeros((), dtype=tl.int64) + rows
@@ -121,7 +99,6 @@ def _emb_row_v_fp32_m_int8_kernel(
     n_blk_64 = tl.zeros((), dtype=tl.int64) + n_blk
     if r >= rows_64:
         return
-
     b1_f = beta1.to(tl.float32)
     b2_f = beta2.to(tl.float32)
     if CAPTURED_STEP:
@@ -135,11 +112,9 @@ def _emb_row_v_fp32_m_int8_kernel(
         inv_bc1_f = inv_bc1.to(tl.float32)
         inv_sbc2_f = inv_sqrt_bc2.to(tl.float32)
         is_first_rt = IS_FIRST
-
     row_base = r * cols_64
     s_row_base = r * n_blk_64
     c_local = tl.arange(0, BLOCK_C).to(tl.int64)
-
     # Pass 1: row-level FP32 second moment v_row[r] = beta2 * v_prev + (1 - beta2) * mean_d(g^2).
     acc = tl.zeros([BLOCK_C], dtype=tl.float32)
     max_abs_g = tl.full((), 0.0, dtype=tl.float32)
@@ -150,7 +125,6 @@ def _emb_row_v_fp32_m_int8_kernel(
         g_val = tl.load(g_ptr + row_base + c_offs, mask=mask, other=0.0).to(tl.float32)
         acc += g_val * g_val
         max_abs_g = tl.maximum(max_abs_g, tl.max(tl.abs(g_val), axis=0))
-
     sum_g2 = tl.sum(acc, axis=0)
     v_prev = 0.0 if is_first_rt else tl.load(v_row_ptr + r).to(tl.float32)
     wd_f, eps_f = wd.to(tl.float32), eps.to(tl.float32)
@@ -168,7 +142,6 @@ def _emb_row_v_fp32_m_int8_kernel(
     v_new = b2_f * v_prev + one_m_beta2 * (sum_g2 * inv_cols)
     tl.store(v_row_ptr + r, v_new)
     inv_den = 1.0 / (tl.sqrt(tl.maximum(v_new, 0.0)) * inv_sbc2_f + eps_f)
-
     # Pass 2: block-128 symmetric INT8 first moment m + decoupled weight decay update.
     decay_step = lr_f * wd_f
     pairs_per_row = (cols_64 + 1) // 2
@@ -182,22 +155,18 @@ def _emb_row_v_fp32_m_int8_kernel(
         c_offs = b_64 * BLOCK_C + c_local
         mask = c_offs < cols_64
         elem_offs = row_base + c_offs
-
         g_val = tl.load(g_ptr + elem_offs, mask=mask, other=0.0).to(tl.float32)
         w_f32 = tl.load(p_ptr + elem_offs, mask=mask, other=0.0).to(tl.float32)
-
         if is_first_rt:
             m_prev = tl.zeros([BLOCK_C], dtype=tl.float32)
         else:
             s_prev = tl.load(m_scale_ptr + s_row_base + b_64).to(tl.float32)
             mq_prev = tl.load(m_q_ptr + elem_offs, mask=mask, other=0).to(tl.float32)
             m_prev = mq_prev * s_prev
-
         m_new = b1_f * m_prev + one_m_beta1 * g_val
         upd = (m_new * inv_bc1_f) * inv_den
         w_dec = w_f32 - decay_step * w_f32
         w_out = tl.where(lr_f != 0.0, w_dec - lr_f * upd, w_dec)
-
         if IS_BF16_P and USE_BF16_SR:
             pair_base = r * pairs_per_row + b_64 * (BLOCK_C // 2)
             base_lo = (pair_base & 0xFFFFFFFF).to(tl.uint32)
@@ -217,7 +186,6 @@ def _emb_row_v_fp32_m_int8_kernel(
             tl.store(p_ptr + elem_offs, w_out.to(tl.bfloat16), mask=mask)
         else:
             tl.store(p_ptr + elem_offs, w_out.to(tl.float32), mask=mask)
-
         abs_m = tl.where(mask, tl.abs(m_new), 0.0)
         amax = tl.max(abs_m, axis=0)
         is_zero = amax == 0.0
@@ -226,11 +194,8 @@ def _emb_row_v_fp32_m_int8_kernel(
         scaled = tl.minimum(tl.maximum(m_new / s_div, -127.0), 127.0)
         q_f = tl.where(scaled >= 0.0, tl.floor(scaled + 0.5), tl.ceil(scaled - 0.5))
         q_i8 = tl.where(is_zero, 0, q_f.to(tl.int32)).to(tl.int8)
-
         tl.store(m_q_ptr + elem_offs, q_i8, mask=mask)
         tl.store(m_scale_ptr + s_row_base + b_64, s_new.to(tl.float32))
-
-
 def step_emb_rowv_int8_m_eager(
     p: torch.Tensor,
     g: torch.Tensor,
@@ -254,11 +219,9 @@ def step_emb_rowv_int8_m_eager(
     d_dim = p.numel() // v_dim
     n_blk = (d_dim + block_c - 1) // block_c
     pad = n_blk * block_c - d_dim
-
     v_row = st["v_row"]
     m_q = st["m_q_i8"]
     m_scale = st["m_scale_i8"]
-
     lr_base = (
         lr.to(device=dev, dtype=torch.float32).reshape(())
         if isinstance(lr, torch.Tensor)
@@ -272,7 +235,6 @@ def step_emb_rowv_int8_m_eager(
     else:
         eff_lr = lr_base
         do_step_t = torch.isfinite(eff_lr) & (eff_lr >= 0.0)
-
     if use_tensor_step:
         prev_raw = st["step"]
         step_t = (
@@ -302,14 +264,12 @@ def step_emb_rowv_int8_m_eager(
         bc2_f = 1.0 - (float(beta2) ** step_next)
         inv_bc1 = 1.0 / max(bc1_f, 1e-30)
         inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2_f, 1e-30))
-
     g2d = g.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
     w2d = p.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
     mean_g2 = (g2d * g2d).sum(dim=1) * (1.0 / float(d_dim))
     v_prev = torch.where(is_first_t, torch.zeros_like(v_row), v_row)
     v_new = float(beta2) * v_prev + (1.0 - float(beta2)) * mean_g2
     inv_den = 1.0 / (torch.sqrt(torch.clamp(v_new, min=0.0)) * inv_sqrt_bc2 + float(eps))
-
     if is_first_flag:
         m_prev = torch.zeros_like(g2d)
     else:
@@ -319,19 +279,16 @@ def step_emb_rowv_int8_m_eager(
             v_dim, n_blk * block_c
         )[:, :d_dim]
         m_prev = torch.where(is_first_t, torch.zeros_like(g2d), m_prev_all)
-
     m_new = float(beta1) * m_prev + (1.0 - float(beta1)) * g2d
     upd = (m_new * inv_bc1) * inv_den.view(v_dim, 1)
     w_dec = w2d - (eff_lr * float(weight_decay)) * w2d
     w_out = torch.where(eff_lr != 0.0, w_dec - eff_lr * upd, w_dec)
-
     if pad:
         m_pad = F.pad(m_new, (0, pad))
         col_mask = (torch.arange(n_blk * block_c, device=dev) < d_dim).view(1, -1)
         m_blk = (m_pad * col_mask).view(v_dim, n_blk, block_c)
     else:
         m_blk = m_new.view(v_dim, n_blk, block_c)
-
     amax = m_blk.abs().amax(dim=-1)
     is_zero = amax == 0.0
     s_new = torch.where(
@@ -345,7 +302,6 @@ def step_emb_rowv_int8_m_eager(
         .to(dtype=torch.int8)
         .reshape(v_dim, n_blk * block_c)[:, :d_dim]
     )
-
     # Exact cold-row guard mirrored from Triton kernel (preserves -0.0 / 0x8000 bits & eps=0 NaN).
     max_abs_g = g2d.abs().amax(dim=1)
     ms_zero = is_first_t if is_first_flag else (is_first_t | (m_scale == 0.0).all(dim=1))
@@ -378,7 +334,6 @@ def step_emb_rowv_int8_m_eager(
     p_new = torch.where(
         is_cold_r.view(v_dim, 1), p.reshape(v_dim, d_dim), p_new.reshape(v_dim, d_dim)
     ).reshape_as(p)
-
     # Apply fail-closed mask cleanly without `.item()` host sync on device tensors.
     if use_tensor_step:
         v_row.copy_(torch.where(do_step_t, v_new, v_row))
@@ -390,8 +345,6 @@ def step_emb_rowv_int8_m_eager(
         m_q.copy_(q_i8)
         m_scale.copy_(s_new.to(dtype=torch.float32))
         p.copy_(p_new)
-
-
 def launch_emb_rowv_int8_m_step(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -447,13 +400,11 @@ def launch_emb_rowv_int8_m_step(
             use_bf16_sr=use_bf16_sr,
         )
         return "eager_emb_rowv_int8_m"
-
     v_dim = int(p_local.shape[0])
     d_dim = p_local.numel() // v_dim
     n_blk = (d_dim + block_c - 1) // block_c
     has_lr_scale = lr_scale is not None
     captured_step = bool(capturable or has_lr_scale)
-
     if captured_step:
         prev_raw = st["step"]
         step_t = (
@@ -494,7 +445,6 @@ def launch_emb_rowv_int8_m_step(
         inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
         is_first = step_next == 1
         step_ptr = st["v_row"]
-
     lr_scale_ptr = lr_scale if has_lr_scale else st["v_row"]
     lk = triton_launch_kwargs(
         dev, num_warps=4, num_stages=1, kernel_fn=_emb_row_v_fp32_m_int8_kernel
@@ -533,10 +483,7 @@ def launch_emb_rowv_int8_m_step(
         **lk,
     )
     return "triton_emb_rowv_int8_m"
-
-
 register_emb_rowv_ops(init_emb_rowv_state, launch_emb_rowv_int8_m_step)
-
 __all__ = [
     "EMB_ROWV_BLOCK_C",
     "EMB_STATE_MODE_ALIASES",

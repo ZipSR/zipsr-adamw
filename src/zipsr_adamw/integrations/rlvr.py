@@ -1,28 +1,12 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """RLVR trainer and optimizer integrations (TRL SFT/GRPO and verl)."""
-
 from __future__ import annotations
-
 import warnings
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
-
 import torch
 import torch.nn as nn
-
 from ..core.grouping_policy import is_moe_router_param_name, is_ssm_fp32_param_name
 from ..core.runtime_hooks import (
     StagedParamTags,
@@ -30,7 +14,6 @@ from ..core.runtime_hooks import (
     get_staged_param_tags,
     stage_param_tags,
 )
-from ..distributed.pager import CPUOffloadZipSR
 from ..grouping import (
     _CONV_MODULES,
     _DIRECT_EMBED_PARAM_TOKENS,
@@ -48,12 +31,9 @@ from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..optim import ZipSRAdamW
 from ..runtime.builder import build_zipsr_adamw
 from .trainers import compute_chunked_ce_loss, resolve_base_and_lm_head
-
-
 @dataclass
 class ZipSRTRLConfig:
     """Optimizer and chunked-loss knobs forwarded to TRL trainer subclasses."""
-
     mode: str | None = None
     use_cautious: bool | None = None
     cautious_2d_only: bool = True
@@ -68,8 +48,6 @@ class ZipSRTRLConfig:
     page_mode: Literal["states_only", "weights_and_states"] = "states_only"
     hot_cache_experts: int = 0
     zipsr_kwargs: dict[str, Any] = field(default_factory=dict)
-
-
 def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> Any:
     if getattr(trainer, "optimizer", None) is None:
         args = getattr(trainer, "args", None)
@@ -111,21 +89,16 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
                     hot_cache_experts=int(cfg.hot_cache_experts),
                 )
             else:
-                opt = CPUOffloadZipSR(opt)
+                raise RuntimeError(
+                    "CPUOffloadZipSR was archived to extras/distributed_archive/pager.py; "
+                    "use LayerPagedZipSR instead."
+                )
         trainer.optimizer = opt
     return trainer.optimizer
-
-
 def make_zipsr_sft_trainer_cls(base_cls: type[Any]) -> type[Any]:
     """Create a `ZipSRSFTTrainer` subclass bound to `base_cls` (real `trl.SFTTrainer` or stub)."""
-
     class _ZipSRSFTTrainer(base_cls):
-        """Drop-in TRL `SFTTrainer` pairing `build_zipsr_adamw` + `chunked_linear_cross_entropy`.
-
-        Avoids deprecated TRL v2.0.0 `compute_loss_func` and rejects conflicting
-        `args.use_liger_kernel=True` when ZipSR chunked CE is enabled.
-        """
-
+        """Drop-in TRL `SFTTrainer` pairing `build_zipsr_adamw` + `chunked_linear_cross_entro..."""
         def __init__(
             self,
             *args: Any,
@@ -151,10 +124,8 @@ def make_zipsr_sft_trainer_cls(base_cls: type[Any]) -> type[Any]:
                     stacklevel=2,
                 )
             super().__init__(*args, **kwargs)
-
         def create_optimizer(self) -> Any:
             return _create_zipsr_optimizer_for_trainer(self, self._zipsr_cfg)
-
         def compute_loss(
             self,
             model: Any,
@@ -177,144 +148,45 @@ def make_zipsr_sft_trainer_cls(base_cls: type[Any]) -> type[Any]:
                 return_outputs=return_outputs,
                 num_items_in_batch=num_items_in_batch,
             )
-
     _ZipSRSFTTrainer.__name__ = "ZipSRSFTTrainer"
     _ZipSRSFTTrainer.__qualname__ = "ZipSRSFTTrainer"
     return _ZipSRSFTTrainer
-
-
+def _run_chunked_grpo_logps(backbone: Any, lm_head: Any, input_ids: torch.Tensor, attention_mask: torch.Tensor | None, token_type_ids: Any, logits_to_keep: int, batch_size: int | None, temperature: float, compute_entropy: bool, chunk_size: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if logits_to_keep is not None and int(logits_to_keep) >= int(input_ids.shape[1]):
+        raise ValueError(f"logits_to_keep={int(logits_to_keep)} must be strictly less than input_ids seq len={int(input_ids.shape[1])} to prevent causal self-prediction leakage.")
+    mb = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else int(input_ids.shape[0])
+    all_logps, all_ents = [], []
+    for start in range(0, int(input_ids.shape[0]), mb):
+        end = min(start + mb, int(input_ids.shape[0]))
+        fkw: dict[str, Any] = {"input_ids": input_ids[start:end], "use_cache": False}
+        if attention_mask is not None:
+            fkw["attention_mask"] = attention_mask[start:end]
+        if token_type_ids is not None:
+            fkw["token_type_ids"] = token_type_ids[start:end]
+        out = backbone(**fkw)
+        hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+        lp, ent = chunked_per_token_logps_and_entropy(hidden, lm_head.weight, input_ids[start:end], lm_head_bias=getattr(lm_head, "bias", None), logits_to_keep=int(logits_to_keep), shift_inputs=True, temperature=temperature, compute_entropy=bool(compute_entropy), chunk_size=chunk_size)
+        all_logps.append(lp)
+        if compute_entropy and ent is not None:
+            all_ents.append(ent)
+    return torch.cat(all_logps, dim=0), (torch.cat(all_ents, dim=0) if compute_entropy else None)
 def make_zipsr_grpo_trainer_cls(base_cls: type[Any]) -> type[Any]:
     """Create a `ZipSRGRPOTrainer` subclass bound to `base_cls` (real `trl.GRPOTrainer` or stub)."""
-
     class _ZipSRGRPOTrainer(base_cls):
         """Drop-in TRL `GRPOTrainer` pairing `build_zipsr_adamw` + `chunked_per_token_logps_and_entropy`."""
-
-        def __init__(
-            self,
-            *args: Any,
-            zipsr_config: ZipSRTRLConfig | None = None,
-            **kwargs: Any,
-        ) -> None:
+        def __init__(self, *args: Any, zipsr_config: ZipSRTRLConfig | None = None, **kwargs: Any) -> None:
             self._zipsr_cfg = zipsr_config or ZipSRTRLConfig()
             super().__init__(*args, **kwargs)
-
         def create_optimizer(self) -> Any:
             return _create_zipsr_optimizer_for_trainer(self, self._zipsr_cfg)
-
-        def _get_per_token_logps_and_entropies(
-            self,
-            model: Any,
-            input_ids: torch.Tensor,
-            attention_mask: torch.Tensor | None,
-            logits_to_keep: int,
-            batch_size: int | None = None,
-            compute_entropy: bool = False,
-            pixel_values: Any = None,
-            image_grid_thw: Any = None,
-            num_images: Any = None,
-            pixel_attention_mask: Any = None,
-            image_sizes: Any = None,
-            token_type_ids: Any = None,
-            mm_token_type_ids: Any = None,
-            sampling_mask: Any = None,
-        ) -> tuple[torch.Tensor, torch.Tensor | None]:
-            if (
-                not self._zipsr_cfg.use_chunked_ce
-                or sampling_mask is not None
-                or pixel_values is not None
-                or image_grid_thw is not None
-                or num_images is not None
-                or pixel_attention_mask is not None
-                or image_sizes is not None
-                or mm_token_type_ids is not None
-            ):
-                return super()._get_per_token_logps_and_entropies(
-                    model,
-                    input_ids,
-                    attention_mask,
-                    logits_to_keep,
-                    batch_size=batch_size,
-                    compute_entropy=compute_entropy,
-                    pixel_values=pixel_values,
-                    image_grid_thw=image_grid_thw,
-                    num_images=num_images,
-                    pixel_attention_mask=pixel_attention_mask,
-                    image_sizes=image_sizes,
-                    token_type_ids=token_type_ids,
-                    mm_token_type_ids=mm_token_type_ids,
-                    sampling_mask=sampling_mask,
-                )
-
-            resolved = resolve_base_and_lm_head(model)
+        def _get_per_token_logps_and_entropies(self, model: Any, input_ids: torch.Tensor, attention_mask: torch.Tensor | None, logits_to_keep: int, batch_size: int | None = None, compute_entropy: bool = False, pixel_values: Any = None, image_grid_thw: Any = None, num_images: Any = None, pixel_attention_mask: Any = None, image_sizes: Any = None, token_type_ids: Any = None, mm_token_type_ids: Any = None, sampling_mask: Any = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+            extras = (sampling_mask, pixel_values, image_grid_thw, num_images, pixel_attention_mask, image_sizes, mm_token_type_ids)
+            resolved = resolve_base_and_lm_head(model) if (self._zipsr_cfg.use_chunked_ce and all(x is None for x in extras)) else None
             if resolved is None:
-                return super()._get_per_token_logps_and_entropies(
-                    model,
-                    input_ids,
-                    attention_mask,
-                    logits_to_keep,
-                    batch_size=batch_size,
-                    compute_entropy=compute_entropy,
-                    pixel_values=pixel_values,
-                    image_grid_thw=image_grid_thw,
-                    num_images=num_images,
-                    pixel_attention_mask=pixel_attention_mask,
-                    image_sizes=image_sizes,
-                    token_type_ids=token_type_ids,
-                    mm_token_type_ids=mm_token_type_ids,
-                    sampling_mask=sampling_mask,
-                )
-
-            if logits_to_keep is not None and int(logits_to_keep) >= int(input_ids.shape[1]):
-                raise ValueError(
-                    f"logits_to_keep={int(logits_to_keep)} must be strictly less than "
-                    f"input_ids seq len={int(input_ids.shape[1])} to prevent causal self-prediction leakage."
-                )
-            backbone, lm_head = resolved
-            temperature = float(getattr(self, "temperature", 1.0))
-            mb_size = (
-                int(batch_size)
-                if batch_size is not None and int(batch_size) > 0
-                else int(input_ids.shape[0])
-            )
-            all_logps: list[torch.Tensor] = []
-            all_ents: list[torch.Tensor] = []
-            for start in range(0, int(input_ids.shape[0]), mb_size):
-                end = min(start + mb_size, int(input_ids.shape[0]))
-                fwd_kw: dict[str, Any] = {
-                    "input_ids": input_ids[start:end],
-                    "use_cache": False,
-                }
-                if attention_mask is not None:
-                    fwd_kw["attention_mask"] = attention_mask[start:end]
-                if token_type_ids is not None:
-                    fwd_kw["token_type_ids"] = token_type_ids[start:end]
-                out = backbone(**fwd_kw)
-                hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
-                target_ids = input_ids[start:end]
-                logps, ent = chunked_per_token_logps_and_entropy(
-                    hidden,
-                    lm_head.weight,
-                    target_ids,
-                    lm_head_bias=getattr(lm_head, "bias", None),
-                    logits_to_keep=int(logits_to_keep),
-                    shift_inputs=True,
-                    temperature=temperature,
-                    compute_entropy=bool(compute_entropy),
-                    chunk_size=self._zipsr_cfg.chunk_size,
-                )
-                all_logps.append(logps)
-                if compute_entropy and ent is not None:
-                    all_ents.append(ent)
-
-            logps_cat = torch.cat(all_logps, dim=0)
-            ent_cat = torch.cat(all_ents, dim=0) if compute_entropy else None
-            return logps_cat, ent_cat
-
-    _ZipSRGRPOTrainer.__name__ = "ZipSRGRPOTrainer"
-    _ZipSRGRPOTrainer.__qualname__ = "ZipSRGRPOTrainer"
+                return super()._get_per_token_logps_and_entropies(model, input_ids, attention_mask, logits_to_keep, batch_size=batch_size, compute_entropy=compute_entropy, pixel_values=pixel_values, image_grid_thw=image_grid_thw, num_images=num_images, pixel_attention_mask=pixel_attention_mask, image_sizes=image_sizes, token_type_ids=token_type_ids, mm_token_type_ids=mm_token_type_ids, sampling_mask=sampling_mask)
+            return _run_chunked_grpo_logps(resolved[0], resolved[1], input_ids, attention_mask, token_type_ids, logits_to_keep, batch_size, float(getattr(self, "temperature", 1.0)), bool(compute_entropy), self._zipsr_cfg.chunk_size)
+    _ZipSRGRPOTrainer.__name__ = _ZipSRGRPOTrainer.__qualname__ = "ZipSRGRPOTrainer"
     return _ZipSRGRPOTrainer
-
-
 def __getattr__(name: str) -> Any:
     if name in ("ZipSRSFTTrainer", "ZipSRGRPOTrainer"):
         try:
@@ -331,8 +203,6 @@ def __getattr__(name: str) -> Any:
         globals()[name] = cls
         return cls
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def build_verl_tier0_config(
     *,
     lr: float = 1.0e-6,
@@ -345,7 +215,6 @@ def build_verl_tier0_config(
 ) -> dict[str, Any]:
     """Return a zero-code `verl` `FSDPOptimizerConfig` dict safe for unnamed iterators."""
     from ..core.grouping_policy import resolve_preset
-
     mode_res, _caut_unused, emb_mode_res = resolve_preset(
         preset,
         mode=mode,
@@ -369,224 +238,75 @@ def build_verl_tier0_config(
         "betas": [float(betas[0]), float(betas[1])],
         "override_optimizer_config": override,
     }
-
-
+def _classify_verl_param(name: str, p: torch.Tensor, parent_name: str, parent_mod: Any) -> StagedParamTags:
+    is_emb = (parent_mod is not None and is_embedding_module(parent_mod, parent_name)) or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS)
+    is_norm = (parent_mod is not None and is_1d_norm_module(parent_mod)) or (p.ndim <= 1 and _is_norm_param_name(name)) or is_ssm_fp32_param_name(name) or is_moe_router_param_name(name)
+    is_conv = (parent_mod is not None and isinstance(parent_mod, _CONV_MODULES)) or _is_conv_param_name(name, p)
+    return StagedParamTags(name=name, is_emb=bool(is_emb), is_norm=bool(is_norm), is_conv=bool(is_conv), is_moe_grouped=bool((not is_emb) and (not is_norm) and (not is_conv) and is_moe_grouped_tensor(name, p, parent_mod)))
 def tag_verl_model_for_zipsr(module: nn.Module) -> int:
-    """Attach non-persistent ZipSR metadata tags onto every parameter of `module`.
-
-    Survives `FSDP2` `fully_shard` wrapping when called before or after sharding, enabling
-    `ZipSRVerlAdamW` to reconstruct `Emb32`/`LN32` promotion and dot-segment MoE-router
-    Cautious exemptions even when `verl` passes an unnamed `module.parameters()` iterator.
-    """
-    modules_by_name = dict(module.named_modules())
-    tagged = 0
-    seen: set[int] = set()
+    """Attach non-persistent ZipSR metadata tags onto every parameter of `module`."""
+    mods, seen, tagged = dict(module.named_modules()), set(), 0
     for name, p in module.named_parameters():
-        pid = id(p)
-        if pid in seen:
+        if id(p) in seen:
             continue
-        seen.add(pid)
+        seen.add(id(p))
         parent_name = name.rsplit(".", 1)[0] if "." in name else ""
-        parent_mod = modules_by_name.get(parent_name)
-        is_emb = (
-            parent_mod is not None and is_embedding_module(parent_mod, parent_name)
-        ) or _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS)
-        is_norm = (
-            (parent_mod is not None and is_1d_norm_module(parent_mod))
-            or (p.ndim <= 1 and _is_norm_param_name(name))
-            or is_ssm_fp32_param_name(name)
-            or is_moe_router_param_name(name)
-        )
-        is_conv = (
-            parent_mod is not None and isinstance(parent_mod, _CONV_MODULES)
-        ) or _is_conv_param_name(name, p)
-        is_moe = (
-            (not is_emb)
-            and (not is_norm)
-            and (not is_conv)
-            and is_moe_grouped_tensor(name, p, parent_mod)
-        )
-        stage_param_tags(
-            p,
-            StagedParamTags(
-                name=name,
-                is_emb=bool(is_emb),
-                is_norm=bool(is_norm),
-                is_conv=bool(is_conv),
-                is_moe_grouped=bool(is_moe),
-            ),
-        )
+        stage_param_tags(p, _classify_verl_param(name, p, parent_name, mods.get(parent_name)))
         tagged += 1
     return tagged
-
-
+def _build_verl_tagged_groups(p_list: list[torch.Tensor], tags_list: list[Any], *, exempt_ids: set[int], pats: tuple[str, ...], mode: str, promote_embeddings: bool, promote_norms: bool, cast_2d_to_bf16: bool, lr: float | torch.Tensor, weight_decay: float, betas: tuple[float, float], eps: float, eff_emb_fp32: bool, canon_emb_mode: str | None) -> list[dict[str, Any]]:
+    tags_by_pid = {id(p): t for p, t in zip(p_list, tags_list, strict=True)}
+    named_params = [(tags_by_pid[id(p)].name, p) for p in p_list]
+    exempt_names = match_exempt_cautious_names([n for n, _ in named_params], patterns=pats)
+    emb_ids, norm_ids, conv_ids, moe_ids = set(), set(), set(), {}
+    promoted_any = has_non_fp32 = False
+    for name, p in named_params:
+        if not p.requires_grad:
+            continue
+        tag, pid = tags_by_pid[id(p)], id(p)
+        if tag.is_emb and promote_embeddings:
+            emb_ids.add(pid)
+        if tag.is_norm and promote_norms:
+            norm_ids.add(pid)
+        if tag.is_conv:
+            conv_ids.add(pid)
+        moe_ids[pid] = bool(tag.is_moe_grouped)
+        if tag.is_emb or tag.is_conv or name in exempt_names:
+            exempt_ids.add(pid)
+        if (promote_embeddings and tag.is_emb) or (promote_norms and tag.is_norm):
+            if p.is_floating_point() and p.dtype != torch.float32:
+                p.data = p.data.to(dtype=torch.float32)
+                promoted_any = True
+        elif mode != "fp32_master" and cast_2d_to_bf16 and p.ndim >= 2 and not tag.is_conv and not _name_matches_patterns(name, ("lora_a", "lora_b")) and p.is_floating_point() and p.dtype == torch.float32:
+            p.data = p.data.to(dtype=torch.bfloat16)
+        has_non_fp32 = has_non_fp32 or (p.is_floating_point() and p.dtype != torch.float32)
+    if promoted_any and has_non_fp32:
+        warnings.warn("ZipSRVerlAdamW promoted embedding/norm parameters to FP32 while leaving other trainable weights in non-FP32 (e.g. BF16). Run forward passes under torch.amp.autocast(..., dtype=torch.bfloat16) or pass promote_embeddings=False/promote_norms=False.", UserWarning, stacklevel=2)
+    qg, fg = _build_groups_from_named_params(named_params, emb_ids, norm_ids, exempt_ids, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, emb_state_fp32=eff_emb_fp32, emb_state_mode=canon_emb_mode, pats=pats, no_decay_1d=True, conv_ids=conv_ids, moe_grouped_ids=moe_ids)
+    return qg + fg
 class ZipSRVerlAdamW(ZipSRAdamW):
-    """`verl`-compatible `ZipSRAdamW` reconstructing parameter groups from tagged parameters.
-
-    Class name intentionally contains `"AdamW"` so `verl`'s `build_optimizer` forwards `betas`.
-    If parameters are untagged and `use_cautious=True`:
-      - With `require_param_names_for_cautious=True` (default): raises `ValueError` (fail-closed)
-        to prevent silently Cautious-masking MoE routers or untied `lm_head`.
-      - With `require_param_names_for_cautious=False`: warns and disables Cautious masking.
-    """
-
-    def __init__(
-        self,
-        params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
-        lr: float | torch.Tensor = 1e-6,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = 0.01,
-        *,
-        use_cautious: bool | None = None,
-        cautious_2d_only: bool = True,
-        exempt_cautious_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
-        promote_embeddings: bool = True,
-        promote_norms: bool = True,
-        emb_state_fp32: bool = False,
-        emb_state_mode: str | None = None,
-        preset: str | None = None,
-        cast_2d_to_bf16: bool = True,
-        mode: str | None = None,
-        state_format: str = "auto",
-        require_param_names_for_cautious: bool = True,
-        **kwargs: Any,
-    ) -> None:
+    """`verl`-compatible `ZipSRAdamW` reconstructing parameter groups from tagged paramet..."""
+    def __init__(self, params: Iterable[torch.Tensor] | Iterable[dict[str, Any]], lr: float | torch.Tensor = 1e-6, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8, weight_decay: float = 0.01, *, use_cautious: bool | None = None, cautious_2d_only: bool = True, exempt_cautious_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, promote_embeddings: bool = True, promote_norms: bool = True, emb_state_fp32: bool = False, emb_state_mode: str | None = None, preset: str | None = None, cast_2d_to_bf16: bool = True, mode: str | None = None, state_format: str = "auto", require_param_names_for_cautious: bool = True, **kwargs: Any) -> None:
         from ..core.grouping_policy import normalize_emb_state_mode, resolve_preset
         from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
-
-        mode_res, use_cautious_res, emb_mode_raw = resolve_preset(
-            preset,
-            mode=mode,
-            use_cautious=use_cautious,
-            emb_state_mode=emb_state_mode,
-        )
-        canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(
-            emb_mode_raw, emb_state_fp32=emb_state_fp32
-        )
-        mode = mode_res
-        use_cautious = use_cautious_res
+        mode_res, use_cautious_res, emb_mode_raw = resolve_preset(preset, mode=mode, use_cautious=use_cautious, emb_state_mode=emb_state_mode)
+        canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(emb_mode_raw, emb_state_fp32=emb_state_fp32)
         raw_items = list(params)
-        already_grouped = bool(raw_items) and isinstance(raw_items[0], dict)
-        eff_use_cautious = bool(use_cautious)
-        exempt_ids: set[int] = set(kwargs.pop("exempt_cautious_param_ids", None) or ())
-
-        if already_grouped:
+        eff_use_cautious, exempt_ids = bool(use_cautious_res), set(kwargs.pop("exempt_cautious_param_ids", None) or ())
+        if raw_items and isinstance(raw_items[0], dict):
             final_params: Any = raw_items
         else:
-            p_list: list[torch.Tensor] = raw_items  # type: ignore[assignment]
-            staged_list = [get_staged_param_tags(p) for p in p_list]
-            all_tagged = bool(p_list) and all(t is not None for t in staged_list)
-            if all_tagged:
-                tags_by_pid = {
-                    id(p): t for p, t in zip(p_list, staged_list, strict=True) if t is not None
-                }
-                named_params = [(tags_by_pid[id(p)].name, p) for p in p_list]
-                pats = tuple(exempt_cautious_patterns)
-                exempt_names = match_exempt_cautious_names(
-                    [n for n, _ in named_params], patterns=pats
-                )
-                emb_ids: set[int] = set()
-                norm_ids: set[int] = set()
-                conv_ids: set[int] = set()
-                moe_grouped_ids: dict[int, bool] = {}
-                promoted_any = False
-                has_non_fp32 = False
-                for name, p in named_params:
-                    if not p.requires_grad:
-                        continue
-                    pid = id(p)
-                    tag = tags_by_pid[pid]
-                    is_emb = bool(tag.is_emb)
-                    is_norm = bool(tag.is_norm)
-                    is_conv = bool(tag.is_conv)
-                    if is_emb and promote_embeddings:
-                        emb_ids.add(pid)
-                    if is_norm and promote_norms:
-                        norm_ids.add(pid)
-                    if is_conv:
-                        conv_ids.add(pid)
-                    moe_grouped_ids[pid] = bool(tag.is_moe_grouped)
-                    if is_emb or is_conv or name in exempt_names:
-                        exempt_ids.add(pid)
-                    keep_fp32 = (promote_embeddings and is_emb) or (promote_norms and is_norm)
-                    if keep_fp32:
-                        if p.is_floating_point() and p.dtype != torch.float32:
-                            p.data = p.data.to(dtype=torch.float32)
-                            promoted_any = True
-                    elif (
-                        mode != "fp32_master"
-                        and cast_2d_to_bf16
-                        and p.ndim >= 2
-                        and not is_conv
-                        and not _name_matches_patterns(name, ("lora_a", "lora_b"))
-                        and p.is_floating_point()
-                        and p.dtype == torch.float32
-                    ):
-                        p.data = p.data.to(dtype=torch.bfloat16)
-                    if p.is_floating_point() and p.dtype != torch.float32:
-                        has_non_fp32 = True
-
-                if promoted_any and has_non_fp32:
-                    warnings.warn(
-                        "ZipSRVerlAdamW promoted embedding/norm parameters to FP32 while leaving "
-                        "other trainable weights in non-FP32 (e.g. BF16). Run forward passes under "
-                        "torch.amp.autocast(..., dtype=torch.bfloat16) or pass promote_embeddings=False/promote_norms=False.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-
-                quant_groups, fp32_groups = _build_groups_from_named_params(
-                    named_params,
-                    emb_ids,
-                    norm_ids,
-                    exempt_ids,
-                    lr=lr,
-                    weight_decay=weight_decay,
-                    betas=betas,
-                    eps=eps,
-                    emb_state_fp32=eff_emb_fp32,
-                    emb_state_mode=canon_emb_mode,
-                    pats=pats,
-                    no_decay_1d=True,
-                    conv_ids=conv_ids,
-                    moe_grouped_ids=moe_grouped_ids,
-                )
-                final_params = quant_groups + fp32_groups
+            staged = [get_staged_param_tags(p) for p in raw_items]
+            if raw_items and all(t is not None for t in staged):
+                final_params = _build_verl_tagged_groups(raw_items, staged, exempt_ids=exempt_ids, pats=tuple(exempt_cautious_patterns), mode=mode_res, promote_embeddings=promote_embeddings, promote_norms=promote_norms, cast_2d_to_bf16=cast_2d_to_bf16, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, eff_emb_fp32=eff_emb_fp32, canon_emb_mode=canon_emb_mode)  # type: ignore[arg-type]
             else:
+                if eff_use_cautious and require_param_names_for_cautious:
+                    raise ValueError("ZipSRVerlAdamW received untagged parameters with use_cautious=True. Call tag_verl_model_for_zipsr(model) before build_optimizer, or pass use_cautious=False (Tier-0) / require_param_names_for_cautious=False.")
                 if eff_use_cautious:
-                    if require_param_names_for_cautious:
-                        raise ValueError(
-                            "ZipSRVerlAdamW received untagged parameters with use_cautious=True. "
-                            "Call tag_verl_model_for_zipsr(model) before build_optimizer, "
-                            "or pass use_cautious=False (Tier-0) / require_param_names_for_cautious=False."
-                        )
-                    warnings.warn(
-                        "ZipSRVerlAdamW received untagged parameters; disabling Cautious masking "
-                        "to protect MoE routers and untied lm_head.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
+                    warnings.warn("ZipSRVerlAdamW received untagged parameters; disabling Cautious masking to protect MoE routers and untied lm_head.", UserWarning, stacklevel=2)
                     eff_use_cautious = False
-                final_params = p_list
-
-        super().__init__(
-            final_params,
-            lr=lr,
-            betas=betas,
-            eps=eps,
-            weight_decay=weight_decay,
-            mode=mode,
-            emb_state_fp32=eff_emb_fp32,
-            emb_state_mode=canon_emb_mode,
-            use_cautious=eff_use_cautious,
-            cautious_2d_only=cautious_2d_only,
-            exempt_cautious_param_ids=exempt_ids,
-            state_format=state_format,
-            **kwargs,
-        )
-
-
+                final_params = raw_items
+        super().__init__(final_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, mode=mode_res, emb_state_fp32=eff_emb_fp32, emb_state_mode=canon_emb_mode, use_cautious=eff_use_cautious, cautious_2d_only=cautious_2d_only, exempt_cautious_param_ids=exempt_ids, state_format=state_format, **kwargs)
 def verl_chunked_logps_entropy(
     hidden_states: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -612,8 +332,6 @@ def verl_chunked_logps_entropy(
     )
     assert entropy is not None
     return entropy, log_probs
-
-
 __all__ = [
     "ZipSRTRLConfig",
     "ZipSRVerlAdamW",

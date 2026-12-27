@@ -22,7 +22,6 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw import (
-    CPUOffloadZipSR,
     MuonWithZipSRAux,
     ZipSRAdamW,
     ZipsrEmb32StepController,
@@ -30,87 +29,7 @@ from zipsr_adamw import (
     newton_schulz_5,
     split_muon_and_zipsr_param_groups,
 )
-from zipsr_adamw.distributed import CPUOffloadZipSR as DistCPUOffloadZipSR
 from zipsr_adamw.integrations import MuonWithZipSRAux as IntMuonWithZipSRAux
-
-
-def test_exports_and_7b_budget_estimate() -> None:
-    assert CPUOffloadZipSR is DistCPUOffloadZipSR
-    assert MuonWithZipSRAux is IntMuonWithZipSRAux
-    est = CPUOffloadZipSR.estimate_offload_bytes(7_000_000_000, weight_bpp=2.0, state_bpp=1.0625)
-    assert est["state_device_gib"] == 0.0
-    assert est["weight_device_gb"] == pytest.approx(14.0, abs=1e-6)
-    assert est["state_host_gb"] == pytest.approx(7.4375, abs=1e-4)
-
-
-def test_cpu_offload_isolation_parity_step_in_backward_and_state_dict() -> None:
-    torch.manual_seed(123)
-    m_ref = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
-    m_off = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
-    m_off.load_state_dict(m_ref.state_dict())
-
-    opt_ref = ZipSRAdamW(m_ref.parameters(), lr=1e-2, weight_decay=0.05, use_triton=False)
-    opt_off = CPUOffloadZipSR(
-        m_off.parameters(), lr=1e-2, weight_decay=0.05, use_triton=False, pin_memory=True
-    )
-
-    for s in range(10):
-        x = torch.randn(
-            4, 64, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(500 + s)
-        )
-        m_ref(x).float().pow(2).mean().backward()
-        opt_ref.step()
-        opt_ref.zero_grad(set_to_none=True)
-
-        m_off(x).float().pow(2).mean().backward()
-        opt_off.step()
-        opt_off.zero_grad(set_to_none=True)
-
-        assert len(opt_off.base_optimizer.state) == 0
-
-    assert torch.equal(m_ref.weight, m_off.weight)
-
-    acct = opt_off.report_device_vs_host_bytes()
-    assert acct["state_device_bytes"] == 0
-    assert acct["state_host_bytes"] == 2048 + 2048 + 32 * 4 + 32 * 4
-    assert acct["num_host_state_params"] == 1
-
-    # Schema v2 state_dict roundtrip stays host-resident
-    sd = opt_off.state_dict()
-    assert sd["zipsr_meta"]["schema_version"] == 2
-    m_res = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
-    m_res.load_state_dict(m_off.state_dict())
-    opt_res = CPUOffloadZipSR(m_res.parameters(), lr=1e-2, weight_decay=0.05, use_triton=False)
-    opt_res.load_state_dict(sd)
-    assert len(opt_res.base_optimizer.state) == 0
-    assert opt_res.report_device_vs_host_bytes()["state_host_bytes"] == acct["state_host_bytes"]
-
-    x_next = torch.randn(4, 64, dtype=torch.bfloat16)
-    m_off(x_next).float().pow(2).mean().backward()
-    opt_off.step()
-    m_res(x_next).float().pow(2).mean().backward()
-    opt_res.step()
-    assert torch.equal(m_off.weight, m_res.weight)
-
-    # Subclass state accounting
-    p_sub = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
-    opt_sub = CPUOffloadZipSR([p_sub], lr=1e-3, state_format="subclass", use_triton=False)
-    p_sub.grad = torch.randn_like(p_sub)
-    opt_sub.step()
-    acct_sub = opt_sub.report_device_vs_host_bytes()
-    assert acct_sub["state_device_bytes"] == 0
-    assert acct_sub["state_host_bytes"] == 2048 + 2048 + 32 * 4 + 32 * 4
-
-    # step_single_param + ZipsrEmb32StepController(step_in_backward=True)
-    m_sib = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
-    w_init = m_sib.weight.detach().clone()
-    b_sib = build_zipsr_adamw(m_sib, lr=1e-2, use_triton=False, create_step_controller=False)
-    off_sib = CPUOffloadZipSR(b_sib.optimizer, pin_memory=True)
-    ctl = ZipsrEmb32StepController(m_sib, off_sib, step_in_backward=True)  # type: ignore[arg-type]
-    m_sib(torch.randn(2, 64, dtype=torch.bfloat16)).float().pow(2).mean().backward()
-    ctl.step()
-    assert float((m_sib.weight.float() - w_init.float()).abs().max().item()) > 0.0
-    assert len(off_sib.base_optimizer.state) == 0
 
 
 def test_newton_schulz_5_orthogonalization_wide_and_tall() -> None:

@@ -1,28 +1,12 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """ZipSR-AdamW: masterless BF16 + 4-bit stochastic-rounded AdamW optimizer.
-
 Uses lazy PEP 562 `__getattr__` so `import zipsr_adamw` avoids eagerly cascading into
 optional integrations (`axolotl`, `torchao`, `vllm`, `sglang`, `trl`, `verl`, `bitsandbytes`).
 """
-
 from __future__ import annotations
-
 import importlib
 import warnings
 from typing import TYPE_CHECKING, Any
-
 if TYPE_CHECKING:
     from .anchor import HostAnchorW0 as HostAnchorW0
     from .core.state_subclass import ZipSRState4Bit as ZipSRState4Bit
@@ -38,9 +22,7 @@ if TYPE_CHECKING:
     from .runtime.ema import HostPolyakEMA as HostPolyakEMA
     from .runtime.presets import build_zipsr_preset as build_zipsr_preset
     from .runtime.presets import enable_fast_full_ft as enable_fast_full_ft
-
 __version__ = "0.2.9"
-
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "HostAnchorW0": (".anchor", "HostAnchorW0"),
     "HostPolyakEMA": (".runtime.ema", "HostPolyakEMA"),
@@ -57,14 +39,11 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "enable_fast_full_ft": (".runtime.presets", "enable_fast_full_ft"),
     "split_zipsr_param_groups": (".grouping", "split_zipsr_param_groups"),
 }
-
 _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "ADAMW4BIT_BLOCK_SIZE": (".quant", "ADAMW4BIT_BLOCK_SIZE"),
     "ADAMW4BIT_MIN_NUMEL": (".quant", "ADAMW4BIT_MIN_NUMEL"),
     "ArchProfile": (".core.grouping_policy", "ArchProfile"),
     "AsyncDMAEngine": (".runtime.host_dma", "AsyncDMAEngine"),
-    "AsyncZipSRCheckpointAdapter": (".distributed.async_dcp", "AsyncZipSRCheckpointAdapter"),
-    "CPUOffloadZipSR": (".distributed.pager", "CPUOffloadZipSR"),
     "CallbackSink": (".monitor", "CallbackSink"),
     "DDPTransientFP32GradController": (
         ".distributed.mesh_ddp",
@@ -74,20 +53,16 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS": (".grouping", "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS"),
     "DEFAULT_TRANSIENT_FP32_MIN_GA": (".controller", "DEFAULT_TRANSIENT_FP32_MIN_GA"),
     "DYN4_LEVELS_TUPLE": (".quant", "DYN4_LEVELS_TUPLE"),
-    "DualPagedMoEHandle": (".staging.moe_pager.moe_weight_hooks", "DualPagedMoEHandle"),
-    "ExpertLRUCache": (".staging.moe_pager.moe_weight_hooks", "ExpertLRUCache"),
-    "ExpertPagedZipSR": (".staging.moe_pager.expert_pager", "ExpertPagedZipSR"),
-    "FP8EpilogueTarget": (".runtime.fp8_cache", "FP8EpilogueTarget"),
+    "FP8EpilogueTarget": (".runtime.epilogue_plugins", "FP8EpilogueTarget"),
     "FSDP2StepInBackwardController": (
         ".distributed.fsdp2_controller",
         "FSDP2StepInBackwardController",
     ),
     "FastFullFTBundle": (".runtime.presets", "FastFullFTBundle"),
-    "FlattenedTensorMetadata": (".sync.bucket", "FlattenedTensorMetadata"),
+    "FlattenedTensorMetadata": (".sync.bridges", "FlattenedTensorMetadata"),
     "GUARDED_ABSMAX_EPS": (".quant", "GUARDED_ABSMAX_EPS"),
     "GradPipeline": (".runtime.grad_pipeline", "GradPipeline"),
     "GroupingPolicy": (".core.grouping_policy", "GroupingPolicy"),
-    "HSDPReplicaHashPatrol": (".distributed.replica_patrol", "HSDPReplicaHashPatrol"),
     "HostEDM2MultiEMA": (".runtime.ema", "HostEDM2MultiEMA"),
     "HostMemoryBudget": (".runtime.host_dma", "HostMemoryBudget"),
     "MONITOR_METRIC_KEYS": (".monitor", "MONITOR_METRIC_KEYS"),
@@ -102,29 +77,22 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "SUPPORTED_MODES": (".core.schema", "SUPPORTED_MODES"),
     "TRITON_ZIPSR_AVAILABLE": (".kernels.backend", "TRITON_ZIPSR_AVAILABLE"),
-    "TargetEMAEpilogueHandle": (".runtime.target_ema", "TargetEMAEpilogueHandle"),
+    "TargetEMAEpilogueHandle": (".runtime.epilogue_plugins", "TargetEMAEpilogueHandle"),
     "WandBSink": (".monitor", "WandBSink"),
     "ZIPSRSynthAdamW": (".optim", "ZIPSRSynthAdamW"),
     "ZIPSR_STATE_SCHEMA_VERSION": (".core.schema", "ZIPSR_STATE_SCHEMA_VERSION"),
     "ZeroSyncInBackwardClipper": (".distributed.fsdp2_controller", "ZeroSyncInBackwardClipper"),
     "ZipSRFSDP2LMHead": (".losses", "ZipSRFSDP2LMHead"),
-    "ZipSRFlattenedTensorBucket": (".sync.bucket", "ZipSRFlattenedTensorBucket"),
-    "ZipSRHostOptimizer": (".staging.adapters.megatrain", "ZipSRHostOptimizer"),
+    "ZipSRFlattenedTensorBucket": (".sync.bridges", "ZipSRFlattenedTensorBucket"),
     "ZipSRPlugin": (".core.runtime_hooks", "ZipSRPlugin"),
     "ZipSRWeightSync": (".sync.rlvr", "ZipSRWeightSync"),
     "ZipsrEmb32StepController": (".controller", "ZipsrEmb32StepController"),
     "activation_offload_context": (".runtime.presets", "activation_offload_context"),
-    "attach_dual_paged_moe_hooks": (
-        ".staging.moe_pager.moe_weight_hooks",
-        "attach_dual_paged_moe_hooks",
-    ),
     "attach_target_encoder_ema_epilogue": (
-        ".runtime.target_ema",
+        ".runtime.epilogue_plugins",
         "attach_target_encoder_ema_epilogue",
     ),
-    "attach_te_fp8_epilogue": (".runtime.fp8_te", "attach_te_fp8_epilogue"),
-    "attach_torchao_fp8_epilogue": (".runtime.fp8_cache", "attach_torchao_fp8_epilogue"),
-    "attach_zipsr_to_megatrain": (".staging.adapters.megatrain", "attach_zipsr_to_megatrain"),
+    "attach_torchao_fp8_epilogue": (".runtime.epilogue_plugins", "attach_torchao_fp8_epilogue"),
     "build_zipsr_mp_policy_kwargs": (".distributed.mesh_ddp", "build_zipsr_mp_policy_kwargs"),
     "build_zipsr_v3_l1_tables": (".kernels.backend", "build_zipsr_v3_l1_tables"),
     "chunked_lm_head_cross_entropy": (".losses", "chunked_lm_head_cross_entropy"),
@@ -132,10 +100,9 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "clip_grad_norm_4d_mesh": (".distributed.mesh_ddp", "clip_grad_norm_4d_mesh"),
     "compute_ddp_sr_step_seed": (".core.primitives", "compute_ddp_sr_step_seed"),
     "compute_muon_trunk_bytes_per_param": (
-        ".kernels.muon_int8",
+        ".integrations.muon_int8_triton",
         "compute_muon_trunk_bytes_per_param",
     ),
-    "compute_tensor_fnv64_xor_ref": (".distributed.replica_patrol", "compute_tensor_fnv64_xor_ref"),
     "default_moe_weight_mapper": (".sync.bridges", "default_moe_weight_mapper"),
     "derive_hsdp_sr_seed": (".core.primitives", "derive_hsdp_sr_seed"),
     "dyn4_sr_prob_and_quant_l1_nodiv_cpu": (".quant", "dyn4_sr_prob_and_quant_l1_nodiv_cpu"),
@@ -143,17 +110,9 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "dyn4_sr_prob_and_quant_nodiv": (".quant", "dyn4_sr_prob_and_quant_nodiv"),
     "edm2_exp_to_std": (".runtime.ema", "edm2_exp_to_std"),
     "edm2_std_to_exp": (".runtime.ema", "edm2_std_to_exp"),
-    "estimate_checkpoint_compression_vs_fp32": (
-        ".distributed.async_dcp",
-        "estimate_checkpoint_compression_vs_fp32",
-    ),
     "estimate_megatrain_vs_zipsr_host_ram": (
         ".distributed.layer_pager",
         "estimate_megatrain_vs_zipsr_host_ram",
-    ),
-    "estimate_moe_host_ram_bytes": (
-        ".staging.moe_pager.expert_pager",
-        "estimate_moe_host_ram_bytes",
     ),
     "extract_dtensor_shard_coord": (".core.primitives", "extract_dtensor_shard_coord"),
     "fold_seed_to_i32": (".core.primitives", "fold_seed_to_i32"),
@@ -198,12 +157,8 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "wise_ft_blend": (".anchor", "wise_ft_blend"),
     "wrap_local_state_for_dtensor": (".core.state_subclass", "wrap_local_state_for_dtensor"),
 }
-
 _EXPORTS: dict[str, tuple[str, str]] = {**_PUBLIC_EXPORTS, **_COMPAT_EXPORTS}
-
 __all__ = sorted(["__version__", *_PUBLIC_EXPORTS.keys()])
-
-
 def __getattr__(name: str) -> Any:
     spec = _EXPORTS.get(name)
     if spec is None:
@@ -222,7 +177,5 @@ def __getattr__(name: str) -> Any:
     val = getattr(mod, attr_name)
     globals()[name] = val
     return val
-
-
 def __dir__() -> list[str]:
     return sorted({k for k in globals() if k not in _COMPAT_EXPORTS} | set(__all__))

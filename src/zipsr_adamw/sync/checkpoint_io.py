@@ -1,20 +1,6 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Streaming checkpoint IO, safetensors/PT loading, and delta energy aggregation helpers."""
-
 from __future__ import annotations
-
 import contextlib
 import json
 import math
@@ -24,29 +10,31 @@ import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-
 import torch
-
-from .delta_codecs import strip_weight_suffix
-from .delta_svd import classify_energy_severity
-
+def strip_weight_suffix(key: str) -> str:
+    """Strip trailing `.weight` from a linear parameter FQN."""
+    return key[:-7] if key.endswith(".weight") else key
+def classify_energy_severity(rho_r: float, *, warn_threshold: float = 0.85) -> str:
+    """Classify squared Frobenius energy retention `rho_r` into PASS/INFO/WARN/RED."""
+    val = float(rho_r)
+    if val >= 0.95:
+        return "PASS"
+    if val >= float(warn_threshold):
+        return "INFO"
+    if val >= 0.70:
+        return "WARN"
+    return "RED"
 _DTYPE_MAP: dict[str, torch.dtype] = {
     "bf16": torch.bfloat16,
     "fp16": torch.float16,
     "fp32": torch.float32,
 }
-
-
 _PT_TENSORS_KEY = "__zipsr_tensors__"
 _PT_METADATA_KEY = "__zipsr_metadata__"
 _DEFAULT_EXCLUDED_PEFT_LEAVES: frozenset[str] = frozenset({"embed_tokens", "lm_head"})
-
-
 def _reject_symlink(path: Path, role: str) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink {role} path: {path}")
-
-
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     _reject_symlink(path, "output")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,8 +49,6 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
-
-
 def _atomic_torch_save(obj: Any, path: Path) -> None:
     _reject_symlink(path, "output")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,8 +63,6 @@ def _atomic_torch_save(obj: Any, path: Path) -> None:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
-
-
 def _load_pt_safe(path: Path, *, allow_unsafe_pickle: bool = False) -> Any:
     """Load local `.pt` checkpoint fail-closed under `weights_only=True` (`P0-1`)."""
     _reject_symlink(path, "input")
@@ -93,7 +77,6 @@ def _load_pt_safe(path: Path, *, allow_unsafe_pickle: bool = False) -> Any:
     safe_ctx = getattr(torch.serialization, "safe_globals", None)
     try:
         from ..core.state_subclass import ZipSRState4Bit
-
         get_sg = getattr(torch.serialization, "get_safe_globals", None)
         already_safe = callable(get_sg) and ZipSRState4Bit in get_sg()
         if not already_safe and callable(safe_ctx):
@@ -105,8 +88,6 @@ def _load_pt_safe(path: Path, *, allow_unsafe_pickle: bool = False) -> Any:
             f"Refused unsafe pickle load for {path} under weights_only=True: {exc}. "
             "Pass allow_unsafe_pickle=True / --allow-unsafe-pickle only for trusted checkpoints."
         ) from exc
-
-
 def _load_safetensors_file(path: Path) -> dict[str, torch.Tensor]:
     _reject_symlink(path, "input")
     try:
@@ -114,8 +95,6 @@ def _load_safetensors_file(path: Path) -> dict[str, torch.Tensor]:
     except ImportError as exc:
         raise ImportError("Loading .safetensors requires optional package 'safetensors'.") from exc
     return dict(st_load_file(str(path), device="cpu"))
-
-
 def _save_safetensors_file(
     tensors: Mapping[str, torch.Tensor],
     path: Path,
@@ -139,8 +118,6 @@ def _save_safetensors_file(
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
-
-
 def _resolve_shard_path(root: Path, shard_name: str) -> Path:
     if not shard_name or "\x00" in shard_name:
         raise ValueError(f"Invalid shard name in weight_map: {shard_name!r}")
@@ -155,8 +132,6 @@ def _resolve_shard_path(root: Path, shard_name: str) -> Path:
     if not resolved.is_relative_to(root):
         raise ValueError(f"Shard path escapes checkpoint directory: {shard_name!r}")
     return resolved
-
-
 def load_state_dict_source(
     source: Mapping[str, torch.Tensor] | str | Path,
     *,
@@ -198,8 +173,6 @@ def load_state_dict_source(
     if isinstance(obj, Mapping):
         return {str(k): v for k, v in obj.items() if isinstance(v, torch.Tensor)}
     raise TypeError(f"Expected mapping state_dict in {p}, got {type(obj).__name__}")
-
-
 def _matches_targets(key: str, target_modules: Sequence[str] | None) -> bool:
     if not target_modules:
         return True
@@ -209,8 +182,6 @@ def _matches_targets(key: str, target_modules: Sequence[str] | None) -> bool:
         if pat == "all-linear" or mod_name == pat or leaf == pat or mod_name.endswith(f".{pat}"):
             return True
     return False
-
-
 def _save_tensor_bundle(
     tensors: dict[str, torch.Tensor],
     out_path: Path,
@@ -226,8 +197,6 @@ def _save_tensor_bundle(
         return out_path
     _save_safetensors_file(tensors, out_path, metadata=metadata)
     return out_path
-
-
 def _load_tensor_bundle(
     path: Path,
     *,
@@ -255,8 +224,6 @@ def _load_tensor_bundle(
         md = dict(f.metadata() or {})
         tensors = {k: f.get_tensor(k) for k in f.keys()}
     return tensors, md
-
-
 def _aggregate_energy_metrics(
     entries: Sequence[tuple[str, float, float, float, float]],
     *,
@@ -345,32 +312,23 @@ def _aggregate_energy_metrics(
         "worst_layers_top5": worst_5,
         "energy_severity": classify_energy_severity(global_e, warn_threshold=warn_energy_threshold),
     }
-
-
 class _TensorSourceView:
     """Zero-copy streaming view over safetensors files/shards or an in-memory tensor mapping."""
-
     def __init__(self, key_to_handle: Mapping[str, Any], handles: Mapping[str, Any] | None) -> None:
         self._map = key_to_handle
         self._handles = handles
-
     def keys(self) -> list[str]:
         return list(self._map.keys())
-
     def __contains__(self, key: object) -> bool:
         return key in self._map
-
     def get_shape(self, key: str) -> tuple[int, ...]:
         if self._handles is None:
             return tuple(int(d) for d in self._map[key].shape)
         return tuple(int(d) for d in self._handles[self._map[key]].get_slice(key).get_shape())
-
     def get_tensor(self, key: str) -> torch.Tensor:
         if self._handles is None:
             return self._map[key]
         return self._handles[self._map[key]].get_tensor(key)
-
-
 @contextlib.contextmanager
 def _open_streaming_source(
     source: Mapping[str, torch.Tensor] | str | Path,
@@ -410,7 +368,6 @@ def _open_streaming_source(
         )
         return
     from safetensors import safe_open
-
     with contextlib.ExitStack() as stack:
         handles: dict[str, Any] = {}
         key_map: dict[str, str] = {}

@@ -1,25 +1,9 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Pure PyTorch CPU/eager step math and writeback policies for `ZipSRAdamW`."""
-
 from __future__ import annotations
-
 import math
 from typing import Any
-
 import torch
-
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DYN4_LEVELS_TUPLE,
@@ -42,8 +26,6 @@ from ..quant import (
     quantize_m_sr_codes,
 )
 from .primitives import unwrap_local
-
-
 def is_zero_lr(lr: float | torch.Tensor) -> bool:
     """Return True if `lr` is known zero on CPU without forcing GPU synchronization."""
     if isinstance(lr, torch.Tensor):
@@ -51,8 +33,6 @@ def is_zero_lr(lr: float | torch.Tensor) -> bool:
             return float(lr.item()) == 0.0
         return False
     return float(lr) == 0.0
-
-
 def apply_cautious_block128(
     upd: torch.Tensor,
     m_new: torch.Tensor,
@@ -76,8 +56,6 @@ def apply_cautious_block128(
     if cautious_max_scale is not None:
         scale = torch.clamp(scale, max=float(cautious_max_scale))
     return (_blk(upd) * cm * scale).reshape(-1)[:n_el]
-
-
 def writeback_bf16_policy(
     p_local: torch.Tensor,
     w_flat: torch.Tensor,
@@ -103,20 +81,17 @@ def writeback_bf16_policy(
     is_lr_t = isinstance(lr_f, torch.Tensor)
     nz_lr_t: torch.Tensor | None = lr_f != 0.0 if isinstance(lr_f, torch.Tensor) else None
     nz_lr_b = bool(float(lr_f) != 0.0) if not isinstance(lr_f, torch.Tensor) else True
-
     def _ideal(w_base: torch.Tensor) -> torch.Tensor:
         w_dec = w_base * decay
         if isinstance(lr_f, torch.Tensor):
             assert nz_lr_t is not None
             return torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec)
         return (w_dec - lr_f * upd) if nz_lr_b else w_dec
-
     if eff_mode == WEIGHT_MODE_FP32_MASTER:
         w_ideal = _ideal(w_flat)
         w_out = w_ideal.to(dtype=p_local.dtype).view_as(p_local)
         p_local.copy_(torch.where(keep_mask, w_out, p_local) if keep_mask is not None else w_out)
         return m_new
-
     if eff_mode == WEIGHT_MODE_BF16_SR_NOECO:
         w_ideal = _ideal(w_flat)
         n_el = w_ideal.numel()
@@ -128,7 +103,6 @@ def writeback_bf16_policy(
         w_out = fp32_to_bf16_sr_u16(w_ideal, r16).to(dtype=p_local.dtype).view_as(p_local)
         p_local.copy_(torch.where(keep_mask, w_out, p_local) if keep_mask is not None else w_out)
         return m_new
-
     if eff_mode == WEIGHT_MODE_BF16_INT8_KAHAN:
         k_buf = st.get("kahan_i8")
         if k_buf is None:
@@ -158,7 +132,6 @@ def writeback_bf16_policy(
                 torch.where(keep_mask, w_out, p_local) if keep_mask is not None else w_out
             )
         return m_new
-
     # WEIGHT_MODE_BF16_RTN_ECO050
     w_ideal = _ideal(w_flat)
     w_bf16 = w_ideal.to(dtype=torch.bfloat16)
@@ -183,8 +156,6 @@ def writeback_bf16_policy(
         assert nz_lr_t is not None
         return torch.where(nz_lr_t, m_out, m_new)
     return m_out if nz_lr_b else m_new
-
-
 def step_fp32_state_param(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -243,7 +214,6 @@ def step_fp32_state_param(
         valid_lr_sc = torch.isfinite(lr_t_raw) & (lr_t_raw >= 0.0) & (lr_t_raw < FP32_MAX)
     else:
         valid_lr_sc = None
-
     use_tensor_step = capturable or (lr_sc_dev is not None)
     if use_tensor_step:
         step_t = st["step"]
@@ -272,7 +242,6 @@ def step_fp32_state_param(
         bc2 = 1.0 - (b2**step_next)
         inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
         step_counter = step_next
-
     if lr_sc_dev is not None:
         assert valid_lr_sc is not None
         lr_t = torch.where(valid_lr_sc, lr_t * lr_sc_dev, torch.zeros_like(lr_sc_dev))
@@ -300,7 +269,6 @@ def step_fp32_state_param(
             block_size=block_size,
             cautious_max_scale=cautious_max_scale,
         ).view_as(upd)
-
     decay: float | torch.Tensor = 1.0 - lr_t * wd
     if eff_mode == WEIGHT_MODE_FP32_MASTER:
         w = p_local.to(dtype=torch.float32)
@@ -336,8 +304,6 @@ def step_fp32_state_param(
         )
         if eff_mode == WEIGHT_MODE_BF16_RTN_ECO050:
             m.copy_(m_store.view_as(m))
-
-
 def step_quant_cpu_or_eager(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -372,7 +338,6 @@ def step_quant_cpu_or_eager(
         lr_scale.to(device=dev, dtype=torch.float32).reshape(()) if lr_scale is not None else None
     )
     valid_lr_sc: torch.Tensor | None = None
-
     use_tensor_step = capturable or (lr_sc_dev is not None)
     if use_tensor_step:
         if lr_sc_dev is None and not isinstance(lr, torch.Tensor):
@@ -439,10 +404,8 @@ def step_quant_cpu_or_eager(
         inv_bc1 = 1.0 / max(bc1, 1e-30)
         inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
         step_counter = step_next
-
     if state_format == "subclass":
         from .state_subclass import is_zipsr_state_4bit
-
         m_obj = unwrap_local(st["exp_avg"])
         v_obj = unwrap_local(st["exp_avg_sq"])
         if not is_zipsr_state_4bit(m_obj) or not is_zipsr_state_4bit(v_obj):
@@ -454,10 +417,8 @@ def step_quant_cpu_or_eager(
     else:
         m_q, m_scale = st["m_q"], st["m_scale"]
         v_q, v_scale = st["v_q"], st["v_scale"]
-
     w_flat = p_local.reshape(-1).to(dtype=torch.float32)
     g_flat = g_local.reshape(-1).to(dtype=torch.float32)
-
     if is_first_step:
         m_prev = torch.zeros_like(w_flat)
         v_prev = torch.zeros_like(w_flat)
@@ -470,7 +431,6 @@ def step_quant_cpu_or_eager(
             is_first_mask = (step_t <= 1.5).to(dtype=torch.float32)
             m_prev = m_prev * (1.0 - is_first_mask)
             v_prev = v_prev * (1.0 - is_first_mask)
-
     m_new = b1 * m_prev + (1.0 - b1) * g_flat
     v_new = b2 * v_prev + (1.0 - b2) * (g_flat * g_flat)
     if valid_lr_sc is not None:
@@ -481,12 +441,10 @@ def step_quant_cpu_or_eager(
     den = sqrt_v_bc2 + eps
     inv_den = 1.0 / den
     upd = (m_new * inv_bc1) * inv_den
-
     if use_cautious:
         upd = apply_cautious_block128(
             upd, m_new, g_flat, block_size=block_size, cautious_max_scale=cautious_max_scale
         )
-
     pair_offs = torch.arange(numel // 2, device=dev, dtype=torch.int64)
     r0, r1, r2, r3 = philox4x32(
         base_seed, pair_offs, step_counter=step_counter, n_rounds=philox_rounds
@@ -495,14 +453,12 @@ def step_quant_cpu_or_eager(
     is_lr_t = isinstance(lr_f, torch.Tensor)
     nz_lr_t: torch.Tensor | None = lr_f != 0.0 if isinstance(lr_f, torch.Tensor) else None
     nz_lr_b = bool(float(lr_f) != 0.0) if not isinstance(lr_f, torch.Tensor) else True
-
     def _ideal_q(w_base: torch.Tensor) -> torch.Tensor:
         w_dec = w_base * decay
         if isinstance(lr_f, torch.Tensor):
             assert nz_lr_t is not None
             return torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec)
         return (w_dec - lr_f * upd) if nz_lr_b else w_dec
-
     if eff_mode == WEIGHT_MODE_FP32_MASTER:
         w_out = _ideal_q(w_flat).to(dtype=p_local.dtype)
         m_store = m_new
@@ -566,12 +522,10 @@ def step_quant_cpu_or_eager(
             m_store = torch.where(nz_lr_t, m_eco, m_new)
         else:
             m_store = m_eco if nz_lr_b else m_new
-
     if valid_lr_sc is not None:
         p_local.copy_(torch.where(valid_lr_sc, w_out.view_as(p_local), p_local))
     else:
         p_local.copy_(w_out.view_as(p_local))
-
     m_2d = m_store.view(n_blk, block_size)
     v_2d = v_pos.view(n_blk, block_size)
     m_sc_new = torch.clamp(m_2d.abs().amax(dim=1), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
@@ -580,7 +534,6 @@ def step_quant_cpu_or_eager(
     inv_v_sc = (1.0 / v_sc_new).view(n_blk, 1)
     scale_sqrt_bc2 = (torch.sqrt(v_sc_new) * inv_sqrt_bc2).view(n_blk, 1)
     inv_scale_sqrt_bc2 = 1.0 / torch.clamp(scale_sqrt_bc2, min=1e-30)
-
     if m_nf4_sr:
         um = (
             torch.stack((r3 & 0xFFFF, (r3 >> 16) & 0xFFFF), dim=1)
@@ -591,7 +544,6 @@ def step_quant_cpu_or_eager(
         q_m = quantize_m_sr_codes(m_2d, inv_m_sc, um, m_codebook)
     else:
         q_m = quantize_m_rtn_codes(m_2d, inv_m_sc, m_codebook)
-
     uv = (
         torch.stack(((r1 >> 8) & 0xFFFFFF, (r2 >> 8) & 0xFFFFFF), dim=1)
         .reshape(n_blk, block_size)
@@ -623,8 +575,6 @@ def step_quant_cpu_or_eager(
         v_q.copy_(v_q_new)
         m_scale.copy_(m_sc_new)
         v_scale.copy_(v_sc_new)
-
-
 from .step_moe_cpu import (  # noqa: E402, F401
     _apply_lazy_wd_to_row,
     _deq_expert_mv,

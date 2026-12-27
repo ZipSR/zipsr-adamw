@@ -40,9 +40,9 @@ from zipsr_adamw.integrations.rlvr import tag_verl_model_for_zipsr
 from zipsr_adamw.monitor import ZipSRMonitor
 from zipsr_adamw.optim import ZipSRAdamW
 from zipsr_adamw.runtime.ema import HostPolyakEMA
-from zipsr_adamw.runtime.fp8_cache import FP8EpilogueTarget
+from zipsr_adamw.runtime.epilogue_plugins import FP8EpilogueTarget
 from zipsr_adamw.runtime.grad_pipeline import GradPipeline
-from zipsr_adamw.runtime.target_ema import attach_target_encoder_ema_epilogue
+from zipsr_adamw.runtime.epilogue_plugins import attach_target_encoder_ema_epilogue
 
 
 class _TinyModel(nn.Module):

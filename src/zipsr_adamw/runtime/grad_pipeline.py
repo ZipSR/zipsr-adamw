@@ -1,30 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unified `GradPipeline(accum_mode, dist_mode)` facade over ZipSR gradient controllers."""
-
 from __future__ import annotations
-
 import contextlib
 import math
 import warnings
 from collections.abc import Callable, Iterator
 from typing import Any, Literal
-
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-
 from ..controller import ZipsrEmb32StepController
 from ..core.primitives import unwrap_local
 from ..core.runtime_hooks import ParamStepStats, StepContext
@@ -33,26 +17,14 @@ from ..distributed.fsdp2_controller import (
     ZeroSyncInBackwardClipper,
 )
 from ..distributed.mesh_ddp import DDPTransientFP32GradController
-
 AccumMode = Literal["native", "transient_fp32", "step_in_backward"]
 DistMode = Literal["single", "ddp", "fsdp2"]
-
 _VALID_ACCUM_MODES: tuple[str, ...] = ("native", "transient_fp32", "step_in_backward")
 _VALID_DIST_MODES: tuple[str, ...] = ("single", "ddp", "fsdp2")
-
-
 def _base_optimizer(optimizer: Any) -> Any:
     return getattr(optimizer, "base_optimizer", optimizer)
-
-
 class GradPipeline:
-    """Unified gradient accumulation, clipping, and hook-lifecycle coordinator.
-
-    Delegates cleanly to `ZipsrEmb32StepController`, `DDPTransientFP32GradController`,
-    `FSDP2StepInBackwardController`, and `ZeroSyncInBackwardClipper` while owning a
-    single `register_post_accumulate_grad_hook` registry and deterministic `detach()`.
-    """
-
+    """Unified gradient accumulation, clipping, and hook-lifecycle coordinator."""
     def __init__(
         self,
         model: nn.Module,
@@ -76,13 +48,11 @@ class GradPipeline:
             )
         if int(grad_accum_steps) < 1:
             raise ValueError(f"grad_accum_steps must be >= 1, got {grad_accum_steps}")
-
         base_opt: Any = _base_optimizer(optimizer)
         if getattr(base_opt, "_step_controller", None) is not None:
             raise ValueError(
                 "Cannot attach GradPipeline: optimizer._step_controller is already attached."
             )
-
         if accum_mode == "step_in_backward" and dist_mode == "ddp":
             raise ValueError(
                 "accum_mode='step_in_backward' is incompatible with dist_mode='ddp' "
@@ -99,7 +69,6 @@ class GradPipeline:
                     "accum_mode='step_in_backward' is incompatible with global max_grad_norm; "
                     "pass max_grad_norm=None (optionally with per_param_clip_norm or clip_mode)."
                 )
-
         self.model = model
         self.optimizer = optimizer
         self.accum_mode: AccumMode = accum_mode
@@ -112,7 +81,6 @@ class GradPipeline:
         self._detached = False
         self._backend: Any
         self.clipper: ZeroSyncInBackwardClipper | None = None
-
         if dist_mode == "single":
             use_transient = accum_mode == "transient_fp32"
             use_sib = accum_mode == "step_in_backward"
@@ -161,16 +129,13 @@ class GradPipeline:
                 per_param_clip_norm=per_param_clip_norm,
                 **kwargs,
             )
-
     @property
     def backend(self) -> Any:
         """Underlying legacy controller instance."""
         return self._backend
-
     @property
     def detached(self) -> bool:
         return self._detached
-
     def register_post_accumulate_grad_hook(
         self,
         param: nn.Parameter,
@@ -182,7 +147,6 @@ class GradPipeline:
         handle = param.register_post_accumulate_grad_hook(hook)
         self._hook_handles.append(handle)
         return handle
-
     @contextlib.contextmanager
     def microstep_context(self, microstep_idx: int) -> Iterator[None]:
         """Forward to backend microstep context when supported."""
@@ -194,7 +158,6 @@ class GradPipeline:
             is_sync = (microstep_idx + 1) >= self.grad_accum_steps
             self._backend.set_sync_microstep(is_sync)
         yield
-
     def release_transient_grads(self, *, clear_native_grads: bool = True) -> None:
         """Release transient gradient buffers held by the underlying controller."""
         if hasattr(self._backend, "release_transient_grads"):
@@ -202,7 +165,6 @@ class GradPipeline:
         elif clear_native_grads:
             for p in self.model.parameters():
                 p.grad = None
-
     def step(self, *, set_to_none: bool = True) -> Any:
         """Run one full optimizer/controller step through the active backend."""
         if self._detached:
@@ -215,7 +177,6 @@ class GradPipeline:
                 set_to_none=set_to_none,
             )
         return self._backend.finish_step()
-
     def detach(self) -> None:
         """Idempotently remove all registered hooks, release transient grads, and clear slot."""
         if self._detached:
@@ -234,25 +195,17 @@ class GradPipeline:
         base_opt: Any = _base_optimizer(self.optimizer)
         if getattr(base_opt, "_step_controller", None) in (self, self._backend):
             base_opt._step_controller = None
-
     def __enter__(self) -> GradPipeline:
         return self
-
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         self.detach()
-
-
 _COMPRESSED_SPARSE_LAYOUTS: tuple[Any, ...] = tuple(
     lay
     for name in ("sparse_csr", "sparse_csc", "sparse_bsr", "sparse_bsc")
     if (lay := getattr(torch, name, None)) is not None
 )
-
-
 def _is_float8_dtype(dt: torch.dtype) -> bool:
     return str(dt).startswith("torch.float8")
-
-
 def _check_sib_guard(ctrl: Any, optimizer: Any, allow_sib: bool, guard: Any) -> None:
     ctrl_bk = getattr(ctrl, "_backend", ctrl)
     if type(ctrl_bk).__name__ == "FSDP2StepInBackwardController":
@@ -279,8 +232,6 @@ def _check_sib_guard(ctrl: Any, optimizer: Any, allow_sib: bool, guard: Any) -> 
             UserWarning,
             stacklevel=4,
         )
-
-
 def _check_not_capturable(
     optimizer: Any,
     *,
@@ -318,8 +269,6 @@ def _check_not_capturable(
                 "NonFiniteGradGuard cannot run during active CUDA Graph stream capture "
                 "(host .item() sync is forbidden while capturing)."
             )
-
-
 def _iter_active_grads(optimizer: Any) -> list[torch.Tensor]:
     overrides: dict[int, torch.Tensor] = getattr(optimizer, "_transient_grad_overrides", {}) or {}
     grads: list[torch.Tensor] = []
@@ -329,8 +278,6 @@ def _iter_active_grads(optimizer: Any) -> list[torch.Tensor]:
             if g is not None:
                 grads.append(g)
     return grads
-
-
 def _loss_is_nonfinite(step_ctx: StepContext) -> bool:
     """Check `raw_loss` safely without crashing on complex, `meta`, or `DTensor` losses."""
     raw_loss = step_ctx.metadata.get("raw_loss", step_ctx.loss)
@@ -350,8 +297,6 @@ def _loss_is_nonfinite(step_ctx: StepContext) -> bool:
             t_loc = t_loc.to(dtype=torch.float32)
         return not bool(torch.isfinite(t_loc).all().item())
     return False
-
-
 def _grads_all_finite(grads: list[torch.Tensor]) -> bool:
     """Single batched L-inf norm finiteness check per (device, dtype) (handles sparse, complex, FP8)."""
     if not grads:
@@ -378,15 +323,12 @@ def _grads_all_finite(grads: list[torch.Tensor]) -> bool:
                 return False
             continue
         by_dev_dtype.setdefault((g_chk.device, g_chk.dtype), []).append(g_chk.detach())
-
     for bucket_grads in by_dev_dtype.values():
         norms = torch._foreach_norm(bucket_grads, ord=float("inf"))
         stacked = torch.stack([n.reshape(()).to(dtype=torch.float32) for n in norms])
         if not bool(torch.isfinite(stacked).all().item()):
             return False
     return True
-
-
 def _resolve_sync_device(
     optimizer: Any, grads: list[torch.Tensor], process_group: Any
 ) -> torch.device:
@@ -408,8 +350,6 @@ def _resolve_sync_device(
     if torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")
-
-
 def _zero_grads_inplace(grads: list[torch.Tensor]) -> None:
     for g in grads:
         g_loc = unwrap_local(g)
@@ -424,14 +364,8 @@ def _zero_grads_inplace(grads: list[torch.Tensor]) -> None:
                 g_loc._values().zero_()
         else:
             g_loc.zero_()
-
-
 class NonFiniteGradGuard:
-    """`ZipSRPlugin` circuit breaker skipping optimizer updates on NaN/Inf grads or loss.
-
-    Applies to eager `ZipSRAdamW.step()` only (not `step_in_backward=True`).
-    """
-
+    """`ZipSRPlugin` circuit breaker skipping optimizer updates on NaN/Inf grads or loss."""
     def __init__(
         self,
         *,
@@ -468,7 +402,6 @@ class NonFiniteGradGuard:
         self.nonfinite_tensors_skipped: int = 0
         self.last_skipped_step: int | None = None
         self._warned_sib_per_tensor: bool = False
-
     def on_attach(self, optimizer: Any) -> None:
         try:
             _check_not_capturable(
@@ -481,7 +414,6 @@ class NonFiniteGradGuard:
             if isinstance(plugins, dict) and plugins.get(self.name) is self:
                 plugins.pop(self.name, None)
             raise
-
     def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
         try:
             _check_not_capturable(
@@ -529,7 +461,6 @@ class NonFiniteGradGuard:
                 )
             return
         self.consecutive_skips = 0
-
     def on_param_post_step(
         self,
         optimizer: Any,
@@ -538,7 +469,6 @@ class NonFiniteGradGuard:
         stats: ParamStepStats | None,
     ) -> None:
         del optimizer, param, group, stats
-
     def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
         is_sib_ctx = bool(step_ctx.metadata.get("step_in_backward"))
         if self.step_in_backward_mode != "per_tensor" and not is_sib_ctx:
@@ -571,7 +501,6 @@ class NonFiniteGradGuard:
                 )
             return
         self.consecutive_skips = 0
-
     def state_dict(self) -> dict[str, Any]:
         return {
             "checked_steps": int(self.checked_steps),
@@ -583,7 +512,6 @@ class NonFiniteGradGuard:
             "max_consecutive_skips": self.max_consecutive_skips,
             "step_in_backward_mode": self.step_in_backward_mode,
         }
-
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if "checked_steps" in state:
             self.checked_steps = max(0, int(state["checked_steps"]))
@@ -608,11 +536,8 @@ class NonFiniteGradGuard:
             if mc is not None and (isinstance(mc, bool) or not isinstance(mc, int) or mc < 1):
                 raise ValueError(f"Invalid max_consecutive_skips in state_dict: {mc!r}")
             self.max_consecutive_skips = mc
-
     def on_detach(self, optimizer: Any) -> None:
         del optimizer
-
-
 def attach_nonfinite_grad_guard(
     optimizer: Any,
     *,
@@ -639,8 +564,6 @@ def attach_nonfinite_grad_guard(
     )
     optimizer.register_plugin(guard)
     return guard
-
-
 __all__ = [
     "AccumMode",
     "DistMode",

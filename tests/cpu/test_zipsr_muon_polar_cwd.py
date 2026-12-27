@@ -35,7 +35,7 @@ from zipsr_adamw.integrations.muon_ortho import (
     build_ortho_buckets,
     polar_express_2d,
 )
-from zipsr_adamw.integrations.muon_ref import (
+from zipsr_adamw.integrations.muon_int8_triton import (
     _muon_bf16_sr_writeback_ref,
     _muon_int8_prepare_ref,
 )
@@ -51,7 +51,7 @@ def _sha16_bytes(b: bytes) -> str:
 def test_alias_and_core_hook_registration() -> None:
     """Confirm ZipSRMuon alias matches MuonWithZipSRAux and hooks register cleanly."""
     assert ZipSRMuon is MuonWithZipSRAux
-    import zipsr_adamw.kernels.muon_int8 as mi8
+    import zipsr_adamw.integrations.muon_int8_triton as mi8
 
     assert mi8._MUON_PREPARE_REF_FN is _muon_int8_prepare_ref
     assert mi8._MUON_WRITEBACK_REF_FN is _muon_bf16_sr_writeback_ref

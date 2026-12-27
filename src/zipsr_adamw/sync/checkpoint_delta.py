@@ -1,452 +1,249 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""High-level `export_delta`, `apply_delta`, and `merge_delta` checkpoint APIs."""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""High-level `export_delta`, `apply_delta`, and `merge_delta` APIs (lossless `ulp-di..."""
 from __future__ import annotations
-
+import hashlib
+import io
 import json
-import math
+import struct
+import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-
 import torch
-
 from .checkpoint_io import (
-    _DEFAULT_EXCLUDED_PEFT_LEAVES,
-    _DTYPE_MAP,
-    _aggregate_energy_metrics,
     _atomic_torch_save,
     _atomic_write_bytes,
-    _load_tensor_bundle,
-    _matches_targets,
-    _open_streaming_source,
     _reject_symlink,
     _save_safetensors_file,
-    _save_tensor_bundle,
-    _TensorSourceView,
     load_state_dict_source,
 )
-from .delta_codecs import (
-    SUPPORTED_DELTA_FORMATS,
-    VLLM_MAX_LORA_RANKS,
-    build_peft_adapter_config,
-    decode_bitdelta,
-    decode_lora_sparse,
-    encode_bitdelta,
-    encode_lora_sparse,
-    format_lora_keys,
-    pack_ulp_diff_bytes,
-    strip_weight_suffix,
-    unpack_ulp_diff_bytes,
-    validate_vllm_rank,
-)
-from .delta_svd import randomized_svd_lowrank
-
-
+ZDELTA_MAGIC: bytes = b"ZSRDELTA\x01\x00"
+_MAX_HDR_BYTES: int = 64 * 1024 * 1024
+_MAX_RAW_BYTES: int = 16 * 1024**3
+_DTYPE_TO_STR: dict[torch.dtype, str] = {
+    torch.bfloat16: "bf16",
+    torch.float16: "fp16",
+    torch.float32: "fp32",
+    torch.int8: "int8",
+    torch.uint8: "uint8",
+    torch.int16: "int16",
+    torch.int32: "int32",
+    torch.int64: "int64",
+    torch.bool: "bool",
+}
+_STR_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_STR.items()}
+def _try_zstd() -> tuple[str, Any | None]:
+    try:
+        import zstandard
+        return "zstandard", zstandard
+    except ImportError:
+        pass
+    try:
+        from compression import zstd as stdlib_zstd
+        return "compression.zstd", stdlib_zstd
+    except ImportError:
+        return "none", None
+def _compress(data: bytes, compression: str = "auto") -> tuple[bytes, str]:
+    pref = str(compression).strip().lower()
+    if pref == "raw":
+        return data, "raw"
+    if pref in ("auto", "zstd"):
+        kind, mod = _try_zstd()
+        if mod is not None:
+            if kind == "zstandard":
+                return bytes(mod.ZstdCompressor(level=3).compress(data)), "zstd"
+            return bytes(mod.compress(data, level=3)), "zstd"
+        if pref == "zstd":
+            raise ImportError("compression='zstd' requested but no zstd backend available.")
+    if pref in ("auto", "zlib"):
+        return zlib.compress(data, level=6), "zlib"
+    raise ValueError(f"Unsupported compression={compression!r}; expected auto/zstd/zlib/raw.")
+def _decompress(payload: bytes, codec: str, expected_bytes: int) -> bytes:
+    if expected_bytes < 0 or expected_bytes > _MAX_RAW_BYTES:
+        raise ValueError(f".zdelta expected_bytes={expected_bytes} outside safe range.")
+    if codec == "raw":
+        if len(payload) != expected_bytes:
+            raise ValueError(f".zdelta raw size mismatch: {len(payload)} vs {expected_bytes}.")
+        return payload
+    if codec == "zlib":
+        dec = zlib.decompressobj()
+        out = dec.decompress(payload, expected_bytes + 1)
+        if len(out) > expected_bytes or not dec.eof or dec.unused_data or dec.unconsumed_tail:
+            raise ValueError("Invalid, truncated, or oversized .zdelta zlib stream.")
+        if len(out) != expected_bytes:
+            raise ValueError(f".zdelta zlib length mismatch: {len(out)} vs {expected_bytes}.")
+        return out
+    if codec == "zstd":
+        kind, mod = _try_zstd()
+        if mod is None:
+            raise ImportError("Archive uses 'zstd' but no zstd backend is available.")
+        if kind == "zstandard":
+            with mod.ZstdDecompressor().stream_reader(io.BytesIO(payload)) as reader:
+                out = bytes(reader.read(expected_bytes + 1))
+            if len(out) != expected_bytes:
+                raise ValueError(f".zdelta zstd size mismatch: {len(out)} vs {expected_bytes}.")
+            return out
+        zd = mod.ZstdDecompressor()
+        out = bytes(zd.decompress(payload, max_length=expected_bytes + 1))
+        if len(out) != expected_bytes or not bool(getattr(zd, "eof", True)) or bool(getattr(zd, "unused_data", b"")):
+            raise ValueError("Invalid, truncated, or oversized .zdelta zstd stream.")
+        return out
+    raise ValueError(f"Unsupported .zdelta codec={codec!r}")
+def _tensor_to_bytes(t: torch.Tensor) -> bytes:
+    import ctypes
+    cpu = t.detach().cpu().contiguous()
+    if cpu.numel() == 0:
+        return b""
+    u8 = cpu.view(-1).view(torch.uint8)
+    return bytes((ctypes.c_ubyte * int(u8.numel())).from_address(int(u8.data_ptr())))
+def _bytes_to_tensor(raw: bytes, dtype: torch.dtype, shape: Sequence[int]) -> torch.Tensor:
+    sh = tuple(int(d) for d in shape)
+    n_el = 1
+    for d in sh:
+        n_el *= d
+    if n_el == 0:
+        return torch.empty(sh, dtype=dtype, device="cpu")
+    return torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone().view(dtype).reshape(sh).contiguous()
+_PLANE_SPECS: dict[int, tuple[torch.dtype, torch.dtype, int, int, int, int]] = {
+    16: (torch.int16, torch.int32, 0x8000, 0xFFFF, 15, 2),
+    32: (torch.int32, torch.int64, 0x80000000, 0xFFFFFFFF, 31, 4),
+}
+def _to_ordered_bits(t: torch.Tensor, spec: tuple[torch.dtype, torch.dtype, int, int, int, int]) -> torch.Tensor:
+    b = t.detach().cpu().contiguous().view(spec[0]).to(spec[1]) & spec[3]
+    return torch.where((b & spec[2]) != 0, (~b) & spec[3], b | spec[2])
+def _encode_ordered_plane(w0: torch.Tensor, w_ft: torch.Tensor, *, bits: int) -> bytes:
+    spec = _PLANE_SPECS[bits]
+    diff = (_to_ordered_bits(w_ft, spec) - _to_ordered_bits(w0, spec)) & spec[3]
+    signed = torch.where(diff >= spec[2], diff - (spec[3] + 1), diff)
+    zz = ((signed << 1) ^ (signed >> spec[4])) & spec[3]
+    parts = [((zz >> (8 * (spec[5] - 1 - i))) & 0xFF).to(torch.uint8).reshape(-1) for i in range(spec[5])]
+    return _tensor_to_bytes(torch.cat(parts, dim=0).contiguous())
+def _decode_ordered_plane(w0: torch.Tensor, raw: bytes, dtype: torch.dtype, shape: Sequence[int], *, bits: int) -> torch.Tensor:
+    spec, n = _PLANE_SPECS[bits], int(w0.numel())
+    planes = _bytes_to_tensor(raw, torch.uint8, (spec[5] * n,))
+    zz = torch.zeros(n, dtype=spec[1])
+    for i in range(spec[5]):
+        zz = zz | (planes[i * n : (i + 1) * n].to(spec[1]) << (8 * (spec[5] - 1 - i)))
+    o1 = (_to_ordered_bits(w0.reshape(-1), spec) + (((zz >> 1) ^ -(zz & 1)) & spec[3])) & spec[3]
+    b1 = torch.where((o1 & spec[2]) != 0, o1 & (spec[2] - 1), (~o1) & spec[3])
+    return b1.to(spec[0]).view(dtype).reshape(tuple(int(d) for d in shape)).contiguous()
+def _encode_one_delta_entry(key: str, w0_raw: torch.Tensor, wft_raw: torch.Tensor, offset: int) -> tuple[bytes, dict[str, Any], int]:
+    w0, w_ft = w0_raw.detach().cpu().contiguous(), wft_raw.detach().cpu().contiguous()
+    if w0.shape != w_ft.shape or w0.dtype != w_ft.dtype:
+        raise ValueError(f"Shape/dtype mismatch for key {key!r}")
+    dt_str = _DTYPE_TO_STR.get(w_ft.dtype)
+    if dt_str is None:
+        raise ValueError(f"Unsupported dtype {w_ft.dtype} for ulp-diff key {key!r}")
+    ft_raw = _tensor_to_bytes(w_ft)
+    if w_ft.numel() == 0:
+        pb, enc = b"", "raw_xor"
+    elif w_ft.dtype in (torch.bfloat16, torch.float16):
+        pb, enc = _encode_ordered_plane(w0, w_ft, bits=16), "ordered_u16_plane"
+    elif w_ft.dtype == torch.float32:
+        pb, enc = _encode_ordered_plane(w0, w_ft, bits=32), "ordered_u32_plane"
+    else:
+        pb, enc = _tensor_to_bytes(w0.view(-1).view(torch.uint8) ^ w_ft.view(-1).view(torch.uint8)), "raw_xor"
+    return pb, {"key": key, "dtype": dt_str, "shape": [int(d) for d in w_ft.shape], "encoding": enc, "offset": offset, "length": len(pb), "sha256": hashlib.sha256(ft_raw).hexdigest()}, len(ft_raw)
+def pack_ulp_diff_bytes(base_sd: Mapping[str, torch.Tensor], ft_sd: Mapping[str, torch.Tensor], *, compression: str = "auto") -> tuple[bytes, dict[str, Any]]:
+    """Serialize lossless 0-ULP diff container (`.zdelta`) covering all matched tensor keys."""
+    common_keys = sorted(k for k in ft_sd if k in base_sd)
+    if not common_keys:
+        raise ValueError("pack_ulp_diff_bytes found 0 matching keys between base and ft state.")
+    entries, chunks, offset, raw_total = [], [], 0, 0
+    for key in common_keys:
+        pb, meta, nb = _encode_one_delta_entry(key, base_sd[key], ft_sd[key], offset)
+        chunks.append(pb)
+        entries.append(meta)
+        offset, raw_total = offset + len(pb), raw_total + nb
+    joined = b"".join(chunks)
+    compressed, codec = _compress(joined, compression=compression)
+    header = {"format": "ulp-diff", "version": 1, "codec": codec, "raw_total_bytes": raw_total, "uncompressed_plane_bytes": len(joined), "compressed_bytes": len(compressed), "entries": entries}
+    h_bytes = json.dumps(header, sort_keys=True).encode("utf-8")
+    blob = ZDELTA_MAGIC + struct.pack("<Q", len(h_bytes)) + h_bytes + compressed
+    return blob, {"format": "ulp-diff", "codec": codec, "n_tensors": len(entries), "base_bytes": raw_total, "delta_bytes": len(blob), "compression_ratio": (len(blob) / raw_total) if raw_total > 0 else 1.0}
+def _parse_zdelta_header(blob: bytes) -> tuple[dict[str, Any], bytes]:
+    if not blob.startswith(ZDELTA_MAGIC) or len(blob) < len(ZDELTA_MAGIC) + 8:
+        raise ValueError("Invalid or truncated .zdelta magic header.")
+    pos = len(ZDELTA_MAGIC)
+    (hdr_len,) = struct.unpack("<Q", blob[pos : pos + 8])
+    pos += 8
+    if hdr_len > _MAX_HDR_BYTES or len(blob) < pos + hdr_len:
+        raise ValueError("Truncated or oversized .zdelta JSON header.")
+    header = json.loads(blob[pos : pos + hdr_len].decode("utf-8"))
+    if not isinstance(header, dict) or header.get("format") != "ulp-diff" or header.get("version") != 1:
+        raise ValueError("Invalid .zdelta format/version header.")
+    comp = blob[pos + hdr_len :]
+    if not isinstance(header.get("entries"), list) or isinstance(header.get("compressed_bytes"), bool) or header.get("compressed_bytes") != len(comp):
+        raise ValueError(".zdelta compressed_bytes or entries mismatch.")
+    return header, comp
+def _validate_zdelta_entries(entries: list[dict[str, Any]], base_sd: Mapping[str, torch.Tensor]) -> tuple[list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]], int]:
+    validated, seen, cursor = [], set(), 0
+    for entry in entries:
+        key = str(entry["key"])
+        if key in seen or key not in base_sd:
+            raise ValueError(f"Duplicate or missing base key {key!r} in .zdelta.")
+        seen.add(key)
+        dt = _STR_TO_DTYPE.get(str(entry["dtype"]))
+        sh = tuple(int(d) for d in entry["shape"])
+        if dt is None or any(d < 0 for d in sh):
+            raise ValueError(f"Unsupported dtype or negative shape dim for .zdelta key {key!r}.")
+        off, ln = int(entry["offset"]), int(entry["length"])
+        if off != cursor or ln < 0:
+            raise ValueError(f"Non-contiguous .zdelta entry bounds for {key!r}.")
+        w0 = base_sd[key].detach().cpu().contiguous()
+        if w0.shape != sh or w0.dtype != dt:
+            raise ValueError(f"Base mismatch for .zdelta key {key!r}.")
+        validated.append((key, dt, sh, str(entry["encoding"]), off, ln, str(entry["sha256"]), w0))
+        cursor += ln
+    return validated, cursor
+def _decode_one_zdelta_entry(item: tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor], raw_planes: bytes, verify: bool) -> torch.Tensor:
+    key, dt, sh, enc, off, ln, sha, w0 = item
+    seg = raw_planes[off : off + ln]
+    if w0.numel() == 0:
+        recon = torch.empty(sh, dtype=dt, device="cpu")
+    elif enc in ("ordered_u16_plane", "ordered_u32_plane"):
+        recon = _decode_ordered_plane(w0, seg, dt, sh, bits=16 if enc == "ordered_u16_plane" else 32)
+    elif enc == "raw_xor":
+        xb = torch.frombuffer(bytearray(seg), dtype=torch.uint8).clone()
+        recon = (w0.view(-1).view(torch.uint8) ^ xb).view(dt).reshape(sh).contiguous()
+    else:
+        raise ValueError(f"Unsupported .zdelta encoding={enc!r}")
+    if verify and hashlib.sha256(_tensor_to_bytes(recon)).hexdigest() != sha:
+        raise ValueError(f".zdelta SHA-256 verification failed for key {key!r}.")
+    return recon
+def unpack_ulp_diff_bytes(base_sd: Mapping[str, torch.Tensor], blob: bytes, *, verify: bool = True) -> dict[str, torch.Tensor]:
+    """Reconstruct exact 0-ULP tensors from `.zdelta` container bytes (bomb-guarded)."""
+    header, comp_payload = _parse_zdelta_header(blob)
+    validated, cursor = _validate_zdelta_entries(header["entries"], base_sd)
+    if isinstance(header.get("uncompressed_plane_bytes"), bool) or header.get("uncompressed_plane_bytes") != cursor:
+        raise ValueError(".zdelta uncompressed_plane_bytes mismatch.")
+    raw_planes = _decompress(comp_payload, str(header.get("codec")), cursor)
+    return {it[0]: _decode_one_zdelta_entry(it, raw_planes, verify) for it in validated}
 def export_delta(
     base_source: Mapping[str, torch.Tensor] | str | Path,
     ft_source: Mapping[str, torch.Tensor] | str | Path,
     out_path: str | Path,
     *,
-    fmt: str = "peft-lora",
-    rank: int = 64,
-    energy_threshold: float | None = None,
-    sparse_ratio: float = 0.01,
-    arch_prefix: str = "flux",
-    base_model_name_or_path: str = "",
-    task_type: str = "CAUSAL_LM",
-    target_modules: Sequence[str] | None = None,
-    allow_non_vllm_rank: bool = False,
-    snap_vllm_rank: bool = False,
+    fmt: str = "ulp-diff",
     compression: str = "auto",
-    dtype: str = "bf16",
-    seed: int = 0,
-    n_iter: int = 2,
-    per_row_bitdelta: bool = True,
     allow_unsafe_pickle: bool = False,
-    warn_energy_threshold: float = 0.85,
+    **_legacy_kwargs: Any,
 ) -> dict[str, Any]:
-    """Export the difference `(ft_source - base_source)` into one of 6 supported delta formats."""
+    """Export lossless `ulp-diff` `.zdelta` (legacy LoRA/BitDelta moved to `extras/legacy_delta_codecs/`)."""
     norm_fmt = str(fmt).strip().lower()
-    if norm_fmt not in SUPPORTED_DELTA_FORMATS:
+    if norm_fmt != "ulp-diff":
         raise ValueError(
-            f"Unsupported delta format={fmt!r}; expected one of {SUPPORTED_DELTA_FORMATS}"
+            f"Delta format {fmt!r} was archived to extras/legacy_delta_codecs/; "
+            "use fmt='ulp-diff' (or Commit 4 sync/delta_artifact.py)."
         )
-    if dtype not in _DTYPE_MAP:
-        raise ValueError(f"Unsupported dtype={dtype!r}; expected one of {tuple(_DTYPE_MAP)}")
-    out_dtype = _DTYPE_MAP[dtype]
     out_p = Path(out_path)
     _reject_symlink(out_p, "output")
-
-    if norm_fmt == "ulp-diff":
-        base_sd = load_state_dict_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle)
-        ft_sd = load_state_dict_source(ft_source, allow_unsafe_pickle=allow_unsafe_pickle)
-        blob, stats = pack_ulp_diff_bytes(base_sd, ft_sd, compression=compression)
-        _atomic_write_bytes(out_p, blob)
-        stats["out_path"] = str(out_p)
-        return stats
-
-    if norm_fmt == "peft-lora":
-        eff_global_rank = validate_vllm_rank(
-            rank,
-            allow_non_vllm_rank=allow_non_vllm_rank,
-            snap_vllm_rank=snap_vllm_rank,
-        )
-    else:
-        if int(rank) <= 0:
-            raise ValueError(f"rank must be > 0, got {rank}")
-        eff_global_rank = int(rank)
-
-    with (
-        _open_streaming_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle) as base_src,
-        _open_streaming_source(ft_source, allow_unsafe_pickle=allow_unsafe_pickle) as ft_src,
-    ):
-        return _export_delta_from_sources(
-            base_src,
-            ft_src,
-            out_p,
-            norm_fmt=norm_fmt,
-            eff_global_rank=eff_global_rank,
-            energy_threshold=energy_threshold,
-            sparse_ratio=sparse_ratio,
-            arch_prefix=arch_prefix,
-            base_model_name_or_path=base_model_name_or_path,
-            task_type=task_type,
-            target_modules=target_modules,
-            allow_non_vllm_rank=allow_non_vllm_rank,
-            dtype=dtype,
-            out_dtype=out_dtype,
-            seed=seed,
-            n_iter=n_iter,
-            per_row_bitdelta=per_row_bitdelta,
-            warn_energy_threshold=warn_energy_threshold,
-        )
-
-
-def _export_delta_from_sources(
-    base_sd: _TensorSourceView,
-    ft_sd: _TensorSourceView,
-    out_p: Path,
-    *,
-    norm_fmt: str,
-    eff_global_rank: int,
-    energy_threshold: float | None,
-    sparse_ratio: float,
-    arch_prefix: str,
-    base_model_name_or_path: str,
-    task_type: str,
-    target_modules: Sequence[str] | None,
-    allow_non_vllm_rank: bool,
-    dtype: str,
-    out_dtype: torch.dtype,
-    seed: int,
-    n_iter: int,
-    per_row_bitdelta: bool,
-    warn_energy_threshold: float = 0.85,
-) -> dict[str, Any]:
-    common_keys = sorted(k for k in ft_sd.keys() if k in base_sd)
-    if not common_keys:
-        raise ValueError("export_delta found 0 matching keys between base and ft sources.")
-
-    snap_ranks = (
-        VLLM_MAX_LORA_RANKS if (norm_fmt == "peft-lora" and not allow_non_vllm_rank) else None
-    )
-    out_tensors: dict[str, torch.Tensor] = {}
-    rank_pattern: dict[str, int] = {}
-    alpha_pattern: dict[str, int] = {}
-    matched_leaves: list[str] = []
-    key_map_meta: dict[str, str] = {}
-    layer_stats: dict[str, Any] = {}
-    base_bytes = 0
-    rel_errors: list[float] = []
-    energy_entries: list[tuple[str, float, float, float, float]] = []
-
-    if norm_fmt in ("peft-lora", "diffusers-lora", "comfyui-lora"):
-        explicit_targets = set(target_modules) if target_modules else set()
-        matched_fqns: list[str] = []
-        for key in common_keys:
-            if len(base_sd.get_shape(key)) != 2 or not _matches_targets(key, target_modules):
-                continue
-            mod_fqn = strip_weight_suffix(key)
-            leaf_name = mod_fqn.rsplit(".", 1)[-1]
-            # RT2-18: exclude embed_tokens/lm_head from PEFT LoRA unless explicitly targeted.
-            if (
-                norm_fmt == "peft-lora"
-                and leaf_name in _DEFAULT_EXCLUDED_PEFT_LEAVES
-                and leaf_name not in explicit_targets
-                and mod_fqn not in explicit_targets
-            ):
-                continue
-            w0 = base_sd.get_tensor(key)
-            if not w0.is_floating_point():
-                del w0
-                continue
-            w_ft = ft_sd.get_tensor(key)
-            if w0.shape != w_ft.shape:
-                raise ValueError(
-                    f"Shape mismatch for {key!r}: {tuple(w0.shape)} vs {tuple(w_ft.shape)}"
-                )
-            delta_w = w_ft.detach().to(dtype=torch.float32) - w0.detach().to(dtype=torch.float32)
-            base_bytes += int(w_ft.numel() * w_ft.element_size())
-            del w0, w_ft
-            a_t, b_t, st = randomized_svd_lowrank(
-                delta_w,
-                rank=eff_global_rank,
-                seed=seed,
-                n_iter=n_iter,
-                energy_threshold=energy_threshold,
-                snap_ranks=snap_ranks,
-                out_dtype=out_dtype,
-                warn_energy_threshold=warn_energy_threshold,
-            )
-            del delta_w
-            k_a, k_b, k_alpha = format_lora_keys(key, norm_fmt, arch_prefix=arch_prefix)
-            out_tensors[k_a] = a_t
-            out_tensors[k_b] = b_t
-            r_layer = int(st["rank"])
-            if k_alpha is not None:
-                out_tensors[k_alpha] = torch.tensor(float(r_layer), dtype=torch.float32)
-            if r_layer != eff_global_rank:
-                rank_pattern[mod_fqn] = r_layer
-                alpha_pattern[mod_fqn] = r_layer
-            matched_fqns.append(mod_fqn)
-            matched_leaves.append(leaf_name)
-            key_map_meta[k_a] = key
-            layer_stats[key] = st
-            rel_errors.append(float(st["rel_fro_error"]))
-            energy_entries.append(
-                (
-                    key,
-                    float(st["energy_captured"]),
-                    float(st["kept_energy"]),
-                    float(st["total_energy"]),
-                    float(st["fro_norm"]),
-                )
-            )
-
-        if not out_tensors:
-            raise ValueError("export_delta matched 0 2D layers for LoRA export.")
-        energy_metrics = _aggregate_energy_metrics(
-            energy_entries, layer_stats=layer_stats, warn_energy_threshold=warn_energy_threshold
-        )
-
-        def _json_safe(obj: Any) -> Any:
-            if isinstance(obj, float):
-                return obj if math.isfinite(obj) else None
-            if isinstance(obj, dict):
-                return {k: _json_safe(v) for k, v in obj.items()}
-            if isinstance(obj, list):
-                return [_json_safe(v) for v in obj]
-            return obj
-
-        if norm_fmt == "peft-lora":
-            # Preserve unique non-colliding module suffixes when leaf names collide across branches.
-            all_2d_leaves: dict[str, set[str]] = {}
-            for k_all in common_keys:
-                if len(base_sd.get_shape(k_all)) == 2:
-                    fqn_all = strip_weight_suffix(k_all)
-                    all_2d_leaves.setdefault(fqn_all.rsplit(".", 1)[-1], set()).add(fqn_all)
-            target_names: list[str] = []
-            for fqn_m in matched_fqns:
-                lf = fqn_m.rsplit(".", 1)[-1]
-                target_names.append(lf if len(all_2d_leaves.get(lf, set())) <= 1 else fqn_m)
-
-            out_p.mkdir(parents=True, exist_ok=True)
-            adapter_path = out_p / "adapter_model.safetensors"
-            _save_tensor_bundle(
-                out_tensors,
-                adapter_path,
-                metadata={"format": "pt", "zipsr_delta_format": norm_fmt},
-            )
-            cfg = build_peft_adapter_config(
-                rank=eff_global_rank,
-                target_modules=target_names,
-                base_model_name_or_path=base_model_name_or_path,
-                task_type=task_type,
-                rank_pattern=rank_pattern,
-                alpha_pattern=alpha_pattern,
-            )
-            _atomic_write_bytes(
-                out_p / "adapter_config.json", json.dumps(cfg, indent=2).encode("utf-8")
-            )
-            delta_bytes = int(adapter_path.stat().st_size)
-            manifest: dict[str, Any] = {
-                "format": norm_fmt,
-                "n_tensors": len(layer_stats),
-                "rank": eff_global_rank,
-                "lora_alpha": eff_global_rank,
-                "base_bytes": base_bytes,
-                "delta_bytes": delta_bytes,
-                "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
-                "mean_rel_fro_error": sum(rel_errors) / len(rel_errors),
-                **energy_metrics,
-                "rank_pattern": rank_pattern,
-                "layers": layer_stats,
-                "out_path": str(out_p),
-            }
-            _atomic_write_bytes(
-                out_p / "delta_manifest.json",
-                json.dumps(_json_safe(manifest), indent=2, allow_nan=False).encode("utf-8"),
-            )
-            return manifest
-
-        saved = _save_tensor_bundle(
-            out_tensors,
-            out_p,
-            metadata={
-                "format": "pt",
-                "zipsr_delta_format": norm_fmt,
-                "arch_prefix": str(arch_prefix),
-                "rank": str(eff_global_rank),
-                "key_map": json.dumps(key_map_meta, sort_keys=True),
-            },
-        )
-        delta_bytes = int(saved.stat().st_size)
-        summary_out = {
-            "format": norm_fmt,
-            "arch_prefix": str(arch_prefix),
-            "n_tensors": len(layer_stats),
-            "rank": eff_global_rank,
-            "base_bytes": base_bytes,
-            "delta_bytes": delta_bytes,
-            "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
-            "mean_rel_fro_error": sum(rel_errors) / len(rel_errors),
-            **energy_metrics,
-            "layers": layer_stats,
-            "out_path": str(saved),
-        }
-
-        _atomic_write_bytes(
-            saved.with_suffix(saved.suffix + ".spectrum.json"),
-            json.dumps(_json_safe(summary_out), indent=2, allow_nan=False).encode("utf-8"),
-        )
-        return summary_out
-
-    if norm_fmt == "bitdelta":
-        meta_keys: dict[str, dict[str, Any]] = {}
-        for key in common_keys:
-            if not _matches_targets(key, target_modules):
-                continue
-            w0 = base_sd.get_tensor(key)
-            if not w0.is_floating_point():
-                del w0
-                continue
-            w_ft = ft_sd.get_tensor(key)
-            if w0.shape != w_ft.shape:
-                raise ValueError(f"Shape mismatch for {key!r}")
-            delta_w = w_ft.detach().to(dtype=torch.float32) - w0.detach().to(dtype=torch.float32)
-            base_bytes += int(w_ft.numel() * w_ft.element_size())
-            sh_ft = [int(d) for d in w_ft.shape]
-            del w0, w_ft
-            enc = encode_bitdelta(delta_w, per_row=per_row_bitdelta)
-            del delta_w
-            out_tensors[f"{key}.bitdelta_packed"] = enc["packed"]
-            out_tensors[f"{key}.bitdelta_alpha"] = enc["alpha"]
-            meta_keys[key] = {
-                "shape": sh_ft,
-                "dtype": dtype,
-                "per_row": bool(per_row_bitdelta),
-            }
-        if not meta_keys:
-            raise ValueError("bitdelta matched 0 tensors.")
-        saved = _save_tensor_bundle(
-            out_tensors,
-            out_p,
-            metadata={
-                "format": "pt",
-                "zipsr_delta_format": norm_fmt,
-                "bitdelta_meta": json.dumps(meta_keys, sort_keys=True),
-            },
-        )
-        delta_bytes = int(saved.stat().st_size)
-        return {
-            "format": norm_fmt,
-            "n_tensors": len(meta_keys),
-            "base_bytes": base_bytes,
-            "delta_bytes": delta_bytes,
-            "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
-            "out_path": str(saved),
-        }
-
-    # lora-sparse
-    meta_ls: dict[str, Any] = {}
-    for key in common_keys:
-        if len(base_sd.get_shape(key)) != 2 or not _matches_targets(key, target_modules):
-            continue
-        w0 = base_sd.get_tensor(key)
-        if not w0.is_floating_point():
-            del w0
-            continue
-        w_ft = ft_sd.get_tensor(key)
-        if w0.shape != w_ft.shape:
-            raise ValueError(f"Shape mismatch for {key!r}")
-        delta_w = w_ft.detach().to(dtype=torch.float32) - w0.detach().to(dtype=torch.float32)
-        base_bytes += int(w_ft.numel() * w_ft.element_size())
-        sh_ft = [int(d) for d in w_ft.shape]
-        del w0, w_ft
-        enc_ls, st_ls = encode_lora_sparse(
-            delta_w,
-            rank=eff_global_rank,
-            sparse_ratio=sparse_ratio,
-            seed=seed,
-            n_iter=n_iter,
-            out_dtype=out_dtype,
-        )
-        del delta_w
-        out_tensors[f"{key}.lora_A"] = enc_ls["lora_A"]
-        out_tensors[f"{key}.lora_B"] = enc_ls["lora_B"]
-        out_tensors[f"{key}.sparse_idx"] = enc_ls["sparse_idx"]
-        out_tensors[f"{key}.sparse_val"] = enc_ls["sparse_val"]
-        meta_ls[key] = {"shape": sh_ft, "dtype": dtype, "stats": st_ls}
-        rel_errors.append(float(st_ls["rel_fro_error"]))
-        energy_entries.append(
-            (
-                key,
-                float(st_ls["energy_captured"]),
-                float(st_ls["kept_energy"]),
-                float(st_ls["total_energy"]),
-                float(st_ls["fro_norm"]),
-            )
-        )
-    if not meta_ls:
-        raise ValueError("lora-sparse matched 0 2D tensors.")
-    energy_metrics = _aggregate_energy_metrics(energy_entries)
-    saved = _save_tensor_bundle(
-        out_tensors,
-        out_p,
-        metadata={
-            "format": "pt",
-            "zipsr_delta_format": norm_fmt,
-            "lora_sparse_meta": json.dumps(meta_ls, sort_keys=True),
-        },
-    )
-    delta_bytes = int(saved.stat().st_size)
-    return {
-        "format": norm_fmt,
-        "n_tensors": len(meta_ls),
-        "rank": eff_global_rank,
-        "sparse_ratio": float(sparse_ratio),
-        "base_bytes": base_bytes,
-        "delta_bytes": delta_bytes,
-        "compression_ratio": (delta_bytes / base_bytes) if base_bytes > 0 else 1.0,
-        "mean_rel_fro_error": sum(rel_errors) / len(rel_errors),
-        **energy_metrics,
-        "out_path": str(saved),
-    }
-
-
+    base_sd = load_state_dict_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle)
+    ft_sd = load_state_dict_source(ft_source, allow_unsafe_pickle=allow_unsafe_pickle)
+    blob, stats = pack_ulp_diff_bytes(base_sd, ft_sd, compression=compression)
+    _atomic_write_bytes(out_p, blob)
+    stats["out_path"] = str(out_p)
+    return stats
 def apply_delta(
     base_source: Mapping[str, torch.Tensor] | str | Path,
     delta_path: str | Path,
@@ -456,105 +253,31 @@ def apply_delta(
     verify: bool = True,
     allow_unsafe_pickle: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Apply an exported delta back onto `base_source` (optionally saving merged weights)."""
+    """Apply a lossless `ulp-diff` `.zdelta` artifact back onto `base_source`."""
     base_sd = load_state_dict_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle)
     merged: dict[str, torch.Tensor] = {k: v.detach().cpu().clone() for k, v in base_sd.items()}
     dp = Path(delta_path)
     _reject_symlink(dp, "delta")
     if not dp.exists():
         raise FileNotFoundError(f"Delta path does not exist: {dp}")
-
-    if dp.is_dir():
-        adapter_path = dp / "adapter_model.safetensors"
-        cfg_path = dp / "adapter_config.json"
-        if not adapter_path.is_file() or not cfg_path.is_file():
-            raise FileNotFoundError(f"PEFT adapter directory missing files: {dp}")
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        tensors, _ = _load_tensor_bundle(adapter_path, allow_unsafe_pickle=allow_unsafe_pickle)
-        global_r = float(cfg["r"])
-        global_alpha = float(cfg["lora_alpha"])
-        r_pat = dict(cfg.get("rank_pattern") or {})
-        a_pat = dict(cfg.get("alpha_pattern") or {})
-        for key in list(merged.keys()):
-            mod_fqn = strip_weight_suffix(key)
-            k_a = f"base_model.model.{mod_fqn}.lora_A.weight"
-            k_b = f"base_model.model.{mod_fqn}.lora_B.weight"
-            if k_a in tensors and k_b in tensors:
-                r_i = float(r_pat.get(mod_fqn, global_r))
-                a_i = float(a_pat.get(mod_fqn, global_alpha))
-                scale = float(alpha) * (a_i / r_i)
-                delta = tensors[k_b].to(torch.float32) @ tensors[k_a].to(torch.float32)
-                merged[key] = (merged[key].to(torch.float32) + scale * delta).to(merged[key].dtype)
-    elif dp.suffix == ".zdelta":
-        recon = unpack_ulp_diff_bytes(base_sd, dp.read_bytes(), verify=verify)
-        if float(alpha) == 1.0:
-            merged.update(recon)
-        else:
-            for k, w_ft in recon.items():
-                w0 = merged[k].to(torch.float32)
-                merged[k] = (w0 + float(alpha) * (w_ft.to(torch.float32) - w0)).to(merged[k].dtype)
+    if dp.suffix != ".zdelta":
+        raise ValueError(
+            f"Unsupported legacy delta artifact {dp}; legacy LoRA/BitDelta codecs were archived to extras/legacy_delta_codecs/."
+        )
+    recon = unpack_ulp_diff_bytes(base_sd, dp.read_bytes(), verify=verify)
+    if float(alpha) == 1.0:
+        merged.update(recon)
     else:
-        tensors, md = _load_tensor_bundle(dp, allow_unsafe_pickle=allow_unsafe_pickle)
-        fmt = md.get("zipsr_delta_format", "")
-        if fmt == "bitdelta":
-            bmeta = json.loads(md["bitdelta_meta"])
-            for key, info in bmeta.items():
-                if key not in merged:
-                    continue
-                delta = decode_bitdelta(
-                    tensors[f"{key}.bitdelta_packed"],
-                    tensors[f"{key}.bitdelta_alpha"],
-                    info["shape"],
-                    out_dtype=torch.float32,
-                )
-                merged[key] = (merged[key].to(torch.float32) + float(alpha) * delta).to(
-                    merged[key].dtype
-                )
-        elif fmt == "lora-sparse":
-            lmeta = json.loads(md["lora_sparse_meta"])
-            for key in lmeta:
-                if key not in merged:
-                    continue
-                delta = decode_lora_sparse(
-                    tensors[f"{key}.lora_A"],
-                    tensors[f"{key}.lora_B"],
-                    tensors[f"{key}.sparse_idx"],
-                    tensors[f"{key}.sparse_val"],
-                    out_dtype=torch.float32,
-                )
-                merged[key] = (merged[key].to(torch.float32) + float(alpha) * delta).to(
-                    merged[key].dtype
-                )
-        elif fmt in ("diffusers-lora", "comfyui-lora"):
-            kmap = json.loads(md.get("key_map", "{}"))
-            for k_a, orig_key in kmap.items():
-                if orig_key not in merged:
-                    continue
-                if fmt == "diffusers-lora":
-                    k_b = k_a.replace(".lora_A.weight", ".lora_B.weight")
-                    scale = float(alpha)
-                else:
-                    k_b = k_a.replace(".lora_down.weight", ".lora_up.weight")
-                    k_al = k_a.replace(".lora_down.weight", ".alpha")
-                    r_val = float(tensors[k_a].shape[0])
-                    al_val = float(tensors[k_al].item()) if k_al in tensors else r_val
-                    scale = float(alpha) * (al_val / r_val)
-                delta = tensors[k_b].to(torch.float32) @ tensors[k_a].to(torch.float32)
-                merged[orig_key] = (merged[orig_key].to(torch.float32) + scale * delta).to(
-                    merged[orig_key].dtype
-                )
-        else:
-            raise ValueError(f"Unrecognized zipsr_delta_format={fmt!r} in {dp}")
-
+        for k, w_ft in recon.items():
+            w0 = merged[k].to(torch.float32)
+            merged[k] = (w0 + float(alpha) * (w_ft.to(torch.float32) - w0)).to(merged[k].dtype)
     if out_path is not None:
         out_p = Path(out_path)
         _reject_symlink(out_p, "output")
         if out_p.suffix == ".pt":
             _atomic_torch_save(merged, out_p)
         else:
-            target_file = out_p / "model.safetensors" if out_p.suffix == "" else out_p
-            _save_safetensors_file(merged, target_file, metadata={"format": "pt"})
+            _save_safetensors_file(merged, out_p / "model.safetensors" if out_p.suffix == "" else out_p, metadata={"format": "pt"})
     return merged
-
-
 merge_delta = apply_delta
+__all__ = ["ZDELTA_MAGIC", "apply_delta", "export_delta", "merge_delta", "pack_ulp_diff_bytes", "unpack_ulp_diff_bytes"]

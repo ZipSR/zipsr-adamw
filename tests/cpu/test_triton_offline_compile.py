@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import pytest
 
-from zipsr_adamw.distributed.replica_patrol import triton_bf16_fnv64_hash_kernel
 from zipsr_adamw.kernels.backend import scan_kernel_spills
 from zipsr_adamw.kernels.emb_rowv import _emb_row_v_fp32_m_int8_kernel
 from zipsr_adamw.kernels.epilogue_delta_ema import (
@@ -37,7 +36,7 @@ from zipsr_adamw.kernels.epilogue_fp8 import (
     zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
     zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel,
 )
-from zipsr_adamw.kernels.muon_int8 import (
+from zipsr_adamw.integrations.muon_int8_triton import (
     _muon_bf16_sr_writeback_kernel,
     _muon_int8_momentum_prepare_kernel,
 )
@@ -384,29 +383,6 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
         comp_moe = triton.compile(src_moe, target=target, options={"num_warps": 2, "num_stages": 1})
         assert comp_moe is not None
         _assert_zero_spills(comp_moe, f"moe3d_v3@{target}")
-
-        for canon_neg_zero in (True, False):
-            src_patrol = ASTSource(
-                fn=triton_bf16_fnv64_hash_kernel,
-                signature={
-                    "data_ptr": "*u16",
-                    "out_ptr": "*i64",
-                    "numel_i64": "i64",
-                    "param_salt_i64": "i64",
-                },
-                constexprs={
-                    "IS_32BIT": False,
-                    "BLOCK": 1024,
-                    "CANONICALIZE_SIGNED_ZERO": canon_neg_zero,
-                },
-            )
-            comp_patrol = triton.compile(
-                src_patrol, target=target, options={"num_warps": 4, "num_stages": 1}
-            )
-            assert comp_patrol is not None
-            _assert_zero_spills(
-                comp_patrol, f"fnv64_patrol(canon_neg_zero={canon_neg_zero})@{target}"
-            )
 
         src_emb = ASTSource(
             fn=_emb_row_v_fp32_m_int8_kernel,

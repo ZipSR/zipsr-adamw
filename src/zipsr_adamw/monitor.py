@@ -1,38 +1,10 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Zero-sync GPU-resident `ZipSRMonitor` ring buffer and lazy telemetry sinks (`M3.4`).
-
-Invariants:
-  - Fixed `[ring_capacity, 16]` FP32 ring (`16,384` bytes at default `ring_capacity=256`).
-  - Slots `0..7` preserve 100% backward compatibility; slot `8` tracks
-    `zipsr/step_weight_flip_ratio`, slots `9..10` reserve async-RL delta/anchor metrics,
-    slot `11` tracks `zipsr/update_ulp_snr_rho`, and slots `12..15` are reserved.
-  - Zero `.item()`, zero host sync, and zero optional-framework top-level imports during
-    `begin_step`, `record_metrics`, and `record_step_stats_from_tensors`.
-  - Periodic `non_blocking=True` D2H flush on CUDA (with Event fence) and synchronous copy
-    on CPU. Missing optional sink packages (`wandb`, `prometheus_client`, `opentelemetry`)
-    are ignored cleanly unless `strict=True`.
-"""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Zero-sync GPU-resident `ZipSRMonitor` ring buffer and lazy telemetry sinks (`M3.4`)."""
 from __future__ import annotations
-
 import warnings
 from collections.abc import Callable, Iterable
 from typing import Any
-
 import torch
-
 from .core.primitives import get_device_module
 from .core.runtime_hooks import (
     ParamStepStats,
@@ -41,9 +13,7 @@ from .core.runtime_hooks import (
     set_active_monitor_provider,
 )
 from .runtime.host_dma import create_device_event, safe_pin_memory
-
 MONITOR_NUM_METRICS: int = 16
-
 MONITOR_METRIC_KEYS: tuple[str, ...] = (
     "zipsr/sub_ulp_update_ratio",
     "zipsr/cautious_active_rate",
@@ -62,32 +32,22 @@ MONITOR_METRIC_KEYS: tuple[str, ...] = (
     "zipsr/reserved_slot_14",
     "zipsr/reserved_slot_15",
 )
-
 _METRIC_NAME_TO_IDX: dict[str, int] = {}
 for _idx, _full_key in enumerate(MONITOR_METRIC_KEYS):
     _METRIC_NAME_TO_IDX[_full_key] = _idx
     _METRIC_NAME_TO_IDX[_full_key.split("/", 1)[1]] = _idx
-
-
 def _is_rocm_build() -> bool:
     return getattr(torch.version, "hip", None) is not None
-
-
 class CallbackSink:
     """Invoke a user callback `fn(row, step=step_id)` for each flushed telemetry row."""
-
     def __init__(self, fn: Callable[..., Any]) -> None:
         if not callable(fn):
             raise TypeError(f"CallbackSink expects a callable, got {type(fn).__name__}")
         self.fn = fn
-
     def emit(self, row: dict[str, float], step: int) -> None:
         self.fn(row, step=step)
-
-
 class WandBSink:
     """Lazy Weights & Biases sink (`import wandb` runs inside `emit()` only)."""
-
     def __init__(
         self,
         project: str | None = None,
@@ -102,7 +62,6 @@ class WandBSink:
         self.init_kwargs = dict(init_kwargs)
         self.dropped_rows: int = 0
         self.emitted_rows: int = 0
-
     def emit(self, row: dict[str, float], step: int) -> None:
         try:
             import wandb
@@ -116,11 +75,8 @@ class WandBSink:
         payload = {f"{self.prefix}{k}": float(v) for k, v in row.items() if k != "step"}
         wandb.log(payload, step=int(step))
         self.emitted_rows += 1
-
-
 class PrometheusOTelSink:
     """Lazy Prometheus / OpenTelemetry sink (zero top-level framework imports)."""
-
     def __init__(
         self,
         namespace: str = "zipsr",
@@ -142,11 +98,9 @@ class PrometheusOTelSink:
         self._prom_gauges: dict[str, Any] = {}
         self._otel_meter: Any = None
         self._otel_gauges: dict[str, Any] = {}
-
     def _metric_name(self, key: str) -> str:
         short = key.split("/", 1)[1] if "/" in key else key
         return f"{self.namespace}_{short}" if self.namespace else short
-
     def _try_emit_prometheus(self, row: dict[str, float]) -> bool:
         try:
             import prometheus_client
@@ -164,7 +118,6 @@ class PrometheusOTelSink:
             g.set(float(val))
         self.active_backend = "prometheus"
         return True
-
     def _try_emit_otel(self, row: dict[str, float]) -> bool:
         try:
             import opentelemetry.metrics as otel_metrics
@@ -185,31 +138,25 @@ class PrometheusOTelSink:
             elif mname not in self._otel_gauges and hasattr(
                 self._otel_meter, "create_observable_gauge"
             ):
-
                 def _make_cb(metric_key: str) -> Callable[[Any], Any]:
                     def _cb(_options: Any) -> list[Any]:
                         return [otel_metrics.Observation(self.last_values.get(metric_key, 0.0))]
-
                     return _cb
-
                 self._otel_gauges[mname] = self._otel_meter.create_observable_gauge(
                     mname, callbacks=[_make_cb(key)]
                 )
         self.active_backend = "otel"
         return True
-
     def emit(self, row: dict[str, float], step: int) -> None:
         del step
         for key, val in row.items():
             if key != "step":
                 self.last_values[key] = float(val)
-
         emitted = False
         if self.mode in ("auto", "prometheus"):
             emitted = self._try_emit_prometheus(row)
         if not emitted and self.mode in ("auto", "otel"):
             emitted = self._try_emit_otel(row)
-
         if emitted:
             self.emitted_rows += 1
             return
@@ -219,11 +166,8 @@ class PrometheusOTelSink:
                 f"PrometheusOTelSink(mode={self.mode!r}, strict=True) could not import "
                 "prometheus_client or opentelemetry.metrics."
             )
-
-
 class ZipSRMonitor:
     """Fixed-size GPU-resident ring buffer telemetry with zero per-step `.item()` sync."""
-
     def __init__(
         self,
         device: torch.device | str = "cpu",
@@ -237,13 +181,11 @@ class ZipSRMonitor:
             raise ValueError(f"ring_capacity must be >= 1, got {ring_capacity}")
         if int(flush_every) < 1:
             raise ValueError(f"flush_every must be >= 1, got {flush_every}")
-
         self.device = torch.device(device)
         self.ring_capacity = int(ring_capacity)
         self.flush_every = int(flush_every)
         self.enabled = bool(enabled)
         self.sinks: list[Any] = list(sinks) if sinks is not None else []
-
         # Fixed device-resident ring storage: [256, 16] FP32 == 16,384 bytes (1 cacheline/row).
         self.ring = torch.zeros(
             (self.ring_capacity, MONITOR_NUM_METRICS),
@@ -262,7 +204,6 @@ class ZipSRMonitor:
             device=self.device,
         )
         self.cursor = torch.zeros((1,), dtype=torch.int64, device=self.device)
-
         # Preallocated device constants avoid allocations inside CUDAGraph capture.
         self._one_f32 = torch.ones((1,), dtype=torch.float32, device=self.device)
         self._one_i64 = torch.ones((1,), dtype=torch.int64, device=self.device)
@@ -271,7 +212,6 @@ class ZipSRMonitor:
         self._scratch_f32_1d = torch.zeros((1,), dtype=torch.float32, device=self.device)
         self._active_slot_idx_1d = torch.zeros((1,), dtype=torch.int64, device=self.device)
         self._active_slot_int: int | None = None
-
         # Preallocated host staging mirror (pinned only on non-ROCm CUDA devices).
         use_pin = self.device.type == "cuda" and not _is_rocm_build()
         self._host_ring = safe_pin_memory(
@@ -297,20 +237,16 @@ class ZipSRMonitor:
         self._sink_history: list[dict[str, float]] = []
         if get_active_monitor_provider() is None:
             set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
-
     name: str = "monitor"
-
     def on_attach(self, optimizer: Any) -> None:
         del optimizer
         if get_active_monitor_provider() is None:
             set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
-
     def on_step_pre(self, optimizer: Any, step_ctx: StepContext) -> None:
         if not self.enabled:
             return
         if not getattr(optimizer, "_monitor_step_begun", False):
             self.begin_step(step_ctx.step)
-
     def on_param_post_step(
         self,
         optimizer: Any,
@@ -326,13 +262,11 @@ class ZipSRMonitor:
             sub_ulp_update_ratio=float(stats.sub_ulp_hits) / denom,
             cautious_active_rate=float(stats.cautious_active) / denom,
         )
-
     def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
         if not self.enabled:
             return
         if not bool(getattr(optimizer, "capturable", False)):
             self.maybe_flush(step_ctx.step)
-
     def state_dict(self) -> dict[str, Any]:
         return {
             "ring_capacity": self.ring_capacity,
@@ -346,7 +280,6 @@ class ZipSRMonitor:
             "step_ids": self.step_ids.detach().cpu().clone(),
             "cursor": self.cursor.detach().cpu().clone(),
         }
-
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if "enabled" in state:
             self.enabled = bool(state["enabled"])
@@ -384,18 +317,14 @@ class ZipSRMonitor:
             self.step_ids.copy_(state["step_ids"].to(device=self.device, dtype=self.step_ids.dtype))
         if "cursor" in state and isinstance(state["cursor"], torch.Tensor):
             self.cursor.copy_(state["cursor"].to(device=self.device, dtype=self.cursor.dtype))
-
     def on_detach(self, optimizer: Any) -> None:
         del optimizer
         if self.enabled:
             self.drain()
-
     def add_sink(self, sink: Any) -> None:
         self.sinks.append(sink)
-
     def ring_nbytes(self) -> int:
         return int(self.ring.numel() * self.ring.element_size())
-
     def reset(self) -> None:
         """Clear device ring buffers, host mirror, and flush watermark."""
         if self._pending_event is not None:
@@ -417,7 +346,6 @@ class ZipSRMonitor:
         self.last_flushed_row = None
         self._unflushed_steps = 0
         self._flush_count = 0
-
     def slot_tensors(
         self, step: int | torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -430,7 +358,6 @@ class ZipSRMonitor:
                 (), int(step) % self.ring_capacity, dtype=torch.int64, device=self.device
             )
         return self.ring, self.counts, slot_t
-
     def begin_step(self, step: int | torch.Tensor) -> None:
         """Zero target ring slot, record `step_id`, and advance cursor purely on device."""
         if not self.enabled:
@@ -453,7 +380,6 @@ class ZipSRMonitor:
             self._active_slot_int = slot
         self.cursor.add_(self._one_i64)
         self._unflushed_steps += 1
-
     def _resolve_slot_1d(self, step: int | torch.Tensor | None) -> tuple[int | None, torch.Tensor]:
         if step is None:
             return self._active_slot_int, self._active_slot_idx_1d
@@ -463,7 +389,6 @@ class ZipSRMonitor:
         slot = int(step) % self.ring_capacity
         self._active_slot_idx_1d.fill_(slot)
         return slot, self._active_slot_idx_1d
-
     def _to_1d_f32(self, value: torch.Tensor | float, *, use_scratch: bool = True) -> torch.Tensor:
         if isinstance(value, torch.Tensor):
             return value.detach().to(device=self.device, dtype=torch.float32).reshape(1)
@@ -476,7 +401,6 @@ class ZipSRMonitor:
             self._scratch_f32_1d.fill_(fv)
             return self._scratch_f32_1d
         return torch.tensor([fv], dtype=torch.float32, device=self.device)
-
     def record_metrics(
         self,
         metrics: dict[str, torch.Tensor | float] | None = None,
@@ -502,7 +426,6 @@ class ZipSRMonitor:
         w_is_t = isinstance(weight, torch.Tensor)
         w_val_f = 1.0 if weight is None else (0.0 if w_is_t else float(weight))
         w_1d = self._one_f32 if weight is None else self._to_1d_f32(weight, use_scratch=False)
-
         updates: dict[int, torch.Tensor | float] = {}
         if metrics:
             for k, v in metrics.items():
@@ -512,7 +435,6 @@ class ZipSRMonitor:
                         f"Unknown ZipSRMonitor metric key {k!r}; expected one of {MONITOR_METRIC_KEYS}"
                     )
                 updates[col] = v
-
         named = (
             (0, sub_ulp_update_ratio),
             (1, cautious_active_rate),
@@ -529,10 +451,8 @@ class ZipSRMonitor:
         for col, val in named:
             if val is not None:
                 updates[col] = val
-
         if not updates:
             return
-
         for col, val in updates.items():
             if slot_int is not None:
                 if isinstance(val, torch.Tensor):
@@ -549,7 +469,6 @@ class ZipSRMonitor:
                 v_1d = self._to_1d_f32(val)
                 self.ring.select(1, col).index_add_(0, slot_1d, v_1d)
                 self.counts.select(1, col).index_add_(0, slot_1d, w_1d)
-
     def record_step_stats_from_tensors(
         self,
         *,
@@ -589,18 +508,15 @@ class ZipSRMonitor:
             kwargs["lagged_clip_triggered"] = (ls_f < 1.0).to(dtype=torch.float32)
             kwargs["nonfinite_step_flag"] = (~torch.isfinite(ls_f)).to(dtype=torch.float32)
         self.record_metrics(step=step, metrics=kwargs)
-
     def _emit_from_host_mirror(self) -> list[dict[str, float]]:
         step_ids_list = self._host_step_ids.tolist()
         ring_cpu = self._host_ring
         cnt_cpu = self._host_counts
-
         candidates: list[tuple[int, int]] = []
         for slot_i, sid in enumerate(step_ids_list):
             if sid >= 0 and sid > self._last_flushed_step:
                 candidates.append((int(sid), slot_i))
         candidates.sort(key=lambda pair: pair[0])
-
         rows: list[dict[str, float]] = []
         for sid, slot_i in candidates:
             vals = (ring_cpu[slot_i] / torch.clamp(cnt_cpu[slot_i], min=1.0)).tolist()
@@ -626,7 +542,6 @@ class ZipSRMonitor:
                         stacklevel=2,
                     )
         return rows
-
     def _copy_to_host(self, *, non_blocking: bool) -> list[dict[str, float]]:
         emitted: list[dict[str, float]] = []
         if self.device.type == "cuda":
@@ -651,7 +566,6 @@ class ZipSRMonitor:
             self._flush_count += 1
             self._unflushed_steps = 0
             return emitted
-
         # CPU (or non-CUDA fallback): synchronous copy directly into preallocated host mirror.
         self._host_ring.copy_(self.ring)
         self._host_counts.copy_(self.counts)
@@ -660,7 +574,6 @@ class ZipSRMonitor:
         self._flush_count += 1
         self._unflushed_steps = 0
         return emitted
-
     def maybe_flush(self, step: int, *, force: bool = False) -> list[dict[str, float]]:
         """Flush buffered ring rows every `flush_every` steps (or immediately when `force=True`)."""
         if not self.enabled:
@@ -668,7 +581,6 @@ class ZipSRMonitor:
         if not force and self._unflushed_steps < self.flush_every:
             return []
         return self._copy_to_host(non_blocking=not force)
-
     def drain(self) -> list[dict[str, float]]:
         """Synchronously flush all pending ring rows and emit them to registered sinks."""
         if not self.enabled:
@@ -679,8 +591,6 @@ class ZipSRMonitor:
             rows.extend(self._emit_from_host_mirror())
             self._pending_event = None
         return rows
-
-
 def record_optimizer_step_stats(
     monitor: ZipSRMonitor | None,
     *,
@@ -707,16 +617,12 @@ def record_optimizer_step_stats(
         active_mask=active_mask,
         lr_scale=lr_scale,
     )
-
-
 def active_monitor_step(optimizer: Any) -> int | torch.Tensor:
     """Return the active monitor step cursor (device Tensor when `capturable=True`)."""
     st_t = getattr(optimizer, "_monitor_step_t", None)
     if isinstance(st_t, torch.Tensor):
         return st_t
     return int(getattr(optimizer, "_monitor_step_idx", 0))
-
-
 def begin_opt_monitor(optimizer: Any, *, fallback_monitor: ZipSRMonitor | None = None) -> None:
     """Start a monitor step once per optimizer step, using a device Tensor when `capturable=True`."""
     opt_mon = getattr(optimizer, "monitor", None)
@@ -743,8 +649,6 @@ def begin_opt_monitor(optimizer: Any, *, fallback_monitor: ZipSRMonitor | None =
         mon.begin_step(nxt)
     if hasattr(optimizer, "_monitor_step_begun"):
         optimizer._monitor_step_begun = True
-
-
 def finish_opt_monitor(
     optimizer: Any,
     use_flush: bool = True,
@@ -763,17 +667,12 @@ def finish_opt_monitor(
         and not bool(getattr(optimizer, "capturable", False))
     ):
         mon.maybe_flush(int(getattr(optimizer, "_monitor_step_idx", 0)))
-
-
 class _MonitorHookProvider:
     """Default `MonitorHookProtocol` implementation registered by `zipsr_adamw.monitor`."""
-
     def active_monitor_step(self, optimizer: Any) -> int | torch.Tensor:
         return active_monitor_step(optimizer)
-
     def begin_opt_monitor(self, optimizer: Any, *, fallback_monitor: Any = None) -> None:
         begin_opt_monitor(optimizer, fallback_monitor=fallback_monitor)
-
     def finish_opt_monitor(
         self,
         optimizer: Any,
@@ -782,7 +681,6 @@ class _MonitorHookProvider:
         fallback_monitor: Any = None,
     ) -> None:
         finish_opt_monitor(optimizer, use_flush=use_flush, fallback_monitor=fallback_monitor)
-
     def record_optimizer_step_stats(
         self,
         monitor: Any,
@@ -799,12 +697,8 @@ class _MonitorHookProvider:
             lr_scale=lr_scale,
             active_mask=active_mask,
         )
-
-
 _MONITOR_HOOK_PROVIDER = _MonitorHookProvider()
 set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
-
-
 __all__ = [
     "MONITOR_METRIC_KEYS",
     "MONITOR_NUM_METRICS",

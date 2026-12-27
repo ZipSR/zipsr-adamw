@@ -40,7 +40,7 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     DeltaBuffers,
     advance_step_and_validate_lr,
 )
-from zipsr_adamw.kernels.muon_int8 import (
+from zipsr_adamw.integrations.muon_int8_triton import (
     decode_e8m0_to_f32,
     encode_f32_to_e8m0,
     launch_muon_int8_prepare,
@@ -209,7 +209,7 @@ def test_rt1_p1_1_muon_e8m0_exact_bit_level_rceil() -> None:
 
 
 def test_rt1_p2_5_muon_mono_trit_rejects_block_gt_128() -> None:
-    from zipsr_adamw.kernels.muon_int8 import _validate_muon_epilogue
+    from zipsr_adamw.integrations.muon_int8_triton import _validate_muon_epilogue
 
     p = torch.ones(256, dtype=torch.bfloat16)
     o = torch.zeros_like(p)

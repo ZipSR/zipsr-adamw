@@ -1,29 +1,13 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Triton availability probe, backend hardware profiles, L1 tables, and launch guards."""
-
 from __future__ import annotations
-
 import inspect
 import math
 import os
 import warnings
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
-
 import torch
-
 from ..core.primitives import is_dtensor, is_xpu_bf16_supported, unwrap_local
 from ..quant import DYN_SIGNED_LEVELS_TUPLE as DYN_SIGNED_LEVELS_TUPLE
 from ..quant import DYN_SIGNED_MIDS_TUPLE as DYN_SIGNED_MIDS_TUPLE
@@ -39,36 +23,28 @@ from ..quant import quantize_m_rtn_codes as quantize_m_rtn_codes
 from ..quant import quantize_m_sr_codes as quantize_m_sr_codes
 from ..quant import validate_m_codebook as validate_m_codebook
 from ..quant import validate_m_codebook_meta as validate_m_codebook_meta
-
 try:
     import triton
     import triton.language as tl
     from triton.language import random as tl_random
-
     _triton_jit = triton.jit
     TRITON_ZIPSR_AVAILABLE = True
 except ImportError:
     TRITON_ZIPSR_AVAILABLE = False
-
     class _TritonStub:
         @staticmethod
         def jit(fn: Any) -> Any:
             return fn
-
         @staticmethod
         def cdiv(a: int, b: int) -> int:
             return (a + b - 1) // b
-
     class _TlStub:
         constexpr = Any
-
     triton = _TritonStub()
     tl = _TlStub()
     tl_random = None
     _triton_jit = triton.jit
-
 DEFAULT_BLOCKS_PER_PROGRAM: int = 8
-
 _ALLOWED_PARAM_DTYPES = (torch.bfloat16, torch.float32)
 _ALLOWED_GRAD_DTYPES = (torch.bfloat16, torch.float32)
 _WARNED_MAXNREG_DEVICES: set[str] = set()
@@ -77,8 +53,6 @@ _BACKEND_PROFILE_CACHE: dict[
     tuple[str, int | None, str | None, int | None, int | None, int | None, str | None],
     BackendProfile,
 ] = {}
-
-
 def _parse_positive_int_env(
     var_name: str, *, power_of_two: bool = False, max_value: int | None = None
 ) -> int | None:
@@ -97,12 +71,9 @@ def _parse_positive_int_env(
     if power_of_two and (val & (val - 1)) != 0:
         raise ValueError(f"{var_name} must be a positive power of 2, got {val}")
     return val
-
-
 @dataclass(frozen=True)
 class BackendProfile:
     """Backend-specific Triton v3 launch defaults resolved from device architecture."""
-
     family: str
     num_warps: int
     num_stages: int
@@ -115,8 +86,6 @@ class BackendProfile:
     allow_maxnreg: bool
     tile_rows: int = 1
     launch_pdl: bool = False
-
-
 def _detect_hip_family(device: torch.device) -> str:
     """Classify AMD ROCm GPU architecture from `gcnArchName`."""
     try:
@@ -133,8 +102,6 @@ def _detect_hip_family(device: torch.device) -> str:
     if arch.startswith("gfx90"):
         return "cdna2"
     return "hip_generic"
-
-
 def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
     try:
         major, minor = (int(x) for x in torch.cuda.get_device_capability(dev)[:2])
@@ -153,8 +120,6 @@ def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
     else:
         fam, ns, bpp, pdl = "cuda_legacy", 2, 4, False
     return BackendProfile(fam, 1, ns, bpp, bpp, True, ".ca", -1, None, True, 1, pdl)
-
-
 def _read_triton_env(dev: torch.device, hip_ver: Any) -> tuple[int | None, int | None, int | None]:
     max_warps = 16 if (dev.type == "cuda" and hip_ver is not None and _detect_hip_family(dev) in ("cdna2", "cdna3", "cdna4")) else 32  # fmt: skip
     return (
@@ -162,8 +127,6 @@ def _read_triton_env(dev: torch.device, hip_ver: Any) -> tuple[int | None, int |
         _parse_positive_int_env("ZIPSR_TRITON_NUM_STAGES", max_value=16),
         _parse_positive_int_env("ZIPSR_TRITON_BPP", max_value=64),
     )
-
-
 def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     """Resolve and cache hardware-tuned Triton v3 defaults (`ZIPSR_TRITON_{NUM_WARPS,NUM_STAGES,BPP}`)."""
     dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
@@ -185,8 +148,6 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         prof = replace(prof, num_warps=prof.num_warps if ew is None else ew, num_stages=prof.num_stages if es is None else es, blocks_per_program=prof.blocks_per_program if eb is None else eb, blocks_per_program_mt=prof.blocks_per_program_mt if eb is None else eb)  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
-
-
 def build_zipsr_v3_l1_tables(
     device: torch.device | str,
     m_codebook: str = "nf4",
@@ -205,8 +166,6 @@ def build_zipsr_v3_l1_tables(
         tables = (packed_ds, tables[1])
     _L1_TABLE_CACHE[key] = tables
     return tables
-
-
 def validate_triton_kernel_dtypes(
     param: torch.Tensor,
     grad: torch.Tensor,
@@ -231,8 +190,6 @@ def validate_triton_kernel_dtypes(
                 )
             return False
     return True
-
-
 def normalize_cautious_max_scale(val: float | None) -> float:
     """Convert optional `cautious_max_scale` to Triton `tl.constexpr` float (`0.0` = unbounded)."""
     if val is None:
@@ -243,8 +200,6 @@ def normalize_cautious_max_scale(val: float | None) -> float:
     if not math.isfinite(fval) or fval < 1.0:
         raise ValueError(f"cautious_max_scale must be finite and >= 1.0, got {val!r}")
     return fval
-
-
 def warn_triton_dtype_fallback_once(
     optimizer: Any,
     p_local: torch.Tensor,
@@ -268,8 +223,6 @@ def warn_triton_dtype_fallback_once(
             f"param={p_local.dtype}, grad={g_local.dtype}."
         )
     warnings.warn(msg, UserWarning, stacklevel=stacklevel)
-
-
 def _supports_hip_launch_kwarg(
     kernel_fn: Any,
     name: str,
@@ -294,12 +247,9 @@ def _supports_hip_launch_kwarg(
             pass
     try:
         from triton.backends.amd.compiler import HIPOptions
-
         return name in getattr(HIPOptions, "__dataclass_fields__", {}) or hasattr(HIPOptions, name)
     except Exception:
         return False
-
-
 def _supports_maxnreg(kernel_fn: Any, *, available: bool | None = None) -> bool:
     """Runtime probe whether a Triton kernel launcher accepts `maxnreg`."""
     eff_avail = TRITON_ZIPSR_AVAILABLE if available is None else bool(available)
@@ -317,15 +267,12 @@ def _supports_maxnreg(kernel_fn: Any, *, available: bool | None = None) -> bool:
             pass
     try:
         import triton.runtime.driver as _drv
-
         _ = _drv
         ver = getattr(triton, "__version__", "0.0")
         major = int(str(ver).split(".")[0])
         return major >= 3
     except Exception:
         return False
-
-
 def triton_launch_kwargs(
     device: torch.device | str,
     *,
@@ -343,10 +290,8 @@ def triton_launch_kwargs(
     hip_ver = getattr(torch.version, "hip", None)
     is_hip = dev.type == "cuda" and hip_ver is not None
     profile = resolve_backend_profile(dev)
-
     eff_warps = profile.num_warps if num_warps is None else max(1, int(num_warps))
     eff_stages = profile.num_stages if num_stages is None else max(1, int(num_stages))
-
     kwargs: dict[str, Any] = {
         "num_warps": eff_warps,
         "num_stages": eff_stages,
@@ -359,7 +304,6 @@ def triton_launch_kwargs(
             and _supports_hip_launch_kwarg(kernel_fn, "waves_per_eu", available=available)
         ):
             kwargs["waves_per_eu"] = eff_wpe
-
     if maxnreg is not None:
         if int(maxnreg) <= 0:
             pass
@@ -388,22 +332,17 @@ def triton_launch_kwargs(
     ):
         kwargs["launch_pdl"] = True
     return kwargs
-
-
 def _supports_cuda_launch_kwarg(name: str, *, available: bool | None = None) -> bool:
     eff_avail = TRITON_ZIPSR_AVAILABLE if available is None else bool(available)
     if getattr(torch.version, "hip", None) is not None or not eff_avail:
         return False
     try:
         from triton.backends.nvidia.compiler import CUDAOptions
-
         return name in getattr(CUDAOptions, "__dataclass_fields__", {}) or hasattr(
             CUDAOptions, name
         )
     except Exception:
         return False
-
-
 def supports_cvt_rs_bf16x2(
     device: torch.device | str,
     *,
@@ -418,8 +357,6 @@ def supports_cvt_rs_bf16x2(
         return False
     cap = capability if capability is not None else (tuple(int(x) for x in torch.cuda.get_device_capability(dev)[:2]) if torch.cuda.is_available() else (0, 0))  # fmt: skip
     return int(cap[0]) == 10 and int(cap[1]) in (0, 3, 7)
-
-
 def is_triton_pdl_safe(
     device: torch.device | str,
     *,
@@ -454,28 +391,22 @@ def is_triton_pdl_safe(
     except Exception:
         return False
     return (t_maj, t_min) >= (3, 8)
-
-
 def _is_compiling() -> bool:
     return bool(
         hasattr(torch, "compiler")
         and hasattr(torch.compiler, "is_compiling")
         and torch.compiler.is_compiling()
     )
-
-
 def iter_triton_compiled_kernels(kern: Any) -> list[Any]:
     """Return compiled Triton kernel artifacts from both `device_caches` (3.5+) and legacy `cache`."""
     found: list[Any] = []
     seen_ids: set[int] = set()
-
     def _add(obj: Any) -> None:
         if obj is None or id(obj) in seen_ids:
             return
         if hasattr(obj, "asm") or hasattr(obj, "metadata") or hasattr(obj, "n_spills"):
             seen_ids.add(id(obj))
             found.append(obj)
-
     def _walk_mapping(mapping: Any) -> None:
         if not isinstance(mapping, dict):
             return
@@ -490,7 +421,6 @@ def iter_triton_compiled_kernels(kern: Any) -> list[Any]:
                         _add(item)
             else:
                 _add(val)
-
     dev_caches = getattr(kern, "device_caches", None)
     if isinstance(dev_caches, dict):
         for dev_entry in dev_caches.values():
@@ -499,24 +429,18 @@ def iter_triton_compiled_kernels(kern: Any) -> list[Any]:
                 _walk_mapping(kcache)
             else:
                 _add(kcache)
-
     legacy_cache = getattr(kern, "cache", None)
     if isinstance(legacy_cache, dict):
         _walk_mapping(legacy_cache)
-
     return found
-
-
 def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
     """Return `(spill_count, issues)` inspecting `n_spills`, AMDGCN, and PTX local-memory ops."""
     import re as _re
-
     issues: list[str] = []
     meta = getattr(compiled, "metadata", None)
     n_spills = int(getattr(meta, "n_spills", getattr(compiled, "n_spills", 0)) or 0)
     if n_spills > 0:
         issues.append(f"n_spills={n_spills}")
-
     asm = getattr(compiled, "asm", {}) or {}
     amdgcn = asm.get("amdgcn")
     if isinstance(amdgcn, str):
@@ -532,7 +456,6 @@ def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
                 if cnt > 0:
                     n_spills = max(n_spills, cnt)
                     issues.append(f"amdgcn_{name}_spill_count={cnt}")
-
     ptx = asm.get("ptx")
     if isinstance(ptx, str):
         ptx_body = "\n".join(
@@ -541,13 +464,9 @@ def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
         if _re.search(r"(?:^|[\s,;])\.local\b|\b(?:st|ld)\.local\b", ptx_body):
             n_spills = max(n_spills, 1)
             issues.append("ptx_local_memory_spill")
-
     return n_spills, issues
-
-
 class StepAdvance(NamedTuple):
     """Result of `advance_step_and_validate_lr` (shared zero-eager launcher helper)."""
-
     ok: bool
     use_cap: bool
     lr_f: float
@@ -560,8 +479,6 @@ class StepAdvance(NamedTuple):
     inv_bc1: float
     bc1: float
     inv_sqrt_bc2: float
-
-
 def advance_step_and_validate_lr(
     st: dict[str, Any], *, lr: float | torch.Tensor, beta1: float, beta2: float,
     dev: torch.device, lr_scale: torch.Tensor | None = None, capturable: bool = False,
@@ -604,8 +521,6 @@ def advance_step_and_validate_lr(
     bc1 = max(1.0 - (float(beta1) ** step_next), 1e-30)
     bc2 = max(1.0 - (float(beta2) ** step_next), 1e-30)
     return StepAdvance(True, False, lr_f, None, None, None, None, step_next, (prev == 0) if is_first_step is None else bool(is_first_step), 1.0 / bc1, bc1, 1.0 / (bc2**0.5))  # fmt: skip
-
-
 def extract_and_validate_4bit_state(
     st: dict[str, Any], state_format: str, p_plain: torch.Tensor, *,
     weight_mode: int, alloc_kahan_shape: tuple[int, ...] | None = None,
@@ -613,15 +528,12 @@ def extract_and_validate_4bit_state(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:  # fmt: skip
     """Extract `(m_q, m_scale, v_q, v_scale, kahan)` for packed or subclass state."""
     from ..core.primitives import is_shard_placement
-
     def _unw(t: torch.Tensor, nm: str) -> torch.Tensor:
         if not allow_sharded and is_dtensor(t) and any(is_shard_placement(pl) for pl in getattr(t, "placements", ())):  # fmt: skip
             raise ValueError(f"Sharded DTensor {nm!r} rejected; pass allow_sharded_dtensor=True.")
         return unwrap_local(t)
-
     if state_format == "subclass":
         from ..core.state_subclass import is_zipsr_state_4bit
-
         m_o, v_o = _unw(st["exp_avg"], "exp_avg"), _unw(st["exp_avg_sq"], "exp_avg_sq")
         if not is_zipsr_state_4bit(m_o) or not is_zipsr_state_4bit(v_o):
             raise TypeError("state_format='subclass' requires ZipSRState4Bit for exp_avg and exp_avg_sq")  # fmt: skip
@@ -635,8 +547,6 @@ def extract_and_validate_4bit_state(
         st["kahan_i8"] = k_raw
     k_plain = _unw(k_raw, "kahan_i8") if k_raw is not None else None
     return m_q, m_sc, v_q, v_sc, k_plain
-
-
 def prepare_triton_launch_env(
     device: torch.device | str, *, kernel_fn: Any, blocks_per_program: int | None = None,
     use_mt_bpp: bool = False, use_l1_lut: bool = True, m_codebook: str = "nf4",

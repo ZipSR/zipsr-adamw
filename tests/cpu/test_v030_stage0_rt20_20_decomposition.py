@@ -52,7 +52,7 @@ def test_backward_compat_reexports_and_shared_identities() -> None:
     import zipsr_adamw.core.step_cpu as step_cpu_mod
     import zipsr_adamw.kernels as kernels_mod
     import zipsr_adamw.kernels.backend as backend_mod
-    import zipsr_adamw.kernels.muon_int8 as muon_k_mod
+    import zipsr_adamw.integrations.muon_int8_triton as muon_k_mod
     import zipsr_adamw.kernels.triton_moe3d as moe3d_mod
     import zipsr_adamw.kernels.triton_v3 as philox_mod
     import zipsr_adamw.kernels.triton_v3 as quant_dev_mod
@@ -225,9 +225,7 @@ def test_fp32_state_decision_cache_temp_view_guard_and_invariants() -> None:
     assert id(p_temp) not in opt._fp32_state_decision_cache
 
     lp_src = (SRC_ROOT / "distributed" / "layer_pager_hooks.py").read_text(encoding="utf-8")
-    mt_src = (SRC_ROOT / "staging" / "adapters" / "megatrain.py").read_text(encoding="utf-8")
     assert "_fp32_state_decision_cache.pop(id(d_w), None)" in lp_src
-    assert "_fp32_state_decision_cache.pop(id(d_w), None)" in mt_src
 
     # NEG-MM-01: zero 4-bit Muon momentum.
     m_lin = nn.Linear(64, 64, bias=False).to(torch.bfloat16)

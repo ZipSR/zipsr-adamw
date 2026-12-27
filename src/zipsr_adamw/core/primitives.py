@@ -1,43 +1,21 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Layer-0 device, DTensor, deterministic seed, and BF16 ordinal primitives."""
-
 from __future__ import annotations
-
 import hashlib
 import struct
 import weakref
 from collections.abc import Sequence
 from typing import Any
-
 import torch
-
 DELTA_MODE_SIGNED_ULP_MOD16: int = 3
 _MOD16_MASK: int = 0xFFFF
-
-
 def bf16_to_mono_u16(values: torch.Tensor) -> torch.Tensor:
     """Map BF16 (or uint16 bit pattern) tensor to order-preserving ordinals in `[0, 65535]`."""
     x = (values.view(torch.uint16) if values.dtype == torch.bfloat16 else values).to(torch.int32)
     return torch.where((x & 0x8000) == 0, x ^ 0x8000, x ^ _MOD16_MASK)
-
-
 _XPU_TRITON_PROBE_RESULT: bool | None = None
 _CPU_MIRROR_MESH_CACHE: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 _CPU_MIRROR_MESH_FALLBACK: dict[tuple[Any, ...], Any] = {}
-
-
 def contiguous_stride(shape: tuple[int, ...] | torch.Size) -> tuple[int, ...]:
     """Return row-major contiguous strides for `shape`."""
     n = len(shape)
@@ -47,8 +25,6 @@ def contiguous_stride(shape: tuple[int, ...] | torch.Size) -> tuple[int, ...]:
     for i in range(n - 2, -1, -1):
         st[i] = st[i + 1] * int(shape[i + 1])
     return tuple(st)
-
-
 def cpu_mirror_mesh(mesh: Any) -> Any:
     """Return a CPU `DeviceMesh` mirroring `mesh` (0 B accelerator VRAM) for host/DCP DTensors."""
     if mesh is None:
@@ -77,7 +53,6 @@ def cpu_mirror_mesh(mesh: Any) -> Any:
         return _CPU_MIRROR_MESH_FALLBACK[fb_key]
     try:
         from torch.distributed.device_mesh import DeviceMesh
-
         out = DeviceMesh("cpu", mesh_cpu, mesh_dim_names=dim_names)
     except Exception:
         return None
@@ -86,8 +61,6 @@ def cpu_mirror_mesh(mesh: Any) -> Any:
     except TypeError:
         _CPU_MIRROR_MESH_FALLBACK[fb_key] = out
     return out
-
-
 def wrap_host_tensor_for_dtensor(
     local_cpu: torch.Tensor,
     ref_param: torch.Tensor,
@@ -119,8 +92,6 @@ def wrap_host_tensor_for_dtensor(
         shape=torch.Size(g_shape),
         stride=contiguous_stride(g_shape),
     )
-
-
 def is_xpu_available() -> bool:
     """Return True if `torch.xpu` exists and reports an available device."""
     xpu_mod = getattr(torch, "xpu", None)
@@ -130,8 +101,6 @@ def is_xpu_available() -> bool:
         return bool(xpu_mod.is_available())
     except Exception:
         return False
-
-
 def is_xpu_bf16_supported(device: torch.device | str | None = None) -> bool:
     """Return True if `torch.xpu` supports BF16 kernels on `device` (or the active device)."""
     if not is_xpu_available():
@@ -148,18 +117,12 @@ def is_xpu_bf16_supported(device: torch.device | str | None = None) -> bool:
         return bool(xpu_mod.is_bf16_supported())
     except Exception:
         return False
-
-
 def is_accelerator_available() -> bool:
     """Return True if CUDA/ROCm or XPU is available."""
     return bool(torch.cuda.is_available() or is_xpu_available())
-
-
 def is_accelerator_tensor(t: torch.Tensor) -> bool:
     """Return True if `t` resides on a supported accelerator device (`cuda` or `xpu`)."""
     return t.device.type in ("cuda", "xpu")
-
-
 def get_device_module(device: torch.device | str) -> Any:
     """Return the PyTorch device module (`torch.cuda` / `torch.xpu`) for `device`."""
     dev = torch.device(device)
@@ -175,11 +138,8 @@ def get_device_module(device: torch.device | str) -> Any:
         if xpu_mod is not None:
             return xpu_mod
     raise RuntimeError(f"No accelerator device module available for device={dev!r}")
-
-
 def _triton_xpu_probe_ok() -> bool:
     """Best-effort check whether Triton's Intel XPU backend is usable.
-
     Caches `True` permanently, but re-probes when a prior result was `False` and
     `is_xpu_available()` is now `True` (avoids latching transient init failures).
     """
@@ -190,7 +150,6 @@ def _triton_xpu_probe_ok() -> bool:
         return False
     try:
         import triton.runtime.driver as _drv
-
         active = getattr(_drv, "active", None)
         target_fn = getattr(active, "get_current_target", None)
         if callable(target_fn):
@@ -201,8 +160,6 @@ def _triton_xpu_probe_ok() -> bool:
         pass
     _XPU_TRITON_PROBE_RESULT = False
     return False
-
-
 def is_triton_device(device: torch.device | str) -> bool:
     """Return True when `device` supports launching ZipSR Triton v3 kernels."""
     dev = torch.device(device)
@@ -211,8 +168,6 @@ def is_triton_device(device: torch.device | str) -> bool:
     if dev.type == "xpu" and is_xpu_available() and _triton_xpu_probe_ok():
         return True
     return False
-
-
 def pin_memory_supported(device: torch.device | str | None = None) -> bool:
     """Return True when pinned host memory allocation is supported for `device`."""
     if device is None:
@@ -223,16 +178,10 @@ def pin_memory_supported(device: torch.device | str | None = None) -> bool:
     if dev.type == "xpu":
         return is_xpu_available()
     return False
-
-
 _PIN_PROVIDER: Any = None
-
-
 def _set_active_pin_provider(fn: Any) -> None:
     global _PIN_PROVIDER
     _PIN_PROVIDER = fn
-
-
 def safe_pin_memory(
     t: torch.Tensor,
     *,
@@ -248,42 +197,28 @@ def safe_pin_memory(
     if not pin_memory_supported(device):
         return t
     return t
-
-
 def is_dtensor(t: Any) -> bool:
     """Return True if `t` exposes PyTorch `DTensor` mesh/placement attributes."""
     return hasattr(t, "device_mesh") and hasattr(t, "placements")
-
-
 def _import_dtensor() -> Any:
     """Import `DTensor` supporting both PyTorch 2.6+ (`tensor`) and 2.4 (`_tensor`)."""
     try:
         from torch.distributed.tensor import DTensor
-
         return DTensor
     except ImportError:
         from torch.distributed._tensor import DTensor as _LegacyDTensor
-
         return _LegacyDTensor
-
-
 def is_shard_placement(pl: Any) -> bool:
     """Return True for PyTorch `Shard` or `_StridedShard` placements."""
     return type(pl).__name__ in ("Shard", "_StridedShard")
-
-
 def has_non_dim0_shard(placements: Any) -> bool:
     """Return True if any shard placement splits a dimension other than `0`."""
     return any(is_shard_placement(pl) and int(pl.dim) != 0 for pl in placements)
-
-
 def unwrap_local(t: torch.Tensor) -> torch.Tensor:
     """Return the rank-local tensor backing `t` (or `t` itself for plain tensors)."""
     if hasattr(t, "to_local"):
         return t.to_local()
     return t
-
-
 def _contiguous_stride(shape: Sequence[int]) -> tuple[int, ...]:
     if not shape:
         return ()
@@ -291,18 +226,13 @@ def _contiguous_stride(shape: Sequence[int]) -> tuple[int, ...]:
     for idx in range(len(shape) - 2, -1, -1):
         strides[idx] = strides[idx + 1] * int(shape[idx + 1])
     return tuple(strides)
-
-
 def global_shape(t: torch.Tensor) -> tuple[int, ...]:
     """Return the canonical global tensor shape, honoring sentinel logical-shape metadata."""
     from .runtime_hooks import get_logical_shape
-
     raw_log = get_logical_shape(t)
     if unwrap_local(t).numel() == 0 and raw_log:
         return tuple(int(d) for d in raw_log)
     return tuple(int(d) for d in t.shape)
-
-
 def wrap_like_dtensor(
     local: torch.Tensor,
     template: torch.Tensor,
@@ -315,7 +245,6 @@ def wrap_like_dtensor(
     if not is_dtensor(template):
         return local
     DTensor = _import_dtensor()
-
     if shape is None:
         g_shape = torch.Size(template.shape)
         g_stride = (
@@ -326,7 +255,6 @@ def wrap_like_dtensor(
     else:
         g_shape = torch.Size(int(d) for d in shape)
         g_stride = _contiguous_stride(g_shape) if stride is None else tuple(int(s) for s in stride)
-
     wrapped: torch.Tensor = DTensor.from_local(
         local,
         device_mesh=template.device_mesh,  # type: ignore[attr-defined]
@@ -338,8 +266,6 @@ def wrap_like_dtensor(
     if to_template_device:
         wrapped = wrapped.to(template.device)
     return wrapped
-
-
 def as_cpu_mirror_dtensor(t: torch.Tensor) -> torch.Tensor:
     """Return a CPU-backed tensor mirroring `t`'s DTensor mesh/placements metadata."""
     if not is_dtensor(t):
@@ -348,7 +274,6 @@ def as_cpu_mirror_dtensor(t: torch.Tensor) -> torch.Tensor:
     if local_cpu.device.type != "cpu":
         local_cpu = local_cpu.cpu()
     DTensor = _import_dtensor()
-
     return DTensor.from_local(
         local_cpu,
         device_mesh=t.device_mesh,  # type: ignore[attr-defined]
@@ -357,34 +282,23 @@ def as_cpu_mirror_dtensor(t: torch.Tensor) -> torch.Tensor:
         shape=t.shape,
         stride=t.stride(),
     )
-
-
 _U64_MASK = 0xFFFFFFFFFFFFFFFF
 _U32_MASK = 0xFFFFFFFF
-
-
 def split_seed64_to_u32_pair(seed64: int) -> tuple[int, int]:
     """Split a 64-bit seed into `(seed_lo, seed_hi)` unsigned 32-bit key words."""
     s = int(seed64) & _U64_MASK
     return int(s & _U32_MASK), int((s >> 32) & _U32_MASK)
-
-
 def to_signed_i64(seed64: int) -> int:
     """Reinterpret an unsigned 64-bit seed as signed `int64` for ATen / `torch.library`."""
     s = int(seed64) & _U64_MASK
     return s - (1 << 64) if s >= (1 << 63) else s
-
-
 def fold_seed_to_i32(seed64: int) -> int:
     """Legacy 31-bit helper retained only for backwards API compatibility.
-
     WARNING: prefer full 64-bit `compute_ddp_sr_step_seed` / `derive_hsdp_sr_seed` to avoid
     birthday collisions after ~55,000 draws.
     """
     s = int(seed64) & _U64_MASK
     return int((s ^ (s >> 32)) & 0x7FFFFFFF)
-
-
 def compute_ddp_sr_step_seed(
     step: int,
     param_idx: int,
@@ -393,7 +307,6 @@ def compute_ddp_sr_step_seed(
     sharded_optimizer: bool = False,
 ) -> int:
     """Compute a deterministic full 64-bit stochastic-rounding seed for DDP or sharded optimizers.
-
     Preserves all 64 bits of entropy (`k1 = (seed >> 32)` populated) so the 50% birthday
     collision threshold is ~5.1e9 draws. When `sharded_optimizer=False`, `rank` is excluded
     so replicated optimizer states draw bit-identical Philox streams across all DDP ranks.
@@ -402,8 +315,6 @@ def compute_ddp_sr_step_seed(
     payload = struct.pack("<qqq", int(step), int(param_idx), eff_rank)
     digest = hashlib.blake2b(payload, digest_size=8, person=b"zipsr-ddp-v2").digest()
     return int(struct.unpack("<Q", digest)[0])
-
-
 def derive_hsdp_sr_seed(
     global_seed: int,
     step: int,
@@ -411,7 +322,6 @@ def derive_hsdp_sr_seed(
     shard_coord_tuple: Sequence[int] = (),
 ) -> int:
     """Derive a deterministic full 64-bit SR seed for HSDP / FSDP2 / TP / EP topologies.
-
     Uses stdlib `blake2b` (64-bit digest, independent of `PYTHONHASHSEED`) over
     `(global_seed, canonical_fqn, shard_coord_tuple, step)`. Pass `0` in
     `shard_coord_tuple` for `Replicate` mesh dimensions and `mesh.get_local_rank(dim)`
@@ -427,11 +337,8 @@ def derive_hsdp_sr_seed(
     if coords:
         h.update(struct.pack(f"<{len(coords)}q", *coords))
     return int(struct.unpack("<Q", h.digest())[0])
-
-
 def extract_dtensor_shard_coord(param: Any) -> tuple[int, ...]:
     """Extract canonical mesh coordinate tuple from a `DTensor`-like parameter.
-
     - `Shard` (including FSDP2+TP `_StridedShard`) maps to `mesh.get_local_rank(dim)` via `is_shard()`.
     - `Replicate` maps to `0` so replicas share identical SR noise.
     - `Partial` raises `RuntimeError` because weights must be reduced before stepping.
@@ -441,7 +348,6 @@ def extract_dtensor_shard_coord(param: Any) -> tuple[int, ...]:
     placements = getattr(param, "placements", None)
     if mesh is None or placements is None:
         return ()
-
     coords: list[int] = []
     for dim_idx, placement in enumerate(placements):
         cls_name = type(placement).__name__
@@ -477,8 +383,6 @@ def extract_dtensor_shard_coord(param: Any) -> tuple[int, ...]:
         else:
             coords.append(0)
     return tuple(coords)
-
-
 __all__ = [
     "DELTA_MODE_SIGNED_ULP_MOD16",
     "_contiguous_stride",

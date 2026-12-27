@@ -1,29 +1,13 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Internal parameter-grouping helpers extracted from `zipsr_adamw.grouping`."""
-
 from __future__ import annotations
-
 import fnmatch
 import re
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
-
 import torch
 import torch.nn as nn
-
 from .grouping_policy import (
     CONV_MODULES as _CONV_MODULES,
 )
@@ -46,14 +30,9 @@ from .grouping_policy import (
     name_matches_segments as _name_matches_patterns,
 )
 from .primitives import unwrap_local as _unwrap_local
-
-
 def _grp_consts():
     from .. import grouping as _g
-
     return _g
-
-
 def _rule_matches_name(name: str, rule: Any) -> bool:
     pat, kind = str(rule.pattern), rule.match_kind
     if kind == "regex" or (kind == "auto" and pat.startswith("re:")):
@@ -63,8 +42,6 @@ def _rule_matches_name(name: str, rule: Any) -> bool:
     if kind == "prefix" or (kind == "auto" and pat.endswith(".")):
         return name.startswith(pat)
     return name == pat or name.startswith(pat + ".") or _name_matches_patterns(name, (pat,))
-
-
 def _coerce_override_rules(
     lr_rules: (Sequence[Any] | Mapping[str, Any] | None),
     param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
@@ -102,17 +79,11 @@ def _coerce_override_rules(
                     f"lr_rules entry must be ParamOverrideRule or mapping, got {type(item).__name__}"
                 )
     return rules
-
-
 def _match_first_rule(name: str, rules: Sequence[Any]) -> Any:
     return next((r for r in rules if _rule_matches_name(name, r)), None)
-
-
 def _maybe_promote_fp32(p: nn.Parameter, *, promote_dtypes: bool) -> None:
     if promote_dtypes and p.is_floating_point() and p.dtype != torch.float32:
         p.data = p.data.to(dtype=torch.float32)
-
-
 def _apply_override_rule(
     name: str,
     p: torch.Tensor,
@@ -163,8 +134,6 @@ def _apply_override_rule(
             f"on safety-protected parameter {name!r}"
         )
     return eff_lr, eff_lr_key, eff_wd, eff_betas, eff_eps, eff_mode, is_fp32_state, is_exempt
-
-
 def _build_groups_from_named_params(
     named_params: Iterable[tuple[str, torch.Tensor]],
     emb_ids: set[int],
@@ -194,7 +163,6 @@ def _build_groups_from_named_params(
     profile: ArchProfile | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     from .grouping_policy import normalize_emb_state_mode
-
     prof = _grp_consts()._DEFAULT_PROF if profile is None else profile
     canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(
         emb_state_mode, emb_state_fp32=emb_state_fp32
@@ -204,7 +172,6 @@ def _build_groups_from_named_params(
     seen_ids: set[int] = set()
     base_betas = (float(betas[0]), float(betas[1]))
     base_eps, base_wd = float(eps), float(weight_decay)
-
     for name, p in named_params:
         pid = id(p)
         if not p.requires_grad or pid in seen_ids:
@@ -315,7 +282,6 @@ def _build_groups_from_named_params(
         bucket = buckets.setdefault(key, ([], [], eff_lr))
         bucket[0].append(p)
         bucket[1].append(str(name))
-
     quant_groups: list[dict[str, Any]] = []
     fp32_groups: list[dict[str, Any]] = []
     for (
@@ -357,8 +323,6 @@ def _build_groups_from_named_params(
             grp["mode"] = eff_mode
         (fp32_groups if is_fp32_grp else quant_groups).append(grp)
     return quant_groups, fp32_groups
-
-
 def _check_fp32_non_emb_2d_guard(
     groups: Sequence[Mapping[str, Any]],
     *,

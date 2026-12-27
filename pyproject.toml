@@ -138,7 +138,7 @@ omit = [
     "src/zipsr_adamw/kernels/step_device.py",
     "src/zipsr_adamw/kernels/triton_v3.py",
     "src/zipsr_adamw/kernels/emb_rowv.py",
-    "src/zipsr_adamw/kernels/muon_int8.py",
+    "src/zipsr_adamw/integrations/muon_int8_triton.py",
     "src/zipsr_adamw/sync/dirty_requant_triton.py",
     "src/zipsr_adamw/sync/signed_delta_coalesce.py",
 ]

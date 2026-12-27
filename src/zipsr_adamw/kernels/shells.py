@@ -1,28 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Three addressing shells (`Single`, `MultiTensor`, `MoE3D` + `MXFP8Dual`) over the single core.
-
 All shells call `step_device._zipsr_adamw_block_step_device` with `tl.constexpr EPILOGUE`.
 `EPILOGUE_DIRTY_XOR_DELTA = 4` supports `Single` & `MultiTensor` (BF16 modes 1/2/3, `m_codebook="nf4"`); `MoE3D` is fail-closed.
 """
-
 from __future__ import annotations
-
 from typing import Any
-
 import torch
-
 from ..quant import ADAMW4BIT_BLOCK_SIZE
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
 from .step_device import (
@@ -35,27 +18,20 @@ from .step_device import (
     _swizzle_32_4_4_idx,
     _zipsr_adamw_block_step_device,
 )
-
 _VALID_EPILOGUES: frozenset[int] = frozenset(
     {EPILOGUE_NONE, EPILOGUE_FP8_MXFP8, EPILOGUE_TARGET_EMA, EPILOGUE_MONITOR, EPILOGUE_DIRTY_XOR_DELTA}
 )  # fmt: skip
-
-
 def check_epilogue_supported(epilogue: int) -> None:
     """Validate `epilogue` constant (`0..4`)."""
     ep = int(epilogue)
     if ep not in _VALID_EPILOGUES:
         raise ValueError(f"Unsupported EPILOGUE={ep}; expected one of {sorted(_VALID_EPILOGUES)}.")
-
-
 @_triton_jit
 def _compute_bias_correction_rt(step_f, b1_f, b2_f):
     b1_pow = tl.where(b1_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
     b2_pow = tl.where(b2_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b2_f, 1e-30))), 0.0)
     bc1_f = tl.maximum(1.0 - b1_pow, 1e-30)
     return bc1_f, 1.0 / bc1_f, tl.rsqrt(tl.maximum(1.0 - b2_pow, 1e-30))
-
-
 @_triton_jit
 def _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR: tl.constexpr, HAS_LR_SCALE: tl.constexpr):  # fmt: skip
     flt_max_f: tl.constexpr = 3.4028234663852886e38
@@ -72,8 +48,6 @@ def _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR: tl.constexpr, H
         & (eff_lr_f == eff_lr_f) & (eff_lr_f >= 0.0) & (tl.abs(eff_lr_f) < flt_max_f)
     )  # fmt: skip
     return do_step, eff_lr_f
-
-
 @_triton_jit
 def _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum):  # fmt: skip
     if mon_valid_sum > 0.0:
@@ -85,8 +59,6 @@ def _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_c
         tl.atomic_add(monitor_cnt_ptr + 8, 1.0)
         tl.atomic_add(monitor_row_ptr + 11, mon_rho_sum / mon_valid_sum)
         tl.atomic_add(monitor_cnt_ptr + 11, 1.0)
-
-
 @_triton_jit
 def zipsr_single_shell_kernel(
     p_ptr, g_ptr, m_q_ptr, m_scale_ptr, v_q_ptr, v_scale_ptr, kahan_ptr, packed_tbl_ptr,
@@ -128,12 +100,10 @@ def zipsr_single_shell_kernel(
         one_m_tau_f = 1.0 - tau_f
     else:
         tau_f, valid_tau, one_m_tau_f = tl.full((), 0.0, dtype=tl.float32), False, tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
-
     nonzero_lr, eps_f = eff_lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - eff_lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
     inv_lr_f = 1.0 / tl.maximum(eff_lr_f, 1e-8)
-
     blk0_64 = (tl.zeros((), dtype=tl.int64) + tl.program_id(axis=0)) * BLOCKS_PER_PROGRAM
     n_blk_64 = (tl.zeros((), dtype=tl.int64) + n_elements) // 128
     n_cols_64 = (tl.zeros((), dtype=tl.int64) + n_cols) if (EPILOGUE == 1 and (FP8_SUBMODE == 1 or (SWIZZLE_32_4_4 and (FP8_SUBMODE == 0 or FP8_SUBMODE == 3)))) else tl.full((), 1, dtype=tl.int64)  # fmt: skip
@@ -148,7 +118,6 @@ def zipsr_single_shell_kernel(
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
     dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
-
     for b_iter in range(BLOCKS_PER_PROGRAM):
         blk_id_64 = blk0_64 + b_iter
         if blk_id_64 < n_blk_64:
@@ -181,13 +150,10 @@ def zipsr_single_shell_kernel(
                 mon_flip_sum += m_flip
                 mon_valid_sum += m_val
                 mon_rho_sum += m_rho
-
     if EPILOGUE == 1 and FP8_SUBMODE == 2 and HAS_AMAX_OUT:
         tl.atomic_max(amax_out_ptr, cta_amax.to(tl.int32, bitcast=True))
     if EPILOGUE == 3:
         _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
-
-
 @_triton_jit
 def _zipsr_mt_cap_prep_kernel(
     step_ptrs_ptr, n_tensors, lr_ptr, lr_val, beta1, beta2, cap_scalars_ptr,
@@ -220,8 +186,6 @@ def _zipsr_mt_cap_prep_kernel(
         m = idx < n_tensors
         ptrs = tl.load(step_ptrs_ptr + idx, mask=m, other=s0_i64).to(tl.pointer_type(tl.float32))
         tl.store(ptrs, tl.load(ptrs, mask=m, other=0.0).to(tl.float32) + 1.0, mask=m)
-
-
 @_triton_jit
 def zipsr_multitensor_shell_kernel(
     p_ptrs_ptr, g_ptrs_ptr, mq_ptrs_ptr, ms_ptrs_ptr, vq_ptrs_ptr, vs_ptrs_ptr,
@@ -256,7 +220,6 @@ def zipsr_multitensor_shell_kernel(
         step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
     if not ((lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)):
         return
-
     pid = tl.program_id(axis=0)
     if UNIFORM_CTAS_PER_TENSOR:
         t_idx = pid // UNIFORM_CTAS_PER_TENSOR
@@ -270,7 +233,6 @@ def zipsr_multitensor_shell_kernel(
         t_idx, cta_start = t_lo, tl.load(cta_starts_ptr + t_lo)
     n_blk_64 = tl.load(n_blks_ptr + t_idx).to(tl.int64)
     blk0_64 = (pid - cta_start).to(tl.int64) * BLOCKS_PER_PROGRAM
-
     p_ptr = tl.load(p_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16 if P_IS_BF16 else tl.float32))  # fmt: skip
     g_ptr = tl.load(g_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16 if G_IS_BF16 else tl.float32))  # fmt: skip
     m_q_ptr = tl.load(mq_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint8))
@@ -280,20 +242,17 @@ def zipsr_multitensor_shell_kernel(
     kahan_ptr = tl.load(kahan_ptrs_ptr + t_idx).to(tl.pointer_type(tl.int8))
     seed_u64 = tl.load(seeds_ptr + t_idx).to(tl.int64).to(tl.uint64)
     weight_decay = tl.load(wds_ptr + t_idx)
-
     b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
     one_m_b1, one_m_b2 = 1.0 - b1_f, 1.0 - b2_f
     nonzero_lr, eps_f = lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
     inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
-
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
     dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
-
     for b_iter in range(BLOCKS_PER_PROGRAM):
         blk_id_64 = blk0_64 + b_iter
         if blk_id_64 < n_blk_64:
@@ -332,11 +291,8 @@ def zipsr_multitensor_shell_kernel(
                 mon_flip_sum += m_flip
                 mon_valid_sum += m_val
                 mon_rho_sum += m_rho
-
     if EPILOGUE == 3:
         _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
-
-
 @_triton_jit
 def zipsr_moe3d_shell_kernel(
     p_ptr, g_ptr, m_q_ptr, m_scale_ptr, v_q_ptr, v_scale_ptr, kahan_ptr,
@@ -373,24 +329,20 @@ def zipsr_moe3d_shell_kernel(
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
     inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
-
     orig_e_id = tl.load(expert_id_map_ptr + e_id).to(tl.int64) if HAS_EXPERT_ID_MAP else e_id
     pg_e_id = orig_e_id if (SPARSE_PG_INDEXING and HAS_EXPERT_ID_MAP) else e_id
     expert_seed_u64 = base_seed_u64.to(tl.uint64) ^ (orig_e_id.to(tl.uint64) * 0x9E3779B97F4A7C15)
     step_u64 = t_e_i64.to(tl.uint64)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
-
     e_numel, b_per_e = expert_numel.to(tl.int64), blocks_per_expert.to(tl.int64)
     p_e_ptr, g_e_ptr = p_ptr + pg_e_id * e_numel, g_ptr + pg_e_id * e_numel
     mq_e_ptr, vq_e_ptr = m_q_ptr + e_id * b_per_e * 64, v_q_ptr + e_id * b_per_e * 64
     ms_e_ptr, vs_e_ptr = m_scale_ptr + e_id * b_per_e, v_scale_ptr + e_id * b_per_e
     k_e_ptr = kahan_ptr + e_id * e_numel
-
     blk0 = tl.program_id(axis=1).to(tl.int64) * BLOCKS_PER_PROGRAM
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
-
     for b_iter in range(BLOCKS_PER_PROGRAM):
         blk_id_64 = blk0 + b_iter
         if blk_id_64 < b_per_e:
@@ -417,11 +369,8 @@ def zipsr_moe3d_shell_kernel(
                 mon_flip_sum += m_flip
                 mon_valid_sum += m_val
                 mon_rho_sum += m_rho
-
     if EPILOGUE == 3:
         _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
-
-
 @_triton_jit
 def zipsr_mxfp8_dual_shell_kernel(
     p_ptr, g_ptr, m_q_ptr, m_scale_ptr, v_q_ptr, v_scale_ptr, kahan_ptr,
@@ -442,7 +391,6 @@ def zipsr_mxfp8_dual_shell_kernel(
     r0, c0 = pid_r * 32, pid_c * 128
     n_rows_64, n_cols_64 = tl.zeros((), dtype=tl.int64) + n_rows, tl.zeros((), dtype=tl.int64) + n_cols  # fmt: skip
     n_blk_per_row = n_cols_64 // 128
-
     b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
     one_m_b1, one_m_b2 = 1.0 - b1_f, 1.0 - b2_f
     if CAPTURED_STEP:
@@ -456,13 +404,11 @@ def zipsr_mxfp8_dual_shell_kernel(
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
     inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
-
     offs_32, offs_128, offs_64 = tl.arange(0, 32), tl.arange(0, 128), tl.arange(0, 64)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64)
     dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
     dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
-
     for ri in range(32):
         row = r0 + ri
         blk_id_64, elem_base = row * n_blk_per_row + pid_c, row * n_cols_64 + c0
@@ -482,7 +428,6 @@ def zipsr_mxfp8_dual_shell_kernel(
             CAPTURED_TENSORS=CAPTURED_STEP, ALWAYS_RT_FIRST=False, SWIZZLE_32_4_4=SWIZZLE_32_4_4,
             CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
         )  # fmt: skip
-
     tl.debug_barrier()
     tile_r, tile_c = r0 + offs_32, c0 + offs_128
     w_t = tl.trans(tl.load(p_ptr + tile_r[:, None] * n_cols_64 + tile_c[None, :]).to(tl.float32))
@@ -498,16 +443,10 @@ def zipsr_mxfp8_dual_shell_kernel(
         tl.store(col_scale_ptr + tile_c * (n_rows_64 // 32) + pid_r, e8m0_c)
     else:
         tl.store(col_scale_ptr + pid_r * n_cols_64 + tile_c, e8m0_c)
-
-
 _HAS_TRITON_OP = hasattr(torch.library, "triton_op") and hasattr(torch.library, "wrap_triton")
 _HAS_CUSTOM_OP = hasattr(torch.library, "custom_op")
-
-
 def _wrap_launch(kernel_fn: Any) -> Any:
     return torch.library.wrap_triton(kernel_fn) if _HAS_TRITON_OP else kernel_fn
-
-
 def _build_extra_launch_kw(
     num_warps: int, num_stages: int, maxnreg: int, waves_per_eu: int, launch_pdl: bool = False
 ) -> dict[str, Any]:  # fmt: skip
@@ -519,8 +458,6 @@ def _build_extra_launch_kw(
     if launch_pdl:
         extra_kw["launch_pdl"] = True
     return extra_kw
-
-
 def _step_single_impl(
     p: torch.Tensor, g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
     v_q: torch.Tensor, v_scale: torch.Tensor, kahan: torch.Tensor, lr_scale_t: torch.Tensor,
@@ -546,8 +483,6 @@ def _step_single_impl(
         EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook, CAUTIOUS_MAX_SCALE=cautious_max_scale,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
-
-
 def _step_single_captured_impl(
     p: torch.Tensor, g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
     v_q: torch.Tensor, v_scale: torch.Tensor, kahan: torch.Tensor, lr_scale_t: torch.Tensor,
@@ -575,8 +510,6 @@ def _step_single_captured_impl(
         CAUTIOUS_MAX_SCALE=cautious_max_scale,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
-
-
 def _step_moe3d_captured_impl(
     p_2d: torch.Tensor, g_2d: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
     v_q: torch.Tensor, v_scale: torch.Tensor, kahan_arg: torch.Tensor,
@@ -606,8 +539,6 @@ def _step_moe3d_captured_impl(
         CAUTIOUS_MAX_SCALE=cautious_max_scale,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
-
-
 def _register_triton_or_custom_op(specs: list[tuple[str, Any, tuple[str, ...], Any]]) -> str:
     ns = getattr(torch.ops, "zipsr_adamw", None)
     if all(hasattr(ns, name.split("::", 1)[1]) for name, _, _, _ in specs):
@@ -628,8 +559,6 @@ def _register_triton_or_custom_op(specs: list[tuple[str, Any, tuple[str, ...], A
         except Exception:
             pass
     return "eager"
-
-
 _SINGLE_MUT = ("p", "m_q", "m_scale", "v_q", "v_scale", "kahan")
 _MOE_MUT = ("p_2d", "m_q", "m_scale", "v_q", "v_scale", "kahan_arg", "monitor_row", "monitor_cnt")
 _TRITON_OP_MODE: str = _register_triton_or_custom_op(
@@ -643,7 +572,6 @@ _MOE3D_CUSTOM_OP_MODE: str = _register_triton_or_custom_op(
         ("zipsr_adamw::step_moe3d_captured", _step_moe3d_captured_impl, _MOE_MUT, lambda p_2d, g_2d, m_q, m_scale, v_q, v_scale, kahan_arg, active_mask, expert_steps, id_map_arg, lr_scale_t, lr_t, packed_tbl, sqrt_pair_u64, monitor_row, monitor_cnt, expert_numel, blocks_per_expert, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed_i64, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, has_active_mask, has_lr_scale, has_monitor, philox_rounds, lut_cache_mod, num_warps, num_stages, maxnreg=-1, waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0: None),
     ]
 )  # fmt: skip
-
 __all__ = [
     "_MOE3D_CUSTOM_OP_MODE",
     "_TRITON_OP_MODE",

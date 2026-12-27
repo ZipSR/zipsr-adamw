@@ -34,7 +34,7 @@ from zipsr_adamw.sync.bridges import (
     encode_sglang_sparse_named_tensors,
     sglang_zipsr_sparse_weight_loader,
 )
-from zipsr_adamw.sync.bucket import (
+from zipsr_adamw.sync.bridges import (
     FlattenedTensorMetadata,
     ZipSRFlattenedTensorBucket,
     pack_flattened_bucket_payloads,

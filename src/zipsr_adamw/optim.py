@@ -1,30 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Clean-room ZipSR-AdamW optimizer (`Schema v2`, `capturable`, HSDP SR seeds, Triton v3)."""
-
 from __future__ import annotations
-
 import math
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any
-
 import torch
 import torch.nn as nn
 from torch.optim import Optimizer
-
 from .core.config import (
     KernelConfig,
     MoEConfig,
@@ -126,21 +110,15 @@ from .kernels.triton_v3 import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
-
 __all__ = [
     "SUPPORTED_MODES", "ZIPSRSynthAdamW", "ZIPSR_STATE_SCHEMA_VERSION", "ZipSRAdamW",
     "_MODE_TO_INT", "_REQUIRED_META_KEYS", "_STATE_KEY_EXPECTED_DTYPES",
     "_apply_cautious_block128", "_is_zero_lr", "_unwrap_local", "_validate_group_hparams",
     "migrate_v1_state_dict",
 ]  # fmt: skip
-
-
 _UNSET: Any = object()
-
-
 class ZipSRAdamW(Optimizer):
     """Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`Schema v2`)."""
-
     def __init__(
         self,
         params: nn.Module | Iterable[torch.Tensor] | Iterable[tuple[str, torch.Tensor]] | Iterable[dict[str, Any]],
@@ -254,7 +232,6 @@ class ZipSRAdamW(Optimizer):
         self.expert_chunked_3d, self.lazy_expert_step = m_cfg.expert_chunked_3d, m_cfg.lazy_expert_step  # fmt: skip
         self.cold_wd_policy: str = validate_cold_wd_policy(m_cfg.cold_wd_policy)
         self._active_expert_masks: dict[int, torch.Tensor] = {}
-
         self._warned_non_multiple_ids: set[int] = set()
         self.warn_non_multiple = str(warn_non_multiple)
         self._odd_dim_fp32_fallback_map: dict[int, tuple[str, int]] = {}
@@ -274,7 +251,6 @@ class ZipSRAdamW(Optimizer):
         self._plugin_scalar_bufs: dict[Any, Any] = {}
         eff_kb = kernel_backend if kernel_backend is not None else (k_cfg.backend if kernel is not None else None)  # fmt: skip
         init_kernel_backend_state(self, eff_kb)
-
         resolved_params, warned = resolve_init_param_groups(
             params, lr=lr, weight_decay=eff_wd, betas=betas, eps=eps,
             emb_state_fp32=self.emb_state_fp32, emb_state_mode=self.emb_state_mode,
@@ -294,7 +270,6 @@ class ZipSRAdamW(Optimizer):
         emit_startup_summary(
             self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary)
         )
-
     def _policy_kw(self, p_local: torch.Tensor, group: dict[str, Any] | None) -> dict[str, Any]:
         return {
             "eff_mode": self._effective_weight_mode(p_local, group),
@@ -302,7 +277,6 @@ class ZipSRAdamW(Optimizer):
             "eco_ef_gain": self.eco_ef_gain,
             "eco_ef_cap": self.eco_ef_cap,
         }
-
     def _rebuild_param_index_cache(self) -> None:
         cache: dict[int, tuple[dict[str, Any], int, int]] = {}
         global_idx = 0
@@ -311,7 +285,6 @@ class ZipSRAdamW(Optimizer):
                 cache[id(p)] = (group, local_idx, global_idx)
                 global_idx += 1
         self._param_index_cache = cache
-
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         has_named_groups = any("param_names" in g for g in self.param_groups)
         pg_in = dict(param_group)
@@ -334,7 +307,6 @@ class ZipSRAdamW(Optimizer):
         self._mt_cache.clear()
         self._plugin_mt_handles.clear()
         self._plugin_scalar_bufs.clear()
-
     def _build_meta(self) -> dict[str, Any]:
         return build_state_meta(
             mode=self.mode, block_size=self.block_size, philox_rounds=self.philox_rounds,
@@ -345,17 +317,13 @@ class ZipSRAdamW(Optimizer):
             expert_chunked_3d=self.expert_chunked_3d,
             cautious_max_scale=self.cautious_max_scale, fp32_island_cautious=self.fp32_island_cautious,
         )  # fmt: skip
-
     def _validate_meta(self, meta: dict[str, Any]) -> None:
         validate_state_meta(meta, self._build_meta(), expert_chunked_3d=self.expert_chunked_3d)
-
     def _validate_state_tensor_dtypes(self, state_map: dict[Any, dict[str, Any]]) -> None:
         validate_state_tensor_dtypes(state_map)
-
     def flush_lazy_wd(self) -> int:
         """Alias for `flush_lazy_expert_decay()`."""
         return self.flush_lazy_expert_decay()
-
     def state_dict(self) -> dict[str, Any]:
         """Return Schema v2 `state_dict` preserving exact dtypes and flushing pending lazy WD."""
         if self.lazy_expert_step and self.cold_wd_policy == "lazy_exact":
@@ -366,7 +334,6 @@ class ZipSRAdamW(Optimizer):
                     self.flush_lazy_expert_decay()
                     break
         return serialize_state_dict(self, super().state_dict())
-
     def load_state_dict(
         self, state_dict: dict[str, Any], *, load_hparams: bool = True, strict_meta: bool = True,
         allow_dcp_stripped: bool = True, _map_device: torch.device | None = None,
@@ -382,7 +349,6 @@ class ZipSRAdamW(Optimizer):
         )
         self._plugin_mt_handles.clear()
         self._plugin_scalar_bufs.clear()
-
     def switch_mode(self, mode: str) -> dict[str, Any]:
         """Hot-switch quantized BF16 mode between `'bf16_sr_noeco'` and `'bf16_int8_kahan'`."""
         allowed = ("bf16_sr_noeco", "bf16_int8_kahan")
@@ -430,7 +396,6 @@ class ZipSRAdamW(Optimizer):
         self._plugin_mt_handles.clear()
         self._fp32_state_decision_cache.clear()
         return {"from_mode": from_mode, "to_mode": mode, "kahan_allocated": k_alloc, "kahan_freed": k_freed, "skipped_fp32": skipped_fp32, "skipped_override": skipped_ovr}  # fmt: skip
-
     def register_plugin(self, plugin: ZipSRPlugin) -> None:
         if not isinstance(plugin, ZipSRPlugin):
             raise TypeError(f"Expected a ZipSRPlugin instance, got {type(plugin).__name__}")
@@ -442,16 +407,13 @@ class ZipSRAdamW(Optimizer):
             prev.on_detach(self)
         self._plugins[pname] = plugin
         plugin.on_attach(self)
-
     def unregister_plugin(self, name: str) -> ZipSRPlugin | None:
         plugin = self._plugins.pop(str(name), None)
         if plugin is not None:
             plugin.on_detach(self)
         return plugin
-
     def get_plugin(self, name: str) -> ZipSRPlugin | None:
         return self._plugins.get(str(name))
-
     def set_active_expert_mask(self, param: torch.Tensor, mask: torch.Tensor | None) -> None:
         """Supply per-expert bool/uint8 mask or `tokens_per_expert` counts to skip grad scans."""
         if mask is None:
@@ -460,7 +422,6 @@ class ZipSRAdamW(Optimizer):
         if not isinstance(mask, torch.Tensor):
             raise TypeError(f"active_expert_mask must be a torch.Tensor or None, got {type(mask).__name__}")  # fmt: skip
         self._active_expert_masks[id(param)] = mask
-
     def flush_lazy_expert_decay(self) -> int:
         """Flush closed-form cold-expert weight decay catch-up before eval or checkpoint save."""
         total = 0
@@ -471,19 +432,16 @@ class ZipSRAdamW(Optimizer):
                     if st is not None:
                         total += flush_lazy_expert_decay_state(p, st)
         return total
-
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear native gradients and release controller transient FP32 buffers."""
         super().zero_grad(set_to_none=set_to_none)
         if self._step_controller is not None:
             self._step_controller.release_transient_grads(clear_native_grads=set_to_none)
-
     def _effective_weight_mode(self, p_local: torch.Tensor, group: dict[str, Any] | None = None) -> int:  # fmt: skip
         if p_local.dtype != torch.bfloat16:
             return WEIGHT_MODE_FP32_MASTER
         g_mode = group.get("mode") if group is not None else None
         return _MODE_TO_INT[str(g_mode)] if g_mode is not None else self.weight_mode
-
     def _should_use_moe3d(self, p: torch.Tensor, group: dict[str, Any]) -> bool:
         if not self.expert_chunked_3d:
             return False
@@ -497,7 +455,6 @@ class ZipSRAdamW(Optimizer):
                 warnings.warn(f"MoE3D expert-chunked state requires Shard(0) along expert dim 0, got {p.placements!r}; falling back to dense/FP32 per-shard state.", UserWarning, stacklevel=3)  # fmt: skip
             return False
         return bool(group["is_moe_grouped"]) if "is_moe_grouped" in group else True
-
     def _should_use_fp32_state(self, p: torch.Tensor, group: dict[str, Any]) -> bool:
         pid = id(p)
         is_registered = pid in self._param_index_cache
@@ -526,12 +483,10 @@ class ZipSRAdamW(Optimizer):
         if is_registered:
             self._fp32_state_decision_cache[pid] = decision
         return decision
-
     def _should_apply_cautious(self, p: torch.Tensor, group: dict[str, Any]) -> bool:
         if not self.use_cautious or bool(group.get("cautious_exempt", False)) or id(p) in self.exempt_cautious_param_ids:  # fmt: skip
             return False
         return not (self.cautious_2d_only and _unwrap_local(p).ndim < 2)
-
     def _derive_seed(self, p: torch.Tensor, group: dict[str, Any], p_idx: int, global_p_idx: int, step_int: int) -> int:  # fmt: skip
         names = group.get("param_names")
         fqn = names[p_idx] if (names is not None and p_idx < len(names)) else f"p{global_p_idx}"
@@ -539,7 +494,6 @@ class ZipSRAdamW(Optimizer):
         if shard_coord or self.global_seed != 0:
             return derive_hsdp_sr_seed(self.global_seed, step_int, fqn, shard_coord)
         return compute_ddp_sr_step_seed(step_int, global_p_idx, rank=self.rank, sharded_optimizer=self.sharded_optimizer)  # fmt: skip
-
     def _init_param_state(self, p: torch.Tensor, group: dict[str, Any], *, use_fp32_state: bool, capturable: bool) -> dict[str, Any]:  # fmt: skip
         return init_param_state(
             p, group, use_fp32_state=use_fp32_state, capturable=capturable,
@@ -547,7 +501,6 @@ class ZipSRAdamW(Optimizer):
             block_size=self.block_size, state_format=self.state_format,
             use_moe3d=self._should_use_moe3d(p, group), use_emb_rowv=should_use_emb_rowv(self, p, group),
         )  # fmt: skip
-
     def _writeback_bf16_policy(
         self, p_local: torch.Tensor, w_flat: torch.Tensor, upd: torch.Tensor, m_new: torch.Tensor,
         g_flat: torch.Tensor, den: torch.Tensor, st: dict[str, Any], *,
@@ -560,7 +513,6 @@ class ZipSRAdamW(Optimizer):
             base_seed=base_seed, step_counter=step_counter, lr_sc_dev=lr_sc_dev,
             **{**self._policy_kw(p_local, None), "eff_mode": eff_mode},
         )  # fmt: skip
-
     def _step_fp32_state_param(
         self, p_local: torch.Tensor, g_local: torch.Tensor, st: dict[str, Any], *,
         lr: float | torch.Tensor, b1: float, b2: float, eps: float, wd: float, capturable: bool,
@@ -573,7 +525,6 @@ class ZipSRAdamW(Optimizer):
             lr_scale=lr_scale, cautious_max_scale=self.cautious_max_scale,
             **self._policy_kw(p_local, group),
         )  # fmt: skip
-
     def _step_quant_cpu_or_eager(
         self, p_local: torch.Tensor, g_local: torch.Tensor, st: dict[str, Any], *,
         lr: float | torch.Tensor, b1: float, b2: float, eps: float, wd: float, base_seed: int,
@@ -587,17 +538,14 @@ class ZipSRAdamW(Optimizer):
             lr_scale=lr_scale, cautious_max_scale=self.cautious_max_scale,
             **self._policy_kw(p_local, group),
         )  # fmt: skip
-
     def _flush_fp32_foreach_bucket(self, items: list[dict[str, Any]]) -> None:
         flush_fp32_foreach_bucket(items, philox_rounds=self.philox_rounds)
-
     def _build_or_get_mt_bucket(self, topo_key: tuple[Any, ...], items: list[dict[str, Any]], *, blocks_per_program: int | None = None) -> dict[str, Any]:  # fmt: skip
         bpp = self.blocks_per_program if blocks_per_program is None else blocks_per_program
         bucket, built_new = build_or_get_mt_bucket(self._mt_cache, self._mt_cache_max_entries, topo_key, items, blocks_per_program=bpp)  # fmt: skip
         if built_new:
             self._mt_cache_builds += 1
         return bucket
-
     def _get_or_init_state(self, p: torch.Tensor, group: dict[str, Any], *, use_fp32_state: bool, capturable: bool) -> tuple[dict[str, Any], bool]:  # fmt: skip
         st = self.state.get(p)
         if st is None or "step" not in st:
@@ -610,7 +558,6 @@ class ZipSRAdamW(Optimizer):
             self.state[p] = st
             return st, True
         return st, False
-
     def _step_one_param(
         self, p: torch.Tensor, group: dict[str, Any], p_idx: int, global_p_idx: int, *,
         grad_override: torch.Tensor | None = None, lr_scale: torch.Tensor | None = None,
@@ -666,7 +613,6 @@ class ZipSRAdamW(Optimizer):
             triton_launch_kwargs(p_local.device, num_warps=self.triton_num_warps, num_stages=self.triton_num_stages, maxnreg=self.triton_maxnreg)  # fmt: skip
         self._step_quant_cpu_or_eager(p_local, g_local, st, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd, base_seed=base_seed, capturable=capturable, use_cautious=use_cautious, lr_scale=lr_scale, group=group)  # fmt: skip
         record_optimizer_step_stats(self.monitor, step=active_monitor_step(self), st=st, lr_scale=lr_scale)  # fmt: skip
-
     def step_single_param(self, param: torch.Tensor, *, grad_override: torch.Tensor | None = None, lr_scale: torch.Tensor | None = None) -> None:  # fmt: skip
         """Update a single parameter in O(1) via cached index map (`step_in_backward=True`)."""
         while self._pending_step_fences:
@@ -682,7 +628,6 @@ class ZipSRAdamW(Optimizer):
             if not self._monitor_step_begun:
                 begin_opt_monitor(self)
             self._step_one_param(param, group, local_idx, global_idx, grad_override=grad_override, lr_scale=lr_scale)  # fmt: skip
-
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         """Perform a single optimization step following the standard PyTorch `Optimizer` contract."""
         loss = None
@@ -779,7 +724,6 @@ class ZipSRAdamW(Optimizer):
                     _plugin.on_step_post(self, step_ctx)
             flush_odd_dim_fp32_summary(self)
         return loss
-
     def step_with_probe(self, closure: Callable[[], Any] | None = None) -> dict[str, Any]:
         """Run `step(closure)` and return lightweight state telemetry (unwrapping DTensor)."""
         loss = self.step(closure=closure)
@@ -789,6 +733,4 @@ class ZipSRAdamW(Optimizer):
             "state_bytes": ps[2], "num_odd_dim_fp32_fallback": ps.num_odd_dim_fp32_fallback,
             "odd_dim_fp32_fallback_bytes": ps.odd_dim_fp32_fallback_bytes,
         }  # fmt: skip
-
-
 ZIPSRSynthAdamW = ZipSRAdamW

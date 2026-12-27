@@ -1,27 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Parameter grouping consumer backed by declarative `core.grouping_policy` (`R5`)."""
-
 from __future__ import annotations
-
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
-
 import torch
 import torch.nn as nn
-
 from .core.grouping_policy import CONV_MODULES as _CONV_MODULES  # noqa: F401
 from .core.grouping_policy import (
     ArchProfile,
@@ -44,7 +28,6 @@ from .core.grouping_policy import is_conv_param_name as _is_conv_param_name  # n
 from .core.grouping_policy import is_norm_param_name as _is_norm_param_name
 from .core.grouping_policy import name_matches_exempt_cautious as _name_matches_exempt_cautious
 from .core.grouping_policy import name_matches_segments as _name_matches_patterns
-
 _DEFAULT_PROF = get_arch_profile("default")
 _VALID_OVERRIDE_MODES: frozenset[str] = frozenset(
     {"fp32_master", "bf16_sr_noeco", "bf16_int8_kahan", "bf16_rtn_eco050"}
@@ -80,12 +63,9 @@ _RESERVED_GROUP_KEYS: frozenset[str] = frozenset(
         "emb_row_v_int8_m",
     }  # fmt: skip
 )
-
-
 @dataclass(frozen=True, slots=True)
 class ParamOverrideRule:
     """First-match-wins per-parameter hyperparameter override preserving ZipSR safety tags."""
-
     pattern: str
     lr: float | None = None
     lr_scale: float | None = None
@@ -97,7 +77,6 @@ class ParamOverrideRule:
     cautious_exempt: bool | None = None
     allow_1d_decay: bool = False
     match_kind: Literal["auto", "prefix", "glob", "regex"] = "auto"
-
     def __post_init__(self) -> None:
         if not str(self.pattern).strip():
             raise ValueError("ParamOverrideRule.pattern must be non-empty.")
@@ -130,23 +109,17 @@ class ParamOverrideRule:
             raise ValueError(
                 f"ParamOverrideRule({self.pattern!r}): invalid match_kind={self.match_kind!r}"
             )
-
-
 def match_exempt_cautious_names(
     names: Sequence[str], patterns: Sequence[str] | None = None
 ) -> set[str]:
     pats = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS if patterns is None else tuple(patterns)
     return {str(name) for name in names if _name_matches_exempt_cautious(str(name), pats)}
-
-
 def match_exempt_cautious_param_names(
     model: nn.Module, patterns: Sequence[str] | None = None
 ) -> set[str]:
     return match_exempt_cautious_names(
         [str(n) for n, _p in model.named_parameters(remove_duplicate=False)], patterns=patterns
     )
-
-
 def match_exempt_cautious_param_ids(
     model: nn.Module, patterns: Sequence[str] | None = None
 ) -> set[int]:
@@ -156,8 +129,6 @@ def match_exempt_cautious_param_ids(
         for n, p in model.named_parameters(remove_duplicate=False)
         if _name_matches_exempt_cautious(n, pats)
     }
-
-
 def promote_embeddings_and_norms_to_fp32(
     model: nn.Module,
     *,
@@ -234,8 +205,6 @@ def promote_embeddings_and_norms_to_fp32(
                 seen.add(pid)
                 _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
     return emb_ids, norm_ids
-
-
 def split_zipsr_named_params(
     named_parameters: Iterable[tuple[str, torch.Tensor]],
     *,
@@ -305,8 +274,6 @@ def split_zipsr_named_params(
         promote_ssm_conv_fp32=promote_ssm_conv_fp32, promote_norms=promote_norms, profile=prof,
     )  # fmt: skip
     return q_grps, f_grps, emb_ids, norm_ids
-
-
 def split_zipsr_param_groups(
     model: nn.Module,
     *,
@@ -361,8 +328,6 @@ def split_zipsr_param_groups(
     )  # fmt: skip
     _check_fp32_non_emb_2d_guard(q_grps + f_grps, max_ratio=max_fp32_non_emb_2d_ratio, action=fp32_guard_action)  # fmt: skip
     return q_grps, f_grps, emb_ids, norm_ids
-
-
 def tag_zipsr_param_groups(
     model: nn.Module,
     raw_groups: Sequence[dict[str, Any]],
@@ -379,7 +344,6 @@ def tag_zipsr_param_groups(
 ) -> list[dict[str, Any]]:
     """Tag user-supplied raw param groups with ZipSR safety metadata while preserving user keys."""
     from .core.runtime_hooks import get_param_name
-
     prof = _DEFAULT_PROF if profile is None else profile
     pats = (
         prof.cautious_exempt_tokens
@@ -418,8 +382,6 @@ def tag_zipsr_param_groups(
         tagged.extend(q_grps)
         tagged.extend(f_grps)
     return tagged
-
-
 __all__ = [
     "ArchProfile", "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS", "GroupingPolicy", "ParamOverrideRule",
     "get_arch_profile", "is_1d_norm_module", "is_adaln_module", "is_embedding_module",
@@ -429,8 +391,6 @@ __all__ = [
     "register_arch_profile", "split_zipsr_named_params", "split_zipsr_param_groups",
     "tag_zipsr_param_groups",
 ]  # fmt: skip
-
-
 from .core.grouping_helpers import (  # noqa: E402, F401
     _apply_override_rule,
     _build_groups_from_named_params,

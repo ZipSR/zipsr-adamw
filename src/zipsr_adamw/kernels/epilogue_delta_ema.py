@@ -1,27 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unified single-pass delta (`EPILOGUE=4`) and Target-EMA (`EPILOGUE=3`) epilogue launchers."""
-
 from __future__ import annotations
-
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
-
 import torch
-
 from ..core.config import validate_config_matrix
 from ..core.primitives import (
     is_dtensor,
@@ -35,9 +19,6 @@ from ..core.step_cpu import step_quant_cpu_or_eager
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DEFAULT_PHILOX_ROUNDS,
-    bf16_half_ulp_f32,
-    fp32_to_bf16_sr_u16,
-    philox4x32,
 )
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,
@@ -67,18 +48,14 @@ from .step_device import (
     EPILOGUE_TARGET_EMA,
     _pack_kahan_i8_sr_triton,
 )
-
 DELTA_MODE_OVERWRITE_U16: int = 0
 DELTA_MODE_XOR_U16: int = 1
 DELTA_MODE_MONO_TRIT_1ULP: int = 2
 _I32_MAX: int = (1 << 31) - 1
 _VALID_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
-
-
 @dataclass
 class DeltaBuffers:
     """Preallocated static buffers for CUDAGraph-safe bounded sparse delta emission."""
-
     idx_i32: torch.Tensor
     val_u16: torch.Tensor
     cursor_i32: torch.Tensor
@@ -86,21 +63,16 @@ class DeltaBuffers:
     max_entries: int
     cnt_b_u8: torch.Tensor | None = None
     e_base: int = 120
-
     def reset(self) -> None:
         self.cursor_i32.zero_()
         self.overflow_i32.zero_()
         if self.cnt_b_u8 is not None:
             self.cnt_b_u8.zero_()
-
     def read_count_and_overflow(self) -> tuple[int, bool]:
         return int(self.cursor_i32.item()), int(self.overflow_i32.item()) != 0
-
-
 @dataclass
 class MultiTensorDeltaBuffers:
     """Contiguous static slab for batched multi-tensor `EPILOGUE=4` sparse delta emission."""
-
     idx_slab_i32: torch.Tensor
     val_slab_u16: torch.Tensor
     slab_offsets_i64: torch.Tensor
@@ -112,7 +84,6 @@ class MultiTensorDeltaBuffers:
     slab_offsets_host: tuple[int, ...] = field(init=False, repr=False)
     caps_host: tuple[int, ...] = field(init=False, repr=False)
     _validated_ptrs: tuple[int, ...] = field(init=False, repr=False)
-
     def __post_init__(self) -> None:
         caps_exp = tuple(int(c) for c in self.max_entries_per_tensor)
         n_t = len(caps_exp)
@@ -148,19 +119,16 @@ class MultiTensorDeltaBuffers:
             int(self.cursors_i32.data_ptr()),
             int(self.overflows_i32.data_ptr()),
         )
-
     def reset(self) -> None:
         if self.counters_i32 is not None:
             self.counters_i32.zero_()
         else:
             self.cursors_i32.zero_()
             self.overflows_i32.zero_()
-
     def read_counts_and_overflows(self) -> tuple[list[int], list[bool]]:
         cnts = [int(x) for x in self.cursors_i32.tolist()]
         ovfs = [int(x) != 0 for x in self.overflows_i32.tolist()]
         return cnts, ovfs
-
     def slice_tensor_delta(self, tensor_idx: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
         n_t = len(self.max_entries_per_tensor)
         if tensor_idx < 0 or tensor_idx >= n_t:
@@ -171,8 +139,6 @@ class MultiTensorDeltaBuffers:
         ovf = (int(self.overflows_i32[tensor_idx].item()) != 0) or (cnt > cap)
         take = min(max(cnt, 0), cap)
         return self.idx_slab_i32[off : off + take], self.val_slab_u16[off : off + take], ovf
-
-
 def allocate_delta_buffers(
     max_entries: int,
     device: torch.device | str,
@@ -201,8 +167,6 @@ def allocate_delta_buffers(
         cnt_b_u8=cnt_b,
         e_base=int(e_base),
     )
-
-
 def allocate_multitensor_delta_buffers(
     max_entries_per_tensor: Sequence[int], device: torch.device | str
 ) -> MultiTensorDeltaBuffers:
@@ -228,15 +192,11 @@ def allocate_multitensor_delta_buffers(
         max_entries_per_tensor=caps,
         counters_i32=counters,
     )
-
-
 def _check_spec(t: torch.Tensor, nm: str, dev: torch.device, dt: torch.dtype, ne: int | None = None) -> None:  # fmt: skip
     if t.device != dev or t.dtype != dt or not t.is_contiguous():
         raise ValueError(f"{nm} must be contiguous {dt} on {dev}, got {t.dtype} on {t.device}.")
     if ne is not None and t.numel() != ne:
         raise ValueError(f"{nm} numel mismatch: got {t.numel()}, expected {ne}.")
-
-
 def _check_delta_buffers(bufs: DeltaBuffers, dev: torch.device) -> int:
     cap = int(bufs.max_entries)
     if cap < 0 or cap > _I32_MAX:
@@ -249,8 +209,6 @@ def _check_delta_buffers(bufs: DeltaBuffers, dev: torch.device) -> int:
     ):
         _check_spec(tt, tn, dev, dt, ne)
     return cap
-
-
 def _check_mt_delta_buffers(bufs: MultiTensorDeltaBuffers, dev: torch.device, n_tensors: int) -> None:  # fmt: skip
     if len(bufs.max_entries_per_tensor) != n_tensors:
         raise ValueError(
@@ -278,15 +236,11 @@ def _check_mt_delta_buffers(bufs: MultiTensorDeltaBuffers, dev: torch.device, n_
         raise ValueError(
             "MultiTensorDeltaBuffers tensor pointers changed after construction; allocate a new instance."
         )
-
-
 def _unwrap_check(t: torch.Tensor, name: str, allow_sharded: bool) -> torch.Tensor:
     if is_dtensor(t) and not allow_sharded:
         if any(is_shard_placement(pl) for pl in getattr(t, "placements", ())):
             raise ValueError(f"Sharded DTensor {name!r} rejected; pass allow_sharded_dtensor=True.")
     return unwrap_local(t)
-
-
 def _validate_delta_common(weight_mode: int, delta_mode: int, m_codebook: str) -> None:
     check_epilogue_supported(EPILOGUE_DIRTY_XOR_DELTA)
     if int(delta_mode) not in _VALID_DELTA_MODES:
@@ -297,8 +251,6 @@ def _validate_delta_common(weight_mode: int, delta_mode: int, m_codebook: str) -
         delta_epilogue=True,
         epilogue=EPILOGUE_DIRTY_XOR_DELTA,
     )
-
-
 def _validate_bf16_tensor_and_state(
     p: torch.Tensor, g: torch.Tensor, state: dict[str, Any], weight_mode: int, allow_sharded: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int]:  # fmt: skip
@@ -322,8 +274,6 @@ def _validate_bf16_tensor_and_state(
     if k_plain is not None:
         _check_spec(k_plain, "kahan_i8", dev, torch.int8, n_el)
     return p_plain, g_plain, m_q, m_sc, v_q, v_sc, k_plain, n_el, n_blk
-
-
 def _cpu_emit_into_slice(
     w_old: torch.Tensor, w_new: torch.Tensor, idx_dst: torch.Tensor, val_dst: torch.Tensor,
     cursor_cell: torch.Tensor, ovf_cell: torch.Tensor, cap: int, *, delta_mode: int,
@@ -343,8 +293,6 @@ def _cpu_emit_into_slice(
         val_dst[base : base + n_new].copy_(emit.view(torch.uint16))
     else:
         ovf_cell.fill_(1)
-
-
 def launch_zipsr_delta_epilogue_step(
     p: torch.Tensor, g: torch.Tensor, state: dict[str, Any], delta_buffers: DeltaBuffers, *,
     lr: float | torch.Tensor, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8,
@@ -416,8 +364,6 @@ def launch_zipsr_delta_epilogue_step(
         CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkw,
     )  # fmt: skip
     return "triton"
-
-
 def launch_zipsr_multitensor_delta_epilogue_step(
     bucket: dict[str, Any], delta_buffers: MultiTensorDeltaBuffers, *,
     lr: float | torch.Tensor, beta1: float = 0.9, beta2: float = 0.999, eps: float = 1e-8,
@@ -518,188 +464,16 @@ def launch_zipsr_multitensor_delta_epilogue_step(
         DELTA_MODE=int(delta_mode), CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkw,
     )  # fmt: skip
     return "triton"
-
-
 register_delta_epilogue_launcher(launch_zipsr_delta_epilogue_step)
-
-
 SUPPORTED_TARGET_EMA_MODES: tuple[str, ...] = ("bf16_sr", "bf16_kahan_sr")
 _TARGET_MODE_TO_INT: dict[str, int] = {"bf16_sr": 0, "bf16_kahan_sr": 1}
-_TARGET_EMA_SEED_XOR: int = 0x517CC1B727220A95
-_TARGET_EMA_OFF_XOR: int = 1 << 32
-_FLT_MAX_F32: float = 3.4028234663852886e38
 _WARNED_TARGET_EMA_FALLBACK: set[str] = set()
-
-
 def validate_target_ema_mode(target_mode: str) -> int:
     if target_mode not in _TARGET_MODE_TO_INT:
         raise ValueError(
             f"Unsupported target_mode={target_mode!r}; expected one of {SUPPORTED_TARGET_EMA_MODES}."
         )
     return _TARGET_MODE_TO_INT[target_mode]
-
-
-def _step_valid_mask_cpu(
-    lr: float | torch.Tensor, lr_scale: torch.Tensor | None, device: torch.device
-) -> torch.Tensor:
-    lr_t = (
-        lr.to(device=device, dtype=torch.float32).reshape(())
-        if isinstance(lr, torch.Tensor)
-        else torch.tensor(float(lr), dtype=torch.float32, device=device)
-    )
-    ok = torch.isfinite(lr_t) & (lr_t >= 0.0) & (lr_t.abs() < _FLT_MAX_F32)
-    if lr_scale is not None:
-        ls = lr_scale.to(device=device, dtype=torch.float32).reshape(())
-        prod = lr_t * ls
-        ok = (
-            ok & torch.isfinite(ls) & (ls > 0.0) & (ls < _FLT_MAX_F32)
-            & torch.isfinite(prod) & (prod >= 0.0) & (prod.abs() < _FLT_MAX_F32)
-        )  # fmt: skip
-    return ok
-
-
-def pack_kahan_i8_sr(
-    res_f32: torch.Tensor, half_ulp: torch.Tensor, r16_int: torch.Tensor
-) -> torch.Tensor:
-    """Unbiased stochastic rounding of sub-ULP residual into signed INT8 `[-127, 127]`."""
-    valid = half_ulp > 0.0
-    safe_hu = torch.where(valid, half_ulp, torch.ones_like(half_ulp))
-    q_raw = torch.clamp(
-        torch.where(valid, (res_f32 / safe_hu) * 127.0, torch.zeros_like(res_f32)), -127.0, 127.0
-    )
-    u_f = (r16_int.reshape(res_f32.shape).to(device=res_f32.device, dtype=torch.int64) & 0xFFFF).to(
-        dtype=torch.float32
-    ) * 1.52587890625e-05
-    q_fl = torch.floor(q_raw)
-    return torch.clamp(torch.where(u_f < (q_raw - q_fl), q_fl + 1.0, q_fl), -127.0, 127.0).to(
-        dtype=torch.int8
-    )
-
-
-def step_target_ema_eager(
-    p_local: torch.Tensor,
-    g_local: torch.Tensor,
-    tgt_local: torch.Tensor,
-    st: dict[str, Any],
-    *,
-    tau: float | torch.Tensor = 0.996,
-    target_mode: str = "bf16_sr",
-    tgt_kahan: torch.Tensor | None = None,
-    lr: float | torch.Tensor = 1e-3,
-    beta1: float = 0.9,
-    beta2: float = 0.999,
-    eps: float = 1e-8,
-    weight_decay: float = 0.01,
-    base_seed: int = 0,
-    capturable: bool = False,
-    use_cautious: bool = False,
-    weight_mode: int = 1,
-    state_format: str = "packed",
-    block_size: int = ADAMW4BIT_BLOCK_SIZE,
-    philox_rounds: int = 7,
-    m_nf4_sr: bool = False,
-    eco_ef_gain: float = 0.5,
-    eco_ef_cap: float = 0.25,
-    lr_scale: torch.Tensor | None = None,
-    cautious_max_scale: float | None = None,
-) -> torch.Tensor | None:
-    """Exact CPU/eager reference for Student ZipSR step + Target-Encoder EMA epilogue."""
-    validate_target_ema_mode(target_mode)
-    if p_local.shape != tgt_local.shape:
-        raise ValueError(
-            f"Student/Target shape mismatch: {tuple(p_local.shape)} vs {tuple(tgt_local.shape)}"
-        )
-    if p_local.data_ptr() == tgt_local.data_ptr() and p_local.numel() > 0:
-        raise ValueError("Student and Target tensors must not alias the same storage.")
-    dev = p_local.device
-    step_ok = _step_valid_mask_cpu(lr, lr_scale, dev)
-    if not capturable and not bool(step_ok.item()):
-        return tgt_kahan
-    if capturable and not bool(step_ok.item()) and not isinstance(lr, torch.Tensor):
-        if lr_scale is None:
-            return tgt_kahan
-
-    prev_step_val = st["step"]
-    if target_mode == "bf16_kahan_sr" and tgt_kahan is None:
-        tgt_kahan = torch.zeros_like(tgt_local, dtype=torch.int8)
-
-    eff_lr_scale = lr_scale
-    if capturable and (isinstance(lr, torch.Tensor) or lr_scale is not None):
-        if eff_lr_scale is None:
-            eff_lr_scale = torch.where(
-                step_ok,
-                torch.ones((), dtype=torch.float32, device=dev),
-                torch.zeros((), dtype=torch.float32, device=dev),
-            )
-    elif not bool(step_ok.item()):
-        return tgt_kahan
-
-    step_quant_cpu_or_eager(
-        p_local, g_local, st, lr=lr, b1=float(beta1), b2=float(beta2), eps=float(eps),
-        wd=float(weight_decay), base_seed=int(base_seed), capturable=bool(capturable),
-        use_cautious=bool(use_cautious), eff_mode=int(weight_mode),
-        state_format=str(state_format), block_size=int(block_size),
-        philox_rounds=int(philox_rounds), m_nf4_sr=bool(m_nf4_sr),
-        eco_ef_gain=float(eco_ef_gain), eco_ef_cap=float(eco_ef_cap), lr_scale=eff_lr_scale,
-        cautious_max_scale=cautious_max_scale,
-    )  # fmt: skip
-
-    tau_t = (
-        tau.to(device=dev, dtype=torch.float32).reshape(())
-        if isinstance(tau, torch.Tensor)
-        else torch.tensor(float(tau), dtype=torch.float32, device=dev)
-    )
-    do_tgt = step_ok & torch.isfinite(tau_t) & (tau_t >= 0.0) & (tau_t <= 1.0)
-    step_after = st["step"]
-    step_counter: int | torch.Tensor = (
-        step_after.to(device=dev, dtype=torch.int64).reshape(())
-        if isinstance(step_after, torch.Tensor)
-        else int(step_after)
-    )
-    if not capturable and prev_step_val == step_after:
-        return tgt_kahan
-
-    n_el = int(p_local.numel())
-    w_post_f32 = p_local.detach().reshape(-1).to(dtype=torch.float32)
-    t_flat = tgt_local.reshape(-1)
-    t_prev_f32 = t_flat.detach().to(dtype=torch.float32)
-
-    if tgt_local.dtype == torch.bfloat16:
-        pair_offs = torch.arange((n_el + 1) // 2, device=dev, dtype=torch.int64)
-        if m_nf4_sr:
-            r0_t, _r1_t, _r2_t, _r3_t = philox4x32(
-                int(base_seed) ^ _TARGET_EMA_SEED_XOR,
-                pair_offs ^ _TARGET_EMA_OFF_XOR,
-                step_counter=step_counter,
-                n_rounds=int(philox_rounds),
-            )
-            r_word = r0_t
-        else:
-            _r0, _r1, _r2, r3 = philox4x32(
-                int(base_seed), pair_offs, step_counter=step_counter, n_rounds=int(philox_rounds)
-            )
-            r_word = r3
-        r16 = torch.stack((r_word & 0xFFFF, (r_word >> 16) & 0xFFFF), dim=1).reshape(-1)[:n_el]
-        if target_mode == "bf16_kahan_sr":
-            assert tgt_kahan is not None
-            tk_flat = tgt_kahan.reshape(-1)
-            tk_prev = tk_flat.detach().to(dtype=torch.float32)
-            t_eff = t_prev_f32 + (tk_prev * (1.0 / 127.0)) * bf16_half_ulp_f32(t_prev_f32)
-            t_ideal = tau_t * t_eff + (1.0 - tau_t) * w_post_f32
-            t_new_bf16 = t_ideal.to(dtype=torch.bfloat16)
-            t_new_f32 = t_new_bf16.to(dtype=torch.float32)
-            tk_new = pack_kahan_i8_sr(t_ideal - t_new_f32, bf16_half_ulp_f32(t_new_f32), r16)
-            t_flat.copy_(torch.where(do_tgt, t_new_bf16, t_flat))
-            tk_flat.copy_(torch.where(do_tgt, tk_new, tk_flat))
-        else:
-            t_ideal = tau_t * t_prev_f32 + (1.0 - tau_t) * w_post_f32
-            t_flat.copy_(torch.where(do_tgt, fp32_to_bf16_sr_u16(t_ideal, r16), t_flat))
-    else:
-        t_out = (tau_t * t_prev_f32 + (1.0 - tau_t) * w_post_f32).to(dtype=tgt_local.dtype)
-        t_flat.copy_(torch.where(do_tgt, t_out, t_flat))
-    return tgt_kahan
-
-
 def _warn_target_ema_fallback(
     dev: torch.device,
     target_mode: str,
@@ -719,8 +493,6 @@ def _warn_target_ema_fallback(
             UserWarning,
             stacklevel=3,
         )
-
-
 def launch_zipsr_target_ema_step(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -766,7 +538,6 @@ def launch_zipsr_target_ema_step(
     dev = p_local.device
     if target_mode == "bf16_kahan_sr" and tgt_kahan is None:
         tgt_kahan = torch.zeros_like(tgt_local, dtype=torch.int8)
-
     lr_scale_ok = lr_scale is None or (
         isinstance(lr_scale, torch.Tensor) and lr_scale.ndim == 0 and lr_scale.device == dev
     )
@@ -790,7 +561,8 @@ def launch_zipsr_target_ema_step(
     if not can_triton:
         if is_triton_device(dev) and bool(use_triton):
             _warn_target_ema_fallback(dev, target_mode, p_local, g_local, optimizer)
-        tk_out = step_target_ema_eager(
+        from ..core.runtime_hooks import get_target_ema_cpu_ref
+        tk_out = get_target_ema_cpu_ref()(
             p_local, g_local, tgt_local, st, tau=tau, target_mode=target_mode,
             tgt_kahan=tgt_kahan, lr=lr, beta1=beta1, beta2=beta2, eps=eps,
             weight_decay=weight_decay, base_seed=base_seed, capturable=capturable,
@@ -800,7 +572,6 @@ def launch_zipsr_target_ema_step(
             cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
         return "cpu_ref_target_ema", tk_out
-
     m_q, m_scale, v_q, v_scale, k_raw = extract_and_validate_4bit_state(
         st, state_format, p_local, weight_mode=weight_mode, alloc_kahan_shape=tuple(p_local.shape)
     )
@@ -848,14 +619,9 @@ def launch_zipsr_target_ema_step(
         CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lk,
     )  # fmt: skip
     return "triton_target_ema", tgt_kahan
-
-
 def _dispatch_target_ema_epilogue(*args: Any, **kwargs: Any) -> tuple[str, torch.Tensor | None]:
     return launch_zipsr_target_ema_step(*args, **kwargs)
-
-
 register_target_ema_launcher(_dispatch_target_ema_epilogue)
-
 __all__ = [
     "DELTA_MODE_MONO_TRIT_1ULP",
     "DELTA_MODE_OVERWRITE_U16",
@@ -869,8 +635,6 @@ __all__ = [
     "launch_zipsr_delta_epilogue_step",
     "launch_zipsr_multitensor_delta_epilogue_step",
     "launch_zipsr_target_ema_step",
-    "pack_kahan_i8_sr",
-    "step_target_ema_eager",
     "validate_target_ema_mode",
     "zipsr_adamw_4bit_target_ema_v3_kernel",
 ]

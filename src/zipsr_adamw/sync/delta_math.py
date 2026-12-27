@@ -1,20 +1,6 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Lossless BF16 ULP/mod-16 delta math, layout guards, dataclasses, and zstd1 codecs."""
-
 from __future__ import annotations
-
 import re
 import shutil
 import subprocess
@@ -23,15 +9,12 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
-
 import torch
-
 from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16
 from ..kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
 )
-
 CHECKPOINT_LAYOUT: str = "checkpoint_layout"
 REPACKED_MOE_LAYOUT: str = "repacked_moe"
 SCHEMA_VER_ZDR_V3: str = "zdr_layout_v3"
@@ -96,8 +79,6 @@ _UNSAFE_REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
         "AITER",
     }
 )
-
-
 def _norm_moe_backend(val: Any) -> str:
     """Normalize MoE backend names (strip, upper, collapse delimiters to underscores)."""
     if val is None:
@@ -106,8 +87,6 @@ def _norm_moe_backend(val: Any) -> str:
     if not s:
         return ""
     return re.sub(r"[\s./:\\-]+", "_", s)
-
-
 def _is_blocked_moe_backend(norm: str) -> bool:
     """Return True if a normalized MoE backend is repacked or unsafe for sparse delta sync."""
     if not norm:
@@ -118,29 +97,21 @@ def _is_blocked_moe_backend(norm: str) -> bool:
         or any(tok in norm for tok in _BLOCKED_BACKEND_SUBSTRS)
         or bool(set(norm.split("_")) & _BLOCKED_BACKEND_EXACT_TOKENS)
     )
-
-
 _MOD16_MASK: int = 0xFFFF
 _DeltaValT = TypeVar("_DeltaValT", int, torch.Tensor)
 _SGLANG_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
 _VALID_DELTA_MODES: frozenset[int] = frozenset(
     {DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16, DELTA_MODE_SIGNED_ULP_MOD16}
 )
-
-
 def mono_u16_to_bf16_u16(ordinals: torch.Tensor) -> torch.Tensor:
     """Exact inverse mapping `[0, 65535]` ordinals back to BF16 `uint16` bit patterns."""
     m = ordinals.to(torch.int32) & _MOD16_MASK
     return torch.where(m >= 0x8000, m ^ 0x8000, m ^ _MOD16_MASK).to(torch.uint16)
-
-
 def invert_signed_delta_mod16(du_mod16: _DeltaValT) -> _DeltaValT:
     """Additive inverse in the Abelian group Z/65536Z (`(-du) & 0xFFFF`)."""
     if isinstance(du_mod16, torch.Tensor):
         return ((-du_mod16.to(torch.int64)) & _MOD16_MASK).to(torch.uint16)
     return (-int(du_mod16)) & _MOD16_MASK
-
-
 def _validate_index_bounds(idx_i32: torch.Tensor, numel: int, name: str) -> None:
     if idx_i32.numel() == 0:
         return
@@ -152,8 +123,6 @@ def _validate_index_bounds(idx_i32: torch.Tensor, numel: int, name: str) -> None
         raise ValueError(
             f"Sparse patch index out of bounds for {name!r}: min={min_i}, max={max_i}, numel={numel}."
         )
-
-
 def compute_signed_ulp_delta(
     name: str, w_old: torch.Tensor, w_new: torch.Tensor
 ) -> SparseTensorDelta:
@@ -175,8 +144,6 @@ def compute_signed_ulp_delta(
         idx = torch.nonzero(du_i32 != 0, as_tuple=False).flatten().to(torch.int32)
         vals = du_i32.index_select(0, idx.to(torch.int64)).to(torch.uint16)
     return SparseTensorDelta(name, idx, vals, DELTA_MODE_SIGNED_ULP_MOD16)
-
-
 def apply_signed_ulp_delta_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> int:
     """Apply a `DELTA_MODE_SIGNED_ULP_MOD16` patch in-place onto a BF16 tensor (0-ULP exact)."""
     if patch.delta_mode != DELTA_MODE_SIGNED_ULP_MOD16:
@@ -207,8 +174,6 @@ def apply_signed_ulp_delta_inplace(target: torch.Tensor, patch: SparseTensorDelt
         )
         flat_i16.index_copy_(0, idx64, new_i16)
     return n_in
-
-
 def invert_sparse_delta(patch: SparseTensorDelta) -> SparseTensorDelta:
     """Return the exact inverse patch (fail-closed on non-invertible `OVERWRITE_U16`)."""
     _validate_sparse_pair(
@@ -231,12 +196,9 @@ def invert_sparse_delta(patch: SparseTensorDelta) -> SparseTensorDelta:
     raise ValueError(
         f"Cannot invert non-reversible delta_mode={patch.delta_mode} for {patch.name!r}."
     )
-
-
 @dataclass(frozen=True)
 class CoalescedSignedDeltaResult:
     """Result of W_old-free signed Z/65536Z delta coalescing over `[from_ver, to_ver]`."""
-
     from_ver: int
     to_ver: int
     patches: tuple[SparseTensorDelta, ...]
@@ -245,72 +207,38 @@ class CoalescedSignedDeltaResult:
     cancelled_count: int
     surviving_count: int
     cancellation_rate: float
-
-
-def coalesce_signed_delta_patches(
-    patches: Iterable[SparseTensorDelta],
-    *,
-    from_ver: int = 0,
-    to_ver: int = 0,
-) -> CoalescedSignedDeltaResult:
+def _coalesce_one_signed_group(name: str, grp: list[SparseTensorDelta]) -> tuple[SparseTensorDelta | None, int, int, int]:
+    dev = grp[-1].indices_i32.device
+    all_idx = torch.cat([p.indices_i32.detach().to(device=dev, dtype=torch.int64) for p in grp], dim=0)
+    if all_idx.numel() == 0:
+        return None, 0, 0, 0
+    if int(all_idx.min().item()) < 0:
+        raise ValueError(f"Negative index in signed delta patch for {name!r}: min={int(all_idx.min().item())}.")
+    all_du = torch.cat([p.values_u16.detach().to(device=dev, dtype=torch.uint16).to(torch.int64) for p in grp], dim=0)
+    uniq_idx, inv = torch.unique(all_idx, sorted=True, return_inverse=True)
+    acc = torch.zeros(int(uniq_idx.numel()), dtype=torch.int64, device=dev)
+    acc.scatter_add_(0, inv, all_du)
+    net = acc & _MOD16_MASK
+    nz = net != 0
+    surv_idx = uniq_idx[nz].to(torch.int32)
+    patch = SparseTensorDelta(name, surv_idx, net[nz].to(torch.uint16), DELTA_MODE_SIGNED_ULP_MOD16) if surv_idx.numel() > 0 else None
+    return patch, int(all_idx.numel()), int(uniq_idx.numel()), int(surv_idx.numel())
+def coalesce_signed_delta_patches(patches: Iterable[SparseTensorDelta], *, from_ver: int = 0, to_ver: int = 0) -> CoalescedSignedDeltaResult:
     """Accumulate `DELTA_MODE_SIGNED_ULP_MOD16` patches mod 65536 and drop zero cancellations."""
     grouped: dict[str, list[SparseTensorDelta]] = {}
     for p in patches:
         if p.delta_mode != DELTA_MODE_SIGNED_ULP_MOD16:
-            raise ValueError(
-                f"coalesce_signed_delta_patches requires DELTA_MODE_SIGNED_ULP_MOD16 "
-                f"({DELTA_MODE_SIGNED_ULP_MOD16}), got {p.delta_mode} for {p.name!r}."
-            )
-        _validate_sparse_pair(
-            p.indices_i32, p.values_u16, name=p.name, expected_val_dtype=torch.uint16
-        )
+            raise ValueError(f"coalesce_signed_delta_patches requires DELTA_MODE_SIGNED_ULP_MOD16 ({DELTA_MODE_SIGNED_ULP_MOD16}), got {p.delta_mode} for {p.name!r}.")
+        _validate_sparse_pair(p.indices_i32, p.values_u16, name=p.name, expected_val_dtype=torch.uint16)
         grouped.setdefault(p.name, []).append(p)
-
-    merged: list[SparseTensorDelta] = []
-    input_entries = unique_entries = surviving_count = 0
+    merged, n_in, n_uniq, n_surv = [], 0, 0, 0
     for name, grp in grouped.items():
-        dev = grp[-1].indices_i32.device
-        idx_parts = [p.indices_i32.detach().to(device=dev, dtype=torch.int64) for p in grp]
-        du_parts = [
-            p.values_u16.detach().to(device=dev, dtype=torch.uint16).to(torch.int64) for p in grp
-        ]
-        all_idx = torch.cat(idx_parts, dim=0)
-        all_du = torch.cat(du_parts, dim=0)
-        if all_idx.numel() == 0:
-            continue
-        if int(all_idx.min().item()) < 0:
-            raise ValueError(
-                f"Negative index in signed delta patch for {name!r}: min={int(all_idx.min().item())}."
-            )
-        input_entries += int(all_idx.numel())
-        uniq_idx, inv = torch.unique(all_idx, sorted=True, return_inverse=True)
-        n_uniq = int(uniq_idx.numel())
-        unique_entries += n_uniq
-        acc = torch.zeros(n_uniq, dtype=torch.int64, device=dev)
-        acc.scatter_add_(0, inv, all_du)
-        net_i64 = acc & _MOD16_MASK
-        nz = net_i64 != 0
-        surv_idx = uniq_idx[nz].to(torch.int32)
-        surv_du = net_i64[nz].to(torch.uint16)
-        n_surv = int(surv_idx.numel())
-        surviving_count += n_surv
-        if n_surv > 0:
-            merged.append(SparseTensorDelta(name, surv_idx, surv_du, DELTA_MODE_SIGNED_ULP_MOD16))
-
-    cancelled_count = unique_entries - surviving_count
-    cancellation_rate = (cancelled_count / unique_entries) if unique_entries > 0 else 0.0
-    return CoalescedSignedDeltaResult(
-        from_ver=int(from_ver),
-        to_ver=int(to_ver),
-        patches=tuple(merged),
-        input_entries=input_entries,
-        unique_entries=unique_entries,
-        cancelled_count=cancelled_count,
-        surviving_count=surviving_count,
-        cancellation_rate=cancellation_rate,
-    )
-
-
+        patch, di, du, ds = _coalesce_one_signed_group(name, grp)
+        n_in, n_uniq, n_surv = n_in + di, n_uniq + du, n_surv + ds
+        if patch is not None:
+            merged.append(patch)
+    cancelled = n_uniq - n_surv
+    return CoalescedSignedDeltaResult(int(from_ver), int(to_ver), tuple(merged), n_in, n_uniq, cancelled, n_surv, (cancelled / n_uniq) if n_uniq > 0 else 0.0)
 def _fnv1a64_hex(items: Iterable[str]) -> str:
     """Pure-Python deterministic FNV-1a-64 hex digest over sorted unique layer names."""
     h = 0xCBF29CE484222325
@@ -319,8 +247,6 @@ def _fnv1a64_hex(items: Iterable[str]) -> str:
         h ^= b
         h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return f"{h:016x}"
-
-
 def compute_layout_signature(
     layer_names: Iterable[str],
     *,
@@ -337,108 +263,53 @@ def compute_layout_signature(
         "w13_layout_tag": norm_tag,
         "process_weights_applied": bool(process_weights_applied),
     }
-
-
-def validate_sparse_delta_layout(
-    header_sig: Mapping[str, Any] | None,
-    *,
-    target_moe_backend: str | None = None,
-    target_w13_layout_tag: str = "canonical_gate_up",
-    allow_repack_reload: bool = False,
-    expected_layer_set_hash: str | None = None,
-    target_layer_names: Iterable[str] | None = None,
-) -> bool:
-    """Fail-closed MoE expert layout guard against silent `w13` corruption (NeMo-RL #5846/#5885).
-
-    Rejects unsafe repacked backends (`_UNSAFE_REPACKED_MOE_BACKENDS`) unless
-    `allow_repack_reload=True`, and rejects `layer_set_hash` / `w13_layout_tag` mismatches.
-    Legacy payloads with `header_sig=None` remain accepted when the target backend is safe.
-    """
+def _validate_zdr_v3_slice_guards(header_sig: Mapping[str, Any]) -> None:
+    guards = header_sig.get("slice_guards")
+    if not isinstance(guards, list):
+        raise ValueError("Invalid zdr_layout_v3 sparse delta header: missing or non-list 'slice_guards'.")
+    seen_slots: set[tuple[str, int]] = set()
+    digest_items: list[str] = []
+    for g in guards:
+        if not isinstance(g, Mapping) or g.get("state") != SLICE_GUARD_OPEN:
+            sk = g.get("slice_key") if isinstance(g, Mapping) else None
+            st = g.get("state") if isinstance(g, Mapping) else type(g).__name__
+            raise ValueError(f"Sparse delta header references non-open slice guard {sk!r} (state={st!r}); wait for EPLB rebalance release or enable allow_repack_reload=True.")
+        slot_key = (str(g.get("layer_name", "")), int(g.get("physical_slot_id", -1)))
+        if slot_key in seen_slots:
+            raise ValueError(f"Duplicate physical_slot_id in zdr_layout_v3 slice_guards: {slot_key!r}.")
+        seen_slots.add(slot_key)
+        digest_items.append(f"{g['slice_key']}:{g['layer_name']}:{g['logical_expert_id']}:{g['physical_slot_id']}:{g['slice_offset']}:{g['slice_numel']}:{g['epoch_token']}:{g['data_ptr']}:{g['state']}")
+    exp_sth, hdr_sth = _fnv1a64_hex(digest_items), header_sig.get("slice_table_hash")
+    if hdr_sth is not None and hdr_sth != exp_sth:
+        raise ValueError(f"zdr_layout_v3 slice_table_hash mismatch: header={hdr_sth!r} vs computed={exp_sth!r}.")
+def validate_sparse_delta_layout(header_sig: Mapping[str, Any] | None, *, target_moe_backend: str | None = None, target_w13_layout_tag: str = "canonical_gate_up", allow_repack_reload: bool = False, expected_layer_set_hash: str | None = None, target_layer_names: Iterable[str] | None = None) -> bool:
+    """Fail-closed MoE expert layout guard against silent `w13` corruption (NeMo-RL #5846..."""
     tgt_be = _norm_moe_backend(target_moe_backend)
     if _is_blocked_moe_backend(tgt_be) and not allow_repack_reload:
-        raise ValueError(
-            f"Unsafe repacked MoE backend {tgt_be!r} for sparse delta sync "
-            "(NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). "
-            "Use 'TRITON'/'BATCHED_TRITON' or enable canonical reload (allow_repack_reload=True)."
-        )
+        raise ValueError(f"Unsafe repacked MoE backend {tgt_be!r} for sparse delta sync (NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). Use 'TRITON'/'BATCHED_TRITON' or enable canonical reload (allow_repack_reload=True).")
     if header_sig is None:
         return True
     if not isinstance(header_sig, Mapping):
-        raise ValueError(
-            f"Invalid sparse delta layout header_sig type: {type(header_sig).__name__}; expected Mapping or None."
-        )
-    hdr_be_raw = header_sig.get("moe_backend")
-    hdr_be = _norm_moe_backend(hdr_be_raw)
+        raise ValueError(f"Invalid sparse delta layout header_sig type: {type(header_sig).__name__}; expected Mapping or None.")
+    hdr_be = _norm_moe_backend(header_sig.get("moe_backend"))
     if _is_blocked_moe_backend(hdr_be) and not allow_repack_reload:
-        raise ValueError(
-            f"Sparse delta header references unsafe repacked MoE backend {hdr_be!r} "
-            "(NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). "
-            "Use 'TRITON'/'BATCHED_TRITON' or enable canonical reload (allow_repack_reload=True)."
-        )
-    exp_hash = expected_layer_set_hash
-    if exp_hash is None and target_layer_names is not None:
-        exp_hash = _fnv1a64_hex(target_layer_names)
-    if exp_hash is not None:
-        hdr_hash = header_sig.get("layer_set_hash")
-        if hdr_hash != exp_hash:
-            raise ValueError(
-                f"Sparse delta layer_set_hash mismatch: header={hdr_hash!r} vs target={exp_hash!r} "
-                "(NeMo-RL #5846/#5885: refusing misaligned update)."
-            )
-    tgt_tag = str(target_w13_layout_tag).strip() or "canonical_gate_up"
-    hdr_tag = header_sig.get("w13_layout_tag")
+        raise ValueError(f"Sparse delta header references unsafe repacked MoE backend {hdr_be!r} (NeMo-RL #5846/#5885: ~4.6% silent w13 expert layout corruption risk). Use 'TRITON'/'BATCHED_TRITON' or enable canonical reload (allow_repack_reload=True).")
+    exp_hash = expected_layer_set_hash if expected_layer_set_hash is not None else (_fnv1a64_hex(target_layer_names) if target_layer_names is not None else None)
+    if exp_hash is not None and header_sig.get("layer_set_hash") != exp_hash:
+        raise ValueError(f"Sparse delta layer_set_hash mismatch: header={header_sig.get('layer_set_hash')!r} vs target={exp_hash!r} (NeMo-RL #5846/#5885: refusing misaligned update).")
+    tgt_tag, hdr_tag = str(target_w13_layout_tag).strip() or "canonical_gate_up", header_sig.get("w13_layout_tag")
     if hdr_tag is not None and str(hdr_tag) != tgt_tag:
-        raise ValueError(
-            f"Sparse delta w13_layout_tag mismatch: header={hdr_tag!r} vs target={tgt_tag!r} "
-            "(NeMo-RL #5846/#5885: use 'TRITON'/'BATCHED_TRITON' or canonical reload)."
-        )
+        raise ValueError(f"Sparse delta w13_layout_tag mismatch: header={hdr_tag!r} vs target={tgt_tag!r} (NeMo-RL #5846/#5885: use 'TRITON'/'BATCHED_TRITON' or canonical reload).")
     if header_sig.get("process_weights_applied") and not allow_repack_reload:
-        raise ValueError(
-            "Sparse delta header has process_weights_applied=True; "
-            "refusing unsafe delta sync without canonical reload (allow_repack_reload=True)."
-        )
+        raise ValueError("Sparse delta header has process_weights_applied=True; refusing unsafe delta sync without canonical reload (allow_repack_reload=True).")
     hdr_schema = header_sig.get("schema_ver")
     if hdr_schema is not None and hdr_schema != SCHEMA_VER_ZDR_V3:
         raise ValueError(f"Unrecognized sparse delta header schema_ver: {hdr_schema!r}.")
     if hdr_schema == SCHEMA_VER_ZDR_V3 and not allow_repack_reload:
-        guards = header_sig.get("slice_guards")
-        if not isinstance(guards, list):
-            raise ValueError(
-                "Invalid zdr_layout_v3 sparse delta header: missing or non-list 'slice_guards'."
-            )
-        seen_slots: set[tuple[str, int]] = set()
-        digest_items: list[str] = []
-        for g in guards:
-            if not isinstance(g, Mapping) or g.get("state") != SLICE_GUARD_OPEN:
-                sk = g.get("slice_key") if isinstance(g, Mapping) else None
-                st = g.get("state") if isinstance(g, Mapping) else type(g).__name__
-                raise ValueError(
-                    f"Sparse delta header references non-open slice guard {sk!r} (state={st!r}); "
-                    "wait for EPLB rebalance release or enable allow_repack_reload=True."
-                )
-            slot_key = (str(g.get("layer_name", "")), int(g.get("physical_slot_id", -1)))
-            if slot_key in seen_slots:
-                raise ValueError(
-                    f"Duplicate physical_slot_id in zdr_layout_v3 slice_guards: {slot_key!r}."
-                )
-            seen_slots.add(slot_key)
-            digest_items.append(
-                f"{g['slice_key']}:{g['layer_name']}:{g['logical_expert_id']}:"
-                f"{g['physical_slot_id']}:{g['slice_offset']}:{g['slice_numel']}:"
-                f"{g['epoch_token']}:{g['data_ptr']}:{g['state']}"
-            )
-        exp_sth = _fnv1a64_hex(digest_items)
-        hdr_sth = header_sig.get("slice_table_hash")
-        if hdr_sth is not None and hdr_sth != exp_sth:
-            raise ValueError(
-                f"zdr_layout_v3 slice_table_hash mismatch: header={hdr_sth!r} vs computed={exp_sth!r}."
-            )
+        _validate_zdr_v3_slice_guards(header_sig)
     return True
-
-
 class AnchorFullSyncRequired(RuntimeError):
     """Raised when sparse delta sync must fall back to a full checkpoint anchor."""
-
     def __init__(self, reason: str, *, worker_ver: int = 0, target_ver: int = 0) -> None:
         super().__init__(
             f"AnchorFullSync required ({reason}; worker_ver={worker_ver}, target_ver={target_ver})"
@@ -446,43 +317,31 @@ class AnchorFullSyncRequired(RuntimeError):
         self.reason = reason
         self.worker_ver = int(worker_ver)
         self.target_ver = int(target_ver)
-
-
 @dataclass(frozen=True)
 class SparseTensorDelta:
     """Sparse BF16 parameter patch emitted by `EPILOGUE_DIRTY_XOR_DELTA = 4`."""
-
     name: str
     indices_i32: torch.Tensor
     values_u16: torch.Tensor
     delta_mode: int = DELTA_MODE_OVERWRITE_U16
-
-
 @dataclass(frozen=True)
 class DeltaRecord:
     """Versioned trainer step delta `[from_ver -> to_ver]` in `VersionedDeltaRing`."""
-
     from_ver: int
     to_ver: int
     patches: tuple[SparseTensorDelta, ...]
     overflow: bool = False
     layout_signature: dict[str, Any] | None = None
     dirty_names: frozenset[str] = field(init=False)
-
     def __post_init__(self) -> None:
         object.__setattr__(self, "dirty_names", frozenset(p.name for p in self.patches))
-
-
 @dataclass(frozen=True)
 class ZipSRSparseWeightPatch:
     """Duck-typed mirror of vLLM `SparseWeightPatch(name, indices, values, full_shape)`."""
-
     name: str
     indices: torch.Tensor
     values: torch.Tensor
     full_shape: tuple[int, ...]
-
-
 def check_sparse_plannable(
     moe_backend: str | None = None,
     *,
@@ -501,39 +360,33 @@ def check_sparse_plannable(
         return False, "use_load_plan_required_for_moe"
     if is_moe and norm not in _ALLOWED_MOE_BACKENDS:
         return False, f"unverified_moe_backend:{norm or 'NONE'}"
-    if model is not None:
-        if bool(getattr(model, "enable_eplb", False)):
-            return False, "model_enable_eplb"
-        if bool(getattr(model, "quantizes_on_load", False)):
-            return False, "model_quantizes_on_load"
-        if bool(getattr(model, "allow_rocm_bf16x3_router_gemm", False)):
-            return False, "model_allow_rocm_bf16x3_router_gemm"
-        try:
-            from vllm.model_executor.model_loader.reload.plan import (
-                check_sparse_plannable as _vllm_check_sparse_plannable,
-            )
-        except ImportError:
-            _vllm_check_sparse_plannable = None
-        if callable(_vllm_check_sparse_plannable):
-            try:
-                res = _vllm_check_sparse_plannable(model)
-            except Exception as exc:
-                return False, f"vllm_check_sparse_plannable_error:{type(exc).__name__}"
-            if isinstance(res, tuple) and len(res) == 2:
-                if not bool(res[0]):
-                    return False, f"vllm_check_sparse_plannable:{res[1]}"
-            elif res is not None and not bool(res):
-                return False, "vllm_check_sparse_plannable:false"
+    if model is None:
+        return True, "ok"
+    for flag in ("enable_eplb", "quantizes_on_load", "allow_rocm_bf16x3_router_gemm"):
+        if bool(getattr(model, flag, False)):
+            return False, f"model_{flag}"
+    return _check_vllm_sparse_plannable(model)
+def _check_vllm_sparse_plannable(model: Any) -> tuple[bool, str]:
+    try:
+        from vllm.model_executor.model_loader.reload.plan import check_sparse_plannable as _vllm_chk
+    except ImportError:
+        return True, "ok"
+    if not callable(_vllm_chk):
+        return True, "ok"
+    try:
+        res = _vllm_chk(model)
+    except Exception as exc:
+        return False, f"vllm_check_sparse_plannable_error:{type(exc).__name__}"
+    if isinstance(res, tuple) and len(res) == 2 and not bool(res[0]):
+        return False, f"vllm_check_sparse_plannable:{res[1]}"
+    if not isinstance(res, tuple) and res is not None and not bool(res):
+        return False, "vllm_check_sparse_plannable:false"
     return True, "ok"
-
-
 def _validate_target_bf16_contig(target: torch.Tensor, name: str) -> None:
     if target.dtype != torch.bfloat16:
         raise TypeError(f"Expected bfloat16 target {name!r}, got {target.dtype}.")
     if not target.is_contiguous():
         raise ValueError(f"Target tensor {name!r} must be contiguous for flat sparse indexing.")
-
-
 def _validate_sparse_pair(
     idx: torch.Tensor,
     vals: torch.Tensor,
@@ -552,8 +405,6 @@ def _validate_sparse_pair(
     if idx.numel() != vals.numel():
         raise ValueError(f"Patch {name!r} length mismatch: idx={idx.numel()} vs val={vals.numel()}")
     return idx, vals
-
-
 @torch.no_grad()
 def apply_xor_delta_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> int:
     """Apply `XOR_U16` or `OVERWRITE_U16` sparse patch directly onto a BF16 tensor in-place."""
@@ -579,13 +430,10 @@ def apply_xor_delta_inplace(target: torch.Tensor, patch: SparseTensorDelta) -> i
     else:
         flat_i16.index_copy_(0, idx64, vals_i16)
     return int(idx64.numel())
-
-
 def compress_delta_zstd1(raw_bytes: bytes) -> bytes:
     """Compress raw delta stream using `zstd -1` (optional `zstandard` pkg or system `zstd` CLI)."""
     try:
         zstd_mod = __import__("zstandard")
-
         return bytes(zstd_mod.ZstdCompressor(level=1).compress(raw_bytes))
     except ImportError as exc:
         zstd_bin = shutil.which("zstd")
@@ -599,14 +447,51 @@ def compress_delta_zstd1(raw_bytes: bytes) -> bytes:
             timeout=30.0,
         )
         return res.stdout
-
-
-def decompress_delta_zstd1(
-    blob: bytes,
-    *,
-    max_output_bytes: int = 256 * 1024 * 1024,
-    timeout_s: float = 30.0,
-) -> bytes:
+def _read_stream_bounded(stream: Any, limit: int, deadline: float, timeout_s: float, label: str, on_abort: Any = None) -> bytes:
+    out = bytearray()
+    while True:
+        if time.monotonic() > deadline:
+            if on_abort is not None:
+                on_abort()
+            raise TimeoutError(f"{label} decompression exceeded {timeout_s}s timeout.")
+        chunk = stream.read(65536)
+        if not chunk:
+            return bytes(out)
+        if len(out) + len(chunk) > limit:
+            if on_abort is not None:
+                on_abort()
+            raise ValueError(f"{label} output exceeded max_output_bytes={limit}.")
+        out.extend(chunk)
+def _decompress_zstd_cli(blob: bytes, limit: int, deadline: float, timeout_s: float, exc: ImportError) -> bytes:
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise RuntimeError("Neither python 'zstandard' nor 'zstd' CLI is available.") from exc
+    proc = subprocess.Popen([zstd_bin, "-d", "-q", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def _feed() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(blob)
+        except BrokenPipeError:
+            pass
+        finally:
+            if proc.stdin is not None:
+                proc.stdin.close()
+    writer = threading.Thread(target=_feed, daemon=True)
+    writer.start()
+    try:
+        assert proc.stdout is not None
+        data = _read_stream_bounded(proc.stdout, limit, deadline, timeout_s, "zstd CLI", proc.kill)
+        rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        if rc != 0:
+            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"zstd CLI failed (rc={rc}): {err.strip()}")
+        return data
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        writer.join(timeout=2.0)
+def decompress_delta_zstd1(blob: bytes, *, max_output_bytes: int = 256 * 1024 * 1024, timeout_s: float = 30.0) -> bytes:
     """Bounded `zstd -1` decompression protecting against zip-bombs and hung CLI pipes."""
     limit = int(max_output_bytes)
     if limit <= 0:
@@ -614,66 +499,8 @@ def decompress_delta_zstd1(
     deadline = time.monotonic() + float(timeout_s)
     try:
         zstd_mod = __import__("zstandard")
-        dctx = zstd_mod.ZstdDecompressor()
-        out = bytearray()
-        import io
-
-        with dctx.stream_reader(io.BytesIO(blob)) as reader:
-            while True:
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"zstd decompression exceeded {timeout_s}s timeout.")
-                chunk = reader.read(65536)
-                if not chunk:
-                    break
-                if len(out) + len(chunk) > limit:
-                    raise ValueError(f"zstd output exceeded max_output_bytes={limit}.")
-                out.extend(chunk)
-        return bytes(out)
     except ImportError as exc:
-        zstd_bin = shutil.which("zstd")
-        if zstd_bin is None:
-            raise RuntimeError("Neither python 'zstandard' nor 'zstd' CLI is available.") from exc
-        proc = subprocess.Popen(
-            [zstd_bin, "-d", "-q", "-c"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        def _feed() -> None:
-            try:
-                assert proc.stdin is not None
-                proc.stdin.write(blob)
-            except BrokenPipeError:
-                pass
-            finally:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-
-        writer = threading.Thread(target=_feed, daemon=True)
-        writer.start()
-        out = bytearray()
-        try:
-            assert proc.stdout is not None
-            while True:
-                if time.monotonic() > deadline:
-                    proc.kill()
-                    raise TimeoutError(f"zstd CLI decompression exceeded {timeout_s}s timeout.")
-                chunk = proc.stdout.read(65536)
-                if not chunk:
-                    break
-                if len(out) + len(chunk) > limit:
-                    proc.kill()
-                    raise ValueError(f"zstd CLI output exceeded max_output_bytes={limit}.")
-                out.extend(chunk)
-            rem = max(0.1, deadline - time.monotonic())
-            rc = proc.wait(timeout=rem)
-            if rc != 0:
-                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                raise RuntimeError(f"zstd CLI failed (rc={rc}): {err.strip()}")
-            return bytes(out)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=2.0)
-            writer.join(timeout=2.0)
+        return _decompress_zstd_cli(blob, limit, deadline, timeout_s, exc)
+    import io
+    with zstd_mod.ZstdDecompressor().stream_reader(io.BytesIO(blob)) as reader:
+        return _read_stream_bounded(reader, limit, deadline, timeout_s, "zstd")

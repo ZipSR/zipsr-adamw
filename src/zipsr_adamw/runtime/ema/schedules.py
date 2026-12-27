@@ -1,43 +1,24 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Pure decay, warmup, EDM2 power-function, and SWA weight schedules (zero DMA dependencies)."""
-
 from __future__ import annotations
-
 import contextlib
 import math
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Literal
-
 import torch
 import torch.nn as nn
-
 from .dual_regime import (
     _swa_dual_regime_sr_weight,
     solve_dual_regime_kkt,
     solve_dual_regime_weights,
 )
-
 if TYPE_CHECKING:
     from .engine import HostPolyakEMA
-
 EMAMode = Literal["ema", "polyak_window", "swa", "edm2_power"]
 DecaySchedule = Literal["fixed", "linear_warmup", "diffusers_power", "edm2_power"]
 SWAWeightMode = Literal[
     "uniform", "linear", "quadratic", "tail_uniform", "poly_suffix", "inv_lr", "dual_regime_sr"
 ]
-
 EDM2_MAX_SIGMA_REL: float = 12.0**-0.5
 _DEFAULT_UPDATE_EVERY: int = 10
 _VALID_EMA_MODES: tuple[str, ...] = ("ema", "polyak_window", "swa", "edm2_power")
@@ -59,28 +40,14 @@ _VALID_SWA_WEIGHT_MODES: tuple[str, ...] = (
 _TAIL_SWA_MODES: frozenset[str] = frozenset(
     {"tail_uniform", "poly_suffix", "inv_lr", "dual_regime_sr"}
 )
-
-
 def edm2_exp_to_std(gamma: float) -> float:
-    """Clean-room Apache-2.0 utility: map EDM2 power exponent `gamma >= 0` to `sigma_rel`.
-
-    Implements the CVPR 2024 power-function EMA relation
-    `sigma_rel(gamma) = sqrt((gamma + 1) / ((gamma + 2)^2 * (gamma + 3)))` using pure `math`
-    (zero `numpy` dependency, no code copied from `CC-BY-NC-SA-4.0` sources; utility only).
-    """
+    """Clean-room Apache-2.0 utility: map EDM2 power exponent `gamma >= 0` to `sigma_rel`."""
     g = float(gamma)
     if not math.isfinite(g) or g < 0.0:
         raise ValueError(f"EDM2 gamma must be finite and >= 0.0, got {gamma!r}")
     return math.sqrt((g + 1.0) / (((g + 2.0) ** 2) * (g + 3.0)))
-
-
 def edm2_std_to_exp(sigma_rel: float) -> float:
-    """Clean-room Apache-2.0 utility: solve EDM2 cubic for exponent `gamma >= 0` from `sigma_rel`.
-
-    Solves `x^3 + 7x^2 + (16 - c)x + (12 - c) = 0` (`c = sigma_rel**-2 >= 12.0`) on the unique
-    non-negative root via safeguarded Newton-bisection in pure Python `math` (zero `numpy`
-    dependency, `< 1e-13` accuracy; no code copied from `CC-BY-NC-SA-4.0` sources).
-    """
+    """Clean-room Apache-2.0 utility: solve EDM2 cubic for exponent `gamma >= 0` from `si..."""
     s = float(sigma_rel)
     if not math.isfinite(s) or s <= 0.0 or s > EDM2_MAX_SIGMA_REL * (1.0 + 1e-12):
         raise ValueError(
@@ -94,13 +61,10 @@ def edm2_std_to_exp(sigma_rel: float) -> float:
         raise ValueError(f"EDM2 sigma_rel={sigma_rel!r} is too small (1/sigma_rel^2 overflowed).")
     if c <= 12.0:
         return 0.0
-
     def _f(x: float) -> float:
         return ((x + 7.0) * x + (16.0 - c)) * x + (12.0 - c)
-
     def _df(x: float) -> float:
         return (3.0 * x + 14.0) * x + (16.0 - c)
-
     lo = 0.0
     hi = max(1.0, math.sqrt(c))
     while _f(hi) < 0.0:
@@ -121,8 +85,6 @@ def edm2_std_to_exp(sigma_rel: float) -> float:
         cand = x - fx / dfx if dfx > 0.0 else 0.5 * (lo + hi)
         x = cand if (lo < cand < hi) else 0.5 * (lo + hi)
     return x
-
-
 def _validate_edm2_pair(
     *,
     sigma_rel: float | None,
@@ -152,8 +114,6 @@ def _validate_edm2_pair(
         s_def = 0.10
         return s_def, edm2_std_to_exp(s_def)
     return None, None
-
-
 def _validate_hparams(
     *,
     mode: Any,
@@ -203,7 +163,6 @@ def _validate_hparams(
         raise ValueError(f"window_size must be >= 1, got {window_size}")
     if staging_chunk_mb is not None and int(staging_chunk_mb) < 1:
         raise ValueError(f"staging_chunk_mb must be >= 1, got {staging_chunk_mb}")
-
     eff_sched = (
         ("edm2_power" if mode == "edm2_power" else "linear_warmup")
         if decay_schedule is None
@@ -251,8 +210,6 @@ def _validate_hparams(
         ua_i,
         swa_wm_s,
     )
-
-
 def effective_ema_decay(
     *,
     mode: EMAMode,
@@ -285,14 +242,11 @@ def effective_ema_decay(
     if warmup_steps > 0 and update_idx <= warmup_steps:
         return min(decay, (1.0 + float(update_idx)) / (10.0 + float(update_idx)))
     return decay
-
-
 def check_host_ram_for_ema(required_bytes: int, *, safety_fraction: float = 0.90) -> None:
     """Fail fast before allocating 1x Host RAM FP32 EMA shadow buffers."""
     if required_bytes <= 0:
         return
     from .. import host_dma
-
     avail = host_dma.read_proc_mem_available_bytes()
     cg = host_dma._read_cgroup_remaining_bytes()
     cands = [v for v in (avail, cg) if v is not None]
@@ -304,8 +258,6 @@ def check_host_ram_for_ema(required_bytes: int, *, safety_fraction: float = 0.90
             f"HostPolyakEMA requires {required_bytes / float(1024**3):.2f} GiB host RAM "
             f"exceeding {int(safety_fraction * 100)}% of available {min(cands) / float(1024**3):.2f} GiB."
         )
-
-
 def _req_unit_progress(mode: str, progress: float | None) -> float:
     if progress is None or isinstance(progress, bool):
         raise ValueError(f"swa_weight_mode={mode!r} requires finite progress in [0.0, 1.0], got {progress!r}.")  # fmt: skip
@@ -313,8 +265,6 @@ def _req_unit_progress(mode: str, progress: float | None) -> float:
     if not (math.isfinite(p_f) and 0.0 <= p_f <= 1.0):
         raise ValueError(f"swa_weight_mode={mode!r} requires finite progress in [0.0, 1.0], got {progress!r}.")  # fmt: skip
     return p_f
-
-
 def _swa_inv_lr_weight(
     _update_idx: int, progress: float | None, lr: float | None, lr_max: float | None
 ) -> float:
@@ -330,8 +280,6 @@ def _swa_inv_lr_weight(
     if not (math.isfinite(denom) and denom > 0.0):
         raise ValueError(f"swa_weight_mode='inv_lr' denominator invalid: {denom!r}.")
     return 1.0 / denom
-
-
 _SWA_WEIGHT_DISPATCH: dict[str, Any] = {
     "linear": lambda idx, _p, _lr, _lrm: float(idx),
     "quadratic": lambda idx, _p, _lr, _lrm: float(idx * idx),
@@ -342,8 +290,6 @@ _SWA_WEIGHT_DISPATCH: dict[str, Any] = {
     "inv_lr": _swa_inv_lr_weight,
     "dual_regime_sr": _swa_dual_regime_sr_weight,
 }
-
-
 def swa_effective_weight(
     swa_weight_mode: SWAWeightMode,
     update_idx: int,
@@ -368,8 +314,6 @@ def swa_effective_weight(
     if not math.isfinite(out):
         raise ValueError(f"swa_effective_weight produced non-finite value {out!r} for mode={swa_weight_mode!r}.")  # fmt: skip
     return out
-
-
 def resolve_update_weight(
     mode: EMAMode,
     swa_weight_mode: SWAWeightMode,
@@ -404,16 +348,8 @@ def resolve_update_weight(
             lambda_sr=lambda_sr,
         )
     return None
-
-
 class HostEDM2MultiEMA:
-    """Clean-room `0 B` GPU VRAM multi-profile EDM2 Power-Function EMA wrapper.
-
-    Manages multiple `sigma_rel` profiles (default `(0.05, 0.10)`) while sharing the primary
-    profile's pinned D2H staging slabs on accelerators so only one D2H copy runs per update.
-    Apache-2.0 clean-room utility (no `numpy`, no code copied from `CC-BY-NC-SA-4.0` sources).
-    """
-
+    """Clean-room `0 B` GPU VRAM multi-profile EDM2 Power-Function EMA wrapper."""
     def __init__(
         self,
         model: nn.Module,
@@ -435,7 +371,6 @@ class HostEDM2MultiEMA:
             raise ValueError(f"HostEDM2MultiEMA `stds` must be unique, got {parsed!r}.")
         self.profiles: tuple[float, ...] = tuple(parsed)
         from .engine import HostPolyakEMA
-
         self.emas: dict[float, HostPolyakEMA] = {}
         self._ema_list: list[HostPolyakEMA] = []
         for idx, s_rel in enumerate(self.profiles):
@@ -461,7 +396,6 @@ class HostEDM2MultiEMA:
         self._secondaries: list[HostPolyakEMA] = self._ema_list[1:]
         self._orig_process_slab = self._primary._process_packed_slab_cpu
         if self._secondaries:
-
             def _fanout_process_slab(
                 entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]],
                 *,
@@ -490,12 +424,9 @@ class HostEDM2MultiEMA:
                 finally:
                     if slot_idx is not None:
                         self._primary._slot_free[slot_idx].set()
-
             self._primary._process_packed_slab_cpu = _fanout_process_slab  # type: ignore[method-assign]
-
     def get_ema(self, sigma_rel: float) -> HostPolyakEMA:
         return self.emas[float(sigma_rel)]
-
     def update(self, step: int | None = None) -> bool:
         """Advance all EDM2 profiles using a single D2H pass on accelerators."""
         prev_updates = self._primary.num_updates
@@ -510,11 +441,9 @@ class HostEDM2MultiEMA:
                 sec.call_count = self._primary.call_count
                 sec._last_step = self._primary._last_step
         return did_update
-
     def wait(self) -> None:
         for ema in self._ema_list:
             ema.wait()
-
     def register_module(
         self,
         module_or_named_params: nn.Module | Iterable[tuple[str, torch.Tensor]],
@@ -527,7 +456,6 @@ class HostEDM2MultiEMA:
             sec._staging_slabs.clear()
             sec._staging_slab_bytes = 0
         return added
-
     def refresh_trainable_params(self) -> list[str]:
         added = self._primary.refresh_trainable_params()
         for sec in self._secondaries:
@@ -535,24 +463,20 @@ class HostEDM2MultiEMA:
             sec._staging_slabs.clear()
             sec._staging_slab_bytes = 0
         return added
-
     @contextlib.contextmanager
     def swap_for_eval(self, sigma_rel: float | None = None) -> Iterator[None]:
         key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
         self.wait()
         with self.emas[key].swap_for_eval():
             yield
-
     def copy_to_model(self, sigma_rel: float | None = None) -> None:
         key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
         self.wait()
         self.emas[key].copy_to_model()
-
     def export_state_dict(self, sigma_rel: float | None = None) -> dict[str, torch.Tensor]:
         key = self.profiles[0] if sigma_rel is None else float(sigma_rel)
         self.wait()
         return self.emas[key].export_state_dict()
-
     def report_memory_bytes(self) -> dict[str, int]:
         self.wait()
         reps = [ema.report_memory_bytes() for ema in self._ema_list]
@@ -567,14 +491,12 @@ class HostEDM2MultiEMA:
             "num_profiles": len(self._ema_list),
             "num_tracked_tensors": reps[0]["num_tracked_tensors"] if reps else 0,
         }
-
     def state_dict(self) -> dict[str, Any]:
         self.wait()
         return {
             "profiles": [float(s) for s in self.profiles],
             "emas": {f"{s:.12g}": self.emas[s].state_dict() for s in self.profiles},
         }
-
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         self.wait()
         if "profiles" not in state_dict or "emas" not in state_dict:
@@ -593,13 +515,10 @@ class HostEDM2MultiEMA:
             if k not in in_emas:
                 raise ValueError(f"HostEDM2MultiEMA state_dict missing profile {k!r}.")
             self.emas[s].load_state_dict(in_emas[k])
-
     def close(self) -> None:
         self.wait()
         for ema in self._ema_list:
             ema.close()
-
-
 __all__ = [
     "DecaySchedule",
     "EDM2_MAX_SIGMA_REL",

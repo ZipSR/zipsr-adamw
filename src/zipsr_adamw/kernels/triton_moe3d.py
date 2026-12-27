@@ -1,31 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Thin launcher & compatibility shim for 3D/4D grouped-expert MoE ZipSR-AdamW (`R1`).
-
 Device kernel lives in `core/kernels/shells.py::zipsr_moe3d_shell_kernel` over the
 single core `_zipsr_adamw_block_step_device`; the single CPU reference lives in
 `core/step_cpu.py::step_moe3d_cpu_ref`.
 """
-
 from __future__ import annotations
-
 import math
 import warnings
 from typing import Any
-
 import torch
-
 from ..core.primitives import to_signed_i64
 from ..core.step_cpu import (
     _step_moe3d_cpu_ref_capturable,
@@ -71,8 +54,6 @@ from .step_device import (
     _pack_kahan_i8_rtn_triton,
     _philox4x32_scalar_hi,
 )
-
-
 @_triton_jit
 def _apply_lazy_wd_catchup_kernel(
     p_ptr,
@@ -105,8 +86,6 @@ def _apply_lazy_wd_catchup_kernel(
         tl.store(kahan_ptr + base, k_new, mask=m)
     else:
         tl.store(p_ptr + base, (w * c).to(p_ptr.dtype.element_ty), mask=m)
-
-
 def _apply_lazy_wd_catchup_impl(
     p_2d: torch.Tensor, kahan_arg: torch.Tensor, eff_mask: torch.Tensor,
     catchup_t: torch.Tensor, expert_numel: int, has_kahan: bool,
@@ -115,8 +94,6 @@ def _apply_lazy_wd_catchup_impl(
     _wrap_launch(_apply_lazy_wd_catchup_kernel)[(n_slots, triton.cdiv(expert_numel, 256))](
         p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, HAS_KAHAN=has_kahan, BLOCK=256
     )
-
-
 _LAZY_WD_OP_MODE: str = _register_triton_or_custom_op(
     [
         (
@@ -127,13 +104,9 @@ _LAZY_WD_OP_MODE: str = _register_triton_or_custom_op(
         )
     ]
 )
-
-
 _WARNED_MOE3D_CPU_FALLBACK: bool = False
 _MOE3D_DUMMY_CACHE: dict[tuple[str, int | None], dict[str, torch.Tensor]] = {}
 _MOE3D_LR_SCALAR_CACHE: dict[tuple[str, int | None, float], torch.Tensor] = {}
-
-
 def _get_moe3d_dummy_tensors(device: torch.device) -> dict[str, torch.Tensor]:
     """Return cached per-device dummy tensors so captured launches perform zero allocations."""
     key = (device.type, device.index)
@@ -152,8 +125,6 @@ def _get_moe3d_dummy_tensors(device: torch.device) -> dict[str, torch.Tensor]:
     }
     _MOE3D_DUMMY_CACHE[key] = cached
     return cached
-
-
 def _get_moe3d_lr_tensor(device: torch.device, lr: float | torch.Tensor) -> torch.Tensor:
     """Return a 0-D FP32 device tensor for `lr` without allocating on repeated captured calls."""
     if isinstance(lr, torch.Tensor):
@@ -170,8 +141,6 @@ def _get_moe3d_lr_tensor(device: torch.device, lr: float | torch.Tensor) -> torc
     t = torch.full((), lr_f, dtype=torch.float32, device=device)
     _MOE3D_LR_SCALAR_CACHE[key] = t
     return t
-
-
 def launch_zipsr_moe3d_step(
     param: torch.Tensor,
     grad: torch.Tensor,
@@ -244,7 +213,6 @@ def launch_zipsr_moe3d_step(
         else:
             state["step"] = int(state.get("step", 0)) + 1
         return
-
     dev = param.device
     can_triton = (
         use_triton
@@ -277,7 +245,6 @@ def launch_zipsr_moe3d_step(
             cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
         return
-
     blocks_per_expert = (expert_numel + ADAMW4BIT_BLOCK_SIZE - 1) // ADAMW4BIT_BLOCK_SIZE
     prof = resolve_backend_profile(dev)
     dummies = _get_moe3d_dummy_tensors(dev)
@@ -307,7 +274,6 @@ def launch_zipsr_moe3d_step(
         if active_expert_mask is None
         else normalize_active_expert_mask(active_expert_mask, n_slots, dev)
     )
-
     has_lr_scale = (lr_scale is not None) or use_captured
     if isinstance(lr_scale, torch.Tensor):
         lr_sc_t = (
@@ -319,7 +285,6 @@ def launch_zipsr_moe3d_step(
         lr_sc_t = torch.tensor(float(lr_scale), dtype=torch.float32, device=dev)
     else:
         lr_sc_t = dummies["lr_scale_one"]
-
     lr_t = _get_moe3d_lr_tensor(dev, lr) if use_captured else None
     expert_steps = state["expert_steps"]
     eff_lr_t: torch.Tensor | None = None
@@ -340,7 +305,6 @@ def launch_zipsr_moe3d_step(
         kahan_buf = torch.zeros_like(p_2d, dtype=torch.int8)
         state["kahan_i8"] = kahan_buf
     kahan_arg = kahan_buf if kahan_buf is not None else dummies["dummy_i8"]
-
     use_lazy_wd = (
         eff_policy == "lazy_exact"
         and not sparse_pg_indexing
@@ -403,7 +367,6 @@ def launch_zipsr_moe3d_step(
     else:
         has_monitor = False
         mon_row_arg, mon_cnt_arg = dummies["dummy_f32"], dummies["dummy_f32"]
-
     if use_captured:
         assert lr_t is not None
         eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
@@ -434,7 +397,6 @@ def launch_zipsr_moe3d_step(
                 float(step_cur or 0) + 1.0, dtype=torch.float32, device=dev
             )
         return
-
     grid = (n_slots, triton.cdiv(blocks_per_expert, bpp))
     ep_id = EPILOGUE_MONITOR if has_monitor else int(epilogue)
     zipsr_adamw_4bit_moe3d_v3_kernel[grid](
@@ -458,8 +420,6 @@ def launch_zipsr_moe3d_step(
         **lkwargs,
     )  # fmt: skip
     state["step"] = int(state.get("step", 0)) + 1
-
-
 __all__ = [
     "DEFAULT_BLOCKS_PER_PROGRAM", "WEIGHT_MODE_BF16_INT8_KAHAN", "WEIGHT_MODE_BF16_SR_NOECO",
     "_MOE3D_CUSTOM_OP_MODE", "_philox4x32_scalar_hi", "_step_moe3d_captured_impl",

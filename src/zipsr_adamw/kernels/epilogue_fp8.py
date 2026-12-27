@@ -1,29 +1,12 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Single-pass BF16-SR + FP8 / MXFP8 epilogue launcher over the unified Triton core (`R1`).
-
 All GPU step math delegates to `core/kernels/shells.py` (`zipsr_single_shell_kernel` with
 `EPILOGUE=EPILOGUE_FP8_MXFP8` and `zipsr_mxfp8_dual_shell_kernel`).
 """
-
 from __future__ import annotations
-
 import warnings
 from typing import Any
-
 import torch
-
 from ..core.primitives import to_signed_i64
 from ..core.runtime_hooks import register_fp8_epilogue_launcher
 from ..core.step_cpu import step_quant_cpu_or_eager
@@ -57,35 +40,27 @@ from .step_device import (
     FP8_SUBMODE_MXFP8_ROWWISE,
     _f32_to_e8m0_rceil_triton,
 )
-
 SUPPORTED_FP8_EPILOGUE_MODES: tuple[str, ...] = (
     "mxfp8_ue8m0_rowwise",
     "mxfp8_ue8m0_dual",
     "fp8_rowwise",
     "fp8_tensorwise",
 )
-
 FP8_E4M3FN_MAX: float = 448.0
 MXFP8_BLOCK_SIZE: int = 32
 E8M0_BIAS: int = 127
 E8M0_MAX_BIASED_EXP: int = 254
-
 _MODE_TO_EPILOGUE_INT: dict[str, int] = {
     "mxfp8_ue8m0_rowwise": FP8_SUBMODE_MXFP8_ROWWISE,
     "fp8_rowwise": FP8_SUBMODE_FP8_ROWWISE,
     "fp8_tensorwise": FP8_SUBMODE_FP8_TENSORWISE,
 }
-
 _WARNED_FP8_FALLBACK_KEYS: set[str] = set()
 _FP8_E4M3FN_DTYPE = getattr(torch, "float8_e4m3fn", None)
-
-
 def _require_fp8_e4m3fn() -> torch.dtype:
     if _FP8_E4M3FN_DTYPE is None:
         raise RuntimeError("This PyTorch build does not expose torch.float8_e4m3fn.")
     return _FP8_E4M3FN_DTYPE
-
-
 def _e8m0_u8_to_rcp_fp32_ref(e8m0_u8: torch.Tensor) -> torch.Tensor:
     """Return exact IEEE-754 float32 reciprocal `2^(127 - e8m0)` for `e8m0 in [0, 254]`."""
     e_i32 = e8m0_u8.to(dtype=torch.int32)
@@ -95,8 +70,6 @@ def _e8m0_u8_to_rcp_fp32_ref(e8m0_u8: torch.Tensor) -> torch.Tensor:
         (E8M0_MAX_BIASED_EXP - e_i32) << 23,
     )
     return rcp_bits.view(torch.float32)
-
-
 def f32_to_e8m0_rceil_ref(amax: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Convert non-negative FP32 `amax` to round-up UE8M0 `(e8m0_u8, rcp_fp32)`."""
     a = amax.to(dtype=torch.float32)
@@ -114,8 +87,6 @@ def f32_to_e8m0_rceil_ref(amax: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     raw_e = torch.where(is_special_zero, torch.full_like(raw_e, E8M0_BIAS), raw_e)
     e8m0_u8 = raw_e.to(dtype=torch.uint8)
     return e8m0_u8, _e8m0_u8_to_rcp_fp32_ref(e8m0_u8)
-
-
 def validate_fp8_epilogue_shape(mode: str, shape: tuple[int, ...]) -> None:
     """Validate parameter shape against epilogue mode alignment rules (fail-closed)."""
     if mode not in SUPPORTED_FP8_EPILOGUE_MODES:
@@ -140,8 +111,6 @@ def validate_fp8_epilogue_shape(mode: str, shape: tuple[int, ...]) -> None:
                 f"mxfp8_ue8m0_dual requires R % {MXFP8_BLOCK_SIZE} == 0 and "
                 f"C % {ADAMW4BIT_BLOCK_SIZE} == 0, got shape={shape}"
             )
-
-
 def quantize_mxfp8_ue8m0_rowwise_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize `[..., C]` (`C % 32 == 0`) BF16/FP32 tensor to MXFP8 `(float8_e4m3fn, uint8)`."""
     fp8_dt = _require_fp8_e4m3fn()
@@ -156,16 +125,12 @@ def quantize_mxfp8_ue8m0_rowwise_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor
     e8m0_u8, rcp_fp32 = f32_to_e8m0_rceil_ref(w_blk.abs().amax(dim=-1))
     q_f32 = torch.clamp(w_blk * rcp_fp32.unsqueeze(-1), min=-FP8_E4M3FN_MAX, max=FP8_E4M3FN_MAX)
     return q_f32.reshape(orig_shape).to(dtype=fp8_dt).contiguous(), e8m0_u8.contiguous()
-
-
 def _validate_fp8_buffer_dtype(name: str, buf: torch.Tensor | None, fp8_dt: torch.dtype) -> None:
     if buf is not None and buf.dtype != fp8_dt:
         raise TypeError(
             f"{name} must have dtype {fp8_dt}, got {buf.dtype} "
             f"(reinterpret raw uint8 buffers with .view({fp8_dt}) before dispatch)."
         )
-
-
 def quantize_mxfp8_ue8m0_dual_ref(
     w_bf16: torch.Tensor,
     *,
@@ -183,8 +148,6 @@ def quantize_mxfp8_ue8m0_dual_ref(
             col_scale.transpose(0, 1).contiguous(),
         )
     return row_data, row_scale, col_data, col_scale
-
-
 def quantize_fp8_rowwise_ref(
     w_bf16: torch.Tensor, scale: torch.Tensor, *, scale_is_inv: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -197,8 +160,6 @@ def quantize_fp8_rowwise_ref(
     w_f32 = w_bf16.to(dtype=torch.float32)
     q_f32 = torch.clamp(w_f32 * mul.unsqueeze(1), min=-FP8_E4M3FN_MAX, max=FP8_E4M3FN_MAX)
     return q_f32.to(dtype=fp8_dt).contiguous(), w_f32.abs().amax(dim=1).contiguous()
-
-
 def quantize_fp8_tensorwise_ref(
     w_bf16: torch.Tensor, scale: torch.Tensor, *, scale_is_inv: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -209,12 +170,8 @@ def quantize_fp8_tensorwise_ref(
     w_f32 = w_bf16.to(dtype=torch.float32)
     q_f32 = torch.clamp(w_f32 * mul, min=-FP8_E4M3FN_MAX, max=FP8_E4M3FN_MAX)
     return q_f32.to(dtype=fp8_dt).contiguous(), w_f32.abs().amax().reshape(1).contiguous()
-
-
 def _mxfp8_swizzled_numel(rows: int, cols: int) -> int:
     return ((rows + 127) // 128) * ((cols + 3) // 4) * 512
-
-
 def swizzle_mxfp8_scales_32_4_4_ref(scales: torch.Tensor) -> torch.Tensor:
     """Pack logical 2D `[M, K_s]` UE8M0 scales into cuBLAS/TE `(NRB*128, NCB*4)` `SWIZZLE_32_4_4`."""
     if scales.ndim != 2 or scales.dtype != torch.uint8 or scales.shape[0] <= 0 or scales.shape[1] <= 0:  # fmt: skip
@@ -224,8 +181,6 @@ def swizzle_mxfp8_scales_32_4_4_ref(scales: torch.Tensor) -> torch.Tensor:
     pad = torch.zeros((nrb * 128, ncb * 4), dtype=torch.uint8, device=scales.device)
     pad[:m, :ks].copy_(scales)
     return pad.view(nrb, 4, 32, ncb, 4).permute(0, 3, 2, 1, 4).contiguous().view(nrb * 128, ncb * 4)  # fmt: skip
-
-
 def unswizzle_mxfp8_scales_32_4_4_ref(swizzled: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     """Unpack cuBLAS/TE `SWIZZLE_32_4_4` uint8 buffer back to logical 2D `[rows, cols]` scales."""
     r, c = int(rows), int(cols)
@@ -235,13 +190,9 @@ def unswizzle_mxfp8_scales_32_4_4_ref(swizzled: torch.Tensor, rows: int, cols: i
     if swizzled.numel() != nrb * ncb * 512:
         raise ValueError(f"Expected numel={nrb * ncb * 512} for ({r}, {c}), got {swizzled.numel()}")  # fmt: skip
     return swizzled.contiguous().view(nrb, ncb, 32, 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(nrb * 128, ncb * 4)[:r, :c].contiguous()  # fmt: skip
-
-
 def _write_mxfp8_scale(dst: torch.Tensor | None, src: torch.Tensor, swizzle: bool) -> None:
     if dst is not None:
         dst.fill_(0).view(-1).copy_(swizzle_mxfp8_scales_32_4_4_ref(src).reshape(-1)) if swizzle else dst.copy_(src)  # fmt: skip
-
-
 def _validate_swizzled_scales(
     mode: str, shape: tuple[int, ...], r_s: torch.Tensor | None, c_s: torch.Tensor | None
 ) -> None:  # fmt: skip
@@ -254,8 +205,6 @@ def _validate_swizzled_scales(
         exp = _mxfp8_swizzled_numel(bm, bk)
         if buf.dtype != torch.uint8 or not buf.is_contiguous() or buf.numel() != exp:
             raise ValueError(f"{name} must be contiguous uint8 with numel={exp}, got dtype={buf.dtype} numel={buf.numel()} contig={buf.is_contiguous()}")  # fmt: skip
-
-
 def _emit_fp8_epilogue_from_bf16(
     p_local: torch.Tensor, *, mode: str, scale_is_inv: bool, row_data: torch.Tensor | None,
     row_scale: torch.Tensor | None, col_data: torch.Tensor | None = None,
@@ -300,8 +249,6 @@ def _emit_fp8_epilogue_from_bf16(
             amax_buf.copy_(t_amax)
     else:
         raise ValueError(f"Unsupported fp8 epilogue mode: {mode!r}")
-
-
 def step_fp8_epilogue_cpu_ref(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -335,7 +282,6 @@ def step_fp8_epilogue_cpu_ref(
     cautious_max_scale: float | None = None,
 ) -> None:
     """Reference CPU/eager ZipSR step + post-SR FP8/MXFP8 epilogue buffer update.
-
     Note: FP8 dtype validation runs upfront in `launch_zipsr_fp8_epilogue_step` and
     before `.copy_()` in `_emit_fp8_epilogue_from_bf16` (not duplicated here so
     `lr_scale=0` early-return callers like `test_redteam_v025_regressions` remain
@@ -374,8 +320,6 @@ def step_fp8_epilogue_cpu_ref(
         col_data=col_data, col_scale=col_scale, amax_buf=amax_buf,
         col_transposed=bool(col_transposed), swizzle_32_4_4=bool(swizzle_32_4_4),
     )  # fmt: skip
-
-
 def _supports_cuda_fp8_triton(device: torch.device) -> bool:
     if not TRITON_ZIPSR_AVAILABLE or _FP8_E4M3FN_DTYPE is None:
         return False
@@ -386,8 +330,6 @@ def _supports_cuda_fp8_triton(device: torch.device) -> bool:
         return (major, minor) >= (8, 9)
     except Exception:
         return False
-
-
 def _warn_fp8_fallback(
     dev: torch.device,
     mode: str,
@@ -407,8 +349,6 @@ def _warn_fp8_fallback(
             UserWarning,
             stacklevel=3,
         )
-
-
 def launch_zipsr_fp8_epilogue_step(
     p_local: torch.Tensor,
     g_local: torch.Tensor,
@@ -448,7 +388,6 @@ def launch_zipsr_fp8_epilogue_step(
     optimizer: Any | None = None,
 ) -> str:
     """Launch fused single-pass FP8/MXFP8 epilogue shell (or CPU/eager fallback).
-
     When `swizzle_32_4_4=True`, Triton scatters active `[M, K_s]` scales into cuBLASLt/TE
     `(NRB*128, NCB*4)` layout; callers/binders must zero-pad unused slots if `M % 128 != 0`
     or `K_s % 4 != 0`.
@@ -480,7 +419,6 @@ def launch_zipsr_fp8_epilogue_step(
     )
     if mode == "mxfp8_ue8m0_dual":
         can_triton = can_triton and col_data is not None and col_scale is not None
-
     if not can_triton:
         if dev.type == "cuda" and bool(use_triton):
             _warn_fp8_fallback(dev, mode, p_local, g_local, optimizer)
@@ -496,7 +434,6 @@ def launch_zipsr_fp8_epilogue_step(
             cautious_max_scale=cautious_max_scale,
         )  # fmt: skip
         return "cpu_ref_fp8_epilogue"
-
     m_q, m_scale, v_q, v_scale, k_raw = extract_and_validate_4bit_state(
         st, state_format, p_local, weight_mode=weight_mode, alloc_kahan_shape=tuple(p_local.shape)
     )
@@ -523,7 +460,6 @@ def launch_zipsr_fp8_epilogue_step(
     n_rows = int(p_local.shape[0]) if p_local.ndim >= 2 else 1
     n_cols = int(p_local.shape[1]) if p_local.ndim >= 2 else int(p_local.numel())
     lr_scale_ptr = lr_scale if has_lr_scale else p_local
-
     if mode == "mxfp8_ue8m0_dual":
         zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel[(n_rows // 32, n_cols // 128)](
             p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,
@@ -541,7 +477,6 @@ def launch_zipsr_fp8_epilogue_step(
             **lk,
         )  # fmt: skip
         return "triton_fp8_epilogue"
-
     has_amax = amax_buf is not None and mode in ("fp8_rowwise", "fp8_tensorwise")
     tmp_amax: torch.Tensor | None = None
     if amax_buf is not None and has_amax:
@@ -553,7 +488,6 @@ def launch_zipsr_fp8_epilogue_step(
             amax_i32_view = amax_buf.view(torch.int32)
     else:
         amax_i32_view = p_local
-
     zipsr_adamw_4bit_fp8_epilogue_v3_kernel[(triton.cdiv(p_local.numel() // 128, bpp),)](
         p_local, g_local, m_q, m_scale, v_q, v_scale, kahan_ptr,
         tbl_f32, tbl_u64, p_local.numel(), lr_val_f, p_local, step_ptr, lr_scale_ptr,
@@ -575,14 +509,9 @@ def launch_zipsr_fp8_epilogue_step(
     if tmp_amax is not None and amax_buf is not None and valid_step_dev is not None:
         amax_buf.copy_(torch.where(valid_step_dev, tmp_amax, amax_buf))
     return "triton_fp8_epilogue"
-
-
 def _dispatch_fp8_epilogue(*args: Any, **kwargs: Any) -> str:
     return launch_zipsr_fp8_epilogue_step(*args, **kwargs)
-
-
 register_fp8_epilogue_launcher(_dispatch_fp8_epilogue)
-
 __all__ = [
     "E8M0_BIAS",
     "E8M0_MAX_BIASED_EXP",

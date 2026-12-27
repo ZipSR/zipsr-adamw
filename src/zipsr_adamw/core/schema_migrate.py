@@ -1,42 +1,19 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Schema v1->v2 migration and checkpoint probe stats helpers."""
-
 from __future__ import annotations
-
 import copy
 from typing import Any
-
 import torch
-
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from .primitives import unwrap_local
 from .state_subclass import ZipSRState4Bit
-
-
 def _sch():
     from . import schema as _s
-
     return _s
-
-
 class _StateProbeStats(tuple):
     """3-tuple `(n_quant, n_fp32, state_bytes)` carrying odd-dim fallback telemetry attrs."""
-
     num_odd_dim_fp32_fallback: int
     odd_dim_fp32_fallback_bytes: int
-
     def __new__(
         cls,
         n_quant: int,
@@ -50,8 +27,6 @@ class _StateProbeStats(tuple):
         self.num_odd_dim_fp32_fallback = int(num_odd_dim_fp32_fallback)
         self.odd_dim_fp32_fallback_bytes = int(odd_dim_fp32_fallback_bytes)
         return self
-
-
 def compute_state_probe_stats(
     state: dict[Any, dict[str, Any]],
     *,
@@ -105,8 +80,6 @@ def compute_state_probe_stats(
         num_odd_dim_fp32_fallback=n_odd,
         odd_dim_fp32_fallback_bytes=odd_bytes,
     )
-
-
 def migrate_v1_state_dict(
     state_dict: dict[str, Any],
     *,
@@ -146,12 +119,10 @@ def migrate_v1_state_dict(
         resolved_c2d = bool(cautious_2d_only)
         resolved_mnf4 = bool(m_nf4_sr)
         resolved_emb = bool(emb_state_fp32)
-
     if resolved_mode not in _sch().SUPPORTED_MODES:
         raise ValueError(
             f"Unsupported mode={resolved_mode!r}; expected one of {_sch().SUPPORTED_MODES}"
         )
-
     new_state: dict[Any, dict[str, Any]] = {}
     for pid, st_old in state_dict["state"].items():
         st_new: dict[str, Any] = {}
@@ -165,7 +136,6 @@ def migrate_v1_state_dict(
             else:
                 st_new[k] = v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v)
         new_state[pid] = st_new
-
     new_groups = copy.deepcopy(state_dict["param_groups"])
     new_meta = {
         "schema_version": _sch().ZIPSR_STATE_SCHEMA_VERSION,
