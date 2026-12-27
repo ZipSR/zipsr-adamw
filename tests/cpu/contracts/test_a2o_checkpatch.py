@@ -26,7 +26,6 @@ from tests.conftest import REPO_ROOT
 SCRIPT = REPO_ROOT / "scripts" / "a2o_checkpatch.py"
 TODAY = "2026-12-26"
 
-
 def _run(root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPT), "--root", str(root), "--today", TODAY, *extra],
@@ -35,12 +34,10 @@ def _run(root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
         check=False,
     )
 
-
 def _run_json(root: Path, *extra: str) -> tuple[int, dict[str, Any]]:
     proc = _run(root, "--format", "json", *extra)
     assert proc.stdout.strip(), f"stderr={proc.stderr}"
     return proc.returncode, json.loads(proc.stdout)
-
 
 def _make_mini_repo(tmp_path: Path, *, with_abi: bool = False) -> Path:
     pkg = tmp_path / "src" / "demo"
@@ -74,9 +71,7 @@ def _make_mini_repo(tmp_path: Path, *, with_abi: bool = False) -> Path:
                             "defining_module": "demo",
                             "params": [
                                 {
-                                    "name": "x",
-                                    "kind": "POSITIONAL_OR_KEYWORD",
-                                    "has_default": True,
+                                    "name": "x", "kind": "POSITIONAL_OR_KEYWORD", "has_default": True,
                                     "default_canonical": "1",
                                 }
                             ],
@@ -107,11 +102,9 @@ def _make_mini_repo(tmp_path: Path, *, with_abi: bool = False) -> Path:
     )
     return tmp_path
 
-
 def test_live_repo_ratchet_passes() -> None:
     proc = _run(REPO_ROOT, "--ratchet")
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-
 
 def test_e01_public_abi_drift_detected(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path, with_abi=True)
@@ -124,7 +117,6 @@ def test_e01_public_abi_drift_detected(tmp_path: Path) -> None:
     )
     rc2, data2 = _run_json(root)
     assert rc2 == 1 and data2["rule_counts"].get("A2O-E01", 0) >= 1
-
 
 def test_e02_dag_violation_and_type_checking_exemption(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
@@ -144,7 +136,6 @@ def test_e02_dag_violation_and_type_checking_exemption(tmp_path: Path) -> None:
     )
     rc2, data2 = _run_json(root)
     assert rc2 == 1 and data2["rule_counts"].get("A2O-E02", 0) >= 1
-
 
 def test_e03_staging_import_blocked_but_init_compat_allowed(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
@@ -175,15 +166,12 @@ def test_e03_staging_import_blocked_but_init_compat_allowed(tmp_path: Path) -> N
     rc2, data2 = _run_json(root)
     assert rc2 == 1 and data2["rule_counts"].get("A2O-E03", 0) >= 1
 
-
 def test_e04_shim_detected_and_clean_namespace_init_exempt(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
     (root / "src" / "demo" / "kernels" / "__init__.py").write_text(
         "from .impl import run\n__all__ = ['run']\n", encoding="utf-8"
     )
-    (root / "src" / "demo" / "kernels" / "impl.py").write_text(
-        "def run() -> int:\n    return 1\n", encoding="utf-8"
-    )
+    (root / "src" / "demo" / "kernels" / "impl.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
     rc, data = _run_json(root)
     assert rc == 0 and "A2O-E04" not in data["rule_counts"]
 
@@ -195,23 +183,18 @@ def test_e04_shim_detected_and_clean_namespace_init_exempt(tmp_path: Path) -> No
     rc2, data2 = _run_json(root)
     assert rc2 == 1 and data2["rule_counts"].get("A2O-E04", 0) == 1
 
-
 def test_e05_fossil_test_name_regex(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
-    (root / "tests" / "test_v028_patch.py").write_text("def test_ok(): pass\n", encoding="utf-8")
-    (root / "tests" / "test_domain_behavior.py").write_text(
-        "def test_ok(): pass\n", encoding="utf-8"
-    )
+    (root / "tests" / "test_v028_patch.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (root / "tests" / "test_domain_behavior.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     rc, data = _run_json(root)
     assert rc == 1 and data["rule_counts"].get("A2O-E05") == 1
-
 
 def test_e06_duplicate_kernels_detected(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
     (root / "src" / "demo" / "core" / "kernels").mkdir(parents=True)
     rc, data = _run_json(root)
     assert rc == 1 and data["rule_counts"].get("A2O-E06") == 1
-
 
 def test_e07_density_and_generated_allowlist(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
@@ -238,7 +221,6 @@ def test_e07_density_and_generated_allowlist(tmp_path: Path) -> None:
     rc3, data3 = _run_json(root)
     assert rc3 == 0 and "A2O-E07" not in data3["rule_counts"]
 
-
 def test_e08_staging_manifest_missing_and_expired(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
     feat = root / "src" / "demo" / "staging" / "alpha"
@@ -253,7 +235,6 @@ def test_e08_staging_manifest_missing_and_expired(tmp_path: Path) -> None:
     )
     rc2, data2 = _run_json(root)
     assert rc2 == 1 and data2["rule_counts"].get("A2O-E08") == 1
-
 
 def test_w01_w02_w03_w04_and_triton_relaxations(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
@@ -294,16 +275,12 @@ def test_w01_w02_w03_w04_and_triton_relaxations(tmp_path: Path) -> None:
     assert data["rule_counts"].get("A2O-W02") == 1  # only `deep`, not `guarded_flat` or `kern`
     assert data["rule_counts"].get("A2O-W04") == 1
 
-
 def test_w03_function_length_and_locals(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
     body = "".join(f"    v{i} = {i}\n" for i in range(12)) + "    return v0\n"
-    (root / "src" / "demo" / "runtime" / "locals.py").write_text(
-        f"def too_many_locals():\n{body}", encoding="utf-8"
-    )
+    (root / "src" / "demo" / "runtime" / "locals.py").write_text(f"def too_many_locals():\n{body}", encoding="utf-8")
     rc, data = _run_json(root, "--strict")
     assert rc == 1 and data["rule_counts"].get("A2O-W03") == 1
-
 
 def test_fail_closed_exit_2_cases(tmp_path: Path) -> None:
     # 1) Missing config
@@ -328,8 +305,8 @@ def test_fail_closed_exit_2_cases(tmp_path: Path) -> None:
     )
     assert _run(root).returncode == 2
 
-    # 5) Forbidden inline ignore on A2O-E01..E05
-    for rule in ("A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05"):
+    # 5) Forbidden inline ignore on A2O-E01..E05 and A2O-E09
+    for rule in ("A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05", "A2O-E09"):
         tag_py.write_text(
             f'# a2o-checkpatch: ignore={rule} reason="nope" expires=2027-01-01\nX = 1\n',
             encoding="utf-8",
@@ -341,22 +318,64 @@ def test_fail_closed_exit_2_cases(tmp_path: Path) -> None:
     (root / ".a2o-checkpatch-baseline.json").write_text("{corrupt", encoding="utf-8")
     assert _run(root, "--ratchet").returncode == 2
 
+    # 7) Zero-exemption rules A2O-E05 / A2O-E09 forbidden in baseline -> exit 2
+    for zrule in ("A2O-E05", "A2O-E09"):
+        (root / ".a2o-checkpatch-baseline.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "total_findings": 1,
+                    "rule_counts": {zrule: 1},
+                    "fingerprints": {f"{zrule}|tests/test_x.py|sym": 1},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _run(root, "--ratchet").returncode == 2
+
+def test_e05_fossil_regex_catches_mid_and_suffix_tokens(tmp_path: Path) -> None:
+    root = _make_mini_repo(tmp_path)
+    cfg = root / ".a2o-checkpatch.toml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace(
+            "fossil_test_regex = '^test_(v\\d+|m\\d{2}|rc\\d+|rt\\d+|wave\\d+|patch\\d+|pr\\d{3,}|p\\d+_|pathA|redteam)'",
+            "fossil_test_regex = '(?i)(?:^test_(?:v\\d+|m\\d[\\dx]|rc\\d+|rt\\d+|wave\\d+|patch\\d+|pr\\d{3,}|p\\d+_|path[a-z]|redteam)|_(?:redteam|wave\\d+|patch\\d+|rc\\d+)(?:_|\\.py$))'",
+        ),
+        encoding="utf-8",
+    )
+    for nm in ("test_m2x_parity_gpu.py", "test_foo_redteam.py", "test_bar_wave3_check.py"):
+        (root / "tests" / nm).write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    rc, data = _run_json(root)
+    assert rc == 1 and data["rule_counts"].get("A2O-E05") == 3
+
+def test_e09_blocks_mock_and_empty_test(tmp_path: Path) -> None:
+    root = _make_mini_repo(tmp_path)
+    (root / "tests" / "test_bad_mock.py").write_text(
+        "from unittest.mock import MagicMock\n"
+        "def test_empty():\n    pass\n"
+        "def test_mm():\n    m = MagicMock()\n    assert m is not None\n",
+        encoding="utf-8",
+    )
+    rc, data = _run_json(root)
+    assert rc == 1 and data["rule_counts"].get("A2O-E09", 0) >= 2
 
 def test_ratchet_detects_new_violation_and_stale_bloat(tmp_path: Path) -> None:
     root = _make_mini_repo(tmp_path)
-    fossil = root / "tests" / "test_v010_old.py"
-    fossil.write_text("def test_a(): pass\n", encoding="utf-8")
+    # Use a warning-level A2O-W03 fixture (A2O-E05/A2O-E09 have zero baseline exemption).
+    body = "".join(f"    v{i} = {i}\n" for i in range(12)) + "    return v0\n"
+    wfile = root / "src" / "demo" / "runtime" / "locals_a.py"
+    wfile.write_text(f"def fn_a():\n{body}", encoding="utf-8")
     assert _run(root, "--write-baseline").returncode == 0
     assert _run(root, "--ratchet").returncode == 0
 
     # New violation -> exit 1
-    fossil2 = root / "tests" / "test_v011_new.py"
-    fossil2.write_text("def test_b(): pass\n", encoding="utf-8")
+    wfile2 = root / "src" / "demo" / "runtime" / "locals_b.py"
+    wfile2.write_text(f"def fn_b():\n{body}", encoding="utf-8")
     rc_new, d_new = _run_json(root, "--ratchet")
     assert rc_new == 1 and d_new["new_regressions"]
 
     # Remove both -> baseline is now bloated/stale -> exit 1
-    fossil.unlink()
-    fossil2.unlink()
+    wfile.unlink()
+    wfile2.unlink()
     rc_stale, d_stale = _run_json(root, "--ratchet")
     assert rc_stale == 1 and d_stale["stale_baseline"]

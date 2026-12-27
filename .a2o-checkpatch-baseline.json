@@ -1,39 +1,5 @@
 {
   "fingerprints": {
-    "A2O-E05|tests/cpu/test_m22_cli_convert.py|test_m22_cli_convert.py": 1,
-    "A2O-E05|tests/cpu/test_m23_flattened_bucket.py|test_m23_flattened_bucket.py": 1,
-    "A2O-E05|tests/cpu/test_m23_rlvr_sync.py|test_m23_rlvr_sync.py": 1,
-    "A2O-E05|tests/cpu/test_m25_muon_int8.py|test_m25_muon_int8.py": 1,
-    "A2O-E05|tests/cpu/test_p0_contracts.py|test_p0_contracts.py": 1,
-    "A2O-E05|tests/cpu/test_p0_monitor_and_switch_mode.py|test_p0_monitor_and_switch_mode.py": 1,
-    "A2O-E05|tests/cpu/test_rc1_track2_convert.py|test_rc1_track2_convert.py": 1,
-    "A2O-E05|tests/cpu/test_rc1_track3_rlvr_sync.py|test_rc1_track3_rlvr_sync.py": 1,
-    "A2O-E05|tests/cpu/test_rc1_track5_muon_and_arch.py|test_rc1_track5_muon_and_arch.py": 1,
-    "A2O-E05|tests/cpu/test_v012_guardrails_clip_head.py|test_v012_guardrails_clip_head.py": 1,
-    "A2O-E05|tests/cpu/test_v023_wave1_multimodal_grouping.py|test_v023_wave1_multimodal_grouping.py": 1,
-    "A2O-E05|tests/cpu/test_v023_wave2_edm2_and_target_ema.py|test_v023_wave2_edm2_and_target_ema.py": 1,
-    "A2O-E05|tests/cpu/test_v024_phase2_fast_full_ft_and_consumer_pager.py|test_v024_phase2_fast_full_ft_and_consumer_pager.py": 1,
-    "A2O-E05|tests/cpu/test_v027_mt_cache_grad_release.py|test_v027_mt_cache_grad_release.py": 1,
-    "A2O-E05|tests/cpu/test_v027_rl_fleet_calc.py|test_v027_rl_fleet_calc.py": 1,
-    "A2O-E05|tests/cpu/test_v028_ctrl_eplb_and_zerodiff_muon.py|test_v028_ctrl_eplb_and_zerodiff_muon.py": 1,
-    "A2O-E05|tests/cpu/test_v028_delta_sync_protocol.py|test_v028_delta_sync_protocol.py": 1,
-    "A2O-E05|tests/cpu/test_v028_dynsigned_codebook.py|test_v028_dynsigned_codebook.py": 1,
-    "A2O-E05|tests/cpu/test_v028_kernel_backend_plugin.py|test_v028_kernel_backend_plugin.py": 1,
-    "A2O-E05|tests/cpu/test_v028_plugin_abi_and_conformance.py|test_v028_plugin_abi_and_conformance.py": 1,
-    "A2O-E05|tests/cpu/test_v028_post1_vllm_sglang_compat.py|test_v028_post1_vllm_sglang_compat.py": 1,
-    "A2O-E05|tests/cpu/test_v028_reversible_delta_and_calc_v2.py|test_v028_reversible_delta_and_calc_v2.py": 1,
-    "A2O-E05|tests/cpu/test_v028_vllm_v036_delta_sync_fixes.py|test_v028_vllm_v036_delta_sync_fixes.py": 1,
-    "A2O-E05|tests/cpu/test_v028p4_four_pillars.py|test_v028p4_four_pillars.py": 1,
-    "A2O-E05|tests/cpu/test_v029_refactor_governance.py|test_v029_refactor_governance.py": 1,
-    "A2O-E05|tests/cpu/test_v030_stage0_rt20_20_decomposition.py|test_v030_stage0_rt20_20_decomposition.py": 1,
-    "A2O-E05|tests/cpu/test_wave2_r5_and_r2.py|test_wave2_r5_and_r2.py": 1,
-    "A2O-E05|tests/gpu/test_m34_cudagraph_and_monitor_gpu.py|test_m34_cudagraph_and_monitor_gpu.py": 1,
-    "A2O-E05|tests/gpu/test_v023_target_ema_gpu.py|test_v023_target_ema_gpu.py": 1,
-    "A2O-E05|tests/gpu/test_v028_capturable_mt_gpu.py|test_v028_capturable_mt_gpu.py": 1,
-    "A2O-E05|tests/gpu/test_v028_dynsigned_codebook.py|test_v028_dynsigned_codebook.py": 1,
-    "A2O-E05|tests/gpu/test_v028_epilogue_delta_gpu.py|test_v028_epilogue_delta_gpu.py": 1,
-    "A2O-E05|tests/gpu/test_v028_kernel_backend_gpu.py|test_v028_kernel_backend_gpu.py": 1,
-    "A2O-E05|tests/gpu/test_wave3_kernel_bitwise_parity.py|test_wave3_kernel_bitwise_parity.py": 1,
     "A2O-W01|controller.py|soft_loc": 1,
     "A2O-W01|core/config.py|soft_loc": 1,
     "A2O-W01|core/grouping_policy.py|soft_loc": 1,
@@ -270,11 +236,10 @@
     "A2O-W03|sync/rlvr.py|fn_locals_soft:_send_colocate_sglang": 1
   },
   "rule_counts": {
-    "A2O-E05": 34,
     "A2O-W01": 19,
     "A2O-W02": 31,
     "A2O-W03": 186
   },
   "schema_version": 1,
-  "total_findings": 270
+  "total_findings": 236
 }

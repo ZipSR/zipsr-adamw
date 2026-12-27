@@ -46,4 +46,19 @@ fn_hard_locals = 15
 triton_fn_soft_loc = 150
 triton_fn_hard_loc = 240
 max_elif_chain = 4
-fossil_test_regex = '^test_(v\d+|m\d{2}|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|pathA|redteam)'
+fossil_test_regex = '(?i)(?:^test_(?:v\d+|m\d[\dx]|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|path[a-z]|redteam)|_(?:redteam|wave\d+|patch\d+|rc\d+)(?:_|\.py$))'
+
+[antimock]
+max_stubs_per_optional_dep_file = 3
+optional_dep_allowlist = [
+  "tests/cpu/integration/test_rlvr_sync_bridges_and_verl.py",
+  "tests/cpu/integration/test_hf_trl_trainer_integration.py",
+  "tests/cpu/integration/test_axolotl_llamafactory_adapters.py",
+  "tests/cpu/unit/test_kernel_plugins_and_profiles.py",
+  "tests/cpu/unit/test_triton_offline_compile.py",
+  "tests/cpu/unit/test_moe3d_and_monitor.py",
+  "tests/cpu/unit/test_xla_tpu_compat.py",
+  "tests/cpu/unit/test_cautious_and_precision_guards.py",
+  "tests/cpu/unit/test_host_dma_and_plugin_pipeline.py",
+  "tests/cpu/integration/test_fast_full_ft_and_layer_pager.py",
+]

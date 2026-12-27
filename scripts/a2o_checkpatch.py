@@ -50,6 +50,7 @@ ALL_RULES: frozenset[str] = frozenset(
         "A2O-E06",
         "A2O-E07",
         "A2O-E08",
+        "A2O-E09",
         "A2O-W01",
         "A2O-W02",
         "A2O-W03",
@@ -57,7 +58,36 @@ ALL_RULES: frozenset[str] = frozenset(
     }
 )
 FORBIDDEN_INLINE_IGNORES: frozenset[str] = frozenset(
-    {"A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05"}
+    {"A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05", "A2O-E09"}
+)
+UNSUPPRESSIBLE_RULES: frozenset[str] = FORBIDDEN_INLINE_IGNORES
+ZERO_BASELINE_EXEMPT_RULES: frozenset[str] = frozenset({"A2O-E05", "A2O-E09"})
+ANTIMOCK_BOUNDARY_ENUM: frozenset[str] = frozenset(
+    {
+        "vllm",
+        "sglang",
+        "trl",
+        "transformers",
+        "torch_xla",
+        "entry_points",
+        "meminfo",
+        "warn_stacklevel",
+    }
+)
+_ANTIMOCK_BOUNDARY_RE = re.compile(r"#\s*antimock-boundary:\s*([A-Za-z0-9_]+)")
+_FORBIDDEN_CORE_FAKE_CLASS_RE = re.compile(
+    r"(?i)^_?(Fake|Dummy|Mock|Stub)(Tensor|CudaTensor|DTensor|FSDP|DDP|Mesh|Placement|Shard|Optim|Adam|Muon|Stream|Event|Slab|Dist)"
+)
+_STUB_CLASS_RE = re.compile(r"^_?Stub[A-Za-z0-9_]*")
+_FORBIDDEN_MOCK_OBJ_NAMES: frozenset[str] = frozenset(
+    {"MagicMock", "Mock", "AsyncMock", "create_autospec", "FakeTensorMode"}
+)
+_PATCH_ATTR_NAMES: frozenset[str] = frozenset({"patch", "object", "dict", "multiple"})
+_MOCK_ASSERT_METHOD_PREFIX = "assert_called"
+_MOCK_ASSERT_ATTRS: frozenset[str] = frozenset({"call_count", "call_args", "call_args_list"})
+_FLAG_ASSERT_NAMES: frozenset[str] = frozenset({"called", "call_count"})
+_REAL_ASSERT_CALL_TAILS: frozenset[str] = frozenset(
+    {"assert_close", "equal", "allclose", "isclose", "raises", "warns"}
 )
 REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
     "owner",
@@ -152,6 +182,8 @@ class Config:
     triton_fn_hard_loc: int
     max_elif_chain: int
     fossil_test_regex: re.Pattern[str]
+    max_stubs_per_optional_dep_file: int = 3
+    optional_dep_allowlist: frozenset[str] = frozenset()
 
 
 def _parse_iso_date(raw: str, ctx: str) -> dt.date:
@@ -197,11 +229,20 @@ def load_config(config_path: Path, repo_root: Path | None) -> Config:
     compat = raw.get("compat_exceptions", {})
     if not isinstance(compat, dict):
         raise CheckpatchFatalError("Config `[compat_exceptions]` must be a table")
+    antimock = raw.get("antimock", {})
+    if not isinstance(antimock, dict):
+        raise CheckpatchFatalError("Config `[antimock]` must be a table")
+    allow_raw = antimock.get("optional_dep_allowlist", [])
+    if not isinstance(allow_raw, list) or not all(isinstance(x, str) for x in allow_raw):
+        raise CheckpatchFatalError("`[antimock].optional_dep_allowlist` must be a list of strings")
+    max_stubs = int(antimock.get("max_stubs_per_optional_dep_file", 3))
+    if max_stubs < 0:
+        raise CheckpatchFatalError("`[antimock].max_stubs_per_optional_dep_file` must be >= 0")
 
     fossil_pat_raw = str(
         th.get(
             "fossil_test_regex",
-            r"^test_(v\d+|m\d{2}|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|pathA|redteam)",
+            r"(?i)(?:^test_(?:v\d+|m\d[\dx]|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|path[a-z]|redteam)|_(?:redteam|wave\d+|patch\d+|rc\d+)(?:_|\.py$))",
         )
     )
     try:
@@ -247,6 +288,8 @@ def load_config(config_path: Path, repo_root: Path | None) -> Config:
         triton_fn_hard_loc=int(th.get("triton_fn_hard_loc", 240)),
         max_elif_chain=int(th.get("max_elif_chain", 4)),
         fossil_test_regex=fossil_re,
+        max_stubs_per_optional_dep_file=max_stubs,
+        optional_dep_allowlist=frozenset(allow_raw),
     )
 
 
@@ -1300,6 +1343,222 @@ def _check_canonical_dirs(cfg: Config) -> list[Finding]:
     return findings
 
 
+def _is_mock_assert_node(stmt: ast.AST) -> bool:
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        fn = stmt.value.func
+        return isinstance(fn, ast.Attribute) and fn.attr.startswith(_MOCK_ASSERT_METHOD_PREFIX)
+    if isinstance(stmt, ast.Assert):
+        for sub in ast.walk(stmt.test):
+            if isinstance(sub, ast.Attribute) and sub.attr in _MOCK_ASSERT_ATTRS:
+                return True
+        if isinstance(stmt.test, ast.Compare) and isinstance(stmt.test.left, ast.Name):
+            if stmt.test.left.id in _FLAG_ASSERT_NAMES:
+                return True
+    return False
+
+
+def _is_real_assert_call(node: ast.Call) -> bool:
+    fn = node.func
+    if isinstance(fn, ast.Attribute):
+        return fn.attr in _REAL_ASSERT_CALL_TAILS
+    if isinstance(fn, ast.Name):
+        return fn.id in _REAL_ASSERT_CALL_TAILS
+    return False
+
+
+def _collect_local_assert_helpers(tree: ast.Module) -> set[str]:
+    helpers: set[str] = set()
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if stmt.name.startswith("test_"):
+            continue
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Assert) and not _is_mock_assert_node(sub):
+                helpers.add(stmt.name)
+                break
+            if isinstance(sub, ast.Call) and _is_real_assert_call(sub):
+                helpers.add(stmt.name)
+                break
+    return helpers
+
+
+def _audit_test_ast_antimock(
+    tree: ast.Module, rel_path: str, cfg: Config, *, source: str = ""
+) -> list[Finding]:
+    """Audit a single `test_*.py` AST against anti-mock rules AM-1..AM-5 (`A2O-E09`)."""
+    findings: list[Finding] = []
+    rel_norm = rel_path.replace("\\", "/")
+    allowlisted = rel_norm in cfg.optional_dep_allowlist
+    stub_count = 0
+
+    for node in ast.walk(tree):
+        # AM-1: unittest.mock forbidden classes / FakeTensorMode / patch imports.
+        if isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            for alias in node.names:
+                nm = alias.name
+                if nm in _FORBIDDEN_MOCK_OBJ_NAMES or (
+                    mod == "torch._subclasses.fake_tensor" and nm == "FakeTensorMode"
+                ):
+                    findings.append(
+                        Finding(
+                            "A2O-E09",
+                            "ERROR",
+                            rel_norm,
+                            node.lineno,
+                            f"AM-1:{nm}",
+                            f"AM-1 forbidden mock import `{nm}` in {rel_norm}",
+                        )
+                    )
+                elif mod == "unittest.mock" and nm == "patch" and not allowlisted:
+                    findings.append(
+                        Finding(
+                            "A2O-E09",
+                            "ERROR",
+                            rel_norm,
+                            node.lineno,
+                            "AM-1:patch",
+                            f"AM-1 forbidden `unittest.mock.patch` outside allowlist in {rel_norm}",
+                        )
+                    )
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_MOCK_OBJ_NAMES:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-1:{node.id}",
+                    f"AM-1 forbidden mock symbol `{node.id}` in {rel_norm}",
+                )
+            )
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_MOCK_OBJ_NAMES:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-1:{node.attr}",
+                    f"AM-1 forbidden mock attribute `{node.attr}` in {rel_norm}",
+                )
+            )
+
+        # AM-2: fake core tensor/optimizer/distributed classes.
+        if isinstance(node, ast.ClassDef):
+            if _FORBIDDEN_CORE_FAKE_CLASS_RE.match(node.name):
+                findings.append(
+                    Finding(
+                        "A2O-E09",
+                        "ERROR",
+                        rel_norm,
+                        node.lineno,
+                        f"AM-2:{node.name}",
+                        f"AM-2 forbidden fake core class `{node.name}` in {rel_norm}",
+                    )
+                )
+            elif _STUB_CLASS_RE.match(node.name):
+                stub_count += 1
+
+        # AM-3: stub primitive budget (`monkeypatch.setattr/setitem`, `patch*`, `SimpleNamespace`, `_Stub*`).
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in {"SimpleNamespace", "patch"}:
+                stub_count += 1
+            elif isinstance(fn, ast.Attribute):
+                owner = fn.value.id if isinstance(fn.value, ast.Name) else ""
+                if owner == "monkeypatch" and fn.attr in {"setattr", "setitem"}:
+                    stub_count += 1
+                elif owner == "patch" and fn.attr in _PATCH_ATTR_NAMES:
+                    stub_count += 1
+                elif owner == "types" and fn.attr == "SimpleNamespace":
+                    stub_count += 1
+                elif owner == "mock" and fn.attr == "patch":
+                    stub_count += 1
+
+    if not allowlisted and stub_count > 0:
+        findings.append(
+            Finding(
+                "A2O-E09",
+                "ERROR",
+                rel_norm,
+                1,
+                "AM-3:stub_disallowed",
+                f"AM-3 found {stub_count} stub primitive(s) outside optional_dep_allowlist",
+            )
+        )
+    elif allowlisted:
+        if stub_count > cfg.max_stubs_per_optional_dep_file:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    1,
+                    "AM-3:stub_cap",
+                    f"AM-3 found {stub_count} stub primitive(s) > cap {cfg.max_stubs_per_optional_dep_file}",
+                )
+            )
+        if stub_count > 0:
+            tags = _ANTIMOCK_BOUNDARY_RE.findall(source)
+            if not tags or any(t not in ANTIMOCK_BOUNDARY_ENUM for t in tags):
+                findings.append(
+                    Finding(
+                        "A2O-E09",
+                        "ERROR",
+                        rel_norm,
+                        1,
+                        "AM-3:missing_boundary",
+                        f"AM-3 missing/invalid `# antimock-boundary: <dep>` for {tags or 'none'}",
+                    )
+                )
+
+    # AM-4 & AM-5: tautological mock-only assertions and empty test functions.
+    assert_helpers = _collect_local_assert_helpers(tree)
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        m_asserts = 0
+        v_asserts = 0
+        calls_helper = False
+        for sub in ast.walk(node):
+            if _is_mock_assert_node(sub):
+                m_asserts += 1
+            elif isinstance(sub, ast.Assert):
+                v_asserts += 1
+            elif isinstance(sub, ast.Call):
+                if _is_real_assert_call(sub):
+                    v_asserts += 1
+                elif isinstance(sub.func, ast.Name) and sub.func.id in assert_helpers:
+                    calls_helper = True
+        if m_asserts > 0 and v_asserts == 0 and not calls_helper:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-4:{node.name}",
+                    f"AM-4 tautological mock-only test `{node.name}` ({m_asserts} mock assert, 0 real assert)",
+                )
+            )
+        elif v_asserts == 0 and not calls_helper:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-5:{node.name}",
+                    f"AM-5 empty/vacuous test `{node.name}` has 0 real assertions",
+                )
+            )
+    return findings
+
+
 def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
     findings: list[Finding] = []
     trees: dict[str, ast.Module] = {}
@@ -1321,16 +1580,16 @@ def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
         generated_map[rel] = marked_gen
         metrics_map[rel] = (line_counts, logical_loc, total_tokens)
 
-    # Also validate syntax + directives across tests/.
+    # Also validate syntax + directives + fossil/anti-mock gates across tests/.
     for test_path in _iter_py_files(cfg.tests_root):
         t_rel = test_path.relative_to(cfg.repo_root).as_posix()
         try:
             t_src = test_path.read_text(encoding="utf-8")
-            ast.parse(t_src, filename=t_rel)
+            t_tree = ast.parse(t_src, filename=t_rel)
         except (OSError, UnicodeDecodeError, SyntaxError) as exc:
             raise CheckpatchFatalError(f"Syntax/read error in {t_rel}: {exc}") from exc
         _parse_directives(t_src, t_rel, today)
-        if cfg.fossil_test_regex.match(test_path.name):
+        if cfg.fossil_test_regex.search(test_path.name):
             findings.append(
                 Finding(
                     "A2O-E05",
@@ -1341,6 +1600,8 @@ def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
                     f"Fossil version/milestone/patch test filename: {test_path.name}",
                 )
             )
+        if test_path.name.startswith("test_") and test_path.suffix == ".py":
+            findings.extend(_audit_test_ast_antimock(t_tree, t_rel, cfg, source=t_src))
 
     # A2O-E01: PUBLIC_ABI snapshot verification.
     findings.extend(_check_abi_e01(trees, cfg))
@@ -1678,6 +1939,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise CheckpatchFatalError(f"Invalid baseline JSON schema in {base_path}")
             cur_fps: dict[str, int] = summary["fingerprints"]
             old_fps: dict[str, int] = base_data["fingerprints"]
+            for fp, cnt in sorted(old_fps.items()):
+                if int(cnt) <= 0:
+                    continue
+                for zrule in ZERO_BASELINE_EXEMPT_RULES:
+                    if fp.startswith(f"{zrule}|"):
+                        raise CheckpatchFatalError(
+                            f"Zero-exemption rule {zrule} is forbidden in baseline: {fp}"
+                        )
             for fp in sorted(set(cur_fps) | set(old_fps)):
                 c = int(cur_fps.get(fp, 0))
                 o = int(old_fps.get(fp, 0))

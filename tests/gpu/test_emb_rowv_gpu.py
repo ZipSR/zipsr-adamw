@@ -20,10 +20,7 @@ import torch
 
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.emb_rowv import (
-    _emb_row_v_fp32_m_int8_kernel,
-    init_emb_rowv_state,
-    launch_emb_rowv_int8_m_step,
-    step_emb_rowv_int8_m_eager,
+    _emb_row_v_fp32_m_int8_kernel, init_emb_rowv_state, launch_emb_rowv_int8_m_step, step_emb_rowv_int8_m_eager,
 )
 
 pytestmark = [
@@ -33,7 +30,6 @@ pytestmark = [
         reason="Requires CUDA/ROCm GPU and Triton",
     ),
 ]
-
 
 @pytest.mark.parametrize("shape", [(17, 128), (19, 300), (32, 768)])
 @pytest.mark.parametrize(
@@ -71,9 +67,7 @@ def test_emb_rowv_triton_vs_eager_parity_and_zero_spills_gpu(
             use_triton=True,
         )
         assert bk == "triton_emb_rowv_int8_m"
-        step_emb_rowv_int8_m_eager(
-            w_r, g, st_r, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01
-        )
+        step_emb_rowv_int8_m_eager(w_r, g, st_r, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01)
     torch.cuda.synchronize()
     w_tol = 1e-6 if p_dtype == torch.float32 else 1e-2
     assert float((w_t.float() - w_r.float()).abs().max().item()) < w_tol
@@ -81,7 +75,6 @@ def test_emb_rowv_triton_vs_eager_parity_and_zero_spills_gpu(
     assert float(vr_rel.max().item()) < 1e-6
     assert int((st_t["m_q_i8"] != st_r["m_q_i8"]).sum().item()) == 0
     assert_kernel_spills((_emb_row_v_fp32_m_int8_kernel,), f"emb_rowv_{shape}_{p_dtype}")
-
 
 @pytest.mark.parametrize("shape", [(17, 128), (19, 300)])
 def test_emb_rowv_bf16_sr_bit_exact_and_zero_spills_gpu(
@@ -132,12 +125,9 @@ def test_emb_rowv_bf16_sr_bit_exact_and_zero_spills_gpu(
     assert int(w_diff.max().item()) <= 1
     assert int((w_diff > 0).sum().item()) <= max(1, w_t.numel() // 1000)
     assert torch.equal(st_t["m_q_i8"], st_r["m_q_i8"])
-    ms_rel = (st_t["m_scale_i8"] - st_r["m_scale_i8"]).abs() / torch.clamp(
-        st_r["m_scale_i8"].abs(), min=1e-30
-    )
+    ms_rel = (st_t["m_scale_i8"] - st_r["m_scale_i8"]).abs() / torch.clamp(st_r["m_scale_i8"].abs(), min=1e-30)
     assert float(ms_rel.max().item()) < 1e-6
     assert_kernel_spills((_emb_row_v_fp32_m_int8_kernel,), f"emb_rowv_bf16sr_{shape}")
-
 
 def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) -> None:
     def _mk_pair(p_init: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, dict, dict]:
@@ -306,11 +296,8 @@ def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) 
     )
     assert torch.equal(torch.isnan(wt), torch.isnan(wr))
 
-
 @pytest.mark.parametrize("bad_lr", [-1e-3, float("nan"), float("inf")])
-def test_emb_rowv_gpu_illegal_scalar_lr_no_step_increment(
-    gpu_device: torch.device, bad_lr: float
-) -> None:
+def test_emb_rowv_gpu_illegal_scalar_lr_no_step_increment(gpu_device: torch.device, bad_lr: float) -> None:
     p = torch.randn(17, 128, device=gpu_device, dtype=torch.bfloat16)
     st = init_emb_rowv_state(p, capturable=False)
     p_ref = p.clone()
@@ -328,7 +315,6 @@ def test_emb_rowv_gpu_illegal_scalar_lr_no_step_increment(
     torch.cuda.synchronize()
     assert int(st["step"]) == 0
     assert torch.equal(p, p_ref)
-
 
 @pytest.mark.parametrize("bad_scale", [0.0, float("nan"), float("inf"), -1.0])
 def test_emb_rowv_gpu_lr_scale_guard(gpu_device: torch.device, bad_scale: float) -> None:

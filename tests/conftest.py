@@ -18,7 +18,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-
 def repo_root(start: Path | None = None) -> Path:
     """Walk upward from `start` (default: this file) to locate the directory with `pyproject.toml`."""
     cur = (start or Path(__file__)).resolve()
@@ -28,7 +27,6 @@ def repo_root(start: Path | None = None) -> Path:
         if (candidate / "pyproject.toml").is_file():
             return candidate
     raise RuntimeError(f"Could not locate repository root (pyproject.toml) above {cur}")
-
 
 REPO_ROOT: Path = repo_root()
 SRC_ROOT: Path = REPO_ROOT / "src" / "zipsr_adamw"

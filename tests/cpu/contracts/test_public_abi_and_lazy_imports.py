@@ -30,35 +30,13 @@ from tests.conftest import REPO_ROOT, SRC_ROOT
 ABI_SNAPSHOT_PATH: Path = REPO_ROOT / "docs" / "PUBLIC_ABI.json"
 
 _BLOCKED_OPTIONAL_DEPS: tuple[str, ...] = (
-    "axolotl",
-    "vllm",
-    "sglang",
-    "safetensors",
-    "bitsandbytes",
-    "trl",
-    "verl",
-    "torchao",
-    "infinity",
-    "megatrain",
-    "wandb",
-    "opentelemetry",
-    "prometheus_client",
-    "transformer_engine",
-    "torchtitan",
-    "diffusers",
-    "lerobot",
-    "draccus",
-    "swift",
-    "llamafactory",
-    "zstandard",
-    "peft",
-    "liger_kernel",
+    "axolotl", "vllm", "sglang", "safetensors", "bitsandbytes", "trl", "verl", "torchao", "infinity", "megatrain", "wandb",
+    "opentelemetry", "prometheus_client", "transformer_engine", "torchtitan", "diffusers", "lerobot", "draccus", "swift",
+    "llamafactory", "zstandard", "peft", "liger_kernel",
 )
-
 
 def _load_snapshot() -> dict[str, Any]:
     return json.loads(ABI_SNAPSHOT_PATH.read_text(encoding="utf-8"))
-
 
 def _canon_default(val: Any) -> tuple[bool, str | None]:
     if val is inspect.Parameter.empty:
@@ -75,12 +53,9 @@ def _canon_default(val: Any) -> tuple[bool, str | None]:
         return True, str(val)
     if val is None or isinstance(val, (bool, int, float, str)):
         return True, repr(val)
-    if isinstance(val, tuple) and all(
-        x is None or isinstance(x, (bool, int, float, str)) for x in val
-    ):
+    if isinstance(val, tuple) and all(x is None or isinstance(x, (bool, int, float, str)) for x in val):
         return True, repr(val)
     raise AssertionError(f"Unsupported default value in PUBLIC_ABI signature: {val!r}")
-
 
 def _extract_params(obj: Any) -> list[dict[str, Any]]:
     sig = inspect.signature(obj)
@@ -96,7 +71,6 @@ def _extract_params(obj: Any) -> list[dict[str, Any]]:
             }
         )
     return params
-
 
 def test_top_level_public_abi_matches_snapshot() -> None:
     snap = _load_snapshot()
@@ -121,7 +95,6 @@ def test_top_level_public_abi_matches_snapshot() -> None:
             assert _extract_params(obj) == spec["params"], f"Signature drift on {sym}"
         else:
             raise AssertionError(f"Unknown export kind {kind!r} for {sym}")
-
 
 def test_plugin_api_and_core_schema_match_snapshot() -> None:
     snap = _load_snapshot()
@@ -161,10 +134,7 @@ def test_plugin_api_and_core_schema_match_snapshot() -> None:
     )
     for key in schema_spec["conditional_meta_keys"]:
         if key != "param_shapes":
-            assert key in meta_sample, (
-                f"Conditional schema key missing from build_state_meta: {key}"
-            )
-
+            assert key in meta_sample, f"Conditional schema key missing from build_state_meta: {key}"
 
 def test_import_zipsr_adamw_isolated_blocks_23_optional_deps() -> None:
     assert len(_BLOCKED_OPTIONAL_DEPS) == 23
@@ -210,7 +180,6 @@ print("LAZY_IMPORT_OK")
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "LAZY_IMPORT_OK" in proc.stdout
 
-
 def test_external_pr_locks_and_state_subclass_module() -> None:
     snap = _load_snapshot()
     pr_lock = snap["external_pr_locks"]["huggingface_lerobot_pr_5829"]
@@ -236,6 +205,4 @@ def test_external_pr_locks_and_state_subclass_module() -> None:
     }
 
     pkg = importlib.import_module("zipsr_adamw")
-    assert (
-        pkg.ZipSRState4Bit.__module__ == snap["serialization_invariants"]["ZipSRState4Bit_module"]
-    )
+    assert pkg.ZipSRState4Bit.__module__ == snap["serialization_invariants"]["ZipSRState4Bit_module"]

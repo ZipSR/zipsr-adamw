@@ -32,15 +32,11 @@ from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_SR_NOECO
 from zipsr_adamw.kernels.epilogue_delta_ema import allocate_delta_buffers
 from zipsr_adamw.kernels.plugin_api import (
-    STATE_LAYOUT_CONTRACT,
-    ZipSRKernelBackend,
-    ZipSRMultiTensorKernelBackend,
-    make_step_scalars_0d,
+    STATE_LAYOUT_CONTRACT, ZipSRKernelBackend, ZipSRMultiTensorKernelBackend, make_step_scalars_0d,
 )
 from zipsr_adamw.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from zipsr_adamw.sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
-
 
 @dataclass
 class ConformanceReport:
@@ -52,13 +48,11 @@ class ConformanceReport:
     metrics: dict[str, float] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
 
-
 def _filter_opt_kwargs(fn: Any, kw: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     ps = inspect.signature(fn).parameters
     has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
     dropped = {k for k in ("use_cautious", "m_nf4_sr") if not has_vk and k not in ps}
     return {k: v for k, v in kw.items() if k not in dropped}, dropped
-
 
 def _alloc_state(n_el: int, device: torch.device) -> dict[str, Any]:
     return {
@@ -68,7 +62,6 @@ def _alloc_state(n_el: int, device: torch.device) -> dict[str, Any]:
         "m_scale": torch.full((n_el // 128,), 1e-12, dtype=torch.float32, device=device),
         "v_scale": torch.full((n_el // 128,), 1e-12, dtype=torch.float32, device=device),
     }
-
 
 def _run_ref_trials(
     w0: torch.Tensor,
@@ -112,7 +105,6 @@ def _run_ref_trials(
         deltas.append(p.float() - w0.detach().cpu().float())
     stk = torch.stack(deltas, dim=0)
     return stk.mean(dim=0), stk.var(dim=0, unbiased=False)
-
 
 def verify_backend_conformance(
     backend: ZipSRKernelBackend,
@@ -179,10 +171,7 @@ def verify_backend_conformance(
 
     torch.manual_seed(seed)
     w0 = (torch.randn(n_elements) * 0.1).to(device=dev, dtype=torch.bfloat16)
-    g_seq = [
-        (torch.randn(n_elements) * 0.02).to(device=dev, dtype=torch.bfloat16)
-        for _ in range(n_steps)
-    ]
+    g_seq = [(torch.randn(n_elements) * 0.02).to(device=dev, dtype=torch.bfloat16) for _ in range(n_steps)]
 
     ref_mean, ref_var = _run_ref_trials(
         w0,
@@ -204,9 +193,7 @@ def verify_backend_conformance(
         p = w0.clone()
         st = _alloc_state(n_elements, dev)
         for si, g in enumerate(g_seq, start=1):
-            lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(
-                dev, lr=lr, step=si, beta1=beta1, beta2=beta2
-            )
+            lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(dev, lr=lr, step=si, beta1=beta1, beta2=beta2)
             call_kw: dict[str, Any] = {
                 "param": p,
                 "grad": g.clone(),
@@ -233,12 +220,8 @@ def verify_backend_conformance(
                 "m_nf4_sr": m_nf4_sr,
             }
             step_kw, step_drop = _filter_opt_kwargs(backend.step_single, call_kw)
-            if ("use_cautious" in step_drop and not use_cautious) or (
-                "m_nf4_sr" in step_drop and m_nf4_sr
-            ):
-                failures.append(
-                    f"Backend {bname!r}.step_single() lacks {sorted(step_drop)} for requested flags."
-                )
+            if ("use_cautious" in step_drop and not use_cautious) or ("m_nf4_sr" in step_drop and m_nf4_sr):
+                failures.append(f"Backend {bname!r}.step_single() lacks {sorted(step_drop)} for requested flags.")
                 return ConformanceReport(bname, False, checks, metrics, failures)
             if check_zero_sync and trial == 0 and si == 1:
                 try:
@@ -248,9 +231,7 @@ def verify_backend_conformance(
                                 patch.object(
                                     torch.Tensor,
                                     attr,
-                                    side_effect=AssertionError(
-                                        f"host sync .{attr}() in step_single"
-                                    ),
+                                    side_effect=AssertionError(f"host sync .{attr}() in step_single"),
                                 )
                             )
                         if dev.type == "cuda":
@@ -258,9 +239,7 @@ def verify_backend_conformance(
                                 patch.object(
                                     torch.cuda,
                                     "synchronize",
-                                    side_effect=AssertionError(
-                                        "torch.cuda.synchronize() in step_single"
-                                    ),
+                                    side_effect=AssertionError("torch.cuda.synchronize() in step_single"),
                                 )
                             )
                         backend.step_single(**step_kw)
@@ -280,9 +259,7 @@ def verify_backend_conformance(
     pooled_se = float((ref_var.mean().clamp(min=1e-18).sqrt() / math.sqrt(float(n_trials))).item())
     z_score = mean_err / max(pooled_se, 1e-12)
     # Signed global mean bias relative to SE prevents systematic rounding drift.
-    signed_bias_z = abs(float(diff_mean.mean().item())) / max(
-        pooled_se / math.sqrt(float(n_elements)), 1e-12
-    )
+    signed_bias_z = abs(float(diff_mean.mean().item())) / max(pooled_se / math.sqrt(float(n_elements)), 1e-12)
     v_ratio = float(bk_var.mean().item()) / max(float(ref_var.mean().item()), 1e-18)
     metrics["mean_abs_diff"] = round(mean_err, 8)
     metrics["bias_z_score"] = round(z_score, 4)
@@ -300,9 +277,7 @@ def verify_backend_conformance(
     checks["variance_parity"] = var_ok
     checks["zero_host_sync"] = zero_sync_ok
     if not unbiased_ok:
-        failures.append(
-            f"Bias check failed (bias_z={z_score:.3f}, signed_global_z={signed_bias_z:.3f})."
-        )
+        failures.append(f"Bias check failed (bias_z={z_score:.3f}, signed_global_z={signed_bias_z:.3f}).")
     if not var_ok:
         failures.append(f"Variance ratio {v_ratio:.3f} outside {var_ratio_bounds}.")
     if not zero_sync_ok:
@@ -319,9 +294,7 @@ def verify_backend_conformance(
     g_e[4] = float("-inf")
     g_e[128] = 1e20
     st_e = _alloc_state(n_edge, dev)
-    lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(
-        dev, lr=lr, step=1, beta1=beta1, beta2=beta2
-    )
+    lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(dev, lr=lr, step=1, beta1=beta1, beta2=beta2)
     edge_ok = True
     try:
         backend.step_single(
@@ -362,9 +335,7 @@ def verify_backend_conformance(
     p_tail[128:] = 42.0
     g_tail = torch.full((135,), 0.01, dtype=torch.bfloat16, device=dev)
     st_t = _alloc_state(256, dev)
-    lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(
-        dev, lr=lr, step=1, beta1=beta1, beta2=beta2
-    )
+    lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(dev, lr=lr, step=1, beta1=beta1, beta2=beta2)
     try:
         backend.step_single(
             param=p_tail,
@@ -389,18 +360,14 @@ def verify_backend_conformance(
             epilogue_buffers=None,
             stream=None,
         )
-        tail_ok = bool(
-            torch.equal(p_tail[128:], torch.full((7,), 42.0, dtype=torch.bfloat16, device=dev))
-        )
+        tail_ok = bool(torch.equal(p_tail[128:], torch.full((7,), 42.0, dtype=torch.bfloat16, device=dev)))
     except ValueError:
         tail_ok = True
     except Exception as exc:
         failures.append(f"Non-128 tail test raised unexpected {type(exc).__name__}: {exc}")
     checks["non128_tail"] = tail_ok
     if not tail_ok:
-        failures.append(
-            "Non-128 tail test neither failed closed with ValueError nor preserved tail."
-        )
+        failures.append("Non-128 tail test neither failed closed with ValueError nor preserved tail.")
 
     # Optional EPILOGUE_DIRTY_XOR_DELTA = 4 round-trip when supported.
     if backend.supports(
@@ -415,9 +382,7 @@ def verify_backend_conformance(
         p_d = w0.clone()
         st_d = _alloc_state(n_elements, dev)
         buf_d = allocate_delta_buffers(n_elements, dev)
-        lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(
-            dev, lr=max(lr, 1e-2), step=1, beta1=beta1, beta2=beta2
-        )
+        lr_t, ibc1_t, ibc2_t, step_t = make_step_scalars_0d(dev, lr=max(lr, 1e-2), step=1, beta1=beta1, beta2=beta2)
         backend.step_single(
             param=p_d,
             grad=g_seq[0].clone(),
@@ -444,9 +409,7 @@ def verify_backend_conformance(
         cnt, ovf = buf_d.read_count_and_overflow()
         d_mode = int(getattr(buf_d, "delta_mode", 0))
         w_rec = w0.clone()
-        apply_xor_delta_inplace(
-            w_rec, SparseTensorDelta("p_d", buf_d.idx_i32[:cnt], buf_d.val_u16[:cnt], d_mode)
-        )
+        apply_xor_delta_inplace(w_rec, SparseTensorDelta("p_d", buf_d.idx_i32[:cnt], buf_d.val_u16[:cnt], d_mode))
         ep_ok = (not ovf) and bool(torch.equal(w_rec, p_d))
         checks["epilogue_delta_roundtrip"] = ep_ok
         if not ep_ok:
@@ -570,9 +533,7 @@ def verify_backend_conformance(
             ps_m = [torch.ones(256, dtype=torch.bfloat16, device=dev) for _ in range(n_t)]
             gs_m = [torch.full((256,), 0.02, dtype=torch.bfloat16, device=dev) for _ in range(n_t)]
             sts_m = [_alloc_state(256, dev) for _ in range(n_t)]
-            lr_m, ib1_m, ib2_m, st_m = make_step_scalars_0d(
-                dev, lr=lr, step=1, beta1=beta1, beta2=beta2
-            )
+            lr_m, ib1_m, ib2_m, st_m = make_step_scalars_0d(dev, lr=lr, step=1, beta1=beta1, beta2=beta2)
             hdl = backend.prepare_multi(ps_m, sts_m, device=dev)
             backend.step_multi(
                 hdl, gs_m, lr_t=lr_m, inv_bc1_t=ib1_m, inv_bc2_t=ib2_m, step_t=st_m,
@@ -611,6 +572,5 @@ def verify_backend_conformance(
         metrics=metrics,
         failures=failures,
     )
-
 
 __all__ = ["ConformanceReport", "verify_backend_conformance"]
