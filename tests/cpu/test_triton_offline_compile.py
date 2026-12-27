@@ -92,7 +92,7 @@ def _available_fp8_targets() -> list[object]:
 
     targets: list[object] = []
     if "nvidia" in tb.backends:
-        for cc in (89, 90, 120):
+        for cc in (89, 90, 100, 120):
             try:
                 tgt = GPUTarget("cuda", cc, 32)
                 if tb.backends["nvidia"].compiler.supports_target(tgt):
@@ -1361,7 +1361,6 @@ def test_offline_compile_dirty_requant_kernels() -> None:
 
     mxfp8_sig_base = {
         "w_ptr": "*bf16",
-        "dirty_ids_ptr": "*i32",
         "s_u8_ptr": "*u8",
         "n_dirty": "i32",
         "m_rows": "i64",
@@ -1371,9 +1370,8 @@ def test_offline_compile_dirty_requant_kernels() -> None:
         "b_stride_s": "i64",
         "kq_stride_s": "i64",
     }
-    nvfp4_sig = {
+    nvfp4_sig_base = {
         "w_ptr": "*bf16",
-        "dirty_ids_ptr": "*i32",
         "q_u8_ptr": "*u8",
         "s_u8_ptr": "*u8",
         "weight_scale_2": "fp32",
@@ -1398,18 +1396,28 @@ def test_offline_compile_dirty_requant_kernels() -> None:
         pytest.skip("No offline FP8 Triton target available.")
     for tgt, is_fnuz, lbl in cases:
         q_ty = "*fp8e4b8" if is_fnuz else "*fp8e4nv"
-        src_mx = ASTSource(
-            fn=_dirty_requant_mxfp8_kernel,
-            signature={**mxfp8_sig_base, "q_ptr": q_ty},
-            constexprs={"LAYOUT_ID": 1, "BLOCK_K": 32, "FP8_IS_FNUZ": is_fnuz, "BLOCKS_PER_CTA": 8},
-        )
-        comp_mx = triton.compile(src_mx, target=tgt, options={"num_warps": 2, "num_stages": 1})
-        _assert_zero_spills(comp_mx, f"dirty_requant_mxfp8_fnuz={is_fnuz}@{lbl}")
-        if not is_fnuz:
-            src_nv = ASTSource(
-                fn=_dirty_requant_nvfp4_kernel,
-                signature=nvfp4_sig,
-                constexprs={"LAYOUT_ID": 1, "BLOCK_PAIRS": 8, "BLOCKS_PER_CTA": 16},
+        for dirty_ids_ty in ("*i32", "*i64"):
+            src_mx = ASTSource(
+                fn=_dirty_requant_mxfp8_kernel,
+                signature={**mxfp8_sig_base, "dirty_ids_ptr": dirty_ids_ty, "q_ptr": q_ty},
+                constexprs={
+                    "LAYOUT_ID": 1,
+                    "BLOCK_K": 32,
+                    "FP8_IS_FNUZ": is_fnuz,
+                    "BLOCKS_PER_CTA": 8,
+                },
             )
-            comp_nv = triton.compile(src_nv, target=tgt, options={"num_warps": 2, "num_stages": 1})
-            _assert_zero_spills(comp_nv, f"dirty_requant_nvfp4@{lbl}")
+            comp_mx = triton.compile(src_mx, target=tgt, options={"num_warps": 2, "num_stages": 1})
+            _assert_zero_spills(
+                comp_mx, f"dirty_requant_mxfp8_fnuz={is_fnuz}_ids={dirty_ids_ty}@{lbl}"
+            )
+            if not is_fnuz:
+                src_nv = ASTSource(
+                    fn=_dirty_requant_nvfp4_kernel,
+                    signature={**nvfp4_sig_base, "dirty_ids_ptr": dirty_ids_ty},
+                    constexprs={"LAYOUT_ID": 1, "BLOCK_PAIRS": 8, "BLOCKS_PER_CTA": 16},
+                )
+                comp_nv = triton.compile(
+                    src_nv, target=tgt, options={"num_warps": 2, "num_stages": 1}
+                )
+                _assert_zero_spills(comp_nv, f"dirty_requant_nvfp4_ids={dirty_ids_ty}@{lbl}")

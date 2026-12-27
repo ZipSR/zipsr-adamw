@@ -580,20 +580,71 @@ def test_nvfp4_moe_alpha_and_swiglu_interleave_fail_closed() -> None:
 
 
 def test_triton_kernel_module_and_modal_script_contract() -> None:
-    """T11: Triton helper imports cleanly on CPU; Modal script forbids pip install sgl-kernel."""
+    """T11: Triton helper imports cleanly on CPU; Modal v2 script passes PIT-1..3 & G1..G7."""
     assert isinstance(triton_dirty_requant_available(), bool)
     repo_root = Path(__file__).resolve().parents[2]
     script = repo_root / "benchmarks" / "bench_modal_sglang_dirty_requant.py"
     text = script.read_text(encoding="utf-8")
-    # Ensure no executable pip install sgl-kernel call exists.
-    assert 'pip_install("sgl-kernel' not in text and "pip_install('sgl-kernel" not in text
+    tree = ast.parse(text)
+    # Static hygiene & PIT-1..3 guards.
+    assert "sgl-kernel" not in text
+    assert "add_local_python_source" not in text
+    assert "add_local_dir" in text and "PYTHONPATH" in text
+    assert "20261226" not in text
+    assert "B200+" not in text
+    assert "nvidia/cuda:12.8.1-devel-ubuntu24.04" in text
     assert "lmsysorg/sglang:v1.0.0-cu130-runtime" in text
-    assert "lmsysorg/sglang:v0.5.3rc1-cu128-b200" in text
+    assert "lmsysorg/sglang:v0.5.19-cu129-runtime" in text
+    assert ".entrypoint([])" in text
+    # Top-level app functions locked to B200 / 4 CPU / 32 GiB / 720s / retries=0.
+    expected_fns = {
+        "run_b200_ab_cuda128_devel",
+        "run_b200_ab_sglang_cu130",
+        "run_b200_ab_sglang_cu129",
+    }
+    expected_kw = {
+        "gpu": "B200",
+        "cpu": 4.0,
+        "memory": 32768,
+        "timeout": 720,
+        "retries": 0,
+        "max_containers": 1,
+        "scaledown_window": 2,
+    }
+    seen_fns: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in expected_fns:
+            seen_fns.add(node.name)
+            dec = next(
+                d
+                for d in node.decorator_list
+                if isinstance(d, ast.Call)
+                and isinstance(d.func, ast.Attribute)
+                and d.func.attr == "function"
+            )
+            kw_map = {kw.arg: kw.value for kw in dec.keywords if kw.arg}
+            for k, val in expected_kw.items():
+                got = ast.literal_eval(kw_map[k])
+                assert got == val, f"{node.name}: {k}={got!r} != {val!r}"
+    assert seen_fns == expected_fns
+    # Plain CLI without flags or local smoke without --contract/--seed must fail closed.
+    assert (
+        subprocess.run([sys.executable, str(script)], capture_output=True, check=False).returncode
+        != 0
+    )
+    assert (
+        subprocess.run(
+            [sys.executable, str(script), "--local-cpu-smoke"], capture_output=True, check=False
+        ).returncode
+        != 0
+    )
     proc = subprocess.run(
         [
             sys.executable,
             str(script),
             "--local-cpu-smoke",
+            "--seed",
+            "17001",
             "--m",
             "128",
             "--k",
@@ -606,9 +657,20 @@ def test_triton_kernel_module_and_modal_script_contract() -> None:
         check=True,
     )
     payload = json.loads(proc.stdout)
-    assert payload["schema"] == "dirty_requant_ab_v1"
+    assert payload["schema"] == "dirty_requant_b200_modal_v2"
+    assert payload["is_dry_run"] is True
     assert payload["steps_completed"] == 2
     assert payload["no_pip_install_sgl_kernel"] is True
+    assert payload["zero_ulp_ok"] is True
+    assert payload["oob_zero_ok"] is True
+    assert payload["data_ptr_invariant"] is True
+    assert "nvfp4_breakdown_ms" in payload["primary_4096x4096"]
+    adapter = payload["paper2_table_adapter"]
+    assert adapter["pending_h100_scale"] is None
+    assert [r["format"] for r in adapter["pending_b200_dirtyquant"]["rows"]] == [
+        "NVFP4 16-elem local patch",
+        "MXFP8 32-elem local patch",
+    ]
 
 
 def test_nvfp4_negzero_signbit_parity_and_triton_ast() -> None:
