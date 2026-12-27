@@ -862,3 +862,32 @@ def test_attach_target_encoder_ema_integration_and_guards() -> None:
     handle.detach()
     handle.detach()  # idempotent
     assert not opt._target_ema_targets
+def test_quantize_nf4_block128_chunked_parity_and_bounded_rss() -> None:
+    import gc
+    from zipsr_adamw.anchor import HostAnchorW0
+    from zipsr_adamw.quant import _quantize_nf4_blocks_f32, quantize_nf4_block128
+    def _rss_mib() -> float:
+        for line in open("/proc/self/status", encoding="utf-8"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024.0
+        return 0.0
+    gen = torch.Generator().manual_seed(77)
+    n_blk_t = 8192 + 5
+    numel = n_blk_t * 128 + 37  # crosses chunk boundary with non-multiple tail
+    x = torch.randn(numel, generator=gen, dtype=torch.bfloat16)
+    u = torch.rand(numel, generator=gen, dtype=torch.float32)
+    pk_c, sc_c = quantize_nf4_block128(x, block_size=128)
+    pk_r, sc_r = _quantize_nf4_blocks_f32(x.float(), None, n_blk_t + 1, 128)
+    assert torch.equal(pk_c, pk_r) and torch.equal(sc_c, sc_r)
+    pk_cs, sc_cs = quantize_nf4_block128(x, u_rand=u, block_size=128)
+    pk_rs, sc_rs = _quantize_nf4_blocks_f32(x.float(), u, n_blk_t + 1, 128)
+    assert torch.equal(pk_cs, pk_rs) and torch.equal(sc_cs, sc_rs)
+    del x, u, pk_c, sc_c, pk_r, sc_r, pk_cs, sc_cs, pk_rs, sc_rs
+    gc.collect()
+    emb = nn.Embedding(16384, 1024, dtype=torch.float32)
+    rss0 = _rss_mib()
+    anc = HostAnchorW0(emb, storage_dtype="nf4_block128", anchor_2d_only=True)
+    rss_delta = _rss_mib() - rss0
+    assert anc.gpu_persistent_bytes() == 0 and anc.host_bytes() < emb.weight.numel()
+    assert rss_delta < 256.0, f"HostAnchorW0 nf4_block128 RSS delta={rss_delta:.1f} MiB >= 256 MiB"
+    anc.close()

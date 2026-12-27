@@ -459,6 +459,41 @@ def build_l1_tables(device: torch.device | str) -> tuple[torch.Tensor, torch.Ten
     pairs[:15] = sqrt_bits[:15] | (sqrt_bits[1:16] << 32)
     pairs[15] = sqrt_bits[15] | (sqrt_bits[15] << 32)
     return packed, pairs
+_NF4_QUANT_CHUNK_BLOCKS: int = 8192
+def _quantize_nf4_blocks_f32(
+    flat_chunk: torch.Tensor,
+    u_chunk: torch.Tensor | None,
+    n_b: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    pad = n_b * block_size - int(flat_chunk.numel())
+    blk = (torch.nn.functional.pad(flat_chunk, (0, pad)) if pad else flat_chunk).view(n_b, block_size)
+    scale = torch.clamp(blk.abs().amax(dim=1), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
+    inv_s = (1.0 / scale).view(n_b, 1)
+    if u_chunk is None:
+        return pack_uint4(quantize_nf4_rtn_codes(blk, inv_s)), scale
+    up = torch.nn.functional.pad(u_chunk, (0, pad)) if pad else u_chunk
+    return pack_uint4(quantize_nf4_sr_codes(blk, inv_s, up.view(n_b, block_size))), scale
+def _quantize_nf4_chunked(
+    flat: torch.Tensor,
+    u_rand: torch.Tensor | None,
+    numel: int,
+    n_blk: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    packed_out = torch.empty((n_blk * (block_size // 2),), dtype=torch.uint8, device=flat.device)
+    scale_out = torch.empty((n_blk,), dtype=torch.float32, device=flat.device)
+    for b0 in range(0, n_blk, _NF4_QUANT_CHUNK_BLOCKS):
+        b1 = min(n_blk, b0 + _NF4_QUANT_CHUNK_BLOCKS)
+        res = _quantize_nf4_blocks_f32(
+            flat[b0 * block_size : min(numel, b1 * block_size)].to(dtype=torch.float32),
+            None if u_rand is None else u_rand.reshape(-1)[b0 * block_size : min(numel, b1 * block_size)].to(device=flat.device, dtype=torch.float32),
+            b1 - b0,
+            block_size,
+        )
+        packed_out[b0 * (block_size // 2) : b1 * (block_size // 2)].copy_(res[0])
+        scale_out[b0:b1].copy_(res[1])
+    return packed_out, scale_out
 def quantize_nf4_block128(
     x: torch.Tensor,
     *,
@@ -466,21 +501,14 @@ def quantize_nf4_block128(
     block_size: int = ADAMW4BIT_BLOCK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a tensor into block-128 nibble-packed NF4 + FP32 absmax scale (clamped to FLT_MAX)."""
-    flat = x.reshape(-1).to(dtype=torch.float32)
-    numel = flat.numel()
+    flat = x.reshape(-1)
+    numel = int(flat.numel())
     n_blk = (numel + block_size - 1) // block_size
-    pad = n_blk * block_size - numel
-    padded = torch.nn.functional.pad(flat, (0, pad)) if pad else flat
-    blocks = padded.view(n_blk, block_size)
-    scale = torch.clamp(blocks.abs().amax(dim=1), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
-    inv_scale = (1.0 / scale).view(n_blk, 1)
-    if u_rand is None:
-        codes = quantize_nf4_rtn_codes(blocks, inv_scale)
-    else:
-        u_flat = u_rand.reshape(-1).to(device=x.device, dtype=torch.float32)
-        u_pad = torch.nn.functional.pad(u_flat, (0, pad)) if pad else u_flat
-        codes = quantize_nf4_sr_codes(blocks, inv_scale, u_pad.view(n_blk, block_size))
-    return pack_uint4(codes), scale.contiguous()
+    if n_blk > _NF4_QUANT_CHUNK_BLOCKS and block_size % 2 == 0:
+        return _quantize_nf4_chunked(flat, u_rand, numel, n_blk, block_size)
+    u_f = None if u_rand is None else u_rand.reshape(-1).to(device=x.device, dtype=torch.float32)
+    pk, sc = _quantize_nf4_blocks_f32(flat.to(dtype=torch.float32), u_f, n_blk, block_size)
+    return pk, sc.contiguous()
 WEIGHT_MODE_FP32_MASTER: int = 0
 WEIGHT_MODE_BF16_SR_NOECO: int = 1
 WEIGHT_MODE_BF16_INT8_KAHAN: int = 2

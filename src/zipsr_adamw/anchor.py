@@ -98,7 +98,7 @@ class HostAnchorW0:
                 snap = p_loc.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().clone()
                 self._bf16_anchors[name] = _safe_pin(snap) if self.pin_anchor else snap
             else:
-                pk, sc = quantize_nf4_block128(p_loc.detach().to(device="cpu", dtype=torch.float32), block_size=ADAMW4BIT_BLOCK_SIZE)
+                pk, sc = quantize_nf4_block128(p_loc.detach().cpu(), block_size=ADAMW4BIT_BLOCK_SIZE)
                 self._nf4_anchors[name] = (_safe_pin(pk), _safe_pin(sc)) if self.pin_anchor else (pk, sc)
     def tracked_names(self) -> list[str]:
         return list(self._params_by_name.keys())

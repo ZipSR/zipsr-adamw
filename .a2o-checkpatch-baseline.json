@@ -187,7 +187,6 @@
     "A2O-W03|quant.py|fn_locals_hard:quantize_nf4_rtn_codes": 1,
     "A2O-W03|quant.py|fn_locals_soft:_bracket_lo_15": 1,
     "A2O-W03|quant.py|fn_locals_soft:philox4x32": 1,
-    "A2O-W03|quant.py|fn_locals_soft:quantize_nf4_block128": 1,
     "A2O-W03|runtime/builder.py|fn_loc_hard:build_zipsr_adamw": 1,
     "A2O-W03|runtime/builder.py|fn_loc_soft:unfreeze_module_for_zipsr": 1,
     "A2O-W03|runtime/builder.py|fn_locals_hard:_compute_grouping_summary": 1,
@@ -237,5 +236,5 @@
     "A2O-W03": 183
   },
   "schema_version": 1,
-  "total_findings": 232
+  "total_findings": 231
 }
