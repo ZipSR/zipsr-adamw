@@ -157,13 +157,19 @@ def _merge_dcp_sidecar(loaded: dict[str, Any], sidecar: dict[str, Any]) -> dict[
     if isinstance(sc_state, dict):
         _merge_sidecar_state(out["state"], sc_state)
     return out
+def _dcp_call_compat(fn: Any, sd: Any, **kw: Any) -> None:
+    try:
+        fn(sd, **kw)
+    except TypeError:
+        kw.pop("no_dist", None)
+        fn(sd, **kw)
 def _load_dcp_dir(p: Path) -> Any:
     import torch.distributed.checkpoint as dcp
     reader = dcp.FileSystemReader(str(p))
     meta = reader.read_metadata()
     no_dist = not (dist.is_available() and dist.is_initialized())
     sd_template = {fqn: torch.empty(tuple(it.size), dtype=it.properties.dtype, device="cpu") for fqn, it in meta.state_dict_metadata.items() if hasattr(it, "size") and hasattr(it, "properties")}
-    dcp.load(sd_template, storage_reader=reader, no_dist=no_dist)
+    _dcp_call_compat(dcp.load, sd_template, storage_reader=reader, no_dist=no_dist)
     rebuilt = _unflatten_dcp_dict(sd_template)
     sc_path = p / "zipsr_convert_meta.json"
     if sc_path.is_file():
@@ -251,11 +257,7 @@ def _save_obj(obj: Any, path: str | Path, *, fmt: str = "pt") -> None:
         no_dist = not (dist.is_available() and dist.is_initialized())
         # Save tensors via DCP and sidecar non-tensor metadata JSON for exact roundtrip.
         flat_tensors = _flatten_for_dcp(obj)
-        dcp.save(
-            flat_tensors,
-            storage_writer=dcp.FileSystemWriter(str(p)),
-            no_dist=no_dist,
-        )
+        _dcp_call_compat(dcp.save, flat_tensors, storage_writer=dcp.FileSystemWriter(str(p)), no_dist=no_dist)
         sidecar = _strip_tensors_for_json(obj)
         _atomic_write_text(p / "zipsr_convert_meta.json", json.dumps(sidecar, indent=2))
         return
