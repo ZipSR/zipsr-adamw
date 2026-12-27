@@ -3,6 +3,23 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.9.1] - 2026-12-28
+
+### Added
+- **Single-GPU `enable_fast_full_ft` (`S1`)**: integrated `emb_rowv` (`row_v_int8_m` for large vocabs), `chunked_linear_cross_entropy`, `step_in_backward=True`, `HostAnchorW0` (`nf4_block128` auto-selected for `<= 24.0` GiB budgets), `LayerPagedZipSR` resident layer selection, and `NonFiniteGradGuard(step_in_backward_mode="per_tensor" | "zdr2_rollback")`.
+- **Full-rank zero-pickle delta artifacts (`S2`)**: streaming `export_zipsr_delta`, `apply_zipsr_delta`, and `swap_zipsr_delta` over `16 KiB` header-aligned `.safetensors` with WiSE-FT (`linear`/`slerp`) blending and exact `int32` mod-$2^{32}$ `fp32_mod32` group arithmetic for `zdr2_exact` FP32 islands.
+- **Small-cluster & ecosystem presets (`S3`/`S4`)**: `small_cluster_fsdp2`, `LocalStepsZDR2Wrapper` (Philox SR + sparse/dense adaptive reduction), `attach_zipsr_fullft`, `ZipSRAxolotlPlugin`, `build_llamafactory_zipsr_optimizer`, and `examples/recipes/{qlora_7b,zipsr_fullft_7b}.yaml`.
+- **Kernel & Muon upgrades (`W2-1`, Wave-4 XLA, `STA-F4-1/2`)**: 2D-tile `sm_90`/`sm_100`/`sm_120` Triton `BackendProfile` defaults, Wave-4 XLA compatibility (non-muon), Moonlight (`arXiv:2502.16982v1`) `rms_matched` gain lock (`max_gain_mult = 1.50`), and Aurora Stage-2 operator-norm `<= 1.0` scaling.
+- **RX 7800 XT `Qwen2.5-1.5B` verification (`40` steps, `seq_len=512`, `pg19` `overlap=0`)**: `enable_fast_full_ft(vram_budget_gb=16.0)` achieved `9.3325 GiB` peak allocated (`9.9863 GiB` reserved), `495.14 ms/step`, `val_loss=6.9105` vs cleanroom QLoRA NF4 `r=16` (`4.3911 GiB`, `587.43 ms/step`, `val_loss=7.3888`; `1.19×` faster, `-0.4783` val loss; all subprocess RSS `< 9.0 GiB`, `0` NaN/Inf).
+
+### Changed
+- **Core slimming & anti-mock cleanup**: stripped `staging/` out of `src/`, reduced `src/` to `75` files (`34,285` raw lines), `core_total_loc = 13,551 / 16,000` (`core_non_kernels_loc = 6,618`, `optim.py = 737 / 800`), shrank `a2o-checkpatch` ratchet debt from `603` to `231` (`A2O-E* = 0`), purged `76` fossil tests and `25` heavy mocks, and aligned CI workflow test paths + `examples/`/`zipsr_calc` imports.
+
+### Fixed
+- **Chunked `quantize_nf4_block128` (`8,192`-block streaming)** eliminating host RAM spikes inside `enable_fast_full_ft` / `HostAnchorW0` (`< 256.0 MiB` RSS delta).
+- **Streaming `export_zipsr_delta`** keeping `Qwen2.5-1.5B` delta export subprocess peak host RSS at `6.2505 GiB` (`3,389.758 MB` output in `23.81 s`) with `fp32_mod32` bit-exact round-trip arithmetic.
+- **`test_delta_artifact_safetensors.py`** guarded with `pytest.importorskip("safetensors")` for clean-venv runs without optional `safetensors`.
+
 ## [0.2.9] - 2026-12-27
 
 ### Added

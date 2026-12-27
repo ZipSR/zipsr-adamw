@@ -267,8 +267,11 @@ def test_perm_rej_no_smooth_cautious_no_dion_no_staging_and_pep440_version() -> 
         )
     pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     init_txt = (SRC_ROOT / "__init__.py").read_text(encoding="utf-8")
-    assert 'version = "0.2.9"' in pyproj
-    assert '__version__ = "0.2.9"' in init_txt
+    m_pyproj = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.M)
+    m_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_txt, re.M)
+    assert m_pyproj is not None and m_init is not None
+    assert m_pyproj.group(1) == m_init.group(1), f"Version mismatch: {m_pyproj.group(1)} vs {m_init.group(1)}"
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?(?:(?:a|b|rc)\d+)?", m_pyproj.group(1)), f"Illegal PEP 440 version: {m_pyproj.group(1)}"
     assert 'where = ["src"]' in pyproj and 'include = ["zipsr_adamw*"]' in pyproj
 
 def test_line_budgets_and_zero_duplicate_dtensor_defs() -> None:

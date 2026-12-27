@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from .sync.delta_artifact import apply_zipsr_delta as apply_zipsr_delta
     from .sync.delta_artifact import export_zipsr_delta as export_zipsr_delta
     from .sync.delta_artifact import swap_zipsr_delta as swap_zipsr_delta
-__version__ = "0.2.9"
+__version__ = "0.2.9.1"
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "HostAnchorW0": (".anchor", "HostAnchorW0"),
     "HostPolyakEMA": (".runtime.ema", "HostPolyakEMA"),

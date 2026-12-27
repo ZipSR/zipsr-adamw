@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="ZipSR-AdamW v0.2.9 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
+  <img alt="ZipSR-AdamW v0.2.9.1 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md)
 
 <p align="center">
-  <img alt="ZipSR-AdamW v0.2.9 Core Architecture and Benchmark" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/hero-mechanism.svg" width="840">
+  <img alt="ZipSR-AdamW v0.2.9.1 Core Architecture and Benchmark" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/hero-mechanism.svg" width="840">
 </p>
 
 ## Quickstart
@@ -77,7 +77,11 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 
 </details>
 
-## Latest Release (`v0.2.9`)
+## Latest Release (`v0.2.9.1`)
+
+`v0.2.9.1` completes the single-GPU QLoRA-killer & slimming release (`core_total_loc = 13,551 / 16,000`, `checkpatch 603 -> 231`, `76` fossil tests & `25` mocks purged): `enable_fast_full_ft` with auto `emb_rowv`, `chunked_linear_cross_entropy`, `step_in_backward`, chunked `HostAnchorW0(nf4_block128)`, `LayerPagedZipSR`, and `NonFiniteGradGuard`; streaming `16 KiB`-aligned zero-pickle `export/apply/swap_zipsr_delta` with `fp32_mod32` bit-exact `zdr2_exact` round-trips; `small_cluster_fsdp2` + `LocalStepsZDR2Wrapper`; Trainer/Axolotl/LLaMA-Factory integrations; 2D-tile `sm_90`/`sm_100`/`sm_120` Triton defaults + Wave-4 XLA; Moonlight `rms_matched` + Aurora Stage-2 op-norm `<= 1.0`; and verified RX 7800 XT `Qwen2.5-1.5B` (`9.3325 GiB`, `495.14 ms/step`, `val_loss=6.9105` vs cleanroom QLoRA NF4 `r=16` `587.43 ms/step`, `7.3888`).
+
+### Previous Release (`v0.2.9`)
 
 `v0.2.9` introduces `ZipSRMuon` (`ZipSRMuon = MuonWithZipSRAux`, `PUBLIC_ABI` `15` exports): 3D batched `Polar Express` (`nanochat_prebaked_1p02` default, `paper_v5_1p01_unbuffered_last`, plus optional prebaked `1.02` `smooth_knee_8bit_1p02` and `smooth_knee_6bit_1p02`; FP16 forbidden, 4-bit held), FSDP2 global-shape bucketing (`128 MiB`, `max_batch <= 16`), post-ortho `NorMuon` (`beta2 = 0.95`), fused `[SG-1]` `CWD` (`(p_f32 * o_f32) > 0.0`) with `ZDR2` default, cross-vendor `0x7FC0` canonical `NaN` bitcast parity across CPU / ROCm `gfx1101` / Apple M4 Metal `v3.1`, and `register_muon_cpu_refs` Layer-1 subtraction (`core_total_loc = 15,596 / 16,000`, `checkpatch 603`, `optim.py` `794 / 800` untouched).
 
