@@ -35,6 +35,7 @@ def _find_free_tcp_port() -> int:
         return int(s.getsockname()[1])
 
 def _fsdp2_lm_head_gloo_worker(rank: int, world_size: int, port: int, done_dir: str) -> None:
+    torch.set_num_threads(1)
     from torch.distributed.fsdp import fully_shard
     from torch.distributed.tensor import DTensor
 

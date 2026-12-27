@@ -14,12 +14,14 @@ from typing import Any, TypeGuard
 import torch
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
+    DEFAULT_PHILOX_ROUNDS,
     DYN4_LEVELS_TUPLE,
     dequantize_table_block128,
     make_codebook_tensor,
     pack_uint4,
     quantize_nf4_block128,
 )
+from .primitives import unwrap_local
 def _resolve_torchao_base() -> tuple[type[torch.Tensor], bool]:
     # Never eagerly trigger a third-party `torchao` import at module load time.
     if "torchao" in sys.modules:
@@ -324,3 +326,77 @@ from .state_ops import (  # noqa: E402
     _register_builtin_ops as _register_builtin_ops,
 )
 _register_builtin_ops(ZipSRState4Bit)
+class _StateProbeStats(tuple):
+    """3-tuple `(n_quant, n_fp32, state_bytes)` carrying odd-dim fallback telemetry attrs."""
+    num_odd_dim_fp32_fallback: int
+    odd_dim_fp32_fallback_bytes: int
+    def __new__(cls, n_quant: int, n_fp32: int, state_bytes: int, *, num_odd_dim_fp32_fallback: int = 0, odd_dim_fp32_fallback_bytes: int = 0) -> _StateProbeStats:  # fmt: skip
+        self = super().__new__(cls, (n_quant, n_fp32, state_bytes))
+        self.num_odd_dim_fp32_fallback = int(num_odd_dim_fp32_fallback)
+        self.odd_dim_fp32_fallback_bytes = int(odd_dim_fp32_fallback_bytes)
+        return self
+def _t_nbytes(val: Any) -> int:
+    if not isinstance(val, torch.Tensor):
+        return 0
+    loc = unwrap_local(val)
+    return int(loc.numel()) * int(loc.element_size())
+def _count_single_state_entry(st: dict[str, Any]) -> tuple[bool, int]:
+    if "m_q" in st:
+        return True, sum(_t_nbytes(t) for k, t in st.items() if k != "step")
+    ea_raw = st.get("exp_avg")
+    ea_loc = unwrap_local(ea_raw) if isinstance(ea_raw, torch.Tensor) else ea_raw
+    if isinstance(ea_loc, ZipSRState4Bit):
+        es_raw = st.get("exp_avg_sq")
+        es_loc = unwrap_local(es_raw) if isinstance(es_raw, torch.Tensor) else es_raw
+        b = ea_loc.codes.numel() + ea_loc.scale.numel() * 4
+        b += (es_loc.codes.numel() + es_loc.scale.numel() * 4) if isinstance(es_loc, ZipSRState4Bit) else 0  # fmt: skip
+        return True, b + sum(_t_nbytes(st.get(k)) for k in ("kahan_i8", "ema_grad_norm", "ema_norm_step", "expert_steps"))  # fmt: skip
+    return False, sum(_t_nbytes(t) for k, t in st.items() if k != "step")
+def compute_state_probe_stats(
+    state: dict[Any, dict[str, Any]], *, odd_dim_fallback_map: dict[int, tuple[str, int]] | None = None
+) -> _StateProbeStats:  # fmt: skip
+    """Count `(num_quantized_params, num_fp32_params, state_bytes)` plus odd-dim telemetry."""
+    n_quant = n_fp32 = state_bytes = 0
+    for st in state.values():
+        is_q, b = _count_single_state_entry(st)
+        n_quant += int(is_q)
+        n_fp32 += int(not is_q)
+        state_bytes += b
+    n_odd = len(odd_dim_fallback_map) if odd_dim_fallback_map else 0
+    odd_bytes = sum(int(b) for _n, b in odd_dim_fallback_map.values()) if odd_dim_fallback_map else 0  # fmt: skip
+    return _StateProbeStats(n_quant, n_fp32, state_bytes, num_odd_dim_fp32_fallback=n_odd, odd_dim_fp32_fallback_bytes=odd_bytes)  # fmt: skip
+def _resolve_v1_meta(old_meta: Any, defaults: dict[str, Any]) -> dict[str, Any]:
+    from . import schema as _s
+    src = old_meta if isinstance(old_meta, dict) else {}
+    ver = int(src.get("schema_version", 1))
+    if ver not in (1, _s.ZIPSR_STATE_SCHEMA_VERSION):
+        raise ValueError(f"Unsupported source schema_version={ver}; expected 1 or 2.")
+    out = {k: (type(v)(src.get(k, v)) if v is not None else src.get(k)) for k, v in defaults.items()}  # fmt: skip
+    out["mode"] = str(defaults["mode"] if defaults["mode"] is not None else src.get("mode", "bf16_sr_noeco"))  # fmt: skip
+    if out["mode"] not in _s.SUPPORTED_MODES:
+        raise ValueError(f"Unsupported mode={out['mode']!r}; expected one of {_s.SUPPORTED_MODES}")
+    return {"schema_version": _s.ZIPSR_STATE_SCHEMA_VERSION, **out, "triton_kernel_version": "v3"}
+def migrate_v1_state_dict(
+    state_dict: dict[str, Any], *, mode: str | None = None, block_size: int = ADAMW4BIT_BLOCK_SIZE,
+    philox_rounds: int = DEFAULT_PHILOX_ROUNDS, use_l1_lut: bool = True, use_cautious: bool = True,
+    cautious_2d_only: bool = True, m_nf4_sr: bool = False, emb_state_fp32: bool = False,
+) -> dict[str, Any]:  # fmt: skip
+    """Migrate a legacy Schema v1 `state_dict` (`"m"`/`"v"`, 3-key meta) to Schema v2 (`P2-03`)."""
+    import copy
+    from . import schema as _s
+    if "state" not in state_dict or "param_groups" not in state_dict:
+        raise ValueError("Invalid optimizer state_dict: missing 'state' or 'param_groups'.")
+    old_meta = state_dict.get("zipsr_meta")
+    if isinstance(old_meta, dict) and int(old_meta.get("schema_version", 1)) == _s.ZIPSR_STATE_SCHEMA_VERSION:  # fmt: skip
+        return copy.deepcopy(state_dict)
+    defaults = {"mode": mode, "block_size": block_size, "philox_rounds": philox_rounds, "use_l1_lut": use_l1_lut, "use_cautious": use_cautious, "cautious_2d_only": cautious_2d_only, "m_nf4_sr": m_nf4_sr, "emb_state_fp32": emb_state_fp32}  # fmt: skip
+    new_meta = _resolve_v1_meta(old_meta, defaults)
+    renames = {"m": "exp_avg", "v": "exp_avg_sq"}
+    new_state = {
+        pid: {
+            (renames[k] if k in renames and renames[k] not in st_old else k): (v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+            for k, v in st_old.items()
+        }
+        for pid, st_old in state_dict["state"].items()
+    }  # fmt: skip
+    return {"state": new_state, "param_groups": copy.deepcopy(state_dict["param_groups"]), "zipsr_meta": new_meta}  # fmt: skip

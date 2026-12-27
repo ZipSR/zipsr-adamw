@@ -185,7 +185,10 @@ def test_ast_single_triton_adamw_core() -> None:
         }
     )
     moment_ema_markers = frozenset({"m_new", "m_prev", "v_pos", "sqrt_v_bc2", "m_next", "v_row_new"})
-    allowed_4bit_core = {("kernels/step_device.py", "_zipsr_adamw_block_step_device")}
+    allowed_4bit_core = {
+        ("kernels/step_device.py", "_zipsr_adamw_block_step_device"),
+        ("kernels/step_device_2d.py", "_zipsr_adamw_tile2d_step_device"),
+    }
     allowed_moment_non4bit = {("kernels/emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")}
 
     found_4bit: set[tuple[str, str]] = set()

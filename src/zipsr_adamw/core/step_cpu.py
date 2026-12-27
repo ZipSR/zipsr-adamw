@@ -25,7 +25,7 @@ from ..quant import (
     quantize_m_rtn_codes,
     quantize_m_sr_codes,
 )
-from .primitives import unwrap_local
+from .primitives import is_xla_device, unwrap_local
 def is_zero_lr(lr: float | torch.Tensor) -> bool:
     """Return True if `lr` is known zero on CPU without forcing GPU synchronization."""
     if isinstance(lr, torch.Tensor):
@@ -95,7 +95,7 @@ def writeback_bf16_policy(
     if eff_mode == WEIGHT_MODE_BF16_SR_NOECO:
         w_ideal = _ideal(w_flat)
         n_el = w_ideal.numel()
-        pair_offs = torch.arange((n_el + 1) // 2, device=w_ideal.device, dtype=torch.int64)
+        pair_offs = torch.arange((n_el + 1) // 2, device=w_ideal.device, dtype=(torch.int32 if is_xla_device(w_ideal.device) else torch.int64))  # fmt: skip
         r0, _r1, _r2, _r3 = philox4x32(
             base_seed, pair_offs, step_counter=step_counter, n_rounds=philox_rounds
         )
@@ -214,7 +214,7 @@ def step_fp32_state_param(
         valid_lr_sc = torch.isfinite(lr_t_raw) & (lr_t_raw >= 0.0) & (lr_t_raw < FP32_MAX)
     else:
         valid_lr_sc = None
-    use_tensor_step = capturable or (lr_sc_dev is not None)
+    use_tensor_step = capturable or (lr_sc_dev is not None) or is_xla_device(p_local.device)
     if use_tensor_step:
         step_t = st["step"]
         if not isinstance(step_t, torch.Tensor):
@@ -338,7 +338,7 @@ def step_quant_cpu_or_eager(
         lr_scale.to(device=dev, dtype=torch.float32).reshape(()) if lr_scale is not None else None
     )
     valid_lr_sc: torch.Tensor | None = None
-    use_tensor_step = capturable or (lr_sc_dev is not None)
+    use_tensor_step = capturable or (lr_sc_dev is not None) or is_xla_device(p_local.device)
     if use_tensor_step:
         if lr_sc_dev is None and not isinstance(lr, torch.Tensor):
             lr_host_val = float(lr)
@@ -445,7 +445,7 @@ def step_quant_cpu_or_eager(
         upd = apply_cautious_block128(
             upd, m_new, g_flat, block_size=block_size, cautious_max_scale=cautious_max_scale
         )
-    pair_offs = torch.arange(numel // 2, device=dev, dtype=torch.int64)
+    pair_offs = torch.arange(numel // 2, device=dev, dtype=(torch.int32 if is_xla_device(dev) else torch.int64))  # fmt: skip
     r0, r1, r2, r3 = philox4x32(
         base_seed, pair_offs, step_counter=step_counter, n_rounds=philox_rounds
     )

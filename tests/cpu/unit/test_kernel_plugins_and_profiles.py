@@ -659,10 +659,12 @@ def test_hip_family_profiles_wave32_vs_wave64(arch: str, family: str, num_warps:
         backend._BACKEND_PROFILE_CACHE.update(saved_cache)
 
 @pytest.mark.parametrize(
-    ("cap", "expected_stages"),
-    [((8, 0), 2), ((10, 0), 1), ((12, 0), 1)],
+    ("cap", "expected_nw", "expected_tr", "expected_stages", "expected_bpp"),
+    [((8, 0), 1, 1, 2, 8), ((8, 9), 1, 1, 2, 8), ((9, 0), 4, 4, 2, 16), ((10, 0), 4, 4, 2, 16), ((12, 0), 4, 4, 2, 16)],
 )
-def test_resolve_backend_profile_blackwell_num_stages(cap: tuple[int, int], expected_stages: int) -> None:
+def test_resolve_backend_profile_blackwell_num_stages(
+    cap: tuple[int, int], expected_nw: int, expected_tr: int, expected_stages: int, expected_bpp: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from zipsr_adamw.kernels import backend
 
     saved_cache = dict(backend._BACKEND_PROFILE_CACHE)
@@ -674,9 +676,18 @@ def test_resolve_backend_profile_blackwell_num_stages(cap: tuple[int, int], expe
         backend._BACKEND_PROFILE_CACHE.clear()
         prof = backend.resolve_backend_profile("cuda:0")
         assert prof.family == f"cuda_sm{cap[0]}{cap[1]}"
-        assert prof.num_warps == 1
-        assert prof.num_stages == expected_stages
-        assert prof.blocks_per_program == 8
+        assert (prof.num_warps, prof.tile_rows, prof.num_stages, prof.blocks_per_program, prof.blocks_per_program_mt) == (
+            expected_nw, expected_tr, expected_stages, expected_bpp, expected_bpp
+        )
+        assert prof.launch_pdl is False
+        assert backend.resolve_effective_tile_rows(prof, expected_bpp, expected_nw, 0) == (expected_tr, expected_nw)
+        assert backend.resolve_effective_tile_rows(prof, expected_bpp, expected_nw, 1) == (1, 1)
+        assert backend.resolve_effective_tile_rows(prof, expected_bpp, expected_nw, 4) == (1, 1)
+        assert backend.resolve_effective_tile_rows(prof, 6, expected_nw, 0) == (1, 1)
+        assert backend.resolve_effective_tile_rows(prof, expected_bpp, 1, 0) == (1, 1)
+        monkeypatch.setenv("ZIPSR_TRITON_TILE_ROWS", "2")
+        with pytest.raises(ValueError, match="ZIPSR_TRITON_TILE_ROWS"):
+            backend.resolve_backend_profile("cuda:0")
     finally:
         torch.version.hip = saved_hip
         torch.cuda.get_device_capability = saved_cap  # type: ignore[method-assign]

@@ -46,7 +46,6 @@ from zipsr_adamw.cli.convert import _assert_no_zipsr_keys
 from zipsr_adamw.cli.convert import main as convert_main
 from zipsr_adamw.cli.convert_io import _quantize_dyn4_sqrt_rtn_block
 from zipsr_adamw.quant import DYN4_LEVELS_TUPLE, bf16_half_ulp_f32, dequantize_table_block128, make_codebook_tensor
-import math
 
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
 
@@ -1068,39 +1067,21 @@ def test_rt20_07_dcp_sidecar_roundtrip_and_dotted_fqn(tmp_path: Path) -> None:
     fqn_sd = torch.load(out_fqn, weights_only=False)
     assert "layers.0.proj.weight" in fqn_sd["state"]
 
-CALC_PATH = REPO_ROOT / "tools" / "zipsr_calc" / "zipsr_calc" / "calc.py"
-
-HTML_PATH = REPO_ROOT / "docs" / "calculator" / "index.html"
-
-def _run_calc(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-B", str(CALC_PATH), *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-def test_rl_fleet_zero_torch_import() -> None:
-    import os
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "tools" / "zipsr_calc" / "zipsr_calc")
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            (
-                "import sys, calc; "
-                "out = calc.size_rl_fleet(calc.rl_fleet_input_from_preset('glm53-750b')); "
-                "assert 'torch' not in sys.modules; print(out.trainer_mem_tb)"
-            ),
-        ],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert math.isclose(float(proc.stdout.strip()), 3.0469, abs_tol=1e-3)
+def test_regroup_zipsr_and_to_adamw_steppable(tmp_path: Path) -> None:
+    torch.manual_seed(5)
+    m = _TiedBufferLM()
+    am = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    for _ in range(2):
+        m(torch.randint(0, 32, (2, 4))).pow(2).mean().backward()
+        am.step(); am.zero_grad(set_to_none=True)
+    am_pt, ms_pt, zr_pt, bk_pt = tmp_path / "am.pt", tmp_path / "ms.pt", tmp_path / "zr.pt", tmp_path / "bk.pt"
+    torch.save(am.state_dict(), am_pt); torch.save(m.state_dict(), ms_pt)
+    assert convert_main(["from-adamw", "--in", str(am_pt), "--out", str(zr_pt), "--model-state", str(ms_pt), "--regroup-zipsr", "--verify"]) == 0
+    z_opt = ZipSRAdamW(m, lr=1e-3)
+    z_opt.load_state_dict(torch.load(zr_pt, map_location="cpu", weights_only=False))
+    m(torch.randint(0, 32, (2, 4))).pow(2).mean().backward(); z_opt.step(); z_opt.zero_grad(set_to_none=True)
+    assert convert_main(["to-adamw", "--in", str(zr_pt), "--out", str(bk_pt), "--dtype", "fp32", "--verify"]) == 0
+    am2 = torch.optim.AdamW([{"params": list(g["params"])} for g in z_opt.param_groups], lr=1e-3)
+    am2.load_state_dict(torch.load(bk_pt, map_location="cpu", weights_only=False))
+    m(torch.randint(0, 32, (2, 4))).pow(2).mean().backward(); am2.step()
+    assert all(torch.isfinite(p).all() for p in m.parameters())

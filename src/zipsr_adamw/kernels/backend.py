@@ -8,7 +8,7 @@ import warnings
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 import torch
-from ..core.primitives import is_dtensor, is_xpu_bf16_supported, unwrap_local
+from ..core.primitives import is_dtensor, is_xla_device, is_xpu_bf16_supported, unwrap_local
 from ..quant import DYN_SIGNED_LEVELS_TUPLE as DYN_SIGNED_LEVELS_TUPLE
 from ..quant import DYN_SIGNED_MIDS_TUPLE as DYN_SIGNED_MIDS_TUPLE
 from ..quant import FP32_MAX, build_l1_tables, make_codebook_tensor
@@ -50,7 +50,7 @@ _ALLOWED_GRAD_DTYPES = (torch.bfloat16, torch.float32)
 _WARNED_MAXNREG_DEVICES: set[str] = set()
 _L1_TABLE_CACHE: dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor]] = {}
 _BACKEND_PROFILE_CACHE: dict[
-    tuple[str, int | None, str | None, int | None, int | None, int | None, str | None],
+    tuple[str, int | None, str | None, int | None, int | None, int | None, int | None, str | None],
     BackendProfile,
 ] = {}
 def _parse_positive_int_env(
@@ -108,31 +108,60 @@ def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
     except Exception:
         return BackendProfile("cuda", 1, 2, 8, 8, True, ".ca", -1, None, True, 1, False)
     if major >= 12:
-        fam, ns, bpp, pdl = "cuda_sm120", 1, 8, is_triton_pdl_safe(dev, capability=(major, minor))
+        fam, nw, ns, bpp, tr = "cuda_sm120", 4, 2, 16, 4
     elif major == 10:
-        fam, ns, bpp, pdl = "cuda_sm100", 1, 8, is_triton_pdl_safe(dev, capability=(major, minor))
+        fam, nw, ns, bpp, tr = "cuda_sm100", 4, 2, 16, 4
     elif major == 9:
-        fam, ns, bpp, pdl = "cuda_sm90", 2, 8, is_triton_pdl_safe(dev, capability=(major, minor))
+        fam, nw, ns, bpp, tr = "cuda_sm90", 4, 2, 16, 4
     elif (major, minor) == (8, 9):
-        fam, ns, bpp, pdl = "cuda_sm89", 2, 8, False
+        fam, nw, ns, bpp, tr = "cuda_sm89", 1, 2, 8, 1
     elif major == 8:
-        fam, ns, bpp, pdl = "cuda_sm80", 2, 8, False
+        fam, nw, ns, bpp, tr = "cuda_sm80", 1, 2, 8, 1
     else:
-        fam, ns, bpp, pdl = "cuda_legacy", 2, 4, False
-    return BackendProfile(fam, 1, ns, bpp, bpp, True, ".ca", -1, None, True, 1, pdl)
-def _read_triton_env(dev: torch.device, hip_ver: Any) -> tuple[int | None, int | None, int | None]:
+        fam, nw, ns, bpp, tr = "cuda_legacy", 1, 2, 4, 1
+    pdl = is_triton_pdl_safe(dev, capability=(major, minor)) if major >= 9 else False
+    return BackendProfile(fam, nw, ns, bpp, bpp, True, ".ca", -1, None, True, tr, pdl)
+def _validate_tile_rows(val: int | None) -> int | None:
+    if val is None:
+        return None
+    if val not in (1, 4, 8):
+        raise ValueError(f"ZIPSR_TRITON_TILE_ROWS must be one of (1, 4, 8), got {val}")
+    return val
+def _read_triton_env(
+    dev: torch.device, hip_ver: Any
+) -> tuple[int | None, int | None, int | None, int | None]:
     max_warps = 16 if (dev.type == "cuda" and hip_ver is not None and _detect_hip_family(dev) in ("cdna2", "cdna3", "cdna4")) else 32  # fmt: skip
     return (
         _parse_positive_int_env("ZIPSR_TRITON_NUM_WARPS", power_of_two=True, max_value=max_warps),
         _parse_positive_int_env("ZIPSR_TRITON_NUM_STAGES", max_value=16),
         _parse_positive_int_env("ZIPSR_TRITON_BPP", max_value=64),
+        _validate_tile_rows(_parse_positive_int_env("ZIPSR_TRITON_TILE_ROWS", power_of_two=True, max_value=8)),  # fmt: skip
     )
+def resolve_effective_tile_rows(
+    prof: BackendProfile,
+    eff_bpp: int,
+    eff_warps: int,
+    epilogue: int,
+    *,
+    requested_tile_rows: int | None = None,
+    is_moe3d: bool = False,
+) -> tuple[int, int]:
+    """Return `(tile_rows, num_warps)` obeying W2-1 pairing, divisibility, and epilogue guards."""
+    tr = prof.tile_rows if requested_tile_rows is None else _validate_tile_rows(int(requested_tile_rows))
+    eff_tr = 1 if tr is None else int(tr)
+    if is_moe3d or int(epilogue) not in (0, 3):
+        return 1, (1 if prof.tile_rows > 1 and eff_warps == prof.num_warps else eff_warps)
+    if eff_warps <= 1:
+        return 1, max(1, int(eff_warps))
+    if eff_tr > 1 and (int(eff_bpp) < eff_tr or (int(eff_bpp) % eff_tr) != 0):
+        return 1, (1 if prof.tile_rows > 1 and eff_warps == prof.num_warps else eff_warps)
+    return eff_tr, int(eff_warps)
 def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
-    """Resolve and cache hardware-tuned Triton v3 defaults (`ZIPSR_TRITON_{NUM_WARPS,NUM_STAGES,BPP}`)."""
+    """Resolve and cache hardware-tuned Triton v3 defaults (`ZIPSR_TRITON_{NUM_WARPS,NUM_STAGES,BPP,TILE_ROWS}`)."""
     dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
     eff_idx = torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else dev.index  # fmt: skip
-    ew, es, eb = _read_triton_env(dev, hip_ver)
-    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, ew, es, eb, os.environ.get("ZIPSR_DISABLE_TRITON_PDL"))  # fmt: skip
+    env = _read_triton_env(dev, hip_ver)
+    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, env[0], env[1], env[2], env[3], os.environ.get("ZIPSR_DISABLE_TRITON_PDL"))  # fmt: skip
     if (cached := _BACKEND_PROFILE_CACHE.get(key)) is not None:
         return cached
     if dev.type == "xpu":
@@ -144,8 +173,8 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         prof = _resolve_cuda_profile(dev)
     else:
         prof = BackendProfile("cpu", 1, 1, 4, 4, False, "", -1, None, False)
-    if ew is not None or es is not None or eb is not None:
-        prof = replace(prof, num_warps=prof.num_warps if ew is None else ew, num_stages=prof.num_stages if es is None else es, blocks_per_program=prof.blocks_per_program if eb is None else eb, blocks_per_program_mt=prof.blocks_per_program_mt if eb is None else eb)  # fmt: skip
+    if any(x is not None for x in env):
+        prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3])  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
 def build_zipsr_v3_l1_tables(
@@ -490,7 +519,7 @@ def advance_step_and_validate_lr(
         lr_h = float(lr)
         if not (math.isfinite(lr_h) and 0.0 <= lr_h < FP32_MAX):
             return StepAdvance(False, bool(capturable), 0.0, None, None, None, None, 0, False, 1.0, 1.0, 1.0)  # fmt: skip
-    use_cap = bool(capturable or step_t is not None or lr_scale is not None or isinstance(lr, torch.Tensor))  # fmt: skip
+    use_cap = bool(capturable or step_t is not None or lr_scale is not None or isinstance(lr, torch.Tensor) or is_xla_device(dev))  # fmt: skip
     if use_cap:
         st_step = st.get("step") if step_t is None else step_t
         if strict_step_t:

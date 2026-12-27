@@ -24,7 +24,7 @@ from ..quant import (
     quantize_m_rtn_codes,
     quantize_m_sr_codes,
 )
-from .primitives import to_signed_i64, unwrap_local
+from .primitives import is_xla_device, to_signed_i64, unwrap_local
 VALID_COLD_WD_POLICIES: tuple[str, ...] = ("lazy_exact", "skip")
 _EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
 def _sc():
@@ -425,7 +425,7 @@ def _run_moe3d_cpu_ref(
                 state["log_decay_acc"] = l_next_f
     nf4_tbl = make_codebook_tensor(m_codebook_levels(m_codebook), dev)
     dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, dev)
-    pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=torch.int64)
+    pair_offs = torch.arange(padded_numel // 2, device=dev, dtype=(torch.int32 if is_xla_device(dev) else torch.int64))  # fmt: skip
     zeros_pad = torch.zeros(padded_numel, dtype=torch.float32, device=dev)
     valid_1d = torch.ones(padded_numel, dtype=torch.float32, device=dev)
     if pad_len > 0:
@@ -527,7 +527,7 @@ def step_moe3d_cpu_ref(
         raise ValueError(f"MoE shape mismatch: param={tuple(param.shape)} vs grad={tuple(grad.shape)}")  # fmt: skip
     if sparse_pg_indexing and g_ne != expert_numel:
         raise ValueError(f"MoE expert_numel mismatch: param={expert_numel} vs grad={g_ne}")
-    use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(state.get("step"), torch.Tensor))  # fmt: skip
+    use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(state.get("step"), torch.Tensor) or is_xla_device(param.device))  # fmt: skip
     if use_cap and (sparse_pg_indexing or expert_id_map is not None):
         raise ValueError("capturable=True on MoE3D does not support sparse_pg_indexing=True or expert_id_map.")  # fmt: skip
     # fmt: off

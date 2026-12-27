@@ -7,11 +7,13 @@ import weakref
 from collections.abc import Sequence
 from typing import Any
 import torch
+from ..quant import is_xla_device as is_xla_device
 DELTA_MODE_SIGNED_ULP_MOD16: int = 3
 _MOD16_MASK: int = 0xFFFF
 def bf16_to_mono_u16(values: torch.Tensor) -> torch.Tensor:
     """Map BF16 (or uint16 bit pattern) tensor to order-preserving ordinals in `[0, 65535]`."""
-    x = (values.view(torch.uint16) if values.dtype == torch.bfloat16 else values).to(torch.int32)
+    raw = values.view(torch.int16) if values.dtype == torch.bfloat16 else values
+    x = raw.to(torch.int32) & _MOD16_MASK
     return torch.where((x & 0x8000) == 0, x ^ 0x8000, x ^ _MOD16_MASK)
 _XPU_TRITON_PROBE_RESULT: bool | None = None
 _CPU_MIRROR_MESH_CACHE: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()

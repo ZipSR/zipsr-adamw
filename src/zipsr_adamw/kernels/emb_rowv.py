@@ -18,7 +18,7 @@ from ..core.grouping_policy import (
     normalize_emb_state_mode,
     resolve_preset,
 )
-from ..core.primitives import to_signed_i64
+from ..core.primitives import is_xla_device, to_signed_i64
 from ..core.runtime_hooks import register_emb_rowv_ops
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
@@ -37,7 +37,7 @@ def init_emb_rowv_state(
     n_blk = (d_dim + block_c - 1) // block_c
     dev = p_local.device
     step_val: int | torch.Tensor = (
-        torch.zeros((), dtype=torch.float32, device=dev) if capturable else 0
+        torch.zeros((), dtype=torch.float32, device=dev) if (capturable or is_xla_device(dev)) else 0
     )
     return {
         "step": step_val,
@@ -227,7 +227,7 @@ def step_emb_rowv_int8_m_eager(
         if isinstance(lr, torch.Tensor)
         else torch.tensor(float(lr), dtype=torch.float32, device=dev)
     )
-    use_tensor_step = capturable or (lr_scale is not None) or isinstance(lr, torch.Tensor)
+    use_tensor_step = capturable or (lr_scale is not None) or isinstance(lr, torch.Tensor) or is_xla_device(dev)  # fmt: skip
     if lr_scale is not None:
         ls_f = lr_scale.to(device=dev, dtype=torch.float32).reshape(())
         eff_lr = lr_base * ls_f
@@ -316,8 +316,9 @@ def step_emb_rowv_int8_m_eager(
     if use_bf16_sr and p.dtype == torch.bfloat16:
         pairs_per_row = (d_dim + 1) // 2
         row_ids = torch.arange(v_dim, device=dev, dtype=torch.int64).view(v_dim, 1)
-        pair_c = torch.arange(pairs_per_row, device=dev, dtype=torch.int64).view(1, pairs_per_row)
-        st_ctr: int | torch.Tensor = step_t.to(dtype=torch.int64) if use_tensor_step else step_next
+        pair_dt = torch.int32 if is_xla_device(dev) else torch.int64
+        pair_c = torch.arange(pairs_per_row, device=dev, dtype=pair_dt).view(1, pairs_per_row)
+        st_ctr: int | torch.Tensor = step_t.to(dtype=pair_dt) if use_tensor_step else step_next
         r0, _r1, _r2, _r3 = philox4x32(
             int(base_seed),
             row_ids * pairs_per_row + pair_c,

@@ -989,3 +989,23 @@ def test_vllm_main_73265_check_sparse_plannable_none_and_router_gemm_flag() -> N
         is_moe=True,
         model=_ServerArgs(allow_rocm_bf16x3_router_gemm=True),
     ) == (False, "model_allow_rocm_bf16x3_router_gemm")
+
+def test_stateless_pg_no_broadcast_and_flattened_bucket_flag() -> None:
+    class _MetaOnlyPG:
+        pass
+    class _NoEng:
+        supports_flattened_bucket = True
+    class _SGDistEng:
+        def update_weights_from_distributed(self, **kwargs: Any) -> None:
+            raise AssertionError(f"must not deadlock into distributed call: {kwargs}")
+    m = nn.Linear(8, 8, bias=False).to(torch.bfloat16)
+    ws = ZipSRWeightSync(m, _NoEng(), backend="vllm_v1", transport="nccl_bucketed", strict_engine=True, use_flattened_bucket=True)
+    ws._group = _MetaOnlyPG()
+    assert ws.use_flattened_bucket is True
+    with pytest.raises(RuntimeError, match="StatelessProcessGroup"):
+        ws.push_weights()
+    sg = ZipSRWeightSync(m, _SGDistEng(), backend="sglang", transport="nccl_bucketed", use_flattened_bucket=True)
+    sg._group = _MetaOnlyPG()
+    assert sg.use_flattened_bucket is True
+    with pytest.raises(RuntimeError, match="StatelessProcessGroup"):
+        sg.push_weights()

@@ -16,7 +16,7 @@ from ..quant import (
     WEIGHT_MODE_FP32_MASTER,
     validate_m_codebook_meta,
 )
-from .primitives import unwrap_local
+from .primitives import is_xla_device, unwrap_local
 from .runtime_hooks import get_logical_shape
 from .state_subclass import ZipSRState4Bit
 from .step_cpu import moe_expert_state_geometry
@@ -66,7 +66,7 @@ def validate_group_hparams(group: dict[str, Any]) -> None:
     if isinstance(lr, torch.Tensor):
         if lr.numel() != 1:
             raise ValueError(f"Tensor lr must be scalar (0-D/1-elem), got shape={tuple(lr.shape)}")
-        if not bool(group.get("capturable", False)) and float(lr.item()) < 0.0:
+        if not bool(group.get("capturable", False)) and not is_xla_device(lr.device) and float(lr.item()) < 0.0:  # fmt: skip
             raise ValueError(f"Invalid learning rate: {float(lr.item())}")
     elif float(lr) < 0.0:
         raise ValueError(f"Invalid learning rate: {lr}")
@@ -504,7 +504,7 @@ def _validate_loaded_plain_state_shape(
                 f"State shape mismatch for param {saved_pid}[m_scale_i8]: "
                 f"got {tuple(v_local.shape)} for param shape {logical_shape}"
             )
-from .schema_migrate import (  # noqa: E402, F401
+from .state_subclass import (  # noqa: E402, F401
     _StateProbeStats,
     compute_state_probe_stats,
     migrate_v1_state_dict,

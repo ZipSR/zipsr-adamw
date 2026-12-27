@@ -15,6 +15,7 @@ from ..core.primitives import (  # fmt: skip
     is_dtensor,
     is_shard_placement,
     is_triton_device,
+    is_xla_device,
     to_signed_i64,
     unwrap_local,
     wrap_like_dtensor,
@@ -356,7 +357,7 @@ def enqueue_fp32_step_item(
     eff_mode = optimizer._effective_weight_mode(p_local, group)
     can_foreach = (
         (p_local.dtype is torch.float32 or (p_local.dtype is torch.bfloat16 and eff_mode == WEIGHT_MODE_BF16_SR_NOECO))
-        and not use_cautious and not isinstance(lr, torch.Tensor) and hasattr(torch, "_foreach_addcmul_")
+        and not use_cautious and not isinstance(lr, torch.Tensor) and not is_xla_device(p_local.device) and hasattr(torch, "_foreach_addcmul_")
     )  # fmt: skip
     base_seed = optimizer._derive_seed(p, group, local_idx, global_idx, 0)
     if can_foreach:
@@ -437,7 +438,7 @@ def init_param_state(
     """Allocate initial optimizer state dictionary for `p` (FP32, row-v, MoE3D, subclass, or packed)."""
     del group
     p_local, dev = unwrap_local(p), unwrap_local(p).device
-    step_val: int | torch.Tensor = torch.zeros((), dtype=torch.float32, device=dev) if capturable else 0  # fmt: skip
+    step_val: int | torch.Tensor = torch.zeros((), dtype=torch.float32, device=dev) if (capturable or is_xla_device(dev)) else 0  # fmt: skip
     if use_emb_rowv:
         init_emb_rowv_state, _ = get_emb_rowv_ops()
         est = init_emb_rowv_state(p_local, capturable=capturable, block_c=block_size)
@@ -507,7 +508,7 @@ def run_moe3d_step(
     capturable: bool, lr_scale: torch.Tensor | None,
 ) -> torch.Tensor | None:  # fmt: skip
     """Dispatch a grouped 3D/4D MoE parameter update and re-wrap lazy `kahan_i8` DTensors."""
-    use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(st.get("step"), torch.Tensor))  # fmt: skip
+    use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(st.get("step"), torch.Tensor) or is_xla_device(p_local.device))  # fmt: skip
     moe_step_st = {mk: (unwrap_local(mv) if isinstance(mv, torch.Tensor) else mv) for mk, mv in st.items() if mk in ("m_q", "m_scale", "v_q", "v_scale", "expert_steps", "expert_log_decay_acc", "log_decay_acc", "kahan_i8", "step")}  # fmt: skip
     mon = getattr(optimizer, "monitor", None)
     mon_on = mon is not None and getattr(mon, "enabled", True)

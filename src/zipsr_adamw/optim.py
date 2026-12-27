@@ -27,6 +27,7 @@ from .core.primitives import (
     has_non_dim0_shard,
     is_accelerator_tensor,
     is_triton_device,
+    is_xla_device,
     wrap_like_dtensor,
 )
 from .core.primitives import is_dtensor as _is_dtensor
@@ -678,7 +679,7 @@ class ZipSRAdamW(Optimizer):
                         global_idx += 1
                         continue
                     if use_fp32_state:
-                        if capturable:
+                        if capturable or is_xla_device(p_local.device):
                             self._step_one_param(p, group, local_idx, global_idx)
                         else:
                             enqueue_fp32_step_item(self, fp32_foreach_buckets, fp32_fallback_items, p, p_local, g_local, group, st, local_idx, global_idx, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd)  # fmt: skip

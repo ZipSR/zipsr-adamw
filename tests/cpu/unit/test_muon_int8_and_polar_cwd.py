@@ -1329,6 +1329,25 @@ def test_bf16_mono_roundtrip_helper_parity() -> None:
     rt = mono_u16_to_bf16_u16(bf16_to_mono_u16(all_u16))
     assert torch.equal(rt, all_u16)
 
+def test_slice_guard_and_muon_writeback_fail_closed() -> None:
+    from zipsr_adamw.sync.ring import AnchorFullSyncRequired, ExpertSliceGuard
+    for kw in ({"epoch_token": -1}, {"physical_slot_id": -1}, {"data_ptr": -1}, {"slice_offset": -1}, {"slice_numel": -1}):
+        base = dict(slice_key="e0", layer_name="l", logical_expert_id=0, physical_slot_id=0, slice_offset=0, slice_numel=8, epoch_token=0, data_ptr=1)
+        base.update(kw)
+        with pytest.raises(ValueError):
+            ExpertSliceGuard(**base)
+    tbl = SliceGuardTable()
+    tbl.register_slice("e0", layer_name="l", logical_expert_id=0, physical_slot_id=0, slice_offset=0, slice_numel=8, epoch_token=0, data_ptr=16, slice_ver=0)
+    with pytest.raises(AnchorFullSyncRequired, match="non_contiguous_slice_ver"):
+        tbl.validate_slice_delta("e0", epoch_token=0, physical_slot_id=0, data_ptr=16, from_ver=1, to_ver=2)
+    p, o = torch.zeros((4, 8), dtype=torch.bfloat16), torch.zeros((4, 8), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        launch_muon_bf16_sr_writeback(p, o.T, lr=1e-2, eff_lr=1e-2, weight_decay=0.0, base_seed=0, step_counter=1, use_triton=False)
+    with pytest.raises(ValueError, match="Device mismatch"):
+        launch_muon_bf16_sr_writeback(p, o.to("meta"), lr=1e-2, eff_lr=1e-2, weight_decay=0.0, base_seed=0, step_counter=1, use_triton=False)
+    with pytest.raises(ValueError, match="delta_buffers is required"):
+        launch_muon_bf16_sr_writeback(p, o, lr=1e-2, eff_lr=1e-2, weight_decay=0.0, base_seed=0, step_counter=1, use_triton=False, epilogue=4)
+
 def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
     if not TRITON_ZIPSR_AVAILABLE:
         pytest.skip("triton not installed")

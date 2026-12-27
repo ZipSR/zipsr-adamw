@@ -18,14 +18,14 @@ from .step_device import (
     _swizzle_32_4_4_idx,
     _zipsr_adamw_block_step_device,
 )
+from .step_device_2d import _zipsr_adamw_tile2d_step_device
 _VALID_EPILOGUES: frozenset[int] = frozenset(
     {EPILOGUE_NONE, EPILOGUE_FP8_MXFP8, EPILOGUE_TARGET_EMA, EPILOGUE_MONITOR, EPILOGUE_DIRTY_XOR_DELTA}
 )  # fmt: skip
 def check_epilogue_supported(epilogue: int) -> None:
     """Validate `epilogue` constant (`0..4`)."""
-    ep = int(epilogue)
-    if ep not in _VALID_EPILOGUES:
-        raise ValueError(f"Unsupported EPILOGUE={ep}; expected one of {sorted(_VALID_EPILOGUES)}.")
+    if int(epilogue) not in _VALID_EPILOGUES:
+        raise ValueError(f"Unsupported EPILOGUE={int(epilogue)}; expected one of {sorted(_VALID_EPILOGUES)}.")
 @_triton_jit
 def _compute_bias_correction_rt(step_f, b1_f, b2_f):
     b1_pow = tl.where(b1_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
@@ -35,30 +35,19 @@ def _compute_bias_correction_rt(step_f, b1_f, b2_f):
 @_triton_jit
 def _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR: tl.constexpr, HAS_LR_SCALE: tl.constexpr):  # fmt: skip
     flt_max_f: tl.constexpr = 3.4028234663852886e38
-    if HAS_LR_SCALE:
-        ls_f = tl.load(lr_scale_ptr).to(tl.float32)
-        ls_ok = (ls_f == ls_f) & (ls_f > 0.0) & (ls_f < flt_max_f)
-    else:
-        ls_f = tl.full((), 1.0, dtype=tl.float32)
-        ls_ok = True
+    ls_f = tl.load(lr_scale_ptr).to(tl.float32) if HAS_LR_SCALE else tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
+    ls_ok = ((ls_f == ls_f) & (ls_f > 0.0) & (ls_f < flt_max_f)) if HAS_LR_SCALE else True
     lr_f = tl.load(lr_ptr).to(tl.float32) if HAS_LR_PTR else lr.to(tl.float32)
     eff_lr_f = lr_f * ls_f
-    do_step = (
-        ls_ok & (lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)
-        & (eff_lr_f == eff_lr_f) & (eff_lr_f >= 0.0) & (tl.abs(eff_lr_f) < flt_max_f)
-    )  # fmt: skip
+    do_step = ls_ok & (lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f) & (eff_lr_f == eff_lr_f) & (eff_lr_f >= 0.0) & (tl.abs(eff_lr_f) < flt_max_f)  # fmt: skip
     return do_step, eff_lr_f
 @_triton_jit
 def _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum):  # fmt: skip
     if mon_valid_sum > 0.0:
-        tl.atomic_add(monitor_row_ptr + 0, mon_sub_sum / mon_valid_sum)
-        tl.atomic_add(monitor_cnt_ptr + 0, 1.0)
-        tl.atomic_add(monitor_row_ptr + 1, mon_caut_sum / mon_valid_sum)
-        tl.atomic_add(monitor_cnt_ptr + 1, 1.0)
-        tl.atomic_add(monitor_row_ptr + 8, mon_flip_sum / mon_valid_sum)
-        tl.atomic_add(monitor_cnt_ptr + 8, 1.0)
-        tl.atomic_add(monitor_row_ptr + 11, mon_rho_sum / mon_valid_sum)
-        tl.atomic_add(monitor_cnt_ptr + 11, 1.0)
+        tl.atomic_add(monitor_row_ptr + 0, mon_sub_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 0, 1.0)  # fmt: skip
+        tl.atomic_add(monitor_row_ptr + 1, mon_caut_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 1, 1.0)  # fmt: skip
+        tl.atomic_add(monitor_row_ptr + 8, mon_flip_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 8, 1.0)  # fmt: skip
+        tl.atomic_add(monitor_row_ptr + 11, mon_rho_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 11, 1.0)  # fmt: skip
 @_triton_jit
 def zipsr_single_shell_kernel(
     p_ptr, g_ptr, m_q_ptr, m_scale_ptr, v_q_ptr, v_scale_ptr, kahan_ptr, packed_tbl_ptr,
@@ -77,9 +66,11 @@ def zipsr_single_shell_kernel(
     M_CODEBOOK: tl.constexpr = 0, delta_idx_ptr=None, delta_val_ptr=None,
     delta_cursor_ptr=None, delta_ovf_ptr=None, delta_max_entries=0,
     DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
-    CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
+    CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, TILE_ROWS: tl.constexpr = 1,
 ):  # fmt: skip
-    """1D contiguous addressing shell supporting `EPILOGUE` in `{0: NONE, 1: FP8, 2: TARGET_EMA, 3: MONITOR, 4: DIRTY_XOR_DELTA}`."""
+    """1D/2D contiguous addressing shell supporting `EPILOGUE` in `{0..4}` and `TILE_ROWS` in `{1, 4, 8}`."""
+    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
+    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (BLOCKS_PER_PROGRAM % TILE_ROWS == 0), "BLOCKS_PER_PROGRAM must be divisible by TILE_ROWS")  # fmt: skip
     do_step, eff_lr_f = _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR, HAS_LR_SCALE)
     if not do_step:
         return
@@ -91,19 +82,15 @@ def zipsr_single_shell_kernel(
         bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f)
         is_first_rt, step_u64 = step_f <= 1.5, step_f.to(tl.uint64)
     else:
-        inv_bc1_f, bc1_f, inv_sbc2_f = inv_bc1.to(tl.float32), bc1.to(tl.float32), inv_sqrt_bc2.to(tl.float32)  # fmt: skip
-        is_first_rt = IS_FIRST_STEP
+        inv_bc1_f, bc1_f, inv_sbc2_f, is_first_rt = inv_bc1.to(tl.float32), bc1.to(tl.float32), inv_sqrt_bc2.to(tl.float32), IS_FIRST_STEP  # fmt: skip
         step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
     if EPILOGUE == 2:
         tau_f = tl.load(tau_ptr).to(tl.float32) if CAPTURED_TENSORS else tau.to(tl.float32)
-        valid_tau = (tau_f >= 0.0) & (tau_f <= 1.0) & (tau_f == tau_f)
-        one_m_tau_f = 1.0 - tau_f
+        valid_tau, one_m_tau_f = (tau_f >= 0.0) & (tau_f <= 1.0) & (tau_f == tau_f), 1.0 - tau_f
     else:
         tau_f, valid_tau, one_m_tau_f = tl.full((), 0.0, dtype=tl.float32), False, tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
-    nonzero_lr, eps_f = eff_lr_f != 0.0, eps.to(tl.float32)
-    decay_f = 1.0 - eff_lr_f * weight_decay.to(tl.float32)
-    eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
-    inv_lr_f = 1.0 / tl.maximum(eff_lr_f, 1e-8)
+    nonzero_lr, eps_f, decay_f = eff_lr_f != 0.0, eps.to(tl.float32), 1.0 - eff_lr_f * weight_decay.to(tl.float32)  # fmt: skip
+    eco_gain_f, eco_cap_f, inv_lr_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32), 1.0 / tl.maximum(eff_lr_f, 1e-8)  # fmt: skip
     blk0_64 = (tl.zeros((), dtype=tl.int64) + tl.program_id(axis=0)) * BLOCKS_PER_PROGRAM
     n_blk_64 = (tl.zeros((), dtype=tl.int64) + n_elements) // 128
     n_cols_64 = (tl.zeros((), dtype=tl.int64) + n_cols) if (EPILOGUE == 1 and (FP8_SUBMODE == 1 or (SWIZZLE_32_4_4 and (FP8_SUBMODE == 0 or FP8_SUBMODE == 3)))) else tl.full((), 1, dtype=tl.int64)  # fmt: skip
@@ -117,39 +104,55 @@ def zipsr_single_shell_kernel(
         t_mul = tl.full((), 1.0, dtype=tl.float32)
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
-    dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
-    for b_iter in range(BLOCKS_PER_PROGRAM):
-        blk_id_64 = blk0_64 + b_iter
-        if blk_id_64 < n_blk_64:
-            elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
-            cta_amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
-                p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
-                m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
-                packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
-                eff_lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f,
-                eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt,
-                seed_u64, c2_scalar, c3_scalar, offs_128, offs_64, dummy_mask, dummy_vf,
-                fp8_row_data_ptr, fp8_row_scale_ptr, amax_out_ptr, n_cols_64, t_mul, cta_amax,
-                tgt_ptr + elem_base if EPILOGUE == 2 else p_ptr,
-                tgt_kahan_ptr + elem_base if (EPILOGUE == 2 and TARGET_MODE == 1) else kahan_ptr,
-                tau_f, one_m_tau_f, valid_tau,
+    if TILE_ROWS is not None and TILE_ROWS > 1:
+        row_offs = tl.arange(0, TILE_ROWS).to(tl.int64)
+        for t_iter in range(BLOCKS_PER_PROGRAM // TILE_ROWS):
+            row_ids = blk0_64 + t_iter * TILE_ROWS + row_offs
+            m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_tile2d_step_device(
+                p_ptr, g_ptr, m_q_ptr, v_q_ptr, m_scale_ptr, v_scale_ptr, kahan_ptr,
+                packed_tbl_ptr, sqrt_pair_u64_ptr, row_ids, n_blk_64, eff_lr_f, b1_f,
+                one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f, eps_f, decay_f,
+                eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt, seed_u64,
+                c2_scalar, c3_scalar, offs_128, offs_64, TILE_ROWS=TILE_ROWS,
                 WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
-                HAS_MASK=False, EPILOGUE=EPILOGUE, FP8_SUBMODE=FP8_SUBMODE,
-                SCALE_IS_INV=SCALE_IS_INV, HAS_AMAX_OUT=HAS_AMAX_OUT, TARGET_MODE=TARGET_MODE,
-                IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=use_cap_step,
-                ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
-                delta_idx_ptr=delta_idx_ptr, delta_val_ptr=delta_val_ptr,
-                delta_cursor_ptr=delta_cursor_ptr, delta_ovf_ptr=delta_ovf_ptr,
-                delta_max_entries=delta_max_entries, DELTA_MODE=DELTA_MODE,
-                SWIZZLE_32_4_4=SWIZZLE_32_4_4, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=use_cap_step,
+                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
             )  # fmt: skip
             if EPILOGUE == 3:
-                mon_sub_sum += m_sub
-                mon_caut_sum += m_caut
-                mon_flip_sum += m_flip
-                mon_valid_sum += m_val
-                mon_rho_sum += m_rho
+                mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
+                mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
+    else:
+        dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
+        for b_iter in range(BLOCKS_PER_PROGRAM):
+            blk_id_64 = blk0_64 + b_iter
+            if blk_id_64 < n_blk_64:
+                elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
+                cta_amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
+                    p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
+                    m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
+                    packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
+                    eff_lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f,
+                    eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt,
+                    seed_u64, c2_scalar, c3_scalar, offs_128, offs_64, dummy_mask, dummy_vf,
+                    fp8_row_data_ptr, fp8_row_scale_ptr, amax_out_ptr, n_cols_64, t_mul, cta_amax,
+                    tgt_ptr + elem_base if EPILOGUE == 2 else p_ptr,
+                    tgt_kahan_ptr + elem_base if (EPILOGUE == 2 and TARGET_MODE == 1) else kahan_ptr,
+                    tau_f, one_m_tau_f, valid_tau,
+                    WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
+                    USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
+                    HAS_MASK=False, EPILOGUE=EPILOGUE, FP8_SUBMODE=FP8_SUBMODE,
+                    SCALE_IS_INV=SCALE_IS_INV, HAS_AMAX_OUT=HAS_AMAX_OUT, TARGET_MODE=TARGET_MODE,
+                    IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=use_cap_step,
+                    ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
+                    delta_idx_ptr=delta_idx_ptr, delta_val_ptr=delta_val_ptr,
+                    delta_cursor_ptr=delta_cursor_ptr, delta_ovf_ptr=delta_ovf_ptr,
+                    delta_max_entries=delta_max_entries, DELTA_MODE=DELTA_MODE,
+                    SWIZZLE_32_4_4=SWIZZLE_32_4_4, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                )  # fmt: skip
+                if EPILOGUE == 3:
+                    mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
+                    mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
     if EPILOGUE == 1 and FP8_SUBMODE == 2 and HAS_AMAX_OUT:
         tl.atomic_max(amax_out_ptr, cta_amax.to(tl.int32, bitcast=True))
     if EPILOGUE == 3:
@@ -202,8 +205,11 @@ def zipsr_multitensor_shell_kernel(
     delta_idx_slab_ptr=None, delta_val_slab_ptr=None, delta_cursors_ptr=None,
     delta_ovfs_ptr=None, delta_slab_offs_ptr=None, delta_caps_ptr=None,
     DELTA_MODE: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
+    TILE_ROWS: tl.constexpr = 1,
 ):  # fmt: skip
-    """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4`)."""
+    """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4` and `TILE_ROWS`)."""
+    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
+    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (BLOCKS_PER_PROGRAM % TILE_ROWS == 0), "BLOCKS_PER_PROGRAM must be divisible by TILE_ROWS")  # fmt: skip
     tl.static_assert(
         not (EPILOGUE == 4 and (WEIGHT_MODE == 0 or not P_IS_BF16 or M_CODEBOOK != 0)),
         "EPILOGUE=4 in multitensor shell requires BF16 param, weight_mode in {1,2,3}, m_codebook='nf4'",
@@ -250,47 +256,63 @@ def zipsr_multitensor_shell_kernel(
     inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
-    dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
-    dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
-    for b_iter in range(BLOCKS_PER_PROGRAM):
-        blk_id_64 = blk0_64 + b_iter
-        if blk_id_64 < n_blk_64:
-            # Recompute uniform EPILOGUE=4 slab pointers inside branch to avoid SGPR spills on RDNA3.
-            if EPILOGUE == 4:
-                d_off = tl.load(delta_slab_offs_ptr + t_idx).to(tl.int64)
-                d_idx_ptr = delta_idx_slab_ptr + d_off
-                d_val_ptr = delta_val_slab_ptr + d_off
-                d_cur_ptr = delta_cursors_ptr + t_idx
-                d_ovf_ptr = delta_ovfs_ptr + t_idx
-                d_max_e = tl.load(delta_caps_ptr + t_idx).to(tl.int64)
-            else:
-                d_idx_ptr, d_val_ptr = p_ptr, p_ptr
-                d_cur_ptr, d_ovf_ptr, d_max_e = cta_starts_ptr, cta_starts_ptr, 0
-            elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
-            _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
-                p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
-                m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
-                packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
-                lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f,
-                eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt,
-                seed_u64, c2_scalar, c3_scalar, offs_128, offs_64, dummy_mask, dummy_vf,
-                p_ptr, m_scale_ptr, m_scale_ptr, n_blk_64, dummy_one, dummy_zero, p_ptr,
-                kahan_ptr, dummy_zero, dummy_one, False,
+    if TILE_ROWS is not None and TILE_ROWS > 1:
+        row_offs = tl.arange(0, TILE_ROWS).to(tl.int64)
+        for t_iter in range(BLOCKS_PER_PROGRAM // TILE_ROWS):
+            row_ids = blk0_64 + t_iter * TILE_ROWS + row_offs
+            m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_tile2d_step_device(
+                p_ptr, g_ptr, m_q_ptr, v_q_ptr, m_scale_ptr, v_scale_ptr, kahan_ptr,
+                packed_tbl_ptr, sqrt_pair_u64_ptr, row_ids, n_blk_64, lr_f, b1_f,
+                one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f, eps_f, decay_f,
+                eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt, seed_u64,
+                c2_scalar, c3_scalar, offs_128, offs_64, TILE_ROWS=TILE_ROWS,
                 WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
-                HAS_MASK=False, EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP,
-                CAPTURED_TENSORS=CAPTURED_SCALARS, ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
-                delta_idx_ptr=d_idx_ptr, delta_val_ptr=d_val_ptr, delta_cursor_ptr=d_cur_ptr,
-                delta_ovf_ptr=d_ovf_ptr, delta_max_entries=d_max_e, DELTA_MODE=DELTA_MODE,
-                CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=CAPTURED_SCALARS,
+                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
             )  # fmt: skip
             if EPILOGUE == 3:
-                mon_sub_sum += m_sub
-                mon_caut_sum += m_caut
-                mon_flip_sum += m_flip
-                mon_valid_sum += m_val
-                mon_rho_sum += m_rho
+                mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
+                mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
+    else:
+        dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
+        dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
+        for b_iter in range(BLOCKS_PER_PROGRAM):
+            blk_id_64 = blk0_64 + b_iter
+            if blk_id_64 < n_blk_64:
+                # Recompute uniform EPILOGUE=4 slab pointers inside branch to avoid SGPR spills on RDNA3.
+                if EPILOGUE == 4:
+                    d_off = tl.load(delta_slab_offs_ptr + t_idx).to(tl.int64)
+                    d_idx_ptr = delta_idx_slab_ptr + d_off
+                    d_val_ptr = delta_val_slab_ptr + d_off
+                    d_cur_ptr = delta_cursors_ptr + t_idx
+                    d_ovf_ptr = delta_ovfs_ptr + t_idx
+                    d_max_e = tl.load(delta_caps_ptr + t_idx).to(tl.int64)
+                else:
+                    d_idx_ptr, d_val_ptr = p_ptr, p_ptr
+                    d_cur_ptr, d_ovf_ptr, d_max_e = cta_starts_ptr, cta_starts_ptr, 0
+                elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
+                _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
+                    p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
+                    m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
+                    packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
+                    lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f,
+                    eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt,
+                    seed_u64, c2_scalar, c3_scalar, offs_128, offs_64, dummy_mask, dummy_vf,
+                    p_ptr, m_scale_ptr, m_scale_ptr, n_blk_64, dummy_one, dummy_zero, p_ptr,
+                    kahan_ptr, dummy_zero, dummy_one, False,
+                    WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
+                    USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
+                    HAS_MASK=False, EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP,
+                    CAPTURED_TENSORS=CAPTURED_SCALARS, ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
+                    delta_idx_ptr=d_idx_ptr, delta_val_ptr=d_val_ptr, delta_cursor_ptr=d_cur_ptr,
+                    delta_ovf_ptr=d_ovf_ptr, delta_max_entries=d_max_e, DELTA_MODE=DELTA_MODE,
+                    CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                )  # fmt: skip
+                if EPILOGUE == 3:
+                    mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
+                    mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
     if EPILOGUE == 3:
         _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
 @_triton_jit
@@ -466,8 +488,9 @@ def _step_single_impl(
     weight_decay: float, eco_ef_gain: float, eco_ef_cap: float, base_seed: int,
     blocks_per_program: int, is_first_step: bool, weight_mode: int, use_cautious: bool,
     m_stochastic: bool, use_l1_lut: bool, philox_rounds: int, has_lr_scale: bool,
-    num_warps: int, num_stages: int, maxnreg: int, lut_cache_mod: str = ".ca",
-    waves_per_eu: int = -1, m_codebook: int = 0, cautious_max_scale: float = 0.0,
+    num_warps: int, num_stages: int, maxnreg: int,
+    lut_cache_mod: str = ".ca", waves_per_eu: int = -1, m_codebook: int = 0,
+    cautious_max_scale: float = 0.0, tile_rows: int = 1,
 ) -> None:  # fmt: skip
     n_elements = p.numel()
     grid = (triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program),)
@@ -481,6 +504,7 @@ def _step_single_impl(
         M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
         CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale, LUT_CACHE_MOD=lut_cache_mod,
         EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook, CAUTIOUS_MAX_SCALE=cautious_max_scale,
+        TILE_ROWS=tile_rows,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
 def _step_single_captured_impl(
@@ -492,7 +516,7 @@ def _step_single_captured_impl(
     weight_mode: int, use_cautious: bool, m_stochastic: bool, use_l1_lut: bool,
     philox_rounds: int, has_lr_scale: bool, num_warps: int, num_stages: int, maxnreg: int,
     lut_cache_mod: str = ".ca", waves_per_eu: int = -1, m_codebook: int = 0,
-    cautious_max_scale: float = 0.0,
+    cautious_max_scale: float = 0.0, tile_rows: int = 1,
 ) -> None:  # fmt: skip
     """Device-resident capturable op reading `lr_t`, `step_t`, and optional `lr_scale_t` on-device."""
     n_elements = p.numel()
@@ -507,7 +531,7 @@ def _step_single_captured_impl(
         M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
         CAPTURED_TENSORS=True, HAS_LR_PTR=True, HAS_LR_SCALE=has_lr_scale,
         LUT_CACHE_MOD=lut_cache_mod, EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook,
-        CAUTIOUS_MAX_SCALE=cautious_max_scale,
+        CAUTIOUS_MAX_SCALE=cautious_max_scale, TILE_ROWS=tile_rows,
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
     )  # fmt: skip
 def _step_moe3d_captured_impl(
@@ -563,8 +587,8 @@ _SINGLE_MUT = ("p", "m_q", "m_scale", "v_q", "v_scale", "kahan")
 _MOE_MUT = ("p_2d", "m_q", "m_scale", "v_q", "v_scale", "kahan_arg", "monitor_row", "monitor_cnt")
 _TRITON_OP_MODE: str = _register_triton_or_custom_op(
     [
-        ("zipsr_adamw::step_single", _step_single_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, is_first_step, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0: None),
-        ("zipsr_adamw::step_single_captured", _step_single_captured_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr_t, step_t, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0: None),
+        ("zipsr_adamw::step_single", _step_single_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, is_first_step, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0, tile_rows=1: None),
+        ("zipsr_adamw::step_single_captured", _step_single_captured_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr_t, step_t, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0, tile_rows=1: None),
     ]
 )  # fmt: skip
 _MOE3D_CUSTOM_OP_MODE: str = _register_triton_or_custom_op(

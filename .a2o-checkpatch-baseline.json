@@ -28,7 +28,6 @@
     "A2O-W02|core/runtime_hooks.py|nesting:get_param_name": 1,
     "A2O-W02|core/schema.py|nesting:deserialize_load_state_dict": 1,
     "A2O-W02|core/schema.py|nesting:validate_state_tensor_dtypes": 1,
-    "A2O-W02|core/schema_migrate.py|nesting:compute_state_probe_stats": 1,
     "A2O-W02|core/state_ops.py|nesting:_resolve_view_shape": 1,
     "A2O-W02|core/step_cpu.py|nesting:step_quant_cpu_or_eager": 1,
     "A2O-W02|distributed/mesh_ddp.py|nesting:step_and_release": 1,
@@ -77,9 +76,6 @@
     "A2O-W03|core/schema.py|fn_locals_hard:deserialize_load_state_dict": 1,
     "A2O-W03|core/schema.py|fn_locals_hard:serialize_state_dict": 1,
     "A2O-W03|core/schema.py|fn_locals_soft:_validate_loaded_plain_state_shape": 1,
-    "A2O-W03|core/schema_migrate.py|fn_loc_soft:migrate_v1_state_dict": 1,
-    "A2O-W03|core/schema_migrate.py|fn_locals_hard:compute_state_probe_stats": 1,
-    "A2O-W03|core/schema_migrate.py|fn_locals_hard:migrate_v1_state_dict": 1,
     "A2O-W03|core/state_ops.py|fn_locals_hard:_op_constant_pad_nd": 1,
     "A2O-W03|core/state_ops.py|fn_locals_hard:_op_slice": 1,
     "A2O-W03|core/state_ops.py|fn_locals_soft:_op_cat": 1,
@@ -237,9 +233,9 @@
   },
   "rule_counts": {
     "A2O-W01": 19,
-    "A2O-W02": 31,
-    "A2O-W03": 186
+    "A2O-W02": 30,
+    "A2O-W03": 183
   },
   "schema_version": 1,
-  "total_findings": 236
+  "total_findings": 232
 }

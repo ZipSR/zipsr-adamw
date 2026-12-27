@@ -30,6 +30,7 @@ from .backend import (
     normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
+    resolve_effective_tile_rows,
     tl,
     tl_random,
     triton,
@@ -146,6 +147,7 @@ def launch_zipsr_single_step(
     monitor_cnt: torch.Tensor | None = None,
     m_codebook: str = "nf4",
     cautious_max_scale: float | None = None,
+    tile_rows: int | None = None,
 ) -> None:
     """Launch the single-tensor Triton shell with strict validation and backend guards."""
     check_epilogue_supported(epilogue)
@@ -203,6 +205,8 @@ def launch_zipsr_single_step(
             profile_fn=resolve_backend_profile,
         )
     )  # fmt: skip
+    eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=tile_rows)  # fmt: skip
+    lkwargs["num_warps"] = eff_nw
     eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
     eff_wpe = int(lkwargs["waves_per_eu"]) if "waves_per_eu" in lkwargs else -1
     is_captured = any(isinstance(x, torch.Tensor) for x in (lr, step_t, inv_bc1, bc1, inv_sqrt_bc2))
@@ -241,7 +245,7 @@ def launch_zipsr_single_step(
             bool(eff_lut), int(philox_rounds), has_lr_scale,
             int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
             eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
-            normalize_cautious_max_scale(cautious_max_scale),
+            normalize_cautious_max_scale(cautious_max_scale), eff_tr,
         )  # fmt: skip
         return
     if int(epilogue) == EPILOGUE_MONITOR:
@@ -257,7 +261,8 @@ def launch_zipsr_single_step(
             M_STOCHASTIC=bool(m_stochastic), USE_L1_LUT=bool(eff_lut),
             PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale,
             LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=EPILOGUE_MONITOR, M_CODEBOOK=m_cb_id,
-            CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkwargs,
+            CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+            TILE_ROWS=eff_tr, **lkwargs,
         )  # fmt: skip
         return
     run_fn = (
@@ -275,7 +280,7 @@ def launch_zipsr_single_step(
         int(philox_rounds), has_lr_scale,
         int(lkwargs["num_warps"]), int(lkwargs["num_stages"]),
         eff_maxnreg, eff_cache_mod, eff_wpe, m_cb_id,
-        normalize_cautious_max_scale(cautious_max_scale),
+        normalize_cautious_max_scale(cautious_max_scale), eff_tr,
     )  # fmt: skip
 def launch_zipsr_multitensor_step(
     bucket: dict[str, Any],
@@ -307,6 +312,7 @@ def launch_zipsr_multitensor_step(
     m_codebook: str = "nf4",
     capturable: bool = False,
     cautious_max_scale: float | None = None,
+    tile_rows: int | None = None,
 ) -> None:
     """Launch batched multi-tensor shell in eager mode, or single-tensor `triton_op` if compiling."""
     check_epilogue_supported(epilogue)
@@ -330,7 +336,7 @@ def launch_zipsr_multitensor_step(
                 use_l1_lut=use_l1_lut, philox_rounds=philox_rounds,
                 num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg,
                 waves_per_eu=waves_per_eu, epilogue=EPILOGUE_NONE, m_codebook=m_codebook,
-                cautious_max_scale=cautious_max_scale,
+                cautious_max_scale=cautious_max_scale, tile_rows=tile_rows,
             )  # fmt: skip
         return
     if not TRITON_ZIPSR_AVAILABLE:
@@ -349,6 +355,8 @@ def launch_zipsr_multitensor_step(
             profile_fn=resolve_backend_profile,
         )
     )  # fmt: skip
+    eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=tile_rows)  # fmt: skip
+    lkwargs["num_warps"] = eff_nw
     if int(epilogue) == EPILOGUE_MONITOR and (monitor_row is None or monitor_cnt is None):
         raise ValueError("EPILOGUE_MONITOR requires non-None monitor_row and monitor_cnt buffers.")
     if "blocks_per_program" in bucket and eff_bpp != int(bucket["blocks_per_program"]):
@@ -384,5 +392,5 @@ def launch_zipsr_multitensor_step(
         LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
         CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
         CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-        **lkwargs,
+        TILE_ROWS=eff_tr, **lkwargs,
     )  # fmt: skip
