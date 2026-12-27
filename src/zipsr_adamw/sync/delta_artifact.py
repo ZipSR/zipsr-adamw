@@ -17,10 +17,14 @@ import torch
 import torch.nn as nn
 from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, unwrap_local
 from .checkpoint_io import (
+    _append_tensor_raw,
     _atomic_torch_save,
     _atomic_write_bytes,
+    _finalize_aligned_safetensors,
+    _hash_one_tensor_fp,
     _reject_symlink,
     _save_safetensors_file,
+    _write_aligned_safetensors,
     load_state_dict_source,
 )
 from .delta_math import SparseTensorDelta, _fnv1a64_hex, apply_signed_ulp_delta_inplace, invert_sparse_delta
@@ -219,45 +223,13 @@ def unpack_ulp_diff_bytes(base_sd: Mapping[str, torch.Tensor], blob: bytes, *, v
     raw_planes = _decompress(comp_payload, str(header.get("codec")), cursor)
     return {it[0]: _decode_one_zdelta_entry(it, raw_planes, verify) for it in validated}
 def _fnv64_state_fingerprint(sd: Mapping[str, torch.Tensor]) -> str:
-    items: list[str] = []
-    for key in sorted(sd.keys()):
-        t = unwrap_local(sd[key]).detach().cpu().contiguous()
-        h = hashlib.blake2b(digest_size=8)
-        h.update(f"{key}|{t.dtype}|{tuple(int(d) for d in t.shape)}|".encode())
-        if t.numel() > 0:
-            u8 = t.view(-1).view(torch.uint8)
-            h.update((ctypes.c_ubyte * int(u8.numel())).from_address(int(u8.data_ptr())))
-        items.append(f"{key}:{h.hexdigest()}")
-    return _fnv1a64_hex(items)
+    return _fnv1a64_hex([_hash_one_tensor_fp(key, unwrap_local(sd[key])) for key in sorted(sd.keys())])
 def _extract_state_dict(src: nn.Module | Mapping[str, torch.Tensor] | str | Path) -> dict[str, torch.Tensor]:
     if isinstance(src, nn.Module):
         return {k: unwrap_local(v).detach().cpu().contiguous() for k, v in src.named_parameters()}
     if isinstance(src, Mapping):
         return {str(k): unwrap_local(v).detach().cpu().contiguous() for k, v in src.items()}
     return {str(k): unwrap_local(v).detach().cpu().contiguous() for k, v in load_state_dict_source(src, allow_unsafe_pickle=False).items()}
-def _write_aligned_safetensors(tensors: dict[str, torch.Tensor], metadata: dict[str, str], out_p: Path) -> int:
-    _reject_symlink(out_p, "output")
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    st_torch, _safe_open = _load_safetensors()
-    raw_bytes = st_torch.save(tensors, metadata=metadata)
-    (hdr_len,) = struct.unpack("<Q", raw_bytes[:8])
-    hdr_end = 8 + hdr_len
-    pad = (-hdr_end) % _MMAP_ALIGN_BYTES
-    if pad:
-        padded_hdr = raw_bytes[8:hdr_end] + (b" " * pad)
-        raw_bytes = struct.pack("<Q", len(padded_hdr)) + padded_hdr + raw_bytes[hdr_end:]
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw_bytes)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, out_p)
-    except BaseException:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
-    return len(raw_bytes)
 def _apply_block_topk_ulp(du_i16: torch.Tensor, block_size: int, topk_frac: float) -> torch.Tensor:
     n, bs = int(du_i16.numel()), max(1, int(block_size))
     if n == 0 or topk_frac >= 1.0:
@@ -299,6 +271,13 @@ def _encode_one_zdr2_param(
         return _encode_bf16_zdr2_entry(name, w0, w1, cfg, tensors)
     if not (include_non_bf16 and w0.is_floating_point()):
         return None
+    if w0.dtype == torch.float32 and cfg[0] == "zdr2_exact":
+        d_i32 = ((w1.view(torch.int32).to(torch.int64) - w0.view(torch.int32).to(torch.int64)) & 0xFFFFFFFF).to(torch.int32).contiguous()
+        nnz = int(torch.count_nonzero(d_i32).item())
+        if nnz == 0:
+            return None
+        tensors[f"{name}.__fp32_mod32"] = d_i32
+        return {"encoding": "fp32_mod32", "orig_dtype": "fp32", "shape": [int(d) for d in w0.shape], "nnz": nnz, "max_abs_ulp": 0}
     diff = (w1.to(torch.float32) - w0.to(torch.float32)).contiguous()
     nnz = int(torch.count_nonzero(diff).item())
     if nnz == 0:
@@ -311,18 +290,62 @@ def _encode_one_zdr2_param(
         "nnz": nnz,
         "max_abs_ulp": 0,
     }
+# Streaming pure-stdlib safetensors helpers keep large-model exports O(1 tensor) in host RAM.
+_StreamAcc = tuple[list[str], list[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]
 def _build_zdr2_meta_and_save(
-    base_sd: Mapping[str, torch.Tensor],
-    ft_sd: Mapping[str, torch.Tensor],
-    tensors: dict[str, torch.Tensor],
+    base_sd: Mapping[str, torch.Tensor], ft_sd: Mapping[str, torch.Tensor], tensors: dict[str, torch.Tensor],
+    manifest: dict[str, dict[str, Any]], mode: str, min_ulp: int, metadata: Mapping[str, str] | None, out_p: Path,
+) -> dict[str, Any]:
+    meta = _make_zdr2_meta(manifest, mode, min_ulp, _fnv64_state_fingerprint(base_sd), _fnv64_state_fingerprint(ft_sd), metadata)
+    if not tensors:
+        tensors["__zipsr_empty__"] = torch.zeros(1, dtype=torch.int8)
+    return _zdr2_export_report(mode, out_p, _write_aligned_safetensors(tensors, meta, out_p), len(manifest), meta)
+def _zdr2_export_report(
+    mode: str,
+    out_p: Path,
+    nbytes: int,
+    n_tensors: int,
+    meta: dict[str, str],
+) -> dict[str, Any]:
+    """Assemble the canonical export summary mapping."""
+    return {
+        "format": ZIPSR_DELTA_FORMAT,
+        "mode": mode,
+        "out_path": str(out_p),
+        "bytes": nbytes,
+        "n_tensors": n_tensors,
+        "base_fingerprint_fnv64": meta["base_fingerprint_fnv64"],
+        "ft_fingerprint_fnv64": meta["ft_fingerprint_fnv64"],
+    }
+def _stream_export_safetensors(
+    base_p: Path,
+    ft_p: Path,
+    out_p: Path,
+    cfg: tuple[str, int, int, float | None, float],
+    inc_non_bf16: bool,
+    metadata: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Stream-encode a `.safetensors` pair one tensor at a time directly to disk."""
+    _reject_symlink(base_p, "base")
+    _reject_symlink(ft_p, "ft")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fd, p_tmp = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".pay", dir=str(out_p.parent))
+    try:
+        res = _stream_encode_all(_load_safetensors()[1], base_p, ft_p, fd, cfg, inc_non_bf16)
+        meta = _make_zdr2_meta(res[3], cfg[0], cfg[1], _fnv1a64_hex(res[0]), _fnv1a64_hex(res[1]), metadata)
+        return _zdr2_export_report(cfg[0], out_p, _finalize_aligned_safetensors(res[2], meta, Path(p_tmp), out_p), len(res[3]), meta)
+    finally:
+        if os.path.exists(p_tmp):
+            os.unlink(p_tmp)
+def _make_zdr2_meta(
     manifest: dict[str, dict[str, Any]],
     mode: str,
     min_ulp: int,
+    base_fp: str,
+    ft_fp: str,
     metadata: Mapping[str, str] | None,
-    out_p: Path,
-) -> dict[str, Any]:
-    base_fp = _fnv64_state_fingerprint(base_sd)
-    ft_fp = _fnv64_state_fingerprint(ft_sd)
+) -> dict[str, str]:
+    """Build the `zipsr_delta_v1` safetensors metadata header dictionary."""
     meta = {
         "format": ZIPSR_DELTA_FORMAT,
         "zipsr_version": "0.2.9p1",
@@ -334,18 +357,57 @@ def _build_zdr2_meta_and_save(
     }
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
-    if not tensors:
-        tensors["__zipsr_empty__"] = torch.zeros(1, dtype=torch.int8)
-    nbytes = _write_aligned_safetensors(tensors, meta, out_p)
-    return {
-        "format": ZIPSR_DELTA_FORMAT,
-        "mode": mode,
-        "out_path": str(out_p),
-        "bytes": nbytes,
-        "n_tensors": len(manifest),
-        "base_fingerprint_fnv64": base_fp,
-        "ft_fingerprint_fnv64": ft_fp,
-    }
+    return meta
+def _stream_encode_all(
+    safe_open: Any,
+    base_p: Path,
+    ft_p: Path,
+    fd: int,
+    cfg: tuple[str, int, int, float | None, float],
+    inc_nb: bool,
+) -> _StreamAcc:
+    """Iterate sorted keys across base and fine-tuned safetensors files."""
+    acc: _StreamAcc = ([], [], {}, {})
+    off = 0
+    with (
+        safe_open(str(base_p), framework="pt", device="cpu") as fb,
+        safe_open(str(ft_p), framework="pt", device="cpu") as ff,
+        os.fdopen(fd, "wb") as pf,
+    ):
+        bk, fk = set(fb.keys()), set(ff.keys())
+        if not (bk & fk):
+            raise ValueError("export_zipsr_delta found 0 overlapping tensor keys.")
+        for k in sorted(bk | fk):
+            off = _stream_one_key(fb, ff, pf, k, (k in bk, k in fk), cfg, inc_nb, acc, off)
+        if not acc[2]:
+            _append_tensor_raw(pf, "__zipsr_empty__", torch.zeros(1, dtype=torch.int8), acc[2], off)
+    return acc
+def _stream_one_key(
+    fb: Any,
+    ff: Any,
+    pf: io.BufferedWriter,
+    k: str,
+    present: tuple[bool, bool],
+    cfg: tuple[str, int, int, float | None, float],
+    inc_nb: bool,
+    acc: _StreamAcc,
+    off: int,
+) -> int:
+    """Hash and encode a single tensor key directly into the temp payload stream."""
+    w0 = fb.get_tensor(k) if present[0] else None
+    w1 = ff.get_tensor(k) if present[1] else None
+    if w0 is not None:
+        acc[0].append(_hash_one_tensor_fp(k, w0))
+    if w1 is not None:
+        acc[1].append(_hash_one_tensor_fp(k, w1))
+    if w0 is not None and w1 is not None:
+        tmp: dict[str, torch.Tensor] = {}
+        entry = _encode_one_zdr2_param(k, w0, w1, cfg, inc_nb, tmp)
+        if entry is not None:
+            acc[3][k] = entry
+        for tk in sorted(tmp):
+            off = _append_tensor_raw(pf, tk, tmp[tk], acc[2], off)
+    return off
 def export_zipsr_delta(
     base_source: nn.Module | Mapping[str, torch.Tensor] | str | Path,
     ft_source: nn.Module | Mapping[str, torch.Tensor] | str | Path,
@@ -364,13 +426,15 @@ def export_zipsr_delta(
     if mode not in ("zdr2_exact", "zdr2_sparse_block") or out_p.suffix != ".safetensors":
         raise ValueError(f"Invalid mode={mode!r} or non-.safetensors out_path={out_p!r}.")
     _reject_symlink(out_p, "output")
+    cfg = (mode, int(min_ulp), int(block_size), topk_block_frac, float(sparse_density_threshold))
+    if isinstance(base_source, (str, Path)) and isinstance(ft_source, (str, Path)) and Path(base_source).suffix == ".safetensors" and Path(ft_source).suffix == ".safetensors":
+        return _stream_export_safetensors(Path(base_source), Path(ft_source), out_p, cfg, include_non_bf16, metadata)
     base_sd, ft_sd = _extract_state_dict(base_source), _extract_state_dict(ft_source)
     common = sorted(k for k in ft_sd if k in base_sd)
     if not common:
         raise ValueError("export_zipsr_delta found 0 overlapping tensor keys.")
     tensors: dict[str, torch.Tensor] = {}
     manifest: dict[str, dict[str, Any]] = {}
-    cfg = (mode, int(min_ulp), int(block_size), topk_block_frac, float(sparse_density_threshold))
     for name in common:
         entry = _encode_one_zdr2_param(name, base_sd[name], ft_sd[name], cfg, include_non_bf16, tensors)
         if entry is not None:
@@ -406,6 +470,11 @@ def _apply_one_zdr2_tensor(target: torch.Tensor, name: str, entry: dict[str, Any
     if enc == "zero":
         return
     p_loc = unwrap_local(target)
+    if enc == "fp32_mod32":
+        d_i64 = dt[f"{name}.__fp32_mod32"].to(device=p_loc.device, dtype=torch.int64)
+        w_ft = ((p_loc.view(torch.int32).to(torch.int64) + int(sign) * d_i64) & 0xFFFFFFFF).to(torch.int32).view(torch.float32)
+        p_loc.copy_(w_ft if float(alpha) == 1.0 else (1.0 - float(alpha)) * p_loc + float(alpha) * w_ft)
+        return
     if enc == "fp32_diff":
         diff = dt[f"{name}.__fp32_diff"].to(device=p_loc.device, dtype=torch.float32)
         p_loc.copy_((p_loc.to(torch.float32) + float(sign) * float(alpha) * diff).to(dtype=p_loc.dtype))

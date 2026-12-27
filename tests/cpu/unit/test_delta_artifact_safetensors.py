@@ -157,3 +157,23 @@ def test_s2_zipsr_delta_roundtrip_16k_align_swap_wise_ft_and_lazy(tmp_path: Path
         apply_zipsr_delta(bad, d_a)
     with pytest.raises(ValueError, match="non-reversible"):
         swap_zipsr_delta(base, d_blk, None)
+    # Streaming safetensors path produces identical fingerprints, alignment, and 0-ULP roundtrip.
+    from safetensors.torch import save_file
+    b_st, f_st, d_st = tmp_path / "b_src.safetensors", tmp_path / "f_src.safetensors", tmp_path / "d_stream.safetensors"
+    ft_a_fp = {k: v.clone() for k, v in ft_a.items()}
+    ft_a_fp["1.weight"] = w_base["1.weight"] + torch.tensor(1e-6, dtype=torch.float32)
+    save_file(w_base, str(b_st))
+    save_file(ft_a_fp, str(f_st))
+    rep_mem = export_zipsr_delta(w_base, ft_a_fp, tmp_path / "d_mem.safetensors")
+    rep_str = export_zipsr_delta(b_st, f_st, d_st)
+    assert rep_str["base_fingerprint_fnv64"] == rep_mem["base_fingerprint_fnv64"]
+    assert rep_str["ft_fingerprint_fnv64"] == rep_mem["ft_fingerprint_fnv64"]
+    assert rep_str["n_tensors"] == rep_mem["n_tensors"]
+    (hl_s,) = struct.unpack("<Q", d_st.read_bytes()[:8])
+    assert (8 + hl_s) % 16384 == 0
+    apply_zipsr_delta(base, d_st)
+    for k, p in base.named_parameters():
+        assert torch.equal(p.detach().view(torch.uint8), ft_a_fp[k].view(torch.uint8))
+    swap_zipsr_delta(base, d_st, None)
+    for k, p in base.named_parameters():
+        assert torch.equal(p.detach().view(torch.uint8), w_base[k].view(torch.uint8))

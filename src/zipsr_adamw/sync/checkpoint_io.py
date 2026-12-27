@@ -2,9 +2,13 @@
 """Streaming checkpoint IO, safetensors/PT loading, and delta energy aggregation helpers."""
 from __future__ import annotations
 import contextlib
+import ctypes
+import hashlib
+import io
 import json
 import math
 import os
+import struct
 import tempfile
 import warnings
 from collections.abc import Mapping, Sequence
@@ -379,3 +383,83 @@ def _open_streaming_source(
             for k in h.keys():
                 key_map[str(k)] = tag
         yield _TensorSourceView(key_map, handles)
+_ST_DTYPE_NAMES: dict[torch.dtype, str] = {
+    torch.bfloat16: "BF16",
+    torch.float16: "F16",
+    torch.float32: "F32",
+    torch.float64: "F64",
+    torch.int8: "I8",
+    torch.uint8: "U8",
+    torch.int16: "I16",
+    torch.int32: "I32",
+    torch.int64: "I64",
+    torch.bool: "BOOL",
+}
+_ST_MMAP_ALIGN_BYTES: int = 16384
+def _append_tensor_raw(
+    fh: io.BufferedWriter,
+    key: str,
+    tensor: torch.Tensor,
+    entries: dict[str, dict[str, Any]],
+    offset: int,
+) -> int:
+    t = tensor.detach().cpu().contiguous()
+    nbytes = int(t.numel() * t.element_size())
+    if nbytes > 0:
+        fh.write(memoryview(t.view(-1).view(torch.uint8).numpy()))
+    entries[key] = {
+        "dtype": _ST_DTYPE_NAMES[t.dtype],
+        "shape": [int(d) for d in t.shape],
+        "data_offsets": [offset, offset + nbytes],
+    }
+    return offset + nbytes
+def _finalize_aligned_safetensors(
+    entries: dict[str, dict[str, Any]],
+    metadata: dict[str, str],
+    payload_p: Path,
+    out_p: Path,
+) -> int:
+    _reject_symlink(out_p, "output")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    hdr = json.dumps({"__metadata__": metadata, **entries}, separators=(",", ":")).encode("utf-8")
+    pad = (-(8 + len(hdr))) % _ST_MMAP_ALIGN_BYTES
+    hdr = hdr + (b" " * pad) if pad else hdr
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
+    try:
+        with os.fdopen(fd, "wb") as dst, payload_p.open("rb") as src:
+            dst.write(struct.pack("<Q", len(hdr)) + hdr)
+            while chunk := src.read(8 * 1024 * 1024):
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp_name, out_p)
+        return out_p.stat().st_size
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+def _write_aligned_safetensors(
+    tensors: dict[str, torch.Tensor],
+    metadata: dict[str, str],
+    out_p: Path,
+) -> int:
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fd, p_tmp = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".pay", dir=str(out_p.parent))
+    try:
+        entries: dict[str, dict[str, Any]] = {}
+        off = 0
+        with os.fdopen(fd, "wb") as pf:
+            for k in sorted(tensors):
+                off = _append_tensor_raw(pf, k, tensors[k], entries, off)
+        return _finalize_aligned_safetensors(entries, metadata, Path(p_tmp), out_p)
+    finally:
+        if os.path.exists(p_tmp):
+            os.unlink(p_tmp)
+def _hash_one_tensor_fp(key: str, tensor: torch.Tensor) -> str:
+    t = tensor.detach().cpu().contiguous()
+    h = hashlib.blake2b(digest_size=8)
+    h.update(f"{key}|{t.dtype}|{tuple(int(d) for d in t.shape)}|".encode())
+    if t.numel() > 0:
+        u8 = t.view(-1).view(torch.uint8)
+        h.update((ctypes.c_ubyte * int(u8.numel())).from_address(int(u8.data_ptr())))
+    return f"{key}:{h.hexdigest()}"
