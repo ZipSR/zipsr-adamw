@@ -61,7 +61,9 @@ def _storage_sig(p: nn.Parameter) -> tuple[int, int, str] | None:
     except Exception:
         return None
 def _collect_unique_and_tied_params(root_module: nn.Module) -> tuple[list[nn.Parameter], set[int]]:
-    unique, id_cnt, by_st = [], {}, {}
+    unique: list[nn.Parameter] = []
+    id_cnt: dict[int, int] = {}
+    by_st: dict[tuple[int, int, str], list[int]] = {}
     for _n, p in root_module.named_parameters(remove_duplicate=False):
         if not p.requires_grad:
             continue
@@ -324,10 +326,15 @@ class FSDP2StepInBackwardController:
         self._all_params, self._tied_param_ids = _collect_unique_and_tied_params(root_module)
         _validate_fsdp2_param_layout(self._all_params, base_opt, self.process_group)
         self._param_clip_mode = _resolve_param_clip_modes(self._all_params, self.clipper.clip_mode, self.clipper.agc_exempt_1d, self.strict_shard_invariant)
-        self._hook_handles, self._step_enabled, self._awaiting_finish_step = [], False, False
-        self._sync_stack, self._stepped_this_iter = [], set()
-        self._last_optim_event, self._last_optim_events, self._optim_streams = None, {}, {}
-        self._local_nonfinite_count = self._nonfinite_dev = None
+        self._hook_handles: list[Any] = []
+        self._step_enabled, self._awaiting_finish_step = False, False
+        self._sync_stack: list[Any] = []
+        self._stepped_this_iter: set[int] = set()
+        self._last_optim_event: Any = None
+        self._last_optim_events: dict[Any, Any] = {}
+        self._optim_streams: dict[tuple[str, int], Any] = {}
+        self._local_nonfinite_count: torch.Tensor | None = None
+        self._nonfinite_dev: torch.device | None = None
         if install_hooks_now:
             self.install_hooks()
     def _get_nonfinite_counter(self, device: torch.device) -> torch.Tensor:

@@ -406,7 +406,7 @@ def _append_tensor_raw(
     t = tensor.detach().cpu().contiguous()
     nbytes = int(t.numel() * t.element_size())
     if nbytes > 0:
-        fh.write(memoryview(t.view(-1).view(torch.uint8).numpy()))
+        fh.write(t.view(-1).view(torch.uint8).numpy().tobytes())
     entries[key] = {
         "dtype": _ST_DTYPE_NAMES[t.dtype],
         "shape": [int(d) for d in t.shape],

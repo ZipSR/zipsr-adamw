@@ -380,7 +380,8 @@ def activation_offload_context(enabled: bool = True, pin_memory: bool = True, mi
         raise ValueError(f"min_bytes must be >= 0, got {min_bytes}")
     if not enabled:
         return contextlib.nullcontext()
-    threshold, want_pin, param_ptrs, streams = int(min_bytes), bool(pin_memory), _collect_param_storage_ptrs(model), {}
+    threshold, want_pin, param_ptrs = int(min_bytes), bool(pin_memory), _collect_param_storage_ptrs(model)
+    streams: dict[tuple[str, int], Any] = {}
     return torch.autograd.graph.saved_tensors_hooks(lambda t: _pack_activation(t, threshold, want_pin, param_ptrs, streams), lambda p: _unpack_activation(p, streams))
 def _filter_callable_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
     try:

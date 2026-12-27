@@ -5,6 +5,7 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from typing import Any
 _DELTA_FORMATS: tuple[str, ...] = (
     "zdr2-safetensors",
     "peft-lora",
@@ -121,21 +122,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow unsafe weights_only=False loading for legacy .pt checkpoints.",
     )
     return p
-def _DictModule(sd: dict) -> object:
+def _DictModule(sd: dict[str, Any]) -> Any:
     import torch.nn as nn
-    m = nn.Module()
+    m: Any = nn.Module()
     for i, (_k, v) in enumerate(sd.items()):
         setattr(m, f"_p{i}", nn.Parameter(v.detach().clone(), requires_grad=False))
-    m._key_map = {f"_p{i}": k for i, k in enumerate(sd.keys())}
+    key_map = {f"_p{i}": k for i, k in enumerate(sd.keys())}
+    m._key_map = key_map
     orig = m.named_parameters
-    m.named_parameters = lambda *a, **kw: ((m._key_map[n], p) for n, p in orig(*a, **kw))  # type: ignore[method-assign]
+    m.named_parameters = lambda *a, **kw: ((key_map[n], p) for n, p in orig(*a, **kw))
     return m
 def _run_swap_mode(args: argparse.Namespace) -> int:
     from ..sync.checkpoint_io import _save_safetensors_file, load_state_dict_source
     from ..sync.delta_artifact import swap_zipsr_delta
     mod = _DictModule(load_state_dict_source(args.base, allow_unsafe_pickle=args.allow_unsafe_pickle))
     rep = swap_zipsr_delta(mod, args.active_delta, args.next_delta, verify_base_hash=args.verify)
-    _save_safetensors_file({k: p.detach() for k, p in mod.named_parameters()}, args.out, metadata={"format": "pt"})  # type: ignore[attr-defined]
+    _save_safetensors_file({k: p.detach() for k, p in mod.named_parameters()}, args.out, metadata={"format": "pt"})
     print(json.dumps({"command": "swap-delta", **rep, "out_path": str(args.out)}, indent=2))
     return 0
 def main(argv: Sequence[str] | None = None) -> int:

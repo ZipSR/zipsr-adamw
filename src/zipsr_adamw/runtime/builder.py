@@ -61,7 +61,7 @@ def _classify_fp32_param(name: str, p: torch.Tensor, pid: int, is_emb: bool, is_
     return "other"
 def _cast_quant_groups_to_bf16(
     groups: Sequence[Mapping[str, Any]], mode: str, emb_ids: set[int], norm_ids: set[int],
-    extra_skip: set[int] = frozenset(), warn: bool = False,
+    extra_skip: set[int] | frozenset[int] = frozenset(), warn: bool = False,
 ) -> None:
     cast_count, has_bf16 = 0, False
     for grp in groups:
@@ -102,7 +102,7 @@ def _collect_unfreeze_targets(model: nn.Module, module_or_prefix: nn.Module | st
     seen: set[int] = set()
     for name, p in model.named_parameters(remove_duplicate=False):
         pid = id(p)
-        hit = (name == module_or_prefix or name.startswith(module_or_prefix)) if is_str else (pid in target_ids)
+        hit = (name == module_or_prefix or name.startswith(module_or_prefix)) if isinstance(module_or_prefix, str) else (pid in target_ids)
         if hit and pid not in seen:
             seen.add(pid)
             if not p.requires_grad:
@@ -116,7 +116,10 @@ def _promote_adaln_in_groups(q_grps: list[dict[str, Any]], f_grps: list[dict[str
         hits = [id(p) in promo_ids for p in grp["params"]]
         if any(hits) and not all(hits):
             p_names = grp.get("param_names") or [""] * len(grp["params"])
-            ada_p, ada_n, reg_p, reg_n = [], [], [], []
+            ada_p: list[Any] = []
+            ada_n: list[str] = []
+            reg_p: list[Any] = []
+            reg_n: list[str] = []
             for p_obj, nm, is_a in zip(grp["params"], p_names, hits, strict=False):
                 (ada_p if is_a else reg_p).append(p_obj)
                 (ada_n if is_a else reg_n).append(nm)

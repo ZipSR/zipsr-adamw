@@ -8,7 +8,7 @@ import weakref
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from typing import Any, cast
 import torch
 import torch.nn as nn
 from ...core.primitives import contiguous_stride, cpu_mirror_mesh, get_device_module, is_accelerator_tensor, is_dtensor as _is_dtensor
@@ -20,8 +20,8 @@ from .aggregators import ExponentialMovingAggregator, PolyakWindowAggregator, We
 try:
     from torch.distributed.checkpoint.stateful import Stateful as _DCPStatefulBase
 except Exception:
-    class _DCPStatefulBase:
-        pass  # type: ignore[no-redef]
+    class _DCPStatefulBase:  # type: ignore[no-redef]
+        pass
 from .dual_regime import DualRegimeTailMixin, TailSwitchController
 from .schedules import _DEFAULT_UPDATE_EVERY, _TAIL_SWA_MODES, DecaySchedule, EMAMode, SWAWeightMode, _validate_hparams, check_host_ram_for_ema, effective_ema_decay, resolve_update_weight
 _WARN_LARGE_MODEL_BYTES: int = 2 * (1024**3)  # 2 GiB
@@ -112,9 +112,12 @@ class HostPolyakEMA(DualRegimeTailMixin):
         self._has_accelerator, self._max_param_bytes, self._total_acc_bytes = False, 0, 0
         self._active_swap_backups: dict[str, torch.Tensor] | None = None
         _init_ema_tracked(self, model)
-        self._d2h_streams, self._staging_slabs, self._staging_slab_bytes, self._slot_cursor = {}, [], 0, 0
+        self._d2h_streams: dict[tuple[str, int], Any] = {}
+        self._staging_slabs: list[Any] = []
+        self._staging_slab_bytes, self._slot_cursor = 0, 0
         self._slot_free = [threading.Event(), threading.Event()]
-        [ev.set() for ev in self._slot_free]
+        for ev in self._slot_free:
+            ev.set()
         self._ensure_staging_slabs()
         self._aggregator.ensure_cpu_scratch()
         self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zipsr-host-ema") if self.async_cpu_thread else None  # fmt: skip
@@ -341,7 +344,7 @@ class HostPolyakEMA(DualRegimeTailMixin):
                 self._slot_free[st["held"]].set()
         if st["ev"] is not None:
             cur_st.wait_event(st["ev"])
-    def _advance_update_cursor(self, step: int | None, w_f: float) -> bool:
+    def _advance_update_cursor(self, step: int | None, w_f: float | None) -> bool:
         if step is not None:
             if int(step) < 1:
                 raise ValueError(f"HostPolyakEMA.update(step=...) expects 1-based step >= 1, got {step}")
@@ -502,7 +505,7 @@ class HostPolyakEMA(DualRegimeTailMixin):
             if ex is not None:
                 ex.shutdown(wait=True)
             self._executor = None
-            self.model = None
+            self.model = None  # type: ignore[assignment]
             self._params_by_name.clear()
             self._aggregator.clear()
             self._staging_slabs.clear()
@@ -516,7 +519,7 @@ def _materialize_dtensor(template: torch.Tensor, local_cpu: torch.Tensor) -> tor
         return loc
     from torch.distributed.tensor import DTensor
     gs = tuple(int(s) for s in template.shape)
-    return DTensor.from_local(loc, device_mesh=cpu_mesh, placements=template.placements, run_check=False, shape=torch.Size(gs), stride=contiguous_stride(gs))
+    return DTensor.from_local(loc, device_mesh=cpu_mesh, placements=cast(Any, template).placements, run_check=False, shape=torch.Size(gs), stride=contiguous_stride(gs))
 def _materialize_window_stack(template: torch.Tensor, dq: deque[torch.Tensor], *, window_size: int, local_shape: tuple[int, ...]) -> torch.Tensor:
     dt = dq[-1].dtype if len(dq) > 0 else _unwrap_local(template).dtype
     stk = torch.zeros((int(window_size),) + tuple(local_shape), dtype=dt, device="cpu")
@@ -533,7 +536,7 @@ def _materialize_window_stack(template: torch.Tensor, dq: deque[torch.Tensor], *
     from torch.distributed.tensor import DTensor
     from torch.distributed.tensor.placement_types import Shard
     gs = (int(window_size),) + tuple(int(s) for s in template.shape)
-    pls = tuple(Shard(int(p.dim) + 1) if isinstance(p, Shard) else p for p in template.placements)
+    pls = tuple(Shard(int(p.dim) + 1) if isinstance(p, Shard) else p for p in cast(Any, template).placements)
     return DTensor.from_local(stk, device_mesh=cpu_mesh, placements=pls, run_check=False, shape=torch.Size(gs), stride=contiguous_stride(gs))
 def _serialize_ema_meta(ema: HostPolyakEMA) -> dict[str, Any]:
     agg = ema._aggregator

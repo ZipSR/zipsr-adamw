@@ -202,9 +202,12 @@ class MuonWithZipSRAux(Optimizer):
             g["is_muon"] = False
         self.defaults = {"lr": float(muon_lr), "aux_lr": self._aux_lr, "weight_decay": float(weight_decay), "momentum": float(momentum), "nesterov": bool(nesterov), "ns_steps": int(ns_steps)}
         self.param_groups = self._muon_groups + (self.aux_optimizer.param_groups if self.aux_optimizer is not None else [])
-        self._optimizer_step_pre_hooks, self._optimizer_step_post_hooks = OrderedDict(), OrderedDict()
-        self._optimizer_state_dict_pre_hooks, self._optimizer_state_dict_post_hooks = OrderedDict(), OrderedDict()
-        self._optimizer_load_state_dict_pre_hooks, self._optimizer_load_state_dict_post_hooks = OrderedDict(), OrderedDict()
+        self._optimizer_step_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_step_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
         self._hook_for_profile = None
         self._patch_step_function()
     def _make_aux_optimizer(self, groups: list[dict[str, Any]], lr: float, betas: tuple[float, float], eps: float, wd: float) -> ZipSRAdamW:

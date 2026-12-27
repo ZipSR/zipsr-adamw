@@ -41,7 +41,8 @@ class ZipsrEmb32StepController:
         monitor: Any | None = None,
     ) -> None:
         _validate_controller_init(grad_accum, use_transient_fp32_grad, lagged_clip_ema_beta, lagged_global_clip, max_grad_norm)
-        self.model, self.optimizer, self.grad_accum = model, optimizer, int(grad_accum)
+        self.model, self.grad_accum = model, int(grad_accum)
+        self.optimizer: Any = optimizer
         self.transient_fp32_min_grad_accum = max(1, int(transient_fp32_min_grad_accum))
         self.use_transient_fp32_grad_setting = use_transient_fp32_grad
         self.scale_grads_by_inv_ga, self.step_in_backward = bool(scale_grads_by_inv_ga), bool(step_in_backward)
@@ -56,17 +57,23 @@ class ZipsrEmb32StepController:
         self._hook_handles: list[Any] = []
         self._microstep_idx, self._warned_ga_scaling_contract = 0, False
         self._clip_device = self._params[0].device if self._params else torch.device("cpu")
-        self._accum_sq_norm_t = self._prev_norm_t = self._lagged_lr_scale_t = None
-        self._step_has_nonfinite_t = self._step_nf_count_t = self._has_prev_norm_t = self._last_lagged_norm_t = None
+        self._accum_sq_norm_t: torch.Tensor | None = None
+        self._prev_norm_t: torch.Tensor | None = None
+        self._lagged_lr_scale_t: torch.Tensor | None = None
+        self._step_has_nonfinite_t: torch.Tensor | None = None
+        self._step_nf_count_t: torch.Tensor | None = None
+        self._has_prev_norm_t: torch.Tensor | None = None
+        self._last_lagged_norm_t: torch.Tensor | None = None
         self._has_prev_norm = self._awaiting_step_finalize = False
         self._final_step_touched_pids: set[int] = set()
         self._zdr2_patches: list[tuple[nn.Parameter, Any]] = []
         self._zdr2_state_snaps: list[tuple[nn.Parameter, dict[str, Any] | None]] = []
-        self._zdr2_deferred: list[tuple[nn.Parameter, torch.Tensor, int]] = []
+        self._zdr2_deferred: list[tuple[nn.Parameter, torch.Tensor, torch.Tensor | None, int]] = []
         self._zdr2_table: Any = None
         if self.step_in_backward:
             self._validate_step_in_backward()
-        getattr(optimizer, "base_optimizer", optimizer)._step_controller = self
+        opt_base: Any = getattr(optimizer, "base_optimizer", optimizer)
+        opt_base._step_controller = self
         if self.step_in_backward and self.lagged_global_clip:
             self._ensure_lagged_clip_buffers()
         if self.use_transient_fp32_grad or self.step_in_backward:

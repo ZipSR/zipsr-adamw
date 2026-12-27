@@ -131,7 +131,9 @@ def _group_entries_by_hp(pinfo: dict[Any, dict[str, Any]], model_sd: dict[str, t
 def _regroup_converted_state(pinfo: dict[Any, dict[str, Any]], model_sd: dict[str, torch.Tensor], out_state: dict[Any, dict[str, Any]], args: argparse.Namespace) -> tuple[list[dict[str, Any]], dict[Any, dict[str, Any]]]:
     if not (by_src := _group_entries_by_hp(pinfo, model_sd, args.eps)):
         return [], out_state
-    remapped, out_groups, next_pid = {}, [], 0
+    remapped: dict[Any, dict[str, Any]] = {}
+    out_groups: list[dict[str, Any]] = []
+    next_pid = 0
     for hp_key, entries in by_src.items():
         grps, next_pid = _regroup_bucket_entries(hp_key, entries, out_state, remapped, next_pid, args)
         out_groups.extend(grps)

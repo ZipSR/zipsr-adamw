@@ -47,8 +47,8 @@ def _infer_vocab_size(lm_head: nn.Module | torch.Tensor) -> int:
     if isinstance(lm_head, torch.Tensor):
         return int(lm_head.shape[0])
     v = int(getattr(lm_head, "out_features", 0) or 0)
-    if v <= 0 and isinstance(getattr(lm_head, "weight", None), torch.Tensor):
-        v = int(lm_head.weight.shape[0])
+    if v <= 0 and isinstance((w_attr := getattr(lm_head, "weight", None)), torch.Tensor):
+        v = int(w_attr.shape[0])
     return v if v > 0 else 32000
 def _run_module_chunked_ce(h_2d: torch.Tensor, lm_head: nn.Module, bias: torch.Tensor | None, t_1d: torch.Tensor, eff_chunk: int, ignore_index: int, ls: float, eff_sc: float | None, eff_scale: float | None, eff_z: float, n_items_t: torch.Tensor | None, reduction: str, fsdp2_unshard: bool, pre_anchor: torch.Tensor | None, skip_anchor: bool) -> torch.Tensor:
     unsharded = _fsdp2_unshard_submodules(lm_head) if fsdp2_unshard else []
@@ -58,7 +58,7 @@ def _run_module_chunked_ce(h_2d: torch.Tensor, lm_head: nn.Module, bias: torch.T
             h_in = h_2d if skip_anchor else _attach_fsdp2_zero_anchor(h_2d, lm_head, precomputed_anchor=pre_anchor)
             out = _ChunkedLinearCrossEntropyFn.apply(h_in, lm_head.weight, lm_head.bias if lm_head.bias is not None else bias, t_1d, eff_chunk, ignore_index, ls, eff_sc, eff_scale, eff_z, n_items_t, reduction)
         else:
-            out = _chunked_module_fallback(h_2d, lm_head, t_1d, chunk_size=eff_chunk, ignore_index=ignore_index, label_smoothing=ls, logit_softcapping=eff_sc, eff_scale=eff_scale, z_loss=eff_z, n_items=n_items_t, reduction=reduction)
+            out = _chunked_module_fallback(h_2d, lm_head, t_1d, chunk_size=eff_chunk, ignore_index=ignore_index, label_smoothing=ls, logit_softcapping=eff_sc, eff_scale=1.0 if eff_scale is None else float(eff_scale), z_loss=eff_z, n_items=n_items_t, reduction=reduction)
     except BaseException:
         if unsharded:
             _fsdp2_reshard_submodules(unsharded)

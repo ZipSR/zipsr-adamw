@@ -309,14 +309,15 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         n_items: torch.Tensor | None, reduction: str,
     ) -> torch.Tensor:
         compute_dtype = _resolve_compute_dtype(hidden, weight)
-        w_comp, b_comp = _cast_opt(weight, compute_dtype), _cast_opt(bias, compute_dtype)
+        w_comp = weight if weight.dtype == compute_dtype else weight.to(dtype=compute_dtype)
+        b_comp = _cast_opt(bias, compute_dtype)
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
         valid_count = torch.zeros((), dtype=torch.float32, device=hidden.device)
         with torch.no_grad():
             for start in range(0, hidden.shape[0], chunk_size):
                 end = min(start + chunk_size, hidden.shape[0])
                 t_c = targets[start:end]
-                h_c = _cast_opt(hidden[start:end], compute_dtype)
+                h_c = hidden[start:end] if hidden.dtype == compute_dtype else hidden[start:end].to(dtype=compute_dtype)
                 h_c = torch.where((t_c != ignore_index).unsqueeze(-1), h_c, torch.zeros_like(h_c))
                 c_l, c_n = _chunk_loss_and_terms_branchless(
                     F.linear(h_c, w_comp, b_comp).float(), t_c, ignore_index=ignore_index,
@@ -341,14 +342,16 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         grad_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
         grad_b = torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None
         scale = torch.where(valid_count > 0.0, grad_output.to(dtype=torch.float32) / denom, torch.zeros((), dtype=torch.float32, device=hidden.device))
-        w_comp, b_comp = _cast_opt(weight, ctx.compute_dtype), _cast_opt(bias, ctx.compute_dtype)
+        w_comp = weight if weight.dtype == ctx.compute_dtype else weight.to(dtype=ctx.compute_dtype)
+        b_comp = _cast_opt(bias, ctx.compute_dtype)
         cfg = (ctx.label_smoothing, ctx.logit_softcapping, ctx.eff_scale, ctx.z_loss, float(weight.shape[0]), scale, ctx.compute_dtype)
         with torch.no_grad():
             for start in range(0, hidden.shape[0], ctx.chunk_size):
                 end = min(start + ctx.chunk_size, hidden.shape[0])
                 t_c = targets[start:end]
                 vm = t_c != ctx.ignore_index
-                h_c = torch.where(vm.unsqueeze(-1), _cast_opt(hidden[start:end], ctx.compute_dtype), torch.zeros_like(_cast_opt(hidden[start:end], ctx.compute_dtype)))
+                hs = hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype)
+                h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
                 d_l = _ce_chunk_dlogits(F.linear(h_c, w_comp, b_comp).float(), t_c, vm, cfg)
                 _accum_chunk_grads(d_l, h_c, w_comp, start, end, grad_h, grad_w, grad_b)
         return grad_h, grad_w, grad_b, None, None, None, None, None, None, None, None, None
@@ -366,7 +369,7 @@ def _chunked_module_fallback(
     for start in range(0, hidden_2d.shape[0], chunk_size):
         end = min(start + chunk_size, hidden_2d.shape[0])
         t_c = targets_1d[start:end]
-        h_c = _cast_opt(hidden_2d[start:end], head_dt) if head_dt is not None else hidden_2d[start:end]
+        h_c = hidden_2d[start:end] if (head_dt is None or hidden_2d.dtype == head_dt) else hidden_2d[start:end].to(dtype=head_dt)
         h_c = torch.where((t_c != ignore_index).unsqueeze(-1), h_c, torch.zeros_like(h_c))
         c_l, c_n = _chunk_loss_and_terms_branchless(
             lm_head(h_c).float(), t_c, ignore_index=ignore_index, label_smoothing=label_smoothing,
@@ -441,13 +444,15 @@ class _ChunkedLogpsEntropyFn(torch.autograd.Function):
         n_tok, compute_dt = hidden.shape[0], _resolve_compute_dtype(hidden, weight)
         temp_f = float(temperature)
         sc_f = float(logit_softcapping) if (logit_softcapping is not None and float(logit_softcapping) > 0.0) else None
-        w_comp, b_comp = _cast_opt(weight, compute_dt), _cast_opt(bias, compute_dt)
+        w_comp = weight if weight.dtype == compute_dt else weight.to(dtype=compute_dt)
+        b_comp = _cast_opt(bias, compute_dt)
         logps_out = torch.empty(n_tok, dtype=torch.float32, device=hidden.device)
         ent_out = torch.empty(n_tok if compute_entropy else 0, dtype=torch.float32, device=hidden.device)
         with torch.no_grad():
             for start in range(0, n_tok, chunk_size):
                 end = min(start + chunk_size, n_tok)
-                lp, ent = _logps_chunk_fwd(_cast_opt(hidden[start:end], compute_dt), targets[start:end], w_comp, b_comp, ignore_index, temp_f, sc_f, compute_entropy)
+                hs = hidden[start:end] if hidden.dtype == compute_dt else hidden[start:end].to(dtype=compute_dt)
+                lp, ent = _logps_chunk_fwd(hs, targets[start:end], w_comp, b_comp, ignore_index, temp_f, sc_f, compute_entropy)
                 logps_out[start:end] = lp
                 if compute_entropy and ent is not None:
                     ent_out[start:end] = ent
@@ -467,14 +472,16 @@ class _ChunkedLogpsEntropyFn(torch.autograd.Function):
         grad_b = torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None
         if grad_logps is None and grad_ent is None:
             return grad_h, grad_w, grad_b, None, None, None, None, None, None
-        w_comp, b_comp = _cast_opt(weight, ctx.compute_dtype), _cast_opt(bias, ctx.compute_dtype)
+        w_comp = weight if weight.dtype == ctx.compute_dtype else weight.to(dtype=ctx.compute_dtype)
+        b_comp = _cast_opt(bias, ctx.compute_dtype)
         with torch.no_grad():
             for start in range(0, hidden.shape[0], ctx.chunk_size):
                 end = min(start + ctx.chunk_size, hidden.shape[0])
                 t_c = targets[start:end]
                 vm = t_c != ctx.ignore_index
                 safe_t = torch.where(vm, t_c, torch.zeros_like(t_c))
-                h_c = torch.where(vm.unsqueeze(-1), _cast_opt(hidden[start:end], ctx.compute_dtype), torch.zeros_like(_cast_opt(hidden[start:end], ctx.compute_dtype)))
+                hs = hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype)
+                h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
                 z = F.linear(h_c, w_comp, b_comp).float()
                 if ctx.temperature != 1.0:
                     z = z / ctx.temperature
@@ -498,7 +505,7 @@ def _chunked_logps_module_fallback(
         end = min(start + chunk_size, hidden_2d.shape[0])
         t_c = targets_1d[start:end]
         vm = t_c != ignore_index
-        h_c = _cast_opt(hidden_2d[start:end], head_dt) if head_dt is not None else hidden_2d[start:end]
+        h_c = hidden_2d[start:end] if (head_dt is None or hidden_2d.dtype == head_dt) else hidden_2d[start:end].to(dtype=head_dt)
         z = lm_head(torch.where(vm.unsqueeze(-1), h_c, torch.zeros_like(h_c))).float()
         if lm_head_bias is not None and not mod_has_bias:
             z = z + lm_head_bias.float()

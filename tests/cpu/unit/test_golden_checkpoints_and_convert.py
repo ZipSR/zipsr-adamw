@@ -489,6 +489,8 @@ def test_zipsr_state_4bit_constant_pad_nd_lossless_and_fallback() -> None:
 def _uneven_full_tensor_worker(rank: int, world_size: int, port: int, q: mp.Queue) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["HIP_VISIBLE_DEVICES"] = ""
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
     try:
         mesh = init_device_mesh("cpu", (world_size,))
@@ -528,6 +530,8 @@ def _conv_free_port() -> int:
 def _dcp_roundtrip_worker(rank: int, world_size: int, port: int, dcp_dir: str, out_file: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.set_num_threads(1)
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         from torch.distributed.tensor import DTensor, Shard, init_device_mesh
@@ -537,7 +541,7 @@ def _dcp_roundtrip_worker(rank: int, world_size: int, port: int, dcp_dir: str, o
         m_q = DTensor.from_local(m_q_loc, mesh, [Shard(0)], run_check=False)
         m_s = DTensor.from_local(m_s_loc, mesh, [Shard(0)], run_check=False)
         sd = {"m_q": m_q, "m_scale": m_s}
-        writer = dcp.FileSystemWriter(dcp_dir)
+        writer = dcp.FileSystemWriter(dcp_dir, thread_count=1)
         dcp.save(sd, storage_writer=writer)
         dist.barrier()
         loaded = {

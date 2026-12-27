@@ -488,7 +488,7 @@ def _iter_fsdp_scopes(
             items = [(f"{m_name}.{pn}" if m_name else pn, p) for pn, p in mod.named_parameters()]
             covered.update(n for n, _ in items)
             yield True, items
-    rem = [(n, p) for n, p in model.named_parameters() if n not in covered]
+    rem: list[tuple[str, torch.Tensor]] = [(n, p) for n, p in model.named_parameters() if n not in covered]
     if rem:
         yield False, rem
 def _dtype_elem_size(dtype: torch.dtype) -> int:
@@ -658,9 +658,9 @@ def pack_flattened_bucket_payloads(named_tensors: Sequence[tuple[str, torch.Tens
             data = {"flattened_tensor": b.get_flattened_tensor(), "metadata": b.get_metadata()}
             keep_alive.append(data)
             if per_rank:
-                payloads.append([sg_s.serialize(data, output_str=True) if use_ser else data for _ in range(ranks)])
+                payloads.append([sg_s.serialize(data, output_str=True) if (use_ser and sg_s is not None) else data for _ in range(ranks)])
             else:
-                payloads.append(sg_s.serialize(data, output_str=True) if use_ser else data)
+                payloads.append(sg_s.serialize(data, output_str=True) if (use_ser and sg_s is not None) else data)
     return payloads, keep_alive, sg_b is not None
 __all__ = [
     "FlattenedTensorMetadata",

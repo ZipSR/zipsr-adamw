@@ -183,7 +183,9 @@ def _parse_zdelta_header(blob: bytes) -> tuple[dict[str, Any], bytes]:
         raise ValueError(".zdelta compressed_bytes or entries mismatch.")
     return header, comp
 def _validate_zdelta_entries(entries: list[dict[str, Any]], base_sd: Mapping[str, torch.Tensor]) -> tuple[list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]], int]:
-    validated, seen, cursor = [], set(), 0
+    validated: list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]] = []
+    seen: set[str] = set()
+    cursor = 0
     for entry in entries:
         key = str(entry["key"])
         if key in seen or key not in base_sd:

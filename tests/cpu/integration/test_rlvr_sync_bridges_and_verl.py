@@ -15,6 +15,7 @@
 from __future__ import annotations
 # antimock-boundary: vllm
 # antimock-boundary: sglang
+import re
 import sys
 from dataclasses import dataclass
 import pytest
@@ -541,11 +542,11 @@ def _install_fake_sglang_bucket(
     sys.modules["sglang.srt.weight_sync.tensor_bucket"].FlattenedTensorBucket = _BucketProbe  # type: ignore[attr-defined]
     sys.modules["sglang.srt.utils"].MultiprocessingSerializer = _SerializerProbe  # type: ignore[attr-defined]
 def test_rlvr_version_and_python314_classifier() -> None:
-    assert zipsr_adamw.__version__ == "0.2.9"
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?(?:(?:a|b|rc)\d+)?", zipsr_adamw.__version__)
     assert len(zipsr_adamw.__all__) == 18
     pyproj = REPO_ROOT / "pyproject.toml"
     txt = pyproj.read_text(encoding="utf-8")
-    assert 'version = "0.2.9"' in txt
+    assert f'version = "{zipsr_adamw.__version__}"' in txt
     assert '"Programming Language :: Python :: 3.14"' in txt
 def test_breaking1_bucket_serializes_data_dict_and_per_rank_list() -> None:
     ser_log: list[Any] = []

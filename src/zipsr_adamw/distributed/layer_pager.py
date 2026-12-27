@@ -182,12 +182,22 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         if hasattr(self, "_patch_step_function"):
             self._patch_step_function()
         self.host_state: defaultdict[torch.Tensor, Any] = defaultdict(dict)
-        self.host_weights, self._host_weight_raws, self._host_weight_pinned, self._orig_meta = {}, {}, {}, {}
-        self._pending_grads, self._staged_grads, self._bwd_weight_pin = {}, {}, {}
-        self._ckpt_layers, self._fwd_seen_layers, self._active_fwd_tokens, self._unckpt_fwd_layers = set(), set(), set(), set()
+        self.host_weights: dict[Any, Any] = {}
+        self._host_weight_raws: dict[Any, Any] = {}
+        self._host_weight_pinned: dict[Any, Any] = {}
+        self._orig_meta: dict[Any, Any] = {}
+        self._pending_grads: dict[Any, Any] = {}
+        self._staged_grads: dict[Any, Any] = {}
+        self._bwd_weight_pin: dict[Any, Any] = {}
+        self._ckpt_layers: set[Any] = set()
+        self._fwd_seen_layers: set[Any] = set()
+        self._active_fwd_tokens: set[Any] = set()
+        self._unckpt_fwd_layers: set[Any] = set()
         self._next_fwd_tok = self.max_pinned_layers_seen = self.bwd_pin_hits = 0
         self.bytes_transferred_h2d = self.bytes_transferred_d2h = 0
-        self._layer_records, self._resident_hook_handles, self._warned_unckpt, self._detached = [], [], False, False
+        self._layer_records: list[Any] = []
+        self._resident_hook_handles: list[Any] = []
+        self._warned_unckpt, self._detached = False, False
     def _find_param_slot(self, p: nn.Parameter) -> tuple[dict[str, Any], int, int] | None:
         g_idx = 0
         for grp in self.base_optimizer.param_groups:

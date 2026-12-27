@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from ..core.state_subclass import ZipSRState4Bit
     from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, split_zipsr_named_params
     from ..optim import SUPPORTED_MODES, ZIPSR_STATE_SCHEMA_VERSION
+    from ..quant import DYN4_LEVELS_TUPLE, FP32_MAX, GUARDED_ABSMAX_EPS, NF4_LEVELS_TUPLE, _bracket_lo_15, bf16_half_ulp_f32, dequantize_table_block128, make_codebook_tensor, pack_uint4, quantize_nf4_block128
 else:
     torch: Any = None
     dist: Any = None

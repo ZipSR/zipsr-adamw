@@ -499,7 +499,9 @@ class LocalStepsZDR2Wrapper:
             raise ValueError("Invalid LocalStepsZDR2Wrapper hyperparameters.")
         self.model, self.optimizer, self.process_group, self.sync_seed = model, optimizer, process_group, int(sync_seed)
         self.local_steps, self.outer_lr, self.outer_momentum, self.min_ulp, self.sparse_threshold = int(local_steps), float(outer_lr), float(outer_momentum), int(min_ulp), float(sparse_threshold)
-        self._local_step, self._outer_step, self._outer_buf, self.last_sync_report = 0, 0, {}, {}
+        self._local_step, self._outer_step = 0, 0
+        self._outer_buf: dict[str, torch.Tensor] = {}
+        self.last_sync_report: dict[str, Any] = {}
         self._params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
         self._w_sync: dict[str, torch.Tensor] = {n: unwrap_local(p).detach().cpu().clone() for n, p in self._params}
     @property

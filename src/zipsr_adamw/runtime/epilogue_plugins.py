@@ -611,7 +611,7 @@ def attach_target_encoder_ema_epilogue(student_encoder: nn.Module, target_encode
     for name, ps, pt in validated:
         tl = unwrap_local(pt)
         if tl.device not in tau_bufs:
-            tau_bufs[tl.device] = init_ref.detach().to(device=tl.device, dtype=torch.float32).clone().reshape(()) if init_ref is not None else torch.tensor(float(init_tau), dtype=torch.float32, device=tl.device)
+            tau_bufs[tl.device] = init_ref.detach().to(device=tl.device, dtype=torch.float32).clone().reshape(()) if init_ref is not None else torch.tensor(float(init_tau if init_tau is not None else 0.996), dtype=torch.float32, device=tl.device)
         primary_tau = tau_bufs[tl.device] if primary_tau is None else primary_tau
         tk = torch.zeros_like(tl, dtype=torch.int8) if (target_mode == "bf16_kahan_sr" and tl.dtype == torch.bfloat16) else None
         tgt = TargetEMAEpilogueTarget(ps, pt, tau_bufs[tl.device], target_mode=target_mode, tgt_kahan=tk, name=name)
