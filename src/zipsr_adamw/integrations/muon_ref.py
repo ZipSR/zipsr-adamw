@@ -261,7 +261,7 @@ def _muon_bf16_sr_writeback_ref(
             )
         return p
     dec_t = torch.tensor(raw_decay, dtype=torch.float32, device=p.device)
-    # Ruling SG-1: strict > 0.0 (zero fast-math sign folding; +0.0/-0.0 do not decay).
+    # IEEE-754 SG-1: strict > 0.0 (zero fast-math sign folding; +0.0/-0.0 do not decay).
     if use_cwd:
         dec_t = torch.where((p_f32 * o_f32) > 0.0, dec_t, torch.ones_like(p_f32))
     upd = (

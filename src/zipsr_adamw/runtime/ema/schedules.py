@@ -23,12 +23,20 @@ from typing import TYPE_CHECKING, Any, Literal
 import torch
 import torch.nn as nn
 
+from .dual_regime import (
+    _swa_dual_regime_sr_weight,
+    solve_dual_regime_kkt,
+    solve_dual_regime_weights,
+)
+
 if TYPE_CHECKING:
     from .engine import HostPolyakEMA
 
 EMAMode = Literal["ema", "polyak_window", "swa", "edm2_power"]
 DecaySchedule = Literal["fixed", "linear_warmup", "diffusers_power", "edm2_power"]
-SWAWeightMode = Literal["uniform", "linear", "quadratic", "tail_uniform", "poly_suffix", "inv_lr"]
+SWAWeightMode = Literal[
+    "uniform", "linear", "quadratic", "tail_uniform", "poly_suffix", "inv_lr", "dual_regime_sr"
+]
 
 EDM2_MAX_SIGMA_REL: float = 12.0**-0.5
 _DEFAULT_UPDATE_EVERY: int = 10
@@ -46,8 +54,11 @@ _VALID_SWA_WEIGHT_MODES: tuple[str, ...] = (
     "tail_uniform",
     "poly_suffix",
     "inv_lr",
+    "dual_regime_sr",
 )
-_TAIL_SWA_MODES: frozenset[str] = frozenset({"tail_uniform", "poly_suffix", "inv_lr"})
+_TAIL_SWA_MODES: frozenset[str] = frozenset(
+    {"tail_uniform", "poly_suffix", "inv_lr", "dual_regime_sr"}
+)
 
 
 def edm2_exp_to_std(gamma: float) -> float:
@@ -329,6 +340,7 @@ _SWA_WEIGHT_DISPATCH: dict[str, Any] = {
     ),  # fmt: skip
     "poly_suffix": lambda _idx, p, _lr, _lrm: _req_unit_progress("poly_suffix", p) ** 4,
     "inv_lr": _swa_inv_lr_weight,
+    "dual_regime_sr": _swa_dual_regime_sr_weight,
 }
 
 
@@ -340,10 +352,16 @@ def swa_effective_weight(
     progress: float | None = None,
     lr: float | None = None,
     lr_max: float | None = None,
+    rho_t: float | None = None,
+    lambda_sr: float = 0.04,
 ) -> float:
-    """Compute per-update online SWA weight (incl. `tail_uniform`, `poly_suffix`, `inv_lr`)."""
+    """Compute per-update online SWA weight (incl. `tail_uniform`, `poly_suffix`, `inv_lr`, `dual_regime_sr`)."""
     if sample_weight is not None:
         out = float(sample_weight)
+    elif swa_weight_mode == "dual_regime_sr":
+        out = _swa_dual_regime_sr_weight(
+            update_idx, progress, lr, lr_max, rho_t=rho_t, lambda_sr=lambda_sr
+        )
     else:
         fn = _SWA_WEIGHT_DISPATCH.get(swa_weight_mode)
         out = fn(update_idx, progress, lr, lr_max) if fn is not None else 1.0
@@ -361,6 +379,8 @@ def resolve_update_weight(
     lr: float | None,
     lr_max: float | None,
     update_idx: int,
+    rho_t: float | None = None,
+    lambda_sr: float = 0.04,
 ) -> float | None:
     """Validate explicit `weight` or compute online tail-weighted SWA weight (`0.0` skips)."""
     if weight is not None:
@@ -374,7 +394,14 @@ def resolve_update_weight(
         return w_f
     if mode == "swa" and swa_weight_mode in _TAIL_SWA_MODES:
         return swa_effective_weight(
-            swa_weight_mode, update_idx, None, progress=progress, lr=lr, lr_max=lr_max
+            swa_weight_mode,
+            update_idx,
+            None,
+            progress=progress,
+            lr=lr,
+            lr_max=lr_max,
+            rho_t=rho_t,
+            lambda_sr=lambda_sr,
         )
     return None
 
@@ -591,5 +618,7 @@ __all__ = [
     "edm2_std_to_exp",
     "effective_ema_decay",
     "resolve_update_weight",
+    "solve_dual_regime_kkt",
+    "solve_dual_regime_weights",
     "swa_effective_weight",
 ]

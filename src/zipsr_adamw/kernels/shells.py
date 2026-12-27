@@ -75,7 +75,7 @@ def _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR: tl.constexpr, H
 
 
 @_triton_jit
-def _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum):  # fmt: skip
+def _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum):  # fmt: skip
     if mon_valid_sum > 0.0:
         tl.atomic_add(monitor_row_ptr + 0, mon_sub_sum / mon_valid_sum)
         tl.atomic_add(monitor_cnt_ptr + 0, 1.0)
@@ -83,6 +83,8 @@ def _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_c
         tl.atomic_add(monitor_cnt_ptr + 1, 1.0)
         tl.atomic_add(monitor_row_ptr + 8, mon_flip_sum / mon_valid_sum)
         tl.atomic_add(monitor_cnt_ptr + 8, 1.0)
+        tl.atomic_add(monitor_row_ptr + 11, mon_rho_sum / mon_valid_sum)
+        tl.atomic_add(monitor_cnt_ptr + 11, 1.0)
 
 
 @_triton_jit
@@ -144,14 +146,14 @@ def zipsr_single_shell_kernel(
     else:
         t_mul = tl.full((), 1.0, dtype=tl.float32)
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
-    mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum = 0.0, 0.0, 0.0, 0.0
+    mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
     dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
 
     for b_iter in range(BLOCKS_PER_PROGRAM):
         blk_id_64 = blk0_64 + b_iter
         if blk_id_64 < n_blk_64:
             elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
-            cta_amax, m_sub, m_caut, m_flip, m_val = _zipsr_adamw_block_step_device(
+            cta_amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                 p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
                 m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
                 packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
@@ -178,11 +180,12 @@ def zipsr_single_shell_kernel(
                 mon_caut_sum += m_caut
                 mon_flip_sum += m_flip
                 mon_valid_sum += m_val
+                mon_rho_sum += m_rho
 
     if EPILOGUE == 1 and FP8_SUBMODE == 2 and HAS_AMAX_OUT:
         tl.atomic_max(amax_out_ptr, cta_amax.to(tl.int32, bitcast=True))
     if EPILOGUE == 3:
-        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum)  # fmt: skip
+        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
 
 
 @_triton_jit
@@ -289,7 +292,7 @@ def zipsr_multitensor_shell_kernel(
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
     dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
-    mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum = 0.0, 0.0, 0.0, 0.0
+    mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
 
     for b_iter in range(BLOCKS_PER_PROGRAM):
         blk_id_64 = blk0_64 + b_iter
@@ -306,7 +309,7 @@ def zipsr_multitensor_shell_kernel(
                 d_idx_ptr, d_val_ptr = p_ptr, p_ptr
                 d_cur_ptr, d_ovf_ptr, d_max_e = cta_starts_ptr, cta_starts_ptr, 0
             elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
-            _amax, m_sub, m_caut, m_flip, m_val = _zipsr_adamw_block_step_device(
+            _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                 p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
                 m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
                 packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
@@ -328,9 +331,10 @@ def zipsr_multitensor_shell_kernel(
                 mon_caut_sum += m_caut
                 mon_flip_sum += m_flip
                 mon_valid_sum += m_val
+                mon_rho_sum += m_rho
 
     if EPILOGUE == 3:
-        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum)  # fmt: skip
+        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
 
 
 @_triton_jit
@@ -385,14 +389,14 @@ def zipsr_moe3d_shell_kernel(
     blk0 = tl.program_id(axis=1).to(tl.int64) * BLOCKS_PER_PROGRAM
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     dummy_zero, dummy_one = tl.full((), 0.0, dtype=tl.float32), tl.full((), 1.0, dtype=tl.float32)
-    mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum = 0.0, 0.0, 0.0, 0.0
+    mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
 
     for b_iter in range(BLOCKS_PER_PROGRAM):
         blk_id_64 = blk0 + b_iter
         if blk_id_64 < b_per_e:
             elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
             mask_128 = (elem_base + offs_128.to(tl.int64)) < e_numel
-            _amax, m_sub, m_caut, m_flip, m_val = _zipsr_adamw_block_step_device(
+            _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                 p_e_ptr + elem_base, g_e_ptr + elem_base, mq_e_ptr + byte_base,
                 vq_e_ptr + byte_base, ms_e_ptr + blk_id_64, vs_e_ptr + blk_id_64,
                 k_e_ptr + elem_base, packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base,
@@ -412,9 +416,10 @@ def zipsr_moe3d_shell_kernel(
                 mon_caut_sum += m_caut
                 mon_flip_sum += m_flip
                 mon_valid_sum += m_val
+                mon_rho_sum += m_rho
 
     if EPILOGUE == 3:
-        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum)  # fmt: skip
+        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
 
 
 @_triton_jit

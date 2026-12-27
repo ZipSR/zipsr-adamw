@@ -104,7 +104,7 @@ def test_monitor_ring_geometry_zero_item_and_wrap_around() -> None:
         "zipsr/step_weight_flip_ratio",
         "zipsr/delta_overflow_block_ratio",
         "zipsr/anchor_staleness_lambda",
-        "zipsr/reserved_slot_11",
+        "zipsr/update_ulp_snr_rho",
         "zipsr/reserved_slot_12",
         "zipsr/reserved_slot_13",
         "zipsr/reserved_slot_14",

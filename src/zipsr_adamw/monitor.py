@@ -17,7 +17,7 @@ Invariants:
   - Fixed `[ring_capacity, 16]` FP32 ring (`16,384` bytes at default `ring_capacity=256`).
   - Slots `0..7` preserve 100% backward compatibility; slot `8` tracks
     `zipsr/step_weight_flip_ratio`, slots `9..10` reserve async-RL delta/anchor metrics,
-    and slots `11..15` are reserved.
+    slot `11` tracks `zipsr/update_ulp_snr_rho`, and slots `12..15` are reserved.
   - Zero `.item()`, zero host sync, and zero optional-framework top-level imports during
     `begin_step`, `record_metrics`, and `record_step_stats_from_tensors`.
   - Periodic `non_blocking=True` D2H flush on CUDA (with Event fence) and synchronous copy
@@ -56,7 +56,7 @@ MONITOR_METRIC_KEYS: tuple[str, ...] = (
     "zipsr/step_weight_flip_ratio",
     "zipsr/delta_overflow_block_ratio",
     "zipsr/anchor_staleness_lambda",
-    "zipsr/reserved_slot_11",
+    "zipsr/update_ulp_snr_rho",
     "zipsr/reserved_slot_12",
     "zipsr/reserved_slot_13",
     "zipsr/reserved_slot_14",

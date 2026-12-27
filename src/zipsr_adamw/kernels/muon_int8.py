@@ -328,7 +328,7 @@ def _muon_bf16_sr_writeback_kernel(
     o_f32 = tl.load(o_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     dec_f = tl.full((), decay, dtype=tl.float32)
     lr_f = tl.full((), eff_lr, dtype=tl.float32)
-    # Ruling SG-1: strict > 0.0 (no fast-math sign folding; +0.0/-0.0 do not decay).
+    # IEEE-754 SG-1: strict > 0.0 (no fast-math sign folding; +0.0/-0.0 do not decay).
     eff_decay = (
         tl.where((p_f32 * o_f32) > 0.0, dec_f, tl.full((), 1.0, dtype=tl.float32))
         if USE_CWD

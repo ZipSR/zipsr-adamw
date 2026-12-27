@@ -240,8 +240,8 @@ def launch_zipsr_single_step(
         if is_captured:
             raise ValueError("EPILOGUE_MONITOR is not supported with capturable/Tensor-lr launch.")
         m_row, m_cnt = _unwrap_plain_tensor(monitor_row), _unwrap_plain_tensor(monitor_cnt)
-        if any(t.dtype is not torch.float32 or t.device != p_plain.device or not t.is_contiguous() or t.numel() < 9 for t in (m_row, m_cnt)):  # fmt: skip
-            raise ValueError("EPILOGUE_MONITOR requires contiguous float32 monitor_row/monitor_cnt with numel >= 9 on param device.")  # fmt: skip
+        if any(t.dtype is not torch.float32 or t.device != p_plain.device or not t.is_contiguous() or t.numel() < 12 for t in (m_row, m_cnt)):  # fmt: skip
+            raise ValueError("EPILOGUE_MONITOR requires contiguous float32 monitor_row/monitor_cnt with numel >= 12 on param device.")  # fmt: skip
         monitor_row, monitor_cnt = m_row, m_cnt
     if is_captured:
         if step_t is None:

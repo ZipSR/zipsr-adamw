@@ -41,6 +41,7 @@ from .aggregators import (
     create_shadow_aggregator,
 )
 from .dcp import _HostEMADCPStateful, build_ema_state_dict, load_ema_state_dict
+from .dual_regime import DualRegimeTailMixin, TailSwitchController
 from .schedules import (
     _DEFAULT_UPDATE_EVERY,
     _TAIL_SWA_MODES,
@@ -73,7 +74,7 @@ def _shutdown_executor_box(exec_box: list[ThreadPoolExecutor | None]) -> None:
         ex.shutdown(wait=False)
 
 
-class HostPolyakEMA:
+class HostPolyakEMA(DualRegimeTailMixin):
     """Strict 0-byte GPU VRAM pinned-host FP32 EMA / Polyak / SWA engine.
 
     Owns only the 2-slot async D2H staging pipeline, lifecycle, and model parameter bindings;
@@ -116,6 +117,7 @@ class HostPolyakEMA:
         self.gamma: float | None = gamma_v
         self.inv_gamma, self.power, self.min_decay, self.update_after_step = inv_gamma_v, power_v, min_decay_v, ua_v  # fmt: skip
         self.swa_weight_mode: SWAWeightMode = swa_mode_v
+        self._tail_ctrl: TailSwitchController | None = None
         self.staging_chunk_mb, self.async_cpu_thread = int(staging_chunk_mb), bool(async_cpu_thread)  # fmt: skip
         self.include_buffers, self.trainable_only = bool(include_buffers), bool(trainable_only)
         self._aggregator: _BaseShadowAggregator = create_shadow_aggregator(
@@ -459,13 +461,11 @@ class HostPolyakEMA:
         if last_ev is not None:
             cur_stream.wait_event(last_ev)
 
-    def update(self, step: int | None = None, *, weight: float | None = None, progress: float | None = None, lr: float | None = None, lr_max: float | None = None) -> bool:  # fmt: skip
+    def update(self, step: int | None = None, *, weight: float | None = None, progress: float | None = None, lr: float | None = None, lr_max: float | None = None, rho_t: float | None = None, sub_ulp_ratio: float | None = None) -> bool:  # fmt: skip
         """Sample live parameters into host FP32 shadow state with 0 B GPU VRAM allocation."""
-        if self._closed:
-            raise RuntimeError("HostPolyakEMA.update() called after close().")
-        if self._swapped_depth > 0:
-            raise RuntimeError("HostPolyakEMA.update() cannot be called inside swap_for_eval().")
-        w_f = resolve_update_weight(self.mode, self.swa_weight_mode, weight=weight, progress=progress, lr=lr, lr_max=lr_max, update_idx=self.num_updates + 1)  # fmt: skip
+        if not (tail_res := self._gate_tail_update(step, rho_t, sub_ulp_ratio))[0]:
+            return False
+        w_f = resolve_update_weight(self.mode, self.swa_weight_mode, weight=weight, progress=progress, lr=lr, lr_max=lr_max, update_idx=self.num_updates + 1, rho_t=tail_res[1], lambda_sr=tail_res[2])  # fmt: skip
         self._drain_completed_futures()
         if step is not None:
             s_i = int(step)

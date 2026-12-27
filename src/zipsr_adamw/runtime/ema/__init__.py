@@ -27,6 +27,8 @@ from .schedules import (
     SWAWeightMode,
     edm2_exp_to_std,
     edm2_std_to_exp,
+    solve_dual_regime_kkt,
+    solve_dual_regime_weights,
 )
 
 __all__ = [
@@ -43,4 +45,6 @@ __all__ = [
     "_unwrap_local",
     "edm2_exp_to_std",
     "edm2_std_to_exp",
+    "solve_dual_regime_kkt",
+    "solve_dual_regime_weights",
 ]

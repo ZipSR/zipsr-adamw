@@ -430,7 +430,7 @@ def _zipsr_adamw_block_step_device(
 ):  # fmt: skip
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
 
-    Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_flip_add, mon_valid_add)`.
+    Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_flip_add, mon_valid_add, mon_rho_add)`.
     """
     flt_max_f: tl.constexpr = 3.4028234663852886e38
     tgt_seed_xor: tl.constexpr = 0x517CC1B727220A95
@@ -532,19 +532,26 @@ def _zipsr_adamw_block_step_device(
     mon_sub_add = 0.0
     mon_caut_add = 0.0
     mon_valid_add = 0.0
+    mon_rho_add = 0.0
     if EPILOGUE == 3:
         _mon_hu = _bf16_half_ulp_f32(w)
+        _abs_dw = tl.abs(eff_lr_f * upd)
+        _safe_ulp = tl.where(_mon_hu > 0.0, 2.0 * _mon_hu, 1.0)
         if HAS_MASK:
-            _mon_sub = ((tl.abs(eff_lr_f * upd) < _mon_hu).to(tl.float32)) * valid_f
+            _mon_sub = ((_abs_dw < _mon_hu).to(tl.float32)) * valid_f
             mon_sub_add = tl.sum(_mon_sub, axis=0)
+            _rho_v = tl.where((_mon_hu > 0.0) & mask_128, tl.minimum(_abs_dw / _safe_ulp, 1.0e6), 0.0)  # fmt: skip
+            mon_rho_add = tl.sum(_rho_v, axis=0)
             if USE_CAUTIOUS:
                 mon_caut_add = tl.sum(cm, axis=0)
             else:
                 mon_caut_add = tl.sum(valid_f, axis=0)
             mon_valid_add = tl.sum(valid_f, axis=0)
         else:
-            _mon_sub = (tl.abs(eff_lr_f * upd) < _mon_hu).to(tl.float32)
+            _mon_sub = (_abs_dw < _mon_hu).to(tl.float32)
             mon_sub_add = tl.sum(_mon_sub, axis=0)
+            _rho_v = tl.where(_mon_hu > 0.0, tl.minimum(_abs_dw / _safe_ulp, 1.0e6), 0.0)
+            mon_rho_add = tl.sum(_rho_v, axis=0)
             if USE_CAUTIOUS:
                 mon_caut_add = tl.sum(cm, axis=0)
             else:
@@ -782,7 +789,7 @@ def _zipsr_adamw_block_step_device(
                 TARGET_MODE=TARGET_MODE,
             )
 
-    return cta_amax_out, mon_sub_add, mon_caut_add, mon_flip_add, mon_valid_add
+    return cta_amax_out, mon_sub_add, mon_caut_add, mon_flip_add, mon_valid_add, mon_rho_add
 
 
 __all__ = [
