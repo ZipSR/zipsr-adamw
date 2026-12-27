@@ -388,7 +388,7 @@ def wise_ft_blend(model: nn.Module, w0_source: HostAnchorW0 | Mapping[str, torch
         raise ValueError(f"Unsupported mode={mode!r}; expected 'linear' or 'slerp'.")
     state_src: Mapping[str, torch.Tensor] | None = None
     if not isinstance(w0_source, HostAnchorW0):
-        from .sync.checkpoint_delta import load_state_dict_source
+        from .sync.delta_artifact import load_state_dict_source
         state_src = w0_source if isinstance(w0_source, Mapping) else load_state_dict_source(w0_source)
     pagers = [pg for pg in (get_expert_pager(model), get_layer_pager(model)) if pg is not None]
     for pg in pagers:

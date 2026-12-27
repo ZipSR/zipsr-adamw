@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 import torch
-from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, to_signed_i64
+from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, is_xla_device, to_signed_i64
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton, triton_launch_kwargs
 from ..kernels.epilogue_delta_ema import DELTA_MODE_MONO_TRIT_1ULP, DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16, DeltaBuffers
@@ -35,12 +35,27 @@ def _validate_scale_dtype(scale_dtype: str) -> str:
 def decode_e8m0_to_f32(e8m0_u8: torch.Tensor) -> torch.Tensor:
     """Decode unsigned E8M0 exponent bytes (`s = 2^(byte - 127)`) to FP32."""
     exp = e8m0_u8.to(dtype=torch.int32) - 127
+    if is_xla_device(e8m0_u8.device):
+        return torch.pow(2.0, exp.to(dtype=torch.float32))
     return torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
 _F32_MIN_NORMAL: float = 1.1754943508222875e-38  # 2^-126 (e8m0 = 1)
 _E8M0_MIN_SCALE: float = 5.877471754111438e-39  # 2^-127 (e8m0 = 0)
+def _encode_f32_to_e8m0_xla(s_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    is_special = (~torch.isfinite(s_f32)) | (s_f32 <= 0.0)
+    is_pos_inf = torch.isposinf(s_f32)
+    safe = torch.where(is_special, torch.ones_like(s_f32), s_f32)
+    e = torch.ceil(torch.log2(torch.clamp(safe, min=_F32_MIN_NORMAL)))
+    e = torch.where(torch.pow(2.0, e - 1.0) >= safe, e - 1.0, e)
+    e = torch.where(torch.pow(2.0, e) < safe, e + 1.0, e)
+    raw_e = torch.clamp(torch.where(safe <= _E8M0_MIN_SCALE, torch.zeros_like(e), e + 127.0).to(torch.int32), min=0, max=254)
+    raw_e = torch.where(is_pos_inf, torch.full_like(raw_e, 254), raw_e)
+    exp_biased = torch.where(is_special & (~is_pos_inf), torch.zeros_like(raw_e), raw_e).to(dtype=torch.uint8)
+    return exp_biased, decode_e8m0_to_f32(exp_biased)
 def encode_f32_to_e8m0(scale_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode positive FP32 scales to exact bit-level IEEE-754 RCEIL E8M0 bytes (`uint8`)."""
     s_f32 = scale_f32.to(dtype=torch.float32)
+    if is_xla_device(s_f32.device):
+        return _encode_f32_to_e8m0_xla(s_f32)
     is_special = (~torch.isfinite(s_f32)) | (s_f32 <= 0.0)
     is_pos_inf = torch.isposinf(s_f32)
     u = torch.where(is_special, torch.ones_like(s_f32), s_f32).view(torch.int32)
@@ -104,6 +119,8 @@ def _validate_muon_epilogue(epilogue: int, delta_mode: int, delta_buffers: Delta
     if dm not in _VALID_MUON_DELTA_MODES:
         raise ValueError(f"Unsupported Muon delta_mode={dm}; expected {sorted(_VALID_MUON_DELTA_MODES)}.")
     if ep == 4:
+        if is_xla_device(p.device):
+            raise RuntimeError("Muon epilogue=4 sparse delta emission is unsupported on XLA devices.")
         _validate_delta_buffers(delta_buffers, p, dm, block_size)
     return ep, dm
 @_triton_jit
@@ -329,7 +346,7 @@ def launch_muon_bf16_sr_writeback(
     eff_lr: float,
     weight_decay: float,
     base_seed: int,
-    step_counter: int,
+    step_counter: int | torch.Tensor,
     philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
     use_triton: bool = True,
     epilogue: int = 0,
@@ -477,15 +494,16 @@ def _emit_muon_delta_ref(old_u16: torch.Tensor, new_u16: torch.Tensor, delta_buf
     end = base + int(dirty_idx.numel())
     delta_buffers.idx_i32[base:end].copy_(dirty_idx.to(delta_buffers.idx_i32.device))
     delta_buffers.val_u16[base:end].copy_(emit_u16.to(delta_buffers.val_u16.device))
-def _apply_bf16_sr_writeback(p: torch.Tensor, w_ideal: torch.Tensor, old_u16: torch.Tensor | None, base_seed: int, step_counter: int, philox_rounds: int, ep: int, dm: int, db: DeltaBuffers | None, block_size: int) -> None:
-    offsets = torch.arange(p.numel(), dtype=torch.int64, device=p.device)
-    ctr0 = philox4x32(int(base_seed), offsets, step_counter=int(step_counter), n_rounds=int(philox_rounds))[0]
+def _apply_bf16_sr_writeback(p: torch.Tensor, w_ideal: torch.Tensor, old_u16: torch.Tensor | None, base_seed: int, step_counter: int | torch.Tensor, philox_rounds: int, ep: int, dm: int, db: DeltaBuffers | None, block_size: int) -> None:
+    offsets = torch.arange(p.numel(), dtype=(torch.int32 if is_xla_device(p.device) else torch.int64), device=p.device)
+    sc_arg = step_counter if isinstance(step_counter, torch.Tensor) else int(step_counter)
+    ctr0 = philox4x32(int(base_seed), offsets, step_counter=sc_arg, n_rounds=int(philox_rounds))[0]
     w_out = fp32_to_bf16_sr_u16(w_ideal.reshape(-1), ctr0 & 0xFFFF).view(p.shape)
     p.copy_(w_out)
     if ep == 4 and old_u16 is not None:
         assert db is not None
         _emit_muon_delta_ref(old_u16, w_out.detach().reshape(-1).view(torch.uint16), db, delta_mode=dm, block_size=block_size)
-def _muon_bf16_sr_writeback_ref(p: torch.Tensor, ortho: torch.Tensor, *, lr: float, eff_lr: float, weight_decay: float, base_seed: int, step_counter: int, philox_rounds: int = DEFAULT_PHILOX_ROUNDS, epilogue: int = 0, delta_mode: int = DELTA_MODE_OVERWRITE_U16, delta_buffers: DeltaBuffers | None = None, block_size: int = MUON_INT8_BLOCK_SIZE, use_cwd: bool = False, decay_override: float | None = None) -> torch.Tensor:
+def _muon_bf16_sr_writeback_ref(p: torch.Tensor, ortho: torch.Tensor, *, lr: float, eff_lr: float, weight_decay: float, base_seed: int, step_counter: int | torch.Tensor, philox_rounds: int = DEFAULT_PHILOX_ROUNDS, epilogue: int = 0, delta_mode: int = DELTA_MODE_OVERWRITE_U16, delta_buffers: DeltaBuffers | None = None, block_size: int = MUON_INT8_BLOCK_SIZE, use_cwd: bool = False, decay_override: float | None = None) -> torch.Tensor:
     """Pure-PyTorch reference for decoupled WD / SG-1 CWD + Philox-4x32-7 BF16 SR writeback."""
     ep, dm = _validate_muon_epilogue(epilogue, delta_mode, delta_buffers, p, ortho, block_size=block_size)
     old_u16 = p.detach().reshape(-1).view(torch.uint16).clone() if (ep == 4 and p.dtype == torch.bfloat16) else None

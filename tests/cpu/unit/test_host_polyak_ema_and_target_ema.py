@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Unit tests for HostPolyakEMA, tail-weighted SWA, EDM2 multi-EMA, and Target-Encoder EMA."""
-
 from __future__ import annotations
-
 from tests.conftest import REPO_ROOT
-
 import math
 import time
 import warnings
@@ -37,7 +34,6 @@ from zipsr_adamw import (
 from zipsr_adamw.kernels.epilogue_delta_ema import launch_zipsr_target_ema_step
 from zipsr_adamw.runtime.epilogue_plugins import step_target_ema_eager
 from zipsr_adamw.runtime.ema import EDM2_MAX_SIGMA_REL
-
 def test_polyak_window_incremental_parity_drift_reset_chunked_nan_and_legacy_ckpt() -> None:
     torch.manual_seed(42)
     win = 4
@@ -53,7 +49,6 @@ def test_polyak_window_incremental_parity_drift_reset_chunked_nan_and_legacy_ckp
         async_cpu_thread=False,
     )
     ref_dq: dict[str, deque[torch.Tensor]] = {n: deque(maxlen=win) for n, _ in model.named_parameters()}
-
     total_updates = win * 4 + 2
     for u in range(1, total_updates + 1):
         with torch.no_grad():
@@ -77,14 +72,12 @@ def test_polyak_window_incremental_parity_drift_reset_chunked_nan_and_legacy_ckp
         for n in ref_dq:
             ref_mean = torch.stack([t.float() for t in ref_dq[n]], dim=0).mean(dim=0)
             assert torch.allclose(ema.get_shadow(n), ref_mean, atol=1e-5, rtol=1e-5)
-
     snap_bytes = sum(t.numel() * t.element_size() for dq in ema._window_bufs.values() for t in dq)
     wsum_bytes = sum(t.numel() * t.element_size() for t in ema._window_sums.values())
     assert wsum_bytes > 0
     mem = ema.report_memory_bytes()
     assert mem["host_window_bytes"] == snap_bytes + wsum_bytes
     assert mem["gpu_persistent_bytes"] == 0
-
     sd = ema.state_dict()
     assert "_window_sums" not in sd
     sd_nc = dict(sd)
@@ -105,13 +98,11 @@ def test_polyak_window_incremental_parity_drift_reset_chunked_nan_and_legacy_ckp
     for n in ref_dq:
         ref_mean = torch.stack([t.float() for t in ref_dq[n]], dim=0).mean(dim=0)
         assert torch.allclose(ema2.get_shadow(n), ref_mean, atol=1e-5, rtol=1e-5)
-
     dcp_sd = ema2.as_dcp_stateful().state_dict()
     ema3 = HostPolyakEMA(model, mode="polyak_window", window_size=win, update_every=1, async_cpu_thread=False)
     ema3.as_dcp_stateful().load_state_dict(dcp_sd)
     for n in ref_dq:
         assert torch.equal(ema3.get_shadow(n), ema2.get_shadow(n))
-
     orig_max = ema_mod._MAX_SCRATCH_F32_ELEMS
     try:
         ema_mod._MAX_SCRATCH_F32_ELEMS = 17
@@ -148,7 +139,6 @@ def test_polyak_window_incremental_parity_drift_reset_chunked_nan_and_legacy_ckp
     ema.close()
     ema2.close()
     ema3.close()
-
 def test_polyak_window_size1_and_sub_before_add_overflow_recovery() -> None:
     m1 = nn.Linear(4, 4, bias=False)
     ema1 = HostPolyakEMA(m1, mode="polyak_window", window_size=1, update_every=1, async_cpu_thread=False)
@@ -159,7 +149,6 @@ def test_polyak_window_size1_and_sub_before_add_overflow_recovery() -> None:
         assert torch.equal(ema1.get_shadow("weight"), torch.full((4, 4), val, dtype=torch.float32))
         assert len(ema1._window_sums) == 0
     ema1.close()
-
     m2 = nn.Linear(4, 4, bias=False)
     ema2 = HostPolyakEMA(m2, mode="polyak_window", window_size=2, update_every=1, async_cpu_thread=False)
     for val in (2.0e38, 1.0e38, 2.0e38):
@@ -168,7 +157,6 @@ def test_polyak_window_size1_and_sub_before_add_overflow_recovery() -> None:
         assert ema2.update() is True
         assert bool(torch.isfinite(ema2.get_shadow("weight")).all())
     assert torch.allclose(ema2.get_shadow("weight"), torch.full((4, 4), 1.5e38), rtol=1e-5)
-
     ema2._window_sums["weight"].fill_(float("inf"))
     with torch.no_grad():
         m2.weight.fill_(4.0)
@@ -177,7 +165,6 @@ def test_polyak_window_size1_and_sub_before_add_overflow_recovery() -> None:
     assert bool(torch.isfinite(ema2.get_shadow("weight")).all())
     assert torch.allclose(ema2.get_shadow("weight"), torch.full((4, 4), 1.0e38 + 2.0), rtol=1e-5)
     ema2.close()
-
 @pytest.mark.parametrize("swa_weight_mode", ["uniform", "linear", "quadratic"])
 def test_swa_weighted_modes_analytical_parity_and_1x_ram(swa_weight_mode: str) -> None:
     model = nn.Linear(8, 8, bias=False)
@@ -205,7 +192,6 @@ def test_swa_weighted_modes_analytical_parity_and_1x_ram(swa_weight_mode: str) -
     mem = ema.report_memory_bytes()
     assert mem["host_window_bytes"] == 0
     assert mem["gpu_persistent_bytes"] == 0
-
     sd = ema.state_dict()
     assert sd["swa_weight_mode"] == swa_weight_mode
     assert math.isclose(sd["swa_weight_sums"]["weight"], den, rel_tol=1e-12)
@@ -213,7 +199,6 @@ def test_swa_weighted_modes_analytical_parity_and_1x_ram(swa_weight_mode: str) -
     ema2 = HostPolyakEMA(model, mode="swa", update_every=1, async_cpu_thread=False)
     ema2.load_state_dict(sd)
     assert ema2.swa_weight_mode == swa_weight_mode
-
     dcp_sd = ema2.as_dcp_stateful().state_dict()
     ema3 = HostPolyakEMA(model, mode="swa", update_every=1, async_cpu_thread=False)
     ema3.as_dcp_stateful().load_state_dict(dcp_sd)
@@ -228,19 +213,16 @@ def test_swa_weighted_modes_analytical_parity_and_1x_ram(swa_weight_mode: str) -
     ema.close()
     ema2.close()
     ema3.close()
-
 def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> None:
     model = nn.Linear(8, 8, bias=False)
     with pytest.raises(ValueError, match="swa_weight_mode"):
         HostPolyakEMA(model, mode="swa", swa_weight_mode="cubic", async_cpu_thread=False)  # type: ignore[arg-type]
-
     for bad_mode in ("ema", "polyak_window"):
         e_nm = HostPolyakEMA(model, mode=bad_mode, update_every=1, async_cpu_thread=False)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="mode='swa'"):
             e_nm.update(step=1, weight=2.0)
         assert e_nm.call_count == 0 and e_nm._last_step == 0 and e_nm.num_updates == 0
         e_nm.close()
-
     ema = HostPolyakEMA(model, mode="swa", update_every=1, async_cpu_thread=False)
     with pytest.raises(TypeError, match="bool"):
         ema.update(step=1, weight=True)
@@ -248,7 +230,6 @@ def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> Non
         with pytest.raises(ValueError, match="weight"):
             ema.update(step=5, weight=bad_w)
     assert ema.call_count == 0 and ema._last_step == 0 and ema.num_updates == 0
-
     # Overflow pre-check in update(): zero counter skew (num_updates == 1, call_count == 1).
     with torch.no_grad():
         model.weight.fill_(2.0)
@@ -265,7 +246,6 @@ def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> Non
     assert ema._swa_weight_spans["weight"] == [(64, 1e308)]
     assert torch.allclose(ema.get_shadow("weight"), torch.full((8, 8), 2.0))
     ema.close()
-
     # Corrupt swa_weight_sums / swa_weight_spans fail closed in load_state_dict.
     ema_v = HostPolyakEMA(model, mode="swa", update_every=1, async_cpu_thread=False)
     base_sd = ema_v.state_dict()
@@ -286,7 +266,6 @@ def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> Non
         with pytest.raises((TypeError, ValueError)):
             ema_v.load_state_dict(dict(base_sd, swa_weight_spans=bad_sp))
     ema_v.close()
-
     # Legacy SWA checkpoint missing BOTH swa_weight_sums and swa_weight_spans with num_updates > 0.
     ema_leg = HostPolyakEMA(model, mode="swa", update_every=1, async_cpu_thread=False)
     ema_leg.load_state_dict(
@@ -310,7 +289,6 @@ def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> Non
     assert ema_leg._swa_weight_spans["weight"] == [(64, 5.0)]
     assert torch.allclose(ema_leg.get_shadow("weight"), torch.full((8, 8), 4.0), atol=1e-5)
     ema_leg.close()
-
     # Unaligned multi-slab SWA (0:20+20:64 and 0:29+29:64 with step_elems=32, initial shadow=100.0).
     orig_max = ema_mod._MAX_SCRATCH_F32_ELEMS
     try:
@@ -344,7 +322,6 @@ def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> Non
             assert ema_u._swa_weight_spans["weight"] == [(64, 2.0)]
             assert torch.allclose(ema_u.get_shadow("weight"), torch.full((8, 8), 3.0), atol=1e-6)
             ema_u.close()
-
         # Mixed finite + NaN across unaligned slabs (0:20 finite, 20:64 contains NaN at 25).
         m_m = nn.Linear(8, 8, bias=False)
         with torch.no_grad():
@@ -391,7 +368,6 @@ def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> Non
         ema_m2.close()
     finally:
         ema_mod._MAX_SCRATCH_F32_ELEMS = orig_max
-
     # HostEDM2MultiEMA round-trip covering _fanout_process_slab.
     m_e = nn.Linear(8, 8, bias=False)
     multi = HostEDM2MultiEMA(m_e, stds=(0.05, 0.10), update_every=1, async_cpu_thread=False)
@@ -406,7 +382,6 @@ def test_swa_unaligned_multi_slab_spans_overflow_legacy_and_edm2_fanout() -> Non
         assert torch.equal(multi2.get_ema(s).get_shadow("weight"), multi.get_ema(s).get_shadow("weight"))
     multi.close()
     multi2.close()
-
 def test_report_memory_bytes_waits_under_async_thread() -> None:
     m = nn.Linear(64, 64, bias=False)
     ema = HostPolyakEMA(m, mode="polyak_window", window_size=4, update_every=1, async_cpu_thread=True)
@@ -418,14 +393,12 @@ def test_report_memory_bytes_waits_under_async_thread() -> None:
         assert mem["gpu_persistent_bytes"] == 0
         assert mem["host_window_bytes"] >= 64 * 64 * 4 * 2
     ema.close()
-
 def test_polyak_window_incremental_scaling_regression() -> None:
     torch.manual_seed(0)
     m_small = nn.Linear(128, 128, bias=False)
     m_large = nn.Linear(128, 128, bias=False)
     ema_w4 = HostPolyakEMA(m_small, mode="polyak_window", window_size=4, update_every=1, async_cpu_thread=False)
     ema_w64 = HostPolyakEMA(m_large, mode="polyak_window", window_size=64, update_every=1, async_cpu_thread=False)
-
     for u in range(1, 66):
         with torch.no_grad():
             m_small.weight.fill_(float(u))
@@ -434,7 +407,6 @@ def test_polyak_window_incremental_scaling_regression() -> None:
         ema_w64.update(step=u)
     ema_w4._window_inc_steps["weight"] = 0
     ema_w64._window_inc_steps["weight"] = 0
-
     t0 = time.perf_counter()
     for u in range(66, 98):
         with torch.no_grad():
@@ -443,24 +415,20 @@ def test_polyak_window_incremental_scaling_regression() -> None:
         if ema_w4._window_inc_steps["weight"] >= 3:
             ema_w4._window_inc_steps["weight"] = 0
     dt_w4 = max(time.perf_counter() - t0, 1e-6)
-
     t1 = time.perf_counter()
     for u in range(66, 98):
         with torch.no_grad():
             m_large.weight.fill_(float(u))
         ema_w64.update(step=u)
     dt_w64 = time.perf_counter() - t1
-
     assert dt_w64 < dt_w4 * 10.0, f"W=64 ({dt_w64:.4f}s) scaled linearly vs W=4 ({dt_w4:.4f}s)"
     ema_w4.close()
     ema_w64.close()
-
 def test_tail_uniform_poly_suffix_and_inv_lr_exact_online_equivalence() -> None:
     vals = [1.0, 2.0, 4.0, 8.0, 16.0]
     progs = [0.2, 0.5, 0.75, 0.9, 1.0]
     lrs = [1.0, 0.5, 0.25, 0.1, 0.0]
     lr_max = 1.0
-
     # 1. tail_uniform: only u >= 0.75 (indices 2, 3, 4 -> mean of 4, 8, 16 = 28/3)
     m1 = nn.Linear(4, 2, bias=False)
     ema1 = HostPolyakEMA(m1, mode="swa", swa_weight_mode="tail_uniform", update_every=1, async_cpu_thread=False)
@@ -471,7 +439,6 @@ def test_tail_uniform_poly_suffix_and_inv_lr_exact_online_equivalence() -> None:
     assert torch.allclose(ema1.get_shadow("weight"), torch.full((2, 4), 28.0 / 3.0), atol=1e-5)
     assert ema1.report_memory_bytes()["host_window_bytes"] == 0
     ema1.close()
-
     # 2. poly_suffix: w = u^4
     m2 = nn.Linear(4, 2, bias=False)
     ema2 = HostPolyakEMA(m2, mode="swa", swa_weight_mode="poly_suffix", update_every=1, async_cpu_thread=False)
@@ -484,7 +451,6 @@ def test_tail_uniform_poly_suffix_and_inv_lr_exact_online_equivalence() -> None:
     assert torch.allclose(ema2.get_shadow("weight"), torch.full((2, 4), exp2), atol=1e-5)
     assert ema2.report_memory_bytes()["host_window_bytes"] == 0
     ema2.close()
-
     # 3. inv_lr: u >= 0.50, w = 1 / (lr + 0.05 * lr_max)
     m3 = nn.Linear(4, 2, bias=False)
     ema3 = HostPolyakEMA(m3, mode="swa", swa_weight_mode="inv_lr", update_every=1, async_cpu_thread=False)
@@ -497,9 +463,7 @@ def test_tail_uniform_poly_suffix_and_inv_lr_exact_online_equivalence() -> None:
     assert torch.allclose(ema3.get_shadow("weight"), torch.full((2, 4), exp3), atol=1e-4)
     assert ema3.report_memory_bytes()["host_window_bytes"] == 0
     ema3.close()
-
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
-
 def _make_qstate(p: torch.Tensor, *, with_kahan: bool = False) -> dict[str, Any]:
     n = int(p.numel())
     nb = n // 128
@@ -513,7 +477,6 @@ def _make_qstate(p: torch.Tensor, *, with_kahan: bool = False) -> dict[str, Any]
     if with_kahan:
         st["kahan_i8"] = torch.zeros_like(p, dtype=torch.int8)
     return st
-
 def test_wave2_exports_and_edm2_cubic_accuracy() -> None:
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     for sym in (
@@ -525,31 +488,25 @@ def test_wave2_exports_and_edm2_cubic_accuracy() -> None:
     ):
         assert sym in zipsr_adamw._COMPAT_EXPORTS
         assert hasattr(zipsr_adamw, sym)
-
     for s_rel in (0.01, 0.05, 0.10, 0.20, 12.0**-0.5):
         gamma = edm2_std_to_exp(s_rel)
         s_rt = edm2_exp_to_std(gamma)
         assert abs(s_rt - s_rel) < 1e-13, f"s_rel={s_rel} gamma={gamma} roundtrip={s_rt}"
-
     assert abs(edm2_std_to_exp(0.10) - 6.94) < 0.02
     assert abs(edm2_std_to_exp(0.05) - 16.97) < 0.02
-
     with pytest.raises(ValueError, match="sigma_rel"):
         edm2_std_to_exp(0.0)
     with pytest.raises(ValueError, match="sigma_rel"):
         edm2_std_to_exp(EDM2_MAX_SIGMA_REL + 0.01)
     with pytest.raises(ValueError, match="gamma"):
         edm2_exp_to_std(-0.1)
-
 def test_edm2_power_diffusers_power_and_update_after_step() -> None:
     m = nn.Linear(8, 8, bias=False)
     with torch.no_grad():
         m.weight.fill_(1.0)
-
     # Inconsistent sigma_rel + gamma fails closed.
     with pytest.raises(ValueError, match="Inconsistent EDM2"):
         HostPolyakEMA(m, mode="edm2_power", sigma_rel=0.05, gamma=6.94, async_cpu_thread=False)
-
     # update_every > 1 matches discrete formula (1 - t_delta / t_next) ** (gamma + 1).
     gamma = edm2_std_to_exp(0.10)
     ema = HostPolyakEMA(
@@ -577,7 +534,6 @@ def test_edm2_power_diffusers_power_and_update_after_step() -> None:
             got = float(ema.get_shadow("weight")[0, 0].item())
             assert abs(got - expected) < 1e-5, f"step={step} got={got} expected={expected}"
     ema.close()
-
     # diffusers_power + update_after_step + min_decay clamping.
     with torch.no_grad():
         m.weight.fill_(0.0)
@@ -599,7 +555,6 @@ def test_edm2_power_diffusers_power_and_update_after_step() -> None:
     ref_s10 = max(0.1, min(0.9, 1.0 - (1.0 + 6.0 / 1.0) ** (-0.75)))
     assert abs(d_s10 - ref_s10) < 1e-12
     ema_d.close()
-
     # fixed schedule ignores warmup_steps.
     ema_f = HostPolyakEMA(
         m,
@@ -612,7 +567,6 @@ def test_edm2_power_diffusers_power_and_update_after_step() -> None:
     )
     assert ema_f._effective_ema_decay(1, step_count=1) == pytest.approx(0.85)
     ema_f.close()
-
 def test_host_edm2_multi_ema_and_legacy_golden_compat(tmp_path: Path) -> None:
     m = nn.Sequential(nn.Linear(16, 16, bias=False))
     with torch.no_grad():
@@ -622,7 +576,6 @@ def test_host_edm2_multi_ema_and_legacy_golden_compat(tmp_path: Path) -> None:
     assert mem["gpu_persistent_bytes"] == 0
     assert mem["gpu_scratch_bytes"] == 0
     assert mem["num_profiles"] == 2
-
     for step in range(1, 11):
         with torch.no_grad():
             m[0].weight.fill_(1.0 + 0.25 * step)
@@ -631,7 +584,6 @@ def test_host_edm2_multi_ema_and_legacy_golden_compat(tmp_path: Path) -> None:
     s10 = float(multi.get_ema(0.10).get_shadow("0.weight")[0, 0].item())
     # Smaller sigma_rel -> larger gamma -> smaller decay -> tracks newer values faster.
     assert s05 > s10
-
     # Pure JSON-safe primitive state_dict round-trip under weights_only=True.
     sd = multi.state_dict()
     sd_path = tmp_path / "multi_ema.pt"
@@ -641,7 +593,6 @@ def test_host_edm2_multi_ema_and_legacy_golden_compat(tmp_path: Path) -> None:
     multi2.load_state_dict(loaded_sd)
     assert abs(float(multi2.get_ema(0.05).get_shadow("0.weight")[0, 0].item()) - s05) == 0.0
     assert abs(float(multi2.get_ema(0.10).get_shadow("0.weight")[0, 0].item()) - s10) == 0.0
-
     # Hot-unfreeze registration works cleanly.
     extra = nn.Linear(8, 8, bias=False)
     added = multi2.register_module(extra, prefix="extra")
@@ -650,7 +601,6 @@ def test_host_edm2_multi_ema_and_legacy_golden_compat(tmp_path: Path) -> None:
         assert float(m[0].weight[0, 0].item()) == pytest.approx(s10, abs=1e-6)
     multi2.close()
     multi.close()
-
     # Legacy v0.2.2 EMA dict missing new EDM2 keys loads with 0.0 diff.
     raw_golden = json.loads((FIXTURES_DIR / "golden_v021_full.json").read_text(encoding="utf-8"))
     ema_meta = raw_golden["ema"]
@@ -677,7 +627,6 @@ def test_host_edm2_multi_ema_and_legacy_golden_compat(tmp_path: Path) -> None:
     assert ema_leg.update_after_step == 0
     assert float((ema_leg.get_shadow("weight") - 2.5).abs().max().item()) == 0.0
     ema_leg.close()
-
 @pytest.mark.parametrize("target_mode", ["bf16_sr", "bf16_kahan_sr"])
 @pytest.mark.parametrize("m_nf4_sr", [False, True])
 def test_target_ema_eager_parity_and_guards(target_mode: str, m_nf4_sr: bool) -> None:
@@ -686,7 +635,6 @@ def test_target_ema_eager_parity_and_guards(target_mode: str, m_nf4_sr: bool) ->
     g = torch.randn(16, 32, dtype=torch.bfloat16)
     tgt = torch.randn(16, 32, dtype=torch.bfloat16)
     st = _make_qstate(p, with_kahan=True)
-
     p_ref, t_ref, st_ref = p.clone(), tgt.clone(), copy.deepcopy(st)
     tk_ref = step_target_ema_eager(
         p_ref,
@@ -721,7 +669,6 @@ def test_target_ema_eager_parity_and_guards(target_mode: str, m_nf4_sr: bool) ->
         assert torch.equal(tk_out, tk_ref)
     else:
         assert tk_out is None
-
     # Invalid tau (NaN / Inf / < 0 / > 1): Student updates, Target untouched.
     for bad_tau in (float("nan"), float("inf"), -0.1, 1.1):
         p_b, t_b, st_b = p.clone(), tgt.clone(), copy.deepcopy(st)
@@ -745,7 +692,6 @@ def test_target_ema_eager_parity_and_guards(target_mode: str, m_nf4_sr: bool) ->
         assert torch.equal(t_b, t_before)
         if tk_b is not None and tk_out is not None:
             assert torch.equal(tk_b, tk_out)
-
     # Skipped / non-finite lr_scale=0.0, NaN, Inf, -1.0 and bad lr: BOTH Student, state, Target untouched.
     for bad_ls in (0.0, float("nan"), float("inf"), -1.0):
         p_s, t_s, st_s = p.clone(), tgt.clone(), copy.deepcopy(st)
@@ -770,7 +716,6 @@ def test_target_ema_eager_parity_and_guards(target_mode: str, m_nf4_sr: bool) ->
         assert st_s["step"] == st["step"]
         if tk_s is not None and tk_out is not None:
             assert torch.equal(tk_s, tk_out)
-
     for bad_lr in (float("nan"), float("inf"), -1e-3):
         p_s, t_s, st_s = p.clone(), tgt.clone(), copy.deepcopy(st)
         step_target_ema_eager(
@@ -788,7 +733,6 @@ def test_target_ema_eager_parity_and_guards(target_mode: str, m_nf4_sr: bool) ->
         assert torch.equal(p_s, p)
         assert torch.equal(t_s, tgt)
         assert st_s["step"] == st["step"]
-
 def test_target_ema_tau_09999_zero_stall_vs_bf16_rtn() -> None:
     tau = 0.9999
     n_steps = 200
@@ -796,20 +740,17 @@ def test_target_ema_tau_09999_zero_stall_vs_bf16_rtn() -> None:
     w_stu = torch.full((n_el,), 1.2, dtype=torch.bfloat16)
     g_zero = torch.zeros((n_el,), dtype=torch.bfloat16)
     exact_expected = (tau**n_steps) * 1.0 + (1.0 - (tau**n_steps)) * float(w_stu[0].float().item())
-
     # Naive BF16-RTN freezes 100% at tau=0.9999.
     t_rtn = torch.full((n_el,), 1.0, dtype=torch.bfloat16)
     for _ in range(n_steps):
         t_rtn = (tau * t_rtn.float() + (1.0 - tau) * w_stu.float()).to(torch.bfloat16)
     assert float((t_rtn.float() - 1.0).abs().max().item()) == 0.0
-
     # Target BF16-SR and BF16-Kahan-SR both track unbiased mean with zero stall.
     t_sr = torch.full((n_el,), 1.0, dtype=torch.bfloat16)
     st_sr = _make_qstate(w_stu.clone(), with_kahan=False)
     t_kh = torch.full((n_el,), 1.0, dtype=torch.bfloat16)
     st_kh = _make_qstate(w_stu.clone(), with_kahan=True)
     tk_kh: torch.Tensor | None = torch.zeros((n_el,), dtype=torch.int8)
-
     p_sr = w_stu.clone()
     p_kh = w_stu.clone()
     for _ in range(n_steps):
@@ -838,7 +779,6 @@ def test_target_ema_tau_09999_zero_stall_vs_bf16_rtn() -> None:
             weight_mode=2,
             base_seed=777,
         )
-
     assert tk_kh is not None
     sr_mean = float(t_sr.float().mean().item())
     kh_eff = t_kh.float() + (tk_kh.float() / 127.0) * (2.0**-8)
@@ -849,7 +789,6 @@ def test_target_ema_tau_09999_zero_stall_vs_bf16_rtn() -> None:
     sr_rms = math.sqrt(float(((t_sr.float() - exact_expected) ** 2).mean().item()))
     kh_rms = math.sqrt(float(((kh_eff - exact_expected) ** 2).mean().item()))
     assert kh_rms < sr_rms * 0.05
-
 def test_attach_target_encoder_ema_integration_and_guards() -> None:
     class _Encoder(nn.Module):
         def __init__(self) -> None:
@@ -857,25 +796,21 @@ def test_attach_target_encoder_ema_integration_and_guards() -> None:
             self.proj = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
             self.norm = nn.LayerNorm(64).to(torch.float32)
             self.register_buffer("step_buf", torch.zeros(1, dtype=torch.int64))
-
     class _Wrapped(nn.Module):
         def __init__(self, inner: nn.Module) -> None:
             super().__init__()
             self._orig_mod = inner
-
     stu_inner = _Encoder()
     tgt_inner = copy.deepcopy(stu_inner)
     for p in tgt_inner.parameters():
         p.requires_grad_(False)
     predictor = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
-
     # Validation guards before mutation.
     opt_bad = ZipSRAdamW(stu_inner.parameters(), lr=1e-3, min_numel=128)
     tgt_trainable = copy.deepcopy(stu_inner)
     with pytest.raises(ValueError, match="requires_grad=False"):
         attach_target_encoder_ema_epilogue(stu_inner, tgt_trainable, opt_bad)
     assert not opt_bad._target_ema_targets
-
     with pytest.raises(ValueError, match="data_ptr"):
         tgt_alias = copy.deepcopy(stu_inner)
         for p in tgt_alias.parameters():
@@ -883,7 +818,6 @@ def test_attach_target_encoder_ema_integration_and_guards() -> None:
         tgt_alias.proj.weight = nn.Parameter(stu_inner.proj.weight, requires_grad=False)
         attach_target_encoder_ema_epilogue(stu_inner, tgt_alias, opt_bad)
     assert not opt_bad._target_ema_targets
-
     tgt_extra = copy.deepcopy(stu_inner)
     for p in tgt_extra.parameters():
         p.requires_grad_(False)
@@ -891,7 +825,6 @@ def test_attach_target_encoder_ema_integration_and_guards() -> None:
     with pytest.raises(ValueError, match="strict_pairs=True"):
         attach_target_encoder_ema_epilogue(stu_inner, tgt_extra, opt_bad, strict_pairs=True)
     assert not opt_bad._target_ema_targets
-
     # Wrapper prefix stripping + unmatched predictor + 1D FP32 norm at tau=0.9999.
     with torch.no_grad():
         stu_inner.proj.weight.fill_(1.0)
@@ -911,12 +844,10 @@ def test_attach_target_encoder_ema_integration_and_guards() -> None:
     assert isinstance(handle, TargetEMAEpilogueHandle)
     assert set(handle.paired_names) == {"proj.weight", "norm.weight", "norm.bias"}
     assert id(predictor.weight) not in opt._target_ema_targets
-
     tau_ptr_before = handle.tau_tensor.data_ptr()
     handle.set_tau(0.9999)
     assert handle.tau_tensor.data_ptr() == tau_ptr_before
     assert handle.get_tau() == pytest.approx(0.9999)
-
     for _ in range(5):
         stu_inner.proj.weight.grad = torch.zeros_like(stu_inner.proj.weight)
         stu_inner.norm.weight.grad = torch.zeros_like(stu_inner.norm.weight)
@@ -928,7 +859,6 @@ def test_attach_target_encoder_ema_integration_and_guards() -> None:
     assert float(tgt_inner.norm.weight[0].item()) == pytest.approx(expected_norm, abs=1e-6)
     assert handle.sync_frozen_buffers() == 1
     assert int(tgt_inner.step_buf.item()) == 7
-
     handle.detach()
     handle.detach()  # idempotent
     assert not opt._target_ema_targets

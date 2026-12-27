@@ -448,22 +448,52 @@ class FSDP2StepInBackwardController:
             return bool(pg.reduce_grads) if (pg is not None and hasattr(pg, "reduce_grads")) else True
         except Exception:
             return True
-    def _flush_optim_events_and_nonfinite(self) -> int:
+    def _flush_optim_events_and_nonfinite(self) -> tuple[int, list[Any]]:
+        evs: list[Any] = []
         if self._last_optim_events:
-            for ev in self._last_optim_events.values():
+            evs = list(self._last_optim_events.values())
+            for ev in evs:
                 self.root_module.set_post_optim_event(ev)  # type: ignore[operator]
             self._last_optim_events.clear()
             self._last_optim_event = None
         elif self._last_optim_event is not None:
+            evs = [self._last_optim_event]
             self.root_module.set_post_optim_event(self._last_optim_event)  # type: ignore[operator]
             self._last_optim_event = None
         if self._local_nonfinite_count is None:
-            return 0
+            return 0, evs
         cnt_buf = self._local_nonfinite_count.clone()
         if dist.is_available() and dist.is_initialized() and dist.get_world_size(group=self.process_group) > 1:
             dist.all_reduce(cnt_buf, op=dist.ReduceOp.MAX, group=self.process_group)
         self._local_nonfinite_count.zero_()
-        return int(cnt_buf.item())
+        return int(cnt_buf.item()), evs
+    def _dispatch_post_optim_plugins(self, stepped: int, global_nf: int, pending_evs: list[Any]) -> None:
+        if stepped <= 0:
+            return
+        base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
+        plugins = getattr(base_opt, "_plugins", None)
+        if not isinstance(plugins, dict) or not plugins:
+            return
+        dev = self._all_params[0].device if self._all_params else torch.device("cpu")
+        if dev.type in ("cuda", "xpu") and pending_evs:
+            mod = get_device_module(dev)
+            cur_s = mod.current_stream(device=dev)
+            for ev in pending_evs:
+                cur_s.wait_event(ev)
+        from ..core.runtime_hooks import StepContext
+        s_ctx = StepContext(
+            step=int(getattr(base_opt, "_global_step", 0)),
+            has_nonfinite=(global_nf > 0),
+            metadata={"step_in_backward": True, "dist_mode": "fsdp2", "nonfinite_shards": global_nf},
+        )
+        for plugin in list(plugins.values()):
+            plugin.on_step_post(base_opt, s_ctx)
+        if dev.type in ("cuda", "xpu"):
+            from ..runtime.host_dma import create_device_event
+            mod = get_device_module(dev)
+            post_ev = create_device_event(dev, device_mod=mod)
+            post_ev.record(mod.current_stream(device=dev))
+            self.root_module.set_post_optim_event(post_ev)  # type: ignore[operator]
     def _bump_step_and_monitor(self, stepped_count: int) -> None:
         base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
         for obj in (self.optimizer, *((base_opt,) if base_opt is not self.optimizer else ())):
@@ -473,18 +503,19 @@ class FSDP2StepInBackwardController:
             from ..core.runtime_hooks import finish_opt_monitor
             finish_opt_monitor(base_opt, fallback_monitor=getattr(self.optimizer, "monitor", None))
     def finish_step(self) -> dict[str, Any]:
-        """Flush deferred tied params, register post-optim event, and run 1-scalar health check."""
+        """Flush deferred tied params, register post-optim event, dispatch `on_step_post`, and check health."""
         flushed = 0
         try:
             for p in self._all_params:
                 if id(p) not in self._stepped_this_iter and p.grad is not None:
                     self._step_one_sharded_param(p)
                     flushed += 1
-            global_nf = self._flush_optim_events_and_nonfinite()
+            global_nf, pending_evs = self._flush_optim_events_and_nonfinite()
             stepped = len(self._stepped_this_iter)
             self._stepped_this_iter.clear()
             self._step_enabled = False
             self._bump_step_and_monitor(stepped)
+            self._dispatch_post_optim_plugins(stepped, global_nf, pending_evs)
             lingering = [p for p in self._all_params if p.grad is not None]
             if lingering:
                 for p in lingering:

@@ -1,0 +1,24 @@
+# ZipSR-AdamW v0.2.9p1 single-GPU 24 GB QLoRA-Killer full-parameter recipe (Apache-2.0)
+base_model: Qwen/Qwen2.5-7B
+model_type: AutoModelForCausalLM
+load_in_4bit: false
+bf16: true
+sequence_len: 2048
+gradient_checkpointing: true
+plugins:
+  - zipsr_adamw.integrations.ZipSRAxolotlPlugin
+optimizer: zipsr_adamw_4bit
+zipsr_vram_budget_gb: 24
+zipsr_chunked_ce: true
+zipsr_chunk_size: 2048
+optimizer_kwargs:
+  mode: bf16_sr_noeco
+  emb_state_mode: row_v_int8_m
+  use_cautious: false
+  use_l1_lut: true
+learning_rate: 1.0e-5
+weight_decay: 0.0
+lr_scheduler: cosine
+micro_batch_size: 1
+gradient_accumulation_steps: 8
+output_dir: ./outputs/zipsr-fullft-7b

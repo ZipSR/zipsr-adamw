@@ -1,0 +1,22 @@
+# Baseline QLoRA (r=16, NF4 4-bit) single-GPU 24 GB comparison recipe (Apache-2.0)
+base_model: Qwen/Qwen2.5-7B
+model_type: AutoModelForCausalLM
+load_in_4bit: true
+bnb_4bit_quant_type: nf4
+bnb_4bit_use_double_quant: true
+bnb_4bit_compute_dtype: bfloat16
+adapter: qlora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_linear: true
+sequence_len: 2048
+gradient_checkpointing: true
+bf16: true
+optimizer: paged_adamw_8bit
+learning_rate: 2.0e-4
+weight_decay: 0.0
+lr_scheduler: cosine
+micro_batch_size: 1
+gradient_accumulation_steps: 8
+output_dir: ./outputs/qlora-7b-baseline

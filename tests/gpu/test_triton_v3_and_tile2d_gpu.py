@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """GPU Triton v3, capturable multitensor, and dyn_signed codebook parity tests."""
-
 from __future__ import annotations
-
 from zipsr_adamw.kernels.backend import _triton_jit
-
 import math
 import pytest
 import torch
@@ -37,7 +34,6 @@ from zipsr_adamw.kernels.shells import zipsr_single_shell_kernel
 from zipsr_adamw.kernels.triton_v3 import (
     _dequant_dynsigned_reg, _quant_dynsigned_rtn_reg_mul, _quant_dynsigned_sr_l1_mul, _quant_dynsigned_sr_reg_mul,
 )
-
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.skipif(
@@ -45,16 +41,13 @@ pytestmark = [
         reason="Requires CUDA/ROCm GPU and Triton",
     ),
 ]
-
 def test_dyn4_sr_0_mismatch_100098_gpu(gpu_device: torch.device) -> None:
     """Verify Triton v3 reg_nodiv vs l1_nodiv vs reference on 100,098 values on GPU."""
     import triton  # type: ignore[import-not-found]
     import triton.language as tl  # type: ignore[import-not-found]
-
     from zipsr_adamw.kernels.triton_v3 import (
         _quant_zipsr_dyn4_l1_nodiv, _quant_zipsr_dyn4_reg_nodiv,
     )
-
     @triton.jit
     def _cmp_kernel(
         v_ptr,
@@ -87,14 +80,12 @@ def test_dyn4_sr_0_mismatch_100098_gpu(gpu_device: torch.device) -> None:
         )
         tl.store(q_reg_ptr + offs, q_reg, mask=mask)
         tl.store(q_l1_ptr + offs, q_l1, mask=mask)
-
     packed_tbl, sqrt_pair = build_zipsr_v3_l1_tables(gpu_device)
     gen = torch.Generator(device="cpu").manual_seed(20261220)
     boundary = torch.tensor(list(DYN4_LEVELS_TUPLE) * 6 + [0.0, 1.0], dtype=torch.float32)
     v_cpu = torch.cat([torch.empty(100_000).uniform_(0.0, 1.0, generator=gen), boundary])
     u_cpu = torch.empty(v_cpu.numel()).uniform_(0.0, 1.0, generator=gen)
     assert v_cpu.numel() == 100_098
-
     v_gpu = v_cpu.to(gpu_device)
     u_gpu = u_cpu.to(gpu_device)
     q_reg = torch.empty_like(v_gpu, dtype=torch.uint8)
@@ -118,7 +109,6 @@ def test_dyn4_sr_0_mismatch_100098_gpu(gpu_device: torch.device) -> None:
     q_ref, _ = dyn4_sr_prob_and_quant_lut_ref(v_cpu, torch.ones_like(v_cpu), inv_sbc2, 1e-8, u_cpu)
     q_l1_cpu, _ = dyn4_sr_prob_and_quant_l1_nodiv_cpu(v_cpu, torch.ones_like(v_cpu), inv_sbc2, 1e-8, u_cpu)
     assert int((q_ref != q_l1_cpu).sum().item()) == 0
-
 def test_triton_single_step_smoke_gpu(gpu_device: torch.device) -> None:
     n = 4096
     p = torch.randn(n, dtype=torch.bfloat16, device=gpu_device)
@@ -150,7 +140,6 @@ def test_triton_single_step_smoke_gpu(gpu_device: torch.device) -> None:
     )
     torch.cuda.synchronize()
     assert torch.isfinite(p.float()).all()
-
 @pytest.mark.parametrize("mode", ("bf16_sr_noeco", "bf16_int8_kahan", "bf16_rtn_eco050"))
 @pytest.mark.parametrize("use_mt", (False, True))
 def test_triton_v3_modes_st_mt_zero_spills_gpu(
@@ -159,7 +148,6 @@ def test_triton_v3_modes_st_mt_zero_spills_gpu(
     from zipsr_adamw.kernels.triton_v3 import (
         zipsr_adamw_4bit_multitensor_v3_kernel, zipsr_adamw_4bit_single_v3_kernel,
     )
-
     torch.manual_seed(17)
     n_layers = 4 if use_mt else 1
     model = nn.Sequential(*[nn.Linear(128, 128, bias=False) for _ in range(n_layers)]).to(
@@ -185,7 +173,6 @@ def test_triton_v3_modes_st_mt_zero_spills_gpu(
         (zipsr_adamw_4bit_single_v3_kernel, zipsr_adamw_4bit_multitensor_v3_kernel),
         f"triton_v3:{mode}:mt={use_mt}",
     )
-
 def _make_params_and_grads(
     shapes: list[tuple[int, ...]],
     device: torch.device,
@@ -197,7 +184,6 @@ def _make_params_and_grads(
     for p, g in zip(params, grads, strict=True):
         p.grad = g
     return params, grads
-
 def _count_capture_kernel_launches(fn) -> tuple[int, int]:
     """Return `(triton_module_launches, total_gpu_launches)` captured inside `fn()`."""
     with torch.profiler.profile(
@@ -209,7 +195,6 @@ def _count_capture_kernel_launches(fn) -> tuple[int, int]:
     # Subtract the 2 Philox RNG FillFunctor setup kernels emitted by torch.cuda.graph().
     runtime_launches = max(0, counts.get("hipLaunchKernel", 0) + counts.get("cudaLaunchKernel", 0))
     return mod_launches, mod_launches + runtime_launches
-
 def _count_graph_kernel_nodes(graph: torch.cuda.CUDAGraph) -> int | None:
     """Return kernel node count from `CUDAGraph.debug_dump` DOT output if supported."""
     if not hasattr(graph, "debug_dump"):
@@ -240,7 +225,6 @@ def _count_graph_kernel_nodes(graph: torch.cuda.CUDAGraph) -> int | None:
         or "elementwise_kernel" in lbl.lower()
     ]
     return len(kernel_labels) if kernel_labels else len(labels)
-
 def _count_replay_gpu_kernels(graph: torch.cuda.CUDAGraph) -> list[str]:
     """Return list of GPU kernel names observed when replaying `graph`."""
     with torch.profiler.profile(
@@ -253,7 +237,6 @@ def _count_replay_gpu_kernels(graph: torch.cuda.CUDAGraph) -> list[str]:
         if e.device_type == torch.autograd.DeviceType.CUDA and getattr(e, "count", 0) > 0:
             names.append(f"{e.count}x {e.key}")
     return names
-
 def _count_stale_g_refs(opt: ZipSRAdamW) -> int:
     stale = 0
     for bucket in opt._mt_cache.values():
@@ -261,7 +244,6 @@ def _count_stale_g_refs(opt: ZipSRAdamW) -> int:
             if entry.get("g") is not None:
                 stale += 1
     return stale
-
 def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     gpu_device: torch.device, assert_kernel_spills
 ) -> None:
@@ -271,10 +253,8 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     g_ref = [g.detach().clone() for g in g_mt]
     for p, g in zip(p_ref, g_ref, strict=True):
         p.grad = g
-
     lr_mt = torch.tensor(1e-3, device=gpu_device, dtype=torch.float32)
     lr_ref = torch.tensor(1e-3, device=gpu_device, dtype=torch.float32)
-
     # Warm up Triton compilation + cache on a throwaway optimizer with identical topology.
     p_wu, _ = _make_params_and_grads(shapes, gpu_device, seed=99)
     opt_wu = ZipSRAdamW(
@@ -297,10 +277,8 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     opt_wu_ref.step()
     torch.cuda.synchronize()
     del opt_wu, opt_wu_ref, p_wu
-
     opt_mt = ZipSRAdamW(p_mt, lr=lr_mt, capturable=True, mt_max_numel=-1, global_seed=42)
     opt_ref = ZipSRAdamW(p_ref, lr=lr_ref, capturable=True, mt_max_numel=0, global_seed=42)
-
     # Pre-initialize state and MT bucket outside graph capture while keeping step == 0.
     for p in p_mt:
         st, _ = opt_mt._get_or_init_state(p, opt_mt.param_groups[0], use_fp32_state=False, capturable=True)
@@ -308,13 +286,11 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     for p in p_ref:
         st, _ = opt_ref._get_or_init_state(p, opt_ref.param_groups[0], use_fp32_state=False, capturable=True)
         assert float(st["step"].item()) == 0.0
-
     # Pre-populate MT bucket tables before capture using a 0.0-lr? No, use step=-1?
     # Build bucket directly with exact same helper signature before capture.
     from zipsr_adamw.core.primitives import is_triton_device
     from zipsr_adamw.kernels.dispatch import enqueue_mt_if_eligible
     from zipsr_adamw.kernels.triton_v3 import validate_triton_kernel_dtypes
-
     tmp_buckets: dict = {}
     grp = opt_mt.param_groups[0]
     for i, p in enumerate(p_mt):
@@ -346,7 +322,6 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     cur_s = torch.cuda.current_stream(dev)
     s_key = int(getattr(cur_s, "cuda_stream", id(cur_s)))
     from zipsr_adamw.kernels.backend import resolve_backend_profile
-
     bpp_mt = resolve_backend_profile(dev).blocks_per_program_mt
     topo_key = (
         str(dev),
@@ -365,54 +340,42 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     for entry in bucket["entries"]:
         entry["g"] = None
     assert _count_stale_g_refs(opt_mt) == 0
-
     # Verify zero Triton kernel launches beyond 2 (prep + MT) during CUDA Graph capture.
     import zipsr_adamw.kernels.triton_v3 as tv3
-
     launch_counts = {"prep": 0, "mt": 0, "single": 0}
     orig_prep = tv3._zipsr_mt_cap_prep_kernel
     orig_mt = tv3.zipsr_adamw_4bit_multitensor_v3_kernel
     orig_single = tv3.zipsr_adamw_4bit_single_v3_kernel
-
     class _CountingKernel:
         def __init__(self, inner, key):
             self._inner = inner
             self._key = key
-
         def __getitem__(self, grid):
             launch_counts[self._key] += 1
             return self._inner[grid]
-
         def __getattr__(self, name):
             return getattr(self._inner, name)
-
     # Note: launch_zipsr_multitensor_step passes kernel_fn to triton_launch_kwargs,
     # so only wrap __getitem__ via monkeypatch on the module reference after warm build.
     orig_mt_launch = tv3.launch_zipsr_multitensor_step
     orig_single_launch = tv3.launch_zipsr_single_step
-
     def _wrapped_mt(*args, **kwargs):
         launch_counts["mt"] += 1
         return orig_mt_launch(*args, **kwargs)
-
     def _wrapped_single(*args, **kwargs):
         launch_counts["single"] += 1
         return orig_single_launch(*args, **kwargs)
-
     # Capture MT graph on step 0 -> 1.
     graph_mt = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     # Patch imported refs in optim / step_dispatch by capturing launch_zipsr_* calls.
     import zipsr_adamw.optim as opt_mod
-
     orig_opt_mt = opt_mod.launch_zipsr_multitensor_step
     orig_opt_s = opt_mod.launch_zipsr_single_step
-
     def _capture(g: torch.cuda.CUDAGraph, opt: ZipSRAdamW) -> None:
         g.enable_debug_mode()
         with torch.cuda.graph(g):
             opt.step()
-
     opt_mod.launch_zipsr_multitensor_step = _wrapped_mt
     opt_mod.launch_zipsr_single_step = _wrapped_single
     try:
@@ -421,11 +384,9 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
         opt_mod.launch_zipsr_multitensor_step = orig_opt_mt
         opt_mod.launch_zipsr_single_step = orig_opt_s
         _ = (orig_prep, orig_mt, orig_single)
-
     assert launch_counts["mt"] == 1, f"Expected 1 MT launch, got {launch_counts}"
     assert launch_counts["single"] == 0, f"Expected 0 single launches, got {launch_counts}"
     assert _count_stale_g_refs(opt_mt) == 0
-
     graph_ref = torch.cuda.CUDAGraph()
     launch_counts_ref = {"mt": 0, "single": 0}
     opt_mod.launch_zipsr_multitensor_step = lambda *a, **kw: (
@@ -439,10 +400,8 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     finally:
         opt_mod.launch_zipsr_multitensor_step = orig_opt_mt
         opt_mod.launch_zipsr_single_step = orig_opt_s
-
     assert launch_counts_ref["single"] == 64
     assert launch_counts_ref["mt"] == 0
-
     mt_nodes = _count_graph_kernel_nodes(graph_mt)
     ref_nodes = _count_graph_kernel_nodes(graph_ref)
     print(
@@ -456,7 +415,6 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     if mt_nodes is not None and ref_nodes is not None:
         assert mt_nodes == 2
         assert ref_nodes >= 120
-
     # Replay 3 times (0 -> 1 -> 2 -> 3) with in-place grad mutations between replays.
     for expected_step in (1.0, 2.0, 3.0):
         if expected_step > 1.0:
@@ -468,7 +426,6 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
         graph_mt.replay()
         graph_ref.replay()
         torch.cuda.synchronize()
-
         for idx, (pm, pr) in enumerate(zip(p_mt, p_ref, strict=True)):
             sm = opt_mt.state[pm]
             sr = opt_ref.state[pr]
@@ -479,14 +436,12 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
             )
             for k in ("m_q", "m_scale", "v_q", "v_scale"):
                 assert torch.equal(sm[k], sr[k]), f"step {expected_step} param {idx} {k} mismatch"
-
     opt_mt.zero_grad(set_to_none=True)
     assert _count_stale_g_refs(opt_mt) == 0
     assert_kernel_spills(
         (_zipsr_mt_cap_prep_kernel, zipsr_multitensor_shell_kernel),
         "capturable_mt_kernels",
     )
-
 def test_capturable_mt_invalid_lr_guard_gpu(gpu_device: torch.device) -> None:
     shapes = [(256, 256)] * 8
     params, grads = _make_params_and_grads(shapes, gpu_device, seed=19)
@@ -498,11 +453,9 @@ def test_capturable_mt_invalid_lr_guard_gpu(gpu_device: torch.device) -> None:
     saved_p = [p.detach().clone() for p in params]
     saved_steps = [float(opt.state[p]["step"].item()) for p in params]
     assert all(s == 1.0 for s in saved_steps)
-
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         opt.step()
-
     for bad_val in (float("nan"), -1.0, float("inf"), float(torch.finfo(torch.float32).max)):
         lr_t.fill_(bad_val)
         graph.replay()
@@ -510,7 +463,6 @@ def test_capturable_mt_invalid_lr_guard_gpu(gpu_device: torch.device) -> None:
         for p, sp in zip(params, saved_p, strict=True):
             assert torch.equal(p, sp), f"bad lr={bad_val} mutated weight!"
             assert float(opt.state[p]["step"].item()) == 1.0, f"bad lr={bad_val} mutated step!"
-
     # Restore valid lr and confirm recovery advances to step 2.
     lr_t.fill_(1e-3)
     graph.replay()
@@ -519,7 +471,6 @@ def test_capturable_mt_invalid_lr_guard_gpu(gpu_device: torch.device) -> None:
     assert any(not torch.equal(p, sp) for p, sp in zip(params, saved_p, strict=True))
     assert _count_stale_g_refs(opt) == 0
     _ = grads
-
 @pytest.mark.parametrize("m_codebook", ["nf4", "dyn_signed"])
 @pytest.mark.parametrize("mode", ["bf16_sr_noeco", "bf16_int8_kahan"])
 @pytest.mark.parametrize("use_tensor_lr", [True, False])
@@ -534,7 +485,6 @@ def test_capturable_mt_nonuniform_codebook_mode_and_float_lr_gpu(
     p_ref = [nn.Parameter(p.detach().clone()) for p in p_mt]
     for pm, pr in zip(p_mt, p_ref, strict=True):
         pr.grad = pm.grad.detach().clone()
-
     lr_mt: float | torch.Tensor = torch.tensor(2e-3, device=gpu_device, dtype=torch.float32) if use_tensor_lr else 2e-3
     lr_ref: float | torch.Tensor = torch.tensor(2e-3, device=gpu_device, dtype=torch.float32) if use_tensor_lr else 2e-3
     opt_mt = ZipSRAdamW(
@@ -555,7 +505,6 @@ def test_capturable_mt_nonuniform_codebook_mode_and_float_lr_gpu(
         mt_max_numel=0,
         global_seed=5,
     )
-
     # First eager step initializes and builds non-uniform MT bucket (`uniform_ctas_per_tensor == 0`).
     opt_mt.step()
     opt_ref.step()
@@ -563,14 +512,12 @@ def test_capturable_mt_nonuniform_codebook_mode_and_float_lr_gpu(
     assert len(opt_mt._mt_cache) == 1
     bucket = next(iter(opt_mt._mt_cache.values()))
     assert bucket["uniform_ctas_per_tensor"] == 0
-
     g_mt = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_mt):
         opt_mt.step()
     g_ref = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_ref):
         opt_ref.step()
-
     for expected_step in (2.0, 3.0):
         g_mt.replay()
         g_ref.replay()
@@ -582,7 +529,6 @@ def test_capturable_mt_nonuniform_codebook_mode_and_float_lr_gpu(
                 f"step {expected_step} max_diff={(pm.float() - pr.float()).abs().max().item()}"
             )
     assert _count_stale_g_refs(opt_mt) == 0
-
 def test_capturable_mt_size1_bucket_fallback_gpu(gpu_device: torch.device) -> None:
     p_mt, _ = _make_params_and_grads([(512, 256)], gpu_device, seed=55)
     p_ref = [nn.Parameter(p_mt[0].detach().clone())]
@@ -607,7 +553,6 @@ def test_capturable_mt_size1_bucket_fallback_gpu(gpu_device: torch.device) -> No
     assert len(opt_mt._mt_cache) == 0
     assert float(opt_mt.state[p_mt[0]]["step"].item()) == 1.0
     assert torch.equal(p_mt[0], p_ref[0])
-
 @_triton_jit
 def _dynsigned_helper_probe_kernel(
     x_ptr,
@@ -632,7 +577,6 @@ def _dynsigned_helper_probe_kernel(
     tl.store(out_sr_reg_ptr + offs, c_sr_reg, mask=mask)
     tl.store(out_sr_l1_ptr + offs, c_sr_l1, mask=mask)
     tl.store(out_deq_ptr + offs, d_rtn, mask=mask)
-
 def test_dynsigned_triton_helpers_bitwise_parity() -> None:
     device = torch.device("cuda")
     mids = torch.tensor(DYN_SIGNED_MIDS_TUPLE, dtype=torch.float32, device=device)
@@ -659,7 +603,6 @@ def test_dynsigned_triton_helpers_bitwise_parity() -> None:
     assert torch.equal(out_sr_reg, ref_sr)
     assert torch.equal(out_sr_l1, ref_sr)
     assert torch.equal(out_deq, lvls[ref_rtn.long()])
-
 @pytest.mark.parametrize("m_nf4_sr", (False,))
 @pytest.mark.parametrize("use_l1_lut", (True, False))
 @pytest.mark.parametrize("use_cautious", (False, True))
@@ -669,7 +612,6 @@ def test_dynsigned_step_triton_vs_cpu_parity_and_zero_spills(
     torch.manual_seed(7)
     w0 = (torch.randn(128, 256) * 0.02).to(torch.bfloat16)
     g0 = (torch.randn(128, 256) * 0.01).to(torch.bfloat16)
-
     p_cpu = nn.Parameter(w0.clone())
     opt_cpu = ZipSRAdamW(
         [p_cpu],
@@ -712,7 +654,6 @@ def test_dynsigned_step_triton_vs_cpu_parity_and_zero_spills(
         mis_frac = float(((lo_d > 0).sum() + (hi_d > 0).sum()).item()) / float(tc.numel() * 2)
         assert max_nd <= 1, f"{lbl} max nibble diff {max_nd} > 1"
         assert mis_frac < 0.002, f"{lbl} mismatch fraction {mis_frac:.6f} >= 0.002"
-
     # Also verify exact bitwise parity between L1-LUT and register-tree paths on GPU.
     if use_l1_lut:
         p_reg = nn.Parameter(w0.cuda().clone())
@@ -733,12 +674,10 @@ def test_dynsigned_step_triton_vs_cpu_parity_and_zero_spills(
         assert torch.equal(p_gpu.detach(), p_reg.detach())
         assert torch.equal(opt_gpu.state[p_gpu]["m_q"], opt_reg.state[p_reg]["m_q"])
         assert torch.equal(opt_gpu.state[p_gpu]["v_q"], opt_reg.state[p_reg]["v_q"])
-
     for kfn in (zipsr_single_shell_kernel, zipsr_multitensor_shell_kernel):
         for entry in iter_triton_compiled_kernels(kfn):
             spills, _ = scan_kernel_spills(entry[-1] if isinstance(entry, tuple) else entry)
             assert int(spills) == 0, f"Register spill ({spills}) in {kfn}"
-
 def test_dynsigned_gpu_coupled_qv_outlier_and_gaussian() -> None:
     """RT1-P0-1 GPU regression: step-2 outlier & Gaussian N(0, 1e-5) never zero v when m!=0."""
     torch.manual_seed(101)

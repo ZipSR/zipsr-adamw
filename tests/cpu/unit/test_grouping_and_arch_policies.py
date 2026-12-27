@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Unit tests for parameter grouping, 10-family golden fixtures, multimodal tokens, and arch policies."""
-
 from __future__ import annotations
-
 from tests.conftest import REPO_ROOT
-
 import logging
 import pytest
 import torch
@@ -37,21 +34,17 @@ from zipsr_adamw.core.grouping_policy import normalize_emb_state_mode
 from zipsr_adamw.grouping import _DIT_COND_FP32_TOKENS, _VLA_FP32_HEAD_TOKENS, is_modality_fp32_param_name
 from zipsr_adamw import ArchProfile, GroupingPolicy, get_arch_profile, list_arch_profiles, register_arch_profile
 from zipsr_adamw.core import grouping_policy as gp_mod
-
 class _FSDPModule(nn.Module):
     pass
-
 class _Qwen3RMSNorm(nn.Module):
     def __init__(self, d: int) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(d))
-
 class _AdaLayerNormZero(nn.Module):
     def __init__(self, d: int) -> None:
         super().__init__()
         self.linear = nn.Linear(d, d * 6, bias=True)
         self.norm = nn.LayerNorm(d)
-
 def _wrap_fsdp2(mod: nn.Module) -> nn.Module:
     orig_cls = type(mod)
     fsdp_cls = type(f"FSDP{orig_cls.__name__}", (_FSDPModule, orig_cls), {})
@@ -60,7 +53,6 @@ def _wrap_fsdp2(mod: nn.Module) -> nn.Module:
     fsdp_cls2 = type(f"FSDP{orig_cls.__name__}", (_FSDPModule, orig_cls), {})
     mod.__class__ = fsdp_cls2
     return mod
-
 def test_fsdp2_mro_and_rmsnorm_detection() -> None:
     if hasattr(nn, "RMSNorm"):
         rn = nn.RMSNorm(64)
@@ -70,17 +62,14 @@ def test_fsdp2_mro_and_rmsnorm_detection() -> None:
         inst = nn.RMSNorm(64)
         inst.__class__ = f_rn
         assert is_1d_norm_module(inst)
-
     q3 = _Qwen3RMSNorm(64)
     f_q3 = type("FSDPQwen3RMSNorm", (_FSDPModule, _Qwen3RMSNorm), {})
     q3.__class__ = f_q3
     assert is_1d_norm_module(q3)
-
     adaln = _AdaLayerNormZero(64)
     f_adaln = type("FSDPAdaLayerNormZero", (_FSDPModule, _AdaLayerNormZero), {})
     adaln.__class__ = f_adaln
     assert is_adaln_module(adaln)
-
 def test_moe_2d_router_fp32_and_cautious_exempt() -> None:
     class _ToyMoE(nn.Module):
         def __init__(self) -> None:
@@ -89,7 +78,6 @@ def test_moe_2d_router_fp32_and_cautious_exempt() -> None:
             self.mlp = nn.Module()
             self.mlp.gate = nn.Linear(256, 8, bias=False)
             self.mlp.proj = nn.Linear(256, 256, bias=False)
-
     m = _ToyMoE()
     q_grps, f_grps, _, _ = split_zipsr_param_groups(
         m, lr=1e-3, promote_dtypes=False, max_fp32_non_emb_2d_ratio=1.0, fp32_guard_action="ignore"
@@ -101,7 +89,6 @@ def test_moe_2d_router_fp32_and_cautious_exempt() -> None:
     assert gate_grp["cautious_exempt"] is True
     assert proj_grp["fp32_state"] is False
     assert proj_grp["cautious_exempt"] is False
-
 def test_flux_adaln_large_2d_not_promoted_and_guard_warns_or_raises() -> None:
     class _SyntheticFlux(nn.Module):
         def __init__(self) -> None:
@@ -109,7 +96,6 @@ def test_flux_adaln_large_2d_not_promoted_and_guard_warns_or_raises() -> None:
             self.double_blocks = nn.ModuleList([nn.Module()])
             self.double_blocks[0].norm1 = _AdaLayerNormZero(512)  # 512*3072 = 1.57M >= 1M
             self.double_blocks[0].attn = nn.Linear(512, 512, bias=False)
-
     m = _SyntheticFlux()
     q_grps, f_grps, _, _ = split_zipsr_param_groups(
         m, lr=1e-3, promote_dtypes=False, adaln_fp32_max_numel=1_048_576, fp32_guard_action="raise"
@@ -117,13 +103,11 @@ def test_flux_adaln_large_2d_not_promoted_and_guard_warns_or_raises() -> None:
     all_grps = q_grps + f_grps
     big_grp = next(g for g in all_grps if any(n.endswith("norm1.linear.weight") for n in g["param_names"]))
     assert big_grp["fp32_state"] is False
-
     # Force high FP32-2D ratio by lowering threshold -> warn or raise with Top-3 patterns.
     with pytest.warns(UserWarning, match="fp32_non_emb_2d_ratio="):
         split_zipsr_param_groups(m, lr=1e-3, promote_dtypes=False, adaln_fp32_max_numel=None, fp32_guard_action="warn")
     with pytest.raises(ValueError, match="norm1.linear.weight"):
         split_zipsr_param_groups(m, lr=1e-3, promote_dtypes=False, adaln_fp32_max_numel=None, fp32_guard_action="raise")
-
 def test_rank0_three_line_startup_summary(caplog: pytest.LogCaptureFixture) -> None:
     m = nn.Sequential(nn.Linear(256, 256, bias=False), nn.Linear(256, 128, bias=False))
     with caplog.at_level(logging.INFO, logger="zipsr_adamw"):
@@ -133,24 +117,19 @@ def test_rank0_three_line_startup_summary(caplog: pytest.LogCaptureFixture) -> N
     assert msgs[0].startswith("ZipSRAdamW[profile=llm_pretrain mode=bf16_sr_noeco")
     assert "memory estimate:" in msgs[1]
     assert "top FP32-2D:" in msgs[2]
-
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="zipsr_adamw"):
         ZipSRAdamW(m, profile="llm_pretrain", use_triton=False, rank=1)
     assert not [r for r in caplog.records if r.name == "zipsr_adamw"]
-
 FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "grouping_parity"
-
 class _RMSNorm(nn.Module):
     def __init__(self, dim: int) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.bfloat16))
-
 class AdaLayerNormZero(nn.Module):
     def __init__(self, in_dim: int, out_dim: int) -> None:
         super().__init__()
         self.linear = nn.Linear(in_dim, out_dim, bias=True, dtype=torch.bfloat16)
-
 class _TinyExperts(nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -158,7 +137,6 @@ class _TinyExperts(nn.Module):
         self.w2 = nn.Parameter(torch.zeros(4, 64, 128, dtype=torch.bfloat16))
         self.gate_up_proj = nn.Parameter(torch.zeros(4, 2, 128, 64, dtype=torch.bfloat16))
         self.tiny = nn.Parameter(torch.zeros(4, 4, 4, dtype=torch.bfloat16))
-
 def _make_dense_llm(*, tied: bool) -> nn.Module:
     m = nn.Module()
     m.embed_tokens = nn.Embedding(64, 32, dtype=torch.bfloat16)
@@ -175,7 +153,6 @@ def _make_dense_llm(*, tied: bool) -> nn.Module:
     if tied:
         m.lm_head.weight = m.embed_tokens.weight
     return m
-
 def _make_qwen35_nested() -> nn.Module:
     m = nn.Module()
     m.embed_tokens = nn.Embedding(64, 32, dtype=torch.bfloat16)
@@ -195,7 +172,6 @@ def _make_qwen35_nested() -> nn.Module:
     layer.short_conv = sc
     m.layers = nn.ModuleList([layer])
     return m
-
 def _make_qwen4_new() -> nn.Module:
     m = nn.Module()
     m.embed_tokens = nn.Embedding(64, 32, dtype=torch.bfloat16)
@@ -213,7 +189,6 @@ def _make_qwen4_new() -> nn.Module:
     layer.router = nn.Linear(32, 8, bias=False, dtype=torch.bfloat16)
     m.layers = nn.ModuleList([layer])
     return m
-
 def _make_vlm() -> nn.Module:
     m = nn.Module()
     vis = nn.Module()
@@ -231,7 +206,6 @@ def _make_vlm() -> nn.Module:
     m.mm_projector = nn.Linear(32, 64, bias=True, dtype=torch.bfloat16)
     m.embed_tokens = nn.Embedding(64, 64, dtype=torch.bfloat16)
     return m
-
 def _make_dit_diffusion() -> nn.Module:
     m = nn.Module()
     m.t_embedder = nn.Linear(32, 32, bias=True, dtype=torch.bfloat16)
@@ -254,7 +228,6 @@ def _make_dit_diffusion() -> nn.Module:
     blk.attn_q = nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
     m.double_blocks = nn.ModuleList([blk])
     return m
-
 def _make_vla_robotics() -> nn.Module:
     m = nn.Module()
     m.action_in_proj = nn.Linear(17, 32, bias=True, dtype=torch.bfloat16)
@@ -270,7 +243,6 @@ def _make_vla_robotics() -> nn.Module:
     m.odd_head = nn.Linear(129, 32, bias=False, dtype=torch.bfloat16)
     m.trunk = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
     return m
-
 def _make_moe_3d() -> nn.Module:
     m = nn.Module()
     layer = nn.Module()
@@ -284,7 +256,6 @@ def _make_moe_3d() -> nn.Module:
     layer.conv1d = nn.Conv1d(32, 32, kernel_size=4, dtype=torch.bfloat16)
     m.layers = nn.ModuleList([layer])
     return m
-
 def _make_ssm_mamba() -> nn.Module:
     m = nn.Module()
     m.A_log = nn.Parameter(torch.zeros(16, 8, dtype=torch.bfloat16))
@@ -304,7 +275,6 @@ def _make_ssm_mamba() -> nn.Module:
     m.short_conv = sc
     m.norm_conv = _RMSNorm(32)
     return m
-
 def _make_conv1d_unet() -> nn.Module:
     m = nn.Module()
     db = nn.Module()
@@ -317,14 +287,12 @@ def _make_conv1d_unet() -> nn.Module:
     m.mid_block = mb
     m.final_conv = nn.Conv1d(256, 256, kernel_size=2, bias=False, dtype=torch.bfloat16)
     return m
-
 _FAMILIES = {
     "dense_llm_untied": lambda: _make_dense_llm(tied=False), "dense_llm_tied": lambda: _make_dense_llm(tied=True),
     "qwen35_nested": _make_qwen35_nested, "qwen4_new": _make_qwen4_new, "vlm": _make_vlm,
     "dit_diffusion": _make_dit_diffusion, "vla_robotics": _make_vla_robotics, "moe_3d": _make_moe_3d,
     "ssm_mamba": _make_ssm_mamba, "conv1d_unet": _make_conv1d_unet,
 }
-
 def _snapshot_family(name: str) -> dict[str, Any]:
     model = _FAMILIES[name]()
     orig_dtypes = {n: str(p.dtype) for n, p in model.named_parameters()}
@@ -335,7 +303,6 @@ def _snapshot_family(name: str) -> dict[str, Any]:
     q_mod, f_mod, _, _ = split_zipsr_param_groups(
         model, lr=1e-3, weight_decay=0.1, promote_dtypes=True, emb_state_mode="4bit"
     )
-
     def _flatten(q_grps: list[dict[str, Any]], f_grps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for kind, grps in (("quant", q_grps), ("fp32", f_grps)):
@@ -363,10 +330,8 @@ def _snapshot_family(name: str) -> dict[str, Any]:
                     )
         rows.sort(key=lambda r: r["name"])
         return rows
-
     named_rows = _flatten(q_named, f_named)
     mod_rows = _flatten(q_mod, f_mod)
-
     # Also capture row_v_int8_m variant on module path for complete mode parity.
     model_rv = _FAMILIES[name]()
     q_rv, f_rv, _, _ = split_zipsr_param_groups(
@@ -377,7 +342,6 @@ def _snapshot_family(name: str) -> dict[str, Any]:
         "family": name, "named_params": named_rows, "module_promote_dtypes_true": mod_rows,
         "module_row_v_int8_m": rv_rows,
     }
-
 @pytest.mark.parametrize("family", sorted(_FAMILIES.keys()))
 def test_grouping_parity_fixture_exact_match(family: str) -> None:
     fixture_path = FIXTURE_DIR / f"{family}.json"
@@ -385,7 +349,6 @@ def test_grouping_parity_fixture_exact_match(family: str) -> None:
     expected = json.loads(fixture_path.read_text(encoding="utf-8"))
     actual = _snapshot_family(family)
     assert actual == expected, f"Grouping parity mismatch on family={family!r}"
-
 def _generate_fixtures() -> None:
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
     for family in sorted(_FAMILIES.keys()):
@@ -393,18 +356,14 @@ def _generate_fixtures() -> None:
         out = FIXTURE_DIR / f"{family}.json"
         out.write_text(json.dumps(snap, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"wrote {out.name} ({len(snap['module_promote_dtypes_true'])} params)")
-
 if __name__ == "__main__":
     _generate_fixtures()
-
 class AdaLayerNormZeroMm(nn.Module):
     """Minimal Flux/DiT-style AdaLayerNorm with child 2D modulation linear."""
-
     def __init__(self, dim: int = 128) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(dim, elementwise_affine=False)
         self.linear = nn.Linear(dim, dim * 6)
-
 class _TinyVLA(nn.Module):
     def __init__(self, dim: int = 128) -> None:
         super().__init__()
@@ -424,14 +383,12 @@ class _TinyVLA(nn.Module):
         self.predictor_pos_embed = nn.Parameter(torch.randn(1, 8, dim))
         self.img_mod_embed = nn.Parameter(torch.randn(1, 2, dim))
         self.video_mod_embed = nn.Parameter(torch.randn(1, 2, dim))
-
 def test_version_and_wave1_exports_and_rowv_alias() -> None:
     assert zipsr_adamw.__version__ == "0.2.9"
     assert set(zipsr_adamw.__all__) == {"__version__", *zipsr_adamw._PUBLIC_EXPORTS}
     assert normalize_emb_state_mode("row_fp32_v_int8_m") == ("row_v_int8_m", False)
     assert normalize_emb_state_mode("row_v_fp32_m_int8") == ("row_v_int8_m", False)
     assert normalize_emb_state_mode("row_v_int8_m") == ("row_v_int8_m", False)
-
     tiny = nn.Sequential(nn.Embedding(32, 128), nn.Linear(128, 128, bias=False))
     b = build_zipsr_adamw(
         tiny,
@@ -443,11 +400,9 @@ def test_version_and_wave1_exports_and_rowv_alias() -> None:
     assert b.optimizer.mode == "bf16_int8_kahan"
     assert b.optimizer.use_cautious is False
     assert b.optimizer.emb_state_mode == "row_v_int8_m"
-
 def test_param_override_rules_per_group_mode_and_safety_guards() -> None:
     with pytest.raises(ValueError, match="mutually exclusive"):
         ParamOverrideRule(pattern="vision_tower.", lr=1e-5, lr_scale=0.1)
-
     m = _TinyVLA(dim=128)
     b = build_zipsr_adamw(
         m,
@@ -465,7 +420,6 @@ def test_param_override_rules_per_group_mode_and_safety_guards() -> None:
     for g in opt.param_groups:
         for nm in g["param_names"]:
             by_name[nm] = g
-
     assert by_name["vision_tower.proj.weight"]["lr"] == pytest.approx(1e-5)
     assert by_name["vision_tower.register_tokens"]["lr"] == pytest.approx(1e-5)
     assert by_name["vision_tower.register_tokens"]["zipsr_emb"] is True
@@ -476,7 +430,6 @@ def test_param_override_rules_per_group_mode_and_safety_guards() -> None:
     assert by_name["action_head.weight"]["fp32_state"] is True
     assert by_name["action_head.weight"]["cautious_exempt"] is True
     assert by_name["action_head.weight"]["weight_decay"] == pytest.approx(0.05)
-
     # Mixed modes produce distinct effective_weight_mode and stay isolated in state_dict roundtrip.
     p_sr = m.vision_tower.proj.weight
     p_kh = m.language_model.blk.weight
@@ -503,7 +456,6 @@ def test_param_override_rules_per_group_mode_and_safety_guards() -> None:
     ).optimizer
     opt2.load_state_dict(sd)
     assert any(g.get("mode") == "bf16_int8_kahan" for g in opt2.param_groups)
-
     # Unsafe downgrade raises ValueError.
     with pytest.raises(ValueError, match="cannot force fp32_state=False"):
         build_zipsr_adamw(
@@ -522,7 +474,6 @@ def test_param_override_rules_per_group_mode_and_safety_guards() -> None:
     # Invalid group mode fails validation.
     with pytest.raises(ValueError, match="Unsupported per-group mode"):
         opt.add_param_group({"params": [torch.randn(8, 8, requires_grad=True)], "mode": "bad_mode"})
-
 def test_untagged_raw_multi_group_warning_and_tag_zipsr_param_groups() -> None:
     m = _TinyVLA(dim=128)
     raw = [
@@ -543,7 +494,6 @@ def test_untagged_raw_multi_group_warning_and_tag_zipsr_param_groups() -> None:
     ]
     with pytest.warns(UserWarning, match="tag_zipsr_param_groups"):
         ZipSRAdamW(raw, warn_untagged_params=True)
-
     tagged = tag_zipsr_param_groups(m, raw)
     assert len(tagged) >= 4
     by_name = {nm: g for g in tagged for nm in g["param_names"]}
@@ -554,12 +504,10 @@ def test_untagged_raw_multi_group_warning_and_tag_zipsr_param_groups() -> None:
     assert by_name["language_model.per_layer_projection_norm.weight"]["zipsr_norm"] is True
     assert by_name["language_model.per_layer_projection_norm.weight"]["weight_decay"] == 0.0
     assert by_name["language_model.blk.weight"]["custom_tag"] == "llm"
-
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         ZipSRAdamW(tagged, warn_untagged_params=True)
     assert not any("raw untagged param_groups" in str(w.message) for w in rec)
-
 def test_hot_unfreeze_ema_register_and_dtensor_auto_upgrade() -> None:
     m = _TinyVLA(dim=128)
     for p in m.vision_tower.parameters():
@@ -568,7 +516,6 @@ def test_hot_unfreeze_ema_register_and_dtensor_auto_upgrade() -> None:
     ema = HostPolyakEMA(m, decay=0.9, update_every=1, async_cpu_thread=False)
     tracked_p1 = set(ema._shadows.keys())
     assert not any(k.startswith("vision_tower.") for k in tracked_p1)
-
     sched = torch.optim.lr_scheduler.ConstantLR(b.optimizer, factor=1.0, total_iters=2)
     with pytest.warns(UserWarning, match="rebuild the LRScheduler"):
         appended = unfreeze_module_for_zipsr(
@@ -589,31 +536,26 @@ def test_hot_unfreeze_ema_register_and_dtensor_auto_upgrade() -> None:
             g = b.optimizer._param_index_cache[id(p)][0]
             assert g["zipsr_emb"] is True and g["cautious_exempt"] is True
     ema.close()
-
     def _make_fake_dtensor_param() -> nn.Parameter:
         p = nn.Parameter(torch.randn(16, 16))
         p.device_mesh = "mock_mesh"  # type: ignore[attr-defined]
         p.placements = ()  # type: ignore[attr-defined]
         return p
-
     # DTensor state_format="auto": upgrade when state empty, fail closed after packed state exists.
     p_plain = nn.Parameter(torch.randn(16, 16))
     opt_auto_empty = ZipSRAdamW([p_plain], state_format="auto", warn_untagged_params=False)
     assert opt_auto_empty.state_format == "packed"
     opt_auto_empty.add_param_group({"params": [_make_fake_dtensor_param()]})
     assert opt_auto_empty.state_format == "subclass"
-
     p_plain2 = nn.Parameter(torch.randn(16, 16))
     opt_auto_used = ZipSRAdamW([p_plain2], state_format="auto", warn_untagged_params=False)
     p_plain2.grad = torch.randn_like(p_plain2)
     opt_auto_used.step()
     with pytest.raises(ValueError, match="state_format='subclass'"):
         opt_auto_used.add_param_group({"params": [_make_fake_dtensor_param()]})
-
 def test_all_53_modality_tokens_adaln_recurse_and_zero_llm_false_positives() -> None:
     assert len(_VLA_FP32_HEAD_TOKENS) == 18  # 17 upstream + Qwen3-VL deepstack_merger_list
     assert len(_DIT_COND_FP32_TOKENS) == 22  # 17 upstream + 4 FLUX.2 + diffusion_step_encoder
-
     all_53_names = [
         *[f"model.{tok}.weight" for tok in _VLA_FP32_HEAD_TOKENS],
         *[f"model.{tok}.weight" for tok in _DIT_COND_FP32_TOKENS],
@@ -647,7 +589,6 @@ def test_all_53_modality_tokens_adaln_recurse_and_zero_llm_false_positives() -> 
             assert g["cautious_exempt"] is True
         else:
             assert g["cautious_exempt"] is True
-
     # Zero false positives on canonical LLM parameter names.
     llm_names = [
         "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight",
@@ -658,7 +599,6 @@ def test_all_53_modality_tokens_adaln_recurse_and_zero_llm_false_positives() -> 
     ]
     for nm in llm_names:
         assert not is_modality_fp32_param_name(nm), f"False positive modality match: {nm}"
-
     # AdaLayerNorm* recurse=True + cast_2d_to_bf16 immunity for learnable 2D/3D tokens.
     m = _TinyVLA(dim=128)
     assert is_adaln_module(m.norm1)
@@ -676,7 +616,6 @@ def test_all_53_modality_tokens_adaln_recurse_and_zero_llm_false_positives() -> 
     norm_grp = b.optimizer._param_index_cache[id(m.norm1.linear.weight)][0]
     assert norm_grp["zipsr_norm"] is True and norm_grp["cautious_exempt"] is True
     assert norm_grp["weight_decay"] == 0.0
-
 def test_v025_flux_block_proj_out_adaln_size_gate_pusht_and_qwen4_tokens() -> None:
     # 1. FLUX single_transformer_blocks.*.proj_out quantized; top-level proj_out stays FP32.
     named_flux = [
@@ -710,7 +649,6 @@ def test_v025_flux_block_proj_out_adaln_size_gate_pusht_and_qwen4_tokens() -> No
                     "fp32_state": g["fp32_state"],
                     "cautious_exempt": g["cautious_exempt"],
                 }
-
     assert by_nm["single_transformer_blocks.0.proj_out.weight"]["bucket"] == "quant"
     assert by_nm["single_transformer_blocks.0.proj_out.weight"]["fp32_state"] is False
     assert by_nm["transformer_blocks.0.norm_out.linear.weight"]["bucket"] == "quant"
@@ -725,7 +663,6 @@ def test_v025_flux_block_proj_out_adaln_size_gate_pusht_and_qwen4_tokens() -> No
         "layers.0.self_attn.indexer.index_qk_proj.weight",
     ):
         assert by_nm[q4_nm]["cautious_exempt"] is True
-
     # 2. Repeating-block giant AdaLayerNorm* 2D linear (>= 1M) quantized without cautious_exempt;
     #    its 1D bias and small (< 1M) or top-level AdaLN stay FP32.
     class _FluxStub(nn.Module):
@@ -737,7 +674,6 @@ def test_v025_flux_block_proj_out_adaln_size_gate_pusht_and_qwen4_tokens() -> No
             self.transformer_blocks[0].norm_small = AdaLayerNormZeroMm(128)  # 128*768 = 98,304 < 1M
             self.norm_out = AdaLayerNormZeroMm(512)
             self.norm_out.linear = nn.Linear(512, 4096)  # top-level >= 1M -> stays FP32
-
     stub = _FluxStub()
     q2, f2, _, _ = split_zipsr_param_groups(stub, lr=2e-5, promote_dtypes=False)
     by2: dict[str, dict[str, object]] = {}
@@ -749,14 +685,12 @@ def test_v025_flux_block_proj_out_adaln_size_gate_pusht_and_qwen4_tokens() -> No
                     "fp32_state": g["fp32_state"],
                     "cautious_exempt": g["cautious_exempt"],
                 }
-
     assert by2["transformer_blocks.0.norm1.linear.weight"]["bucket"] == "quant"
     assert by2["transformer_blocks.0.norm1.linear.weight"]["fp32_state"] is False
     assert by2["transformer_blocks.0.norm1.linear.weight"]["cautious_exempt"] is False
     assert by2["transformer_blocks.0.norm1.linear.bias"]["fp32_state"] is True
     assert by2["transformer_blocks.0.norm_small.linear.weight"]["fp32_state"] is True
     assert by2["norm_out.linear.weight"]["fp32_state"] is True
-
 def test_size_gated_conv_compression() -> None:
     class _ConvNet(nn.Module):
         def __init__(self) -> None:
@@ -767,11 +701,9 @@ def test_size_gated_conv_compression() -> None:
             self.conv_dw = nn.Conv2d(256, 256, kernel_size=16, groups=256, bias=False)  # groups>1
             self.patch_embedding = nn.Conv3d(16, 256, kernel_size=(1, 4, 4), bias=False)  # 65,536
             self.final_conv = nn.Conv1d(256, 128, kernel_size=3, bias=False)  # 98,304 always FP32
-
     net = _ConvNet()
     b = build_zipsr_adamw(net, lr=1e-4, conv_fp32_max_numel=65536, cast_2d_to_bf16=False)
     by_name = {nm: g for g in b.optimizer.param_groups for nm in g["param_names"]}
-
     for nm in ("conv_large_1d.weight", "conv_large_3d.weight"):
         assert by_name[nm]["fp32_state"] is False
         assert by_name[nm]["cautious_exempt"] is True
@@ -784,19 +716,16 @@ def test_size_gated_conv_compression() -> None:
     ):
         assert by_name[nm]["fp32_state"] is True
         assert by_name[nm]["is_moe_grouped"] is False
-
     # Passing conv_fp32_max_numel=None restores strict v0.2.2 all-Conv-FP32 behavior.
     b_none = build_zipsr_adamw(net, lr=1e-4, conv_fp32_max_numel=None, cast_2d_to_bf16=False)
     by_none = {nm: g for g in b_none.optimizer.param_groups for nm in g["param_names"]}
     assert by_none["conv_large_1d.weight"]["fp32_state"] is True
     assert by_none["conv_large_3d.weight"]["fp32_state"] is True
-
 def test_quiet_odd_dim_fallback_modes_and_probe_telemetry(caplog: pytest.LogCaptureFixture) -> None:
     p7 = nn.Parameter(torch.randn(1024, 7))  # 7168 % 128 == 0 -> make odd:
     p_odd1 = nn.Parameter(torch.randn(701, 7))  # 4907 >= 4096, % 128 != 0
     p_odd2 = nn.Parameter(torch.randn(311, 14))  # 4354 >= 4096, % 128 != 0
     del p7
-
     # Default "summary": zero warnings, 1 debug log, probe counters populated.
     opt = ZipSRAdamW(
         [("act1.weight", p_odd1), ("act2.weight", p_odd2)],
@@ -815,7 +744,6 @@ def test_quiet_odd_dim_fallback_modes_and_probe_telemetry(caplog: pytest.LogCapt
     assert any("odd-dim FP32 fallback: 2 parameter(s)" in r.message for r in caplog.records)
     assert probe["num_odd_dim_fp32_fallback"] == 2
     assert probe["odd_dim_fp32_fallback_bytes"] == (p_odd1.numel() + p_odd2.numel()) * 8
-
     # "once": exactly one aggregated UserWarning.
     p_a = nn.Parameter(torch.randn(701, 7))
     p_b = nn.Parameter(torch.randn(311, 14))
@@ -827,7 +755,6 @@ def test_quiet_odd_dim_fallback_modes_and_probe_telemetry(caplog: pytest.LogCapt
         opt_once.step()
     odd_ws = [str(w.message) for w in rec_once if "odd-dim FP32 fallback" in str(w.message)]
     assert len(odd_ws) == 1
-
     # "silent": zero warnings and zero debug logs.
     caplog.clear()
     p_c = nn.Parameter(torch.randn(701, 7))
@@ -842,7 +769,6 @@ def test_quiet_odd_dim_fallback_modes_and_probe_telemetry(caplog: pytest.LogCapt
     assert not rec_sil
     assert not caplog.records
     assert pr_s["num_odd_dim_fp32_fallback"] == 1
-
 def test_custom_arch_profile_registration_and_from_json(tmp_path: Path) -> None:
     prof_name = "wave2_custom_sensor_net"
     orig_profiles = dict(gp_mod._PROFILE_REGISTRY)
@@ -856,7 +782,6 @@ def test_custom_arch_profile_registration_and_from_json(tmp_path: Path) -> None:
         register_arch_profile(custom)
         assert prof_name in list_arch_profiles()
         assert get_arch_profile(prof_name) == custom
-
         # from_json accepts mapping, JSON string, and file path.
         payload = {
             "name": "wave2_json_profile",
@@ -870,13 +795,11 @@ def test_custom_arch_profile_registration_and_from_json(tmp_path: Path) -> None:
         p_file = ArchProfile.from_json(jpath)
         assert p_map == p_str == p_file
         assert p_map.default_conv_fp32_max_numel == 16384
-
         class _SensorNet(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
                 self.sensor_proj = nn.Linear(64, 64, bias=False)
                 self.backbone = nn.Linear(64, 64, bias=False)
-
         net = _SensorNet()
         policy = GroupingPolicy(profile=custom)
         q_grps, f_grps, _e, _n = policy.split_model(net, lr=1e-3, weight_decay=0.01)

@@ -374,11 +374,11 @@ class NonFiniteGradGuard:
         sync_distributed: bool = True,
         process_group: Any = None,
         name: str = "nonfinite_grad_guard",
-        step_in_backward_mode: Literal["reject", "per_tensor"] = "reject",
+        step_in_backward_mode: Literal["reject", "per_tensor", "zdr2_rollback"] = "reject",
     ) -> None:
-        if step_in_backward_mode not in ("reject", "per_tensor"):
+        if step_in_backward_mode not in ("reject", "per_tensor", "zdr2_rollback"):
             raise ValueError(
-                f"step_in_backward_mode must be 'reject' or 'per_tensor', got {step_in_backward_mode!r}"
+                f"step_in_backward_mode must be 'reject', 'per_tensor', or 'zdr2_rollback', got {step_in_backward_mode!r}"
             )
         if not name or not isinstance(name, str):
             raise ValueError(f"NonFiniteGradGuard.name must be a non-empty string, got {name!r}")
@@ -395,7 +395,7 @@ class NonFiniteGradGuard:
         self.max_consecutive_skips: int | None = max_consecutive_skips
         self.sync_distributed: bool = bool(sync_distributed)
         self.process_group: Any = process_group
-        self.step_in_backward_mode: Literal["reject", "per_tensor"] = step_in_backward_mode
+        self.step_in_backward_mode: Literal["reject", "per_tensor", "zdr2_rollback"] = step_in_backward_mode
         self.checked_steps: int = 0
         self.skipped_steps: int = 0
         self.consecutive_skips: int = 0
@@ -406,7 +406,7 @@ class NonFiniteGradGuard:
         try:
             _check_not_capturable(
                 optimizer,
-                allow_step_in_backward=(self.step_in_backward_mode == "per_tensor"),
+                allow_step_in_backward=(self.step_in_backward_mode in ("per_tensor", "zdr2_rollback")),
                 guard=self,
             )
         except ValueError:
@@ -418,7 +418,7 @@ class NonFiniteGradGuard:
         try:
             _check_not_capturable(
                 optimizer,
-                allow_step_in_backward=(self.step_in_backward_mode == "per_tensor"),
+                allow_step_in_backward=(self.step_in_backward_mode in ("per_tensor", "zdr2_rollback")),
                 guard=self,
             )
         except ValueError:
@@ -471,11 +471,11 @@ class NonFiniteGradGuard:
         del optimizer, param, group, stats
     def on_step_post(self, optimizer: Any, step_ctx: StepContext) -> None:
         is_sib_ctx = bool(step_ctx.metadata.get("step_in_backward"))
-        if self.step_in_backward_mode != "per_tensor" and not is_sib_ctx:
+        if self.step_in_backward_mode not in ("per_tensor", "zdr2_rollback") and not is_sib_ctx:
             return
         _check_not_capturable(
             optimizer,
-            allow_step_in_backward=(self.step_in_backward_mode == "per_tensor"),
+            allow_step_in_backward=(self.step_in_backward_mode in ("per_tensor", "zdr2_rollback")),
             guard=self,
         )
         if not is_sib_ctx and not step_ctx.has_nonfinite:
@@ -523,7 +523,7 @@ class NonFiniteGradGuard:
             self.nonfinite_tensors_skipped = max(0, int(state["nonfinite_tensors_skipped"]))
         if "step_in_backward_mode" in state:
             mode = state["step_in_backward_mode"]
-            if mode not in ("reject", "per_tensor"):
+            if mode not in ("reject", "per_tensor", "zdr2_rollback"):
                 raise ValueError(f"Invalid step_in_backward_mode in state_dict: {mode!r}")
             self.step_in_backward_mode = mode
         if "last_skipped_step" in state:
@@ -546,7 +546,7 @@ def attach_nonfinite_grad_guard(
     sync_distributed: bool = True,
     process_group: Any = None,
     name: str = "nonfinite_grad_guard",
-    step_in_backward_mode: Literal["reject", "per_tensor"] = "reject",
+    step_in_backward_mode: Literal["reject", "per_tensor", "zdr2_rollback"] = "reject",
 ) -> NonFiniteGradGuard:
     """Attach a `NonFiniteGradGuard` plugin to an eager (non-capturable) `ZipSRAdamW` optimizer."""
     guard = NonFiniteGradGuard(
@@ -559,7 +559,7 @@ def attach_nonfinite_grad_guard(
     )
     _check_not_capturable(
         optimizer,
-        allow_step_in_backward=(step_in_backward_mode == "per_tensor"),
+        allow_step_in_backward=(step_in_backward_mode in ("per_tensor", "zdr2_rollback")),
         guard=guard,
     )
     optimizer.register_plugin(guard)

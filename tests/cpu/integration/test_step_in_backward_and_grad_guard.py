@@ -415,3 +415,46 @@ def test_sm120_fsdp2_lm_head_compile_fullgraph_and_lagged_nan_norm_hold() -> Non
 
     assert float(ctl._prev_norm_t.tolist()) == pytest.approx(0.5, rel=1e-5)  # type: ignore[union-attr]
     assert float(ctl._lagged_lr_scale_t.tolist()) == pytest.approx(1.0, rel=1e-5)  # type: ignore[union-attr]
+def test_s1_zdr2_rollback_mixed_bf16_and_fp32_atomic() -> None:
+    from zipsr_adamw.core.runtime_hooks import ZipSRPlugin
+    from zipsr_adamw.runtime.grad_pipeline import NonFiniteGradGuard
+    torch.manual_seed(11)
+    p_bf = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
+    p_f32 = nn.Parameter(torch.randn(64, dtype=torch.float32))
+    p_bad = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
+    mod = nn.Module(); mod.p_bf, mod.p_f32, mod.p_bad = p_bf, p_f32, p_bad
+    opt = ZipSRAdamW(mod, lr=1e-2, weight_decay=0.0, use_triton=False)
+    seen_nf: list[bool] = []
+    class _Obs(ZipSRPlugin):
+        name = "test_obs"
+        def on_step_post(self, _o: Any, ctx: Any) -> None:
+            seen_nf.append(bool(ctx.has_nonfinite))
+    opt.register_plugin(NonFiniteGradGuard(step_in_backward_mode="zdr2_rollback"))
+    opt.register_plugin(_Obs())
+    ctl = ZipsrEmb32StepController(mod, opt, step_in_backward=True)
+    ctl.install_backward_hooks()
+    # Warm 1 clean step so BF16/FP32 optimizer state is initialized.
+    for p in (p_bf, p_f32, p_bad):
+        p.grad = torch.ones_like(p) * 0.05
+    ctl._step_param_from_hook(p_bf, p_bf, id(p_bf))
+    ctl._step_param_from_hook(p_f32, p_f32, id(p_f32))
+    ctl._step_param_from_hook(p_bad, p_bad, id(p_bad))
+    r0 = ctl.step()
+    assert r0["nonfinite_detected"] is False and seen_nf == [False]
+    bf0, f32_0, bad0 = p_bf.detach().clone(), p_f32.detach().clone(), p_bad.detach().clone()
+    st_bf0 = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in opt.state[p_bf].items()}
+    # Mixed BF16 + FP32 step where p_bad hits NaN AFTER p_bf already stepped.
+    p_bf.grad = torch.full_like(p_bf, 0.2)
+    p_f32.grad = torch.full_like(p_f32, 0.2)
+    p_bad.grad = torch.full_like(p_bad, float("nan"))
+    ctl._step_param_from_hook(p_bf, p_bf, id(p_bf))
+    ctl._step_param_from_hook(p_f32, p_f32, id(p_f32))
+    ctl._step_param_from_hook(p_bad, p_bad, id(p_bad))
+    r1 = ctl.step()
+    assert r1["nonfinite_detected"] is True and seen_nf == [False, True]
+    assert torch.equal(p_bf.detach().view(torch.uint16), bf0.view(torch.uint16))
+    assert torch.equal(p_f32.detach(), f32_0)
+    assert torch.equal(p_bad.detach().view(torch.uint16), bad0.view(torch.uint16))
+    for k, v0 in st_bf0.items():
+        cur = opt.state[p_bf][k]
+        assert torch.equal(cur, v0) if isinstance(v0, torch.Tensor) else cur == v0

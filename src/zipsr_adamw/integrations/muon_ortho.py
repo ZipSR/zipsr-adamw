@@ -87,6 +87,24 @@ def _pe_loop(
         b_mat = (bk * gram.to(torch.float32) + ck * torch.bmm(gram, gram).to(torch.float32)).to(dtype=w_dt)  # fmt: skip
         x = (ak * x.to(torch.float32) + torch.bmm(b_mat, x).to(torch.float32)).to(dtype=w_dt)
     return x
+_AURORA_ZERO_EPS: float = 1e-8
+_AURORA_DAMP_MAX: float = 4.0
+def _aurora_diag_stage2_f32(x_mid_f32: torch.Tensor, active_mask: torch.Tensor, *, tall: bool) -> torch.Tensor:
+    """Aurora Alg. 3 Stage-2 damped re-balancing with operator norm <= 1.0 (`[BG-STA-STAGE2-OPNORM]`)."""
+    row_norm_dim, row_idx_dim = (-2, -1) if tall else (-1, -2)
+    mask_t = active_mask.transpose(1, 2) if tall else active_mask
+    r1 = torch.sqrt(x_mid_f32.square().sum(dim=row_norm_dim, keepdim=True))
+    act = mask_t & (r1 > _AURORA_ZERO_EPS)
+    act_f = act.to(dtype=torch.float32)
+    cnt = torch.clamp(act_f.sum(dim=row_idx_dim, keepdim=True), min=1.0)
+    r1_rms = torch.sqrt(torch.clamp((r1.square() * act_f).sum(dim=row_idx_dim, keepdim=True) / cnt, min=1e-16))
+    d2_cap = torch.where(act, torch.clamp(torch.sqrt(r1_rms / torch.clamp(r1, min=_AURORA_ZERO_EPS)), max=_AURORA_DAMP_MAX), 0.0)
+    d2_max = torch.clamp(d2_cap.amax(dim=row_idx_dim, keepdim=True), min=_AURORA_ZERO_EPS)
+    return x_mid_f32 * (d2_cap / d2_max)
+def _aurora_diag_step1_f32(m32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    r0 = torch.sqrt(m32.square().sum(dim=-1, keepdim=True))
+    active_mask = r0 > _AURORA_ZERO_EPS
+    return m32 * torch.where(active_mask, 1.0 / torch.clamp(r0, min=_AURORA_ZERO_EPS), 0.0), active_mask
 def batched_polar_express_3d(
     mats: torch.Tensor,
     *,
@@ -94,16 +112,28 @@ def batched_polar_express_3d(
     variant: str = "nanochat_prebaked_1p02",
     steps: int = 5,
     work_dtype: torch.dtype | str = torch.bfloat16,
+    ortho_precond: str = "none",
 ) -> torch.Tensor:
     """3D batched Polar Express or NS-5 orthogonalization over `[B, R, C]` via `torch.bmm`."""
     if mats.ndim != 3 or mats.dtype == torch.float16:
         raise ValueError(f"Expected 3D non-float16 tensor, got {tuple(mats.shape)} {mats.dtype}")
-    w_dt = validate_ortho_dtype(work_dtype)
-    coeffs = _get_coeffs(ortho_method, variant, steps)
+    if ortho_precond not in ("none", "aurora_diag"):
+        raise ValueError(f"Unsupported ortho_precond={ortho_precond!r}; expected 'none' or 'aurora_diag'.")
+    w_dt, coeffs = validate_ortho_dtype(work_dtype), _get_coeffs(ortho_method, variant, steps)
+    m32, active_mask = (
+        _aurora_diag_step1_f32(mats.to(dtype=torch.float32))
+        if ortho_precond == "aurora_diag"
+        else (mats.to(dtype=torch.float32), None)
+    )
     tall = int(mats.shape[1]) > int(mats.shape[2])
-    x32 = (mats.transpose(1, 2) if tall else mats).to(dtype=torch.float32)
-    scale = (x32.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6) if ortho_method == "polar_express" else (x32.norm(dim=(-2, -1), keepdim=True) + 1e-7)  # fmt: skip
-    x = _pe_loop((x32 / scale).to(dtype=w_dt), coeffs, w_dt)
+    x32 = m32.transpose(1, 2) if tall else m32
+    x0 = (x32 / (x32.norm(dim=(-2, -1), keepdim=True) * (1.01 if ortho_method == "polar_express" else 1.0) + (1e-6 if ortho_method == "polar_express" else 1e-7))).to(dtype=w_dt)
+    if active_mask is not None and len(coeffs) > 1:
+        s1 = min(2, max(1, len(coeffs) - 1))
+        # [BG-STA-STAGE2-OPNORM]: NO second Frobenius norm before coeffs[s1:].
+        x = _pe_loop(_aurora_diag_stage2_f32(_pe_loop(x0, coeffs[:s1], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[s1:], w_dt)
+    else:
+        x = _pe_loop(x0, coeffs, w_dt)
     return (x.transpose(1, 2) if tall else x).to(dtype=mats.dtype).contiguous()
 def polar_express_2d(
     mat: torch.Tensor,
@@ -112,6 +142,7 @@ def polar_express_2d(
     variant: str = "nanochat_prebaked_1p02",
     steps: int = 5,
     work_dtype: torch.dtype | str = torch.bfloat16,
+    ortho_precond: str = "none",
 ) -> torch.Tensor:
     """2D Polar Express or NS-5 orthogonalization (delegates to `batched_polar_express_3d`)."""
     if mat.ndim != 2:
@@ -122,6 +153,7 @@ def polar_express_2d(
         variant=variant,
         steps=steps,
         work_dtype=work_dtype,
+        ortho_precond=ortho_precond,
     ).squeeze(0)
 @dataclass(frozen=True)
 class OrthoBucketItem:
@@ -233,14 +265,19 @@ def _run_sharded_pe_chunk(
     variant: str,
     work_dtype: torch.dtype,
     use_normuon: bool,
+    ortho_precond: str = "none",
+    rms_out: dict[int, float] | None = None,
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
     fulls = [_dt_to_full(it.upd_local, it.param) for it in chunk]
     batched = batched_polar_express_3d(
-        torch.stack(fulls, dim=0), ortho_method="polar_express", variant=variant, steps=steps, work_dtype=work_dtype,
+        torch.stack(fulls, dim=0), ortho_method="polar_express", variant=variant,
+        steps=steps, work_dtype=work_dtype, ortho_precond=ortho_precond,
     )  # fmt: skip
     out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
     for it, full_o in zip(chunk, batched.unbind(0), strict=True):
         param_dt: Any = it.param
+        if rms_out is not None:
+            rms_out[id(it.param)] = float(full_o.to(torch.float32).square().mean().sqrt().item())
         is_s1 = any(type(pl).__name__ == "Shard" and int(pl.dim) == 1 for pl in param_dt.placements)
         vm = full_o.to(torch.float32).square().mean(dim=-1, keepdim=True) if (use_normuon and is_s1) else None  # fmt: skip
         out[id(it.param)] = (_full_to_local(full_o, it.param), vm)
@@ -254,6 +291,8 @@ def ortho_batch_polar_express(
     use_normuon: bool,
     max_bucket_bytes: int,
     max_batch: int,
+    ortho_precond: str = "none",
+    rms_out: dict[int, float] | None = None,
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
     """Run global-shape bucketed 3D Polar Express across plain and sharded DTensor params."""
     out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
@@ -267,13 +306,16 @@ def ortho_batch_polar_express(
             for it in chunk
         )  # fmt: skip
         if sharded:
-            out.update(_run_sharded_pe_chunk(chunk, steps=steps, variant=variant, work_dtype=work_dtype, use_normuon=use_normuon))  # fmt: skip
+            out.update(_run_sharded_pe_chunk(chunk, steps=steps, variant=variant, work_dtype=work_dtype, use_normuon=use_normuon, ortho_precond=ortho_precond, rms_out=rms_out))  # fmt: skip
             continue
         batched = batched_polar_express_3d(
             torch.stack([it.upd_local.contiguous() for it in chunk], dim=0),
-            ortho_method="polar_express", variant=variant, steps=steps, work_dtype=work_dtype,
+            ortho_method="polar_express", variant=variant, steps=steps,
+            work_dtype=work_dtype, ortho_precond=ortho_precond,
         )  # fmt: skip
         for it, o_mat in zip(chunk, batched.unbind(0), strict=True):
+            if rms_out is not None:
+                rms_out[id(it.param)] = float(o_mat.to(torch.float32).square().mean().sqrt().item())
             out[id(it.param)] = (o_mat.contiguous(), None)
     return out
 def global_grad_present_mask(local_has_grad: bool, p: torch.Tensor) -> bool:

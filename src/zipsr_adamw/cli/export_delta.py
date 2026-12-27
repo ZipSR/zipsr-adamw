@@ -6,6 +6,7 @@ import json
 import sys
 from collections.abc import Sequence
 _DELTA_FORMATS: tuple[str, ...] = (
+    "zdr2-safetensors",
     "peft-lora",
     "diffusers-lora",
     "comfyui-lora",
@@ -17,11 +18,16 @@ _COMFY_PREFIXES: tuple[str, ...] = ("flux", "flux2", "wan", "sdxl", "dit")
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="zipsr-export-delta",
-        description="Export or apply clean-room ZipSR checkpoint deltas (PEFT/Diffusers/ComfyUI LoRA, ULP-diff, BitDelta, LoRA+sparse).",
+        description="Export, apply, or swap clean-room ZipSR checkpoint deltas (default: zdr2-safetensors).",
     )
     p.add_argument(
         "--apply", action="store_true", help="Apply/merge an exported delta onto --base."
     )
+    p.add_argument(
+        "--swap", action="store_true", help="Swap --active-delta out and --next-delta in onto --base."
+    )
+    p.add_argument("--active-delta", default=None, help="Active delta path for --swap.")
+    p.add_argument("--next-delta", default=None, help="Next delta path for --swap.")
     p.add_argument(
         "--base", required=True, help="Base checkpoint path (dir, .safetensors, or .pt)."
     )
@@ -31,9 +37,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--format",
         dest="fmt",
-        default="peft-lora",
+        default="zdr2-safetensors",
         choices=list(_DELTA_FORMATS),
-        help="Delta export format (default: peft-lora).",
+        help="Delta export format (default: zdr2-safetensors).",
     )
     p.add_argument("--rank", type=int, default=64, help="LoRA / SVD rank (default: 64).")
     p.add_argument(
@@ -115,10 +121,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow unsafe weights_only=False loading for legacy .pt checkpoints.",
     )
     return p
+def _DictModule(sd: dict) -> object:
+    import torch.nn as nn
+    m = nn.Module()
+    for i, (_k, v) in enumerate(sd.items()):
+        setattr(m, f"_p{i}", nn.Parameter(v.detach().clone(), requires_grad=False))
+    m._key_map = {f"_p{i}": k for i, k in enumerate(sd.keys())}
+    orig = m.named_parameters
+    m.named_parameters = lambda *a, **kw: ((m._key_map[n], p) for n, p in orig(*a, **kw))  # type: ignore[method-assign]
+    return m
+def _run_swap_mode(args: argparse.Namespace) -> int:
+    from ..sync.checkpoint_io import _save_safetensors_file, load_state_dict_source
+    from ..sync.delta_artifact import swap_zipsr_delta
+    mod = _DictModule(load_state_dict_source(args.base, allow_unsafe_pickle=args.allow_unsafe_pickle))
+    rep = swap_zipsr_delta(mod, args.active_delta, args.next_delta, verify_base_hash=args.verify)
+    _save_safetensors_file({k: p.detach() for k, p in mod.named_parameters()}, args.out, metadata={"format": "pt"})  # type: ignore[attr-defined]
+    print(json.dumps({"command": "swap-delta", **rep, "out_path": str(args.out)}, indent=2))
+    return 0
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    from ..sync.checkpoint_delta import apply_delta, export_delta
+    if args.swap:
+        return _run_swap_mode(args)
+    from ..sync.delta_artifact import apply_delta, export_delta
     if args.apply:
         if not args.delta:
             parser.error("--delta is required when --apply is set.")

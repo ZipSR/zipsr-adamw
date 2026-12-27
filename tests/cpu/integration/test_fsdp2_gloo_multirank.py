@@ -169,3 +169,65 @@ def test_agc_row_shard0_invariance_even_and_uneven_zero_sync() -> None:
             cat_c = torch.cat([s0_c, s1_c], dim=0)
             assert torch.equal(full_c, cat_c), f"max_diff={(full_c - cat_c).abs().max()}"
             assert fin_full.dtype == torch.bool and fin0.dtype == torch.bool and fin1.dtype == torch.bool
+def _local_steps_zdr2_worker(rank: int, world_size: int, port: int, done_dir: str) -> None:
+    torch.set_num_threads(1)
+    from pathlib import Path
+    from zipsr_adamw.distributed import LocalStepsZDR2Wrapper
+    from zipsr_adamw.optim import ZipSRAdamW
+    os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        for sp_thr, expect_sp in ((1.0, True), (0.0, False)):
+            torch.manual_seed(0)
+            m = nn.Sequential(nn.Linear(32, 32, bias=True)).to(torch.bfloat16)
+            m.register_parameter("fp32_scale", nn.Parameter(torch.ones(32, dtype=torch.float32)))
+            opt = ZipSRAdamW(m, lr=2e-3, weight_decay=0.0, use_triton=False, warn_untagged_params=False)
+            wrap = LocalStepsZDR2Wrapper(m, opt, local_steps=4, outer_lr=0.7, outer_momentum=0.9, sparse_threshold=sp_thr, sync_seed=17)
+            for out_i in range(3):
+                for ls in range(4):
+                    torch.manual_seed(1000 * rank + 10 * out_i + ls)
+                    x = torch.randn(2, 32, dtype=torch.bfloat16)
+                    with wrap.sync_context():
+                        ((m[0](x).float() * m.fp32_scale).square().mean()).backward()
+                    wrap.step()
+                    opt.zero_grad()
+                if expect_sp:
+                    assert wrap.last_sync_report["sparse_params"] >= 1
+                else:
+                    assert wrap.last_sync_report["dense_params"] >= 1
+            for p in m.parameters():
+                p_ref = p.detach().clone()
+                dist.broadcast(p_ref, src=0)
+                assert torch.equal(p.detach().view(torch.uint8), p_ref.view(torch.uint8))
+            sd = wrap.state_dict()
+            wrap.load_state_dict(sd)
+            assert wrap.outer_step == 3 and wrap.local_step == 0
+        # Real FSDP2 Cut 2A on_step_post guard: stepped==0 no-op, stepped>0 dispatches has_nonfinite.
+        from torch.distributed.fsdp import fully_shard
+        from zipsr_adamw.core.runtime_hooks import ZipSRPlugin
+        from zipsr_adamw.distributed.fsdp2_controller import FSDP2StepInBackwardController
+        fm = nn.Linear(16, 16, bias=False).to(torch.bfloat16)
+        fully_shard(fm)
+        fopt = ZipSRAdamW(fm, lr=1e-3, use_triton=False, state_format="subclass", warn_untagged_params=False)
+        calls: list[tuple[int, bool]] = []
+        class _Plug(ZipSRPlugin):
+            name = "cut2a_obs"
+            def on_step_post(self, _o: Any, ctx: Any) -> None:
+                calls.append((int(ctx.step), bool(ctx.has_nonfinite)))
+        fopt.register_plugin(_Plug())
+        fctl = FSDP2StepInBackwardController(fm, fopt)
+        fctl._dispatch_post_optim_plugins(0, 0, [])
+        assert calls == []
+        fctl._dispatch_post_optim_plugins(2, 1, [])
+        assert len(calls) == 1 and calls[0][1] is True
+        (Path(done_dir) / f"ls_{rank}.ok").write_text("ok", encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+def test_s3_small_cluster_preset_and_local_steps_zdr2_gloo_2rank(tmp_path) -> None:
+    from zipsr_adamw import build_zipsr_preset
+    m = nn.Sequential(nn.Embedding(64, 16), nn.Linear(16, 16))
+    b = build_zipsr_preset(m, "small_cluster_fsdp2", use_triton=False)
+    assert b.optimizer.mode == "bf16_sr_noeco" and b.optimizer.emb_state_mode == "row_v_int8_m" and b.optimizer.state_format == "subclass"
+    mp.spawn(_local_steps_zdr2_worker, args=(2, _find_free_tcp_port(), str(tmp_path)), nprocs=2, join=True)
+    assert (tmp_path / "ls_0.ok").read_text(encoding="utf-8") == "ok"
+    assert (tmp_path / "ls_1.ok").read_text(encoding="utf-8") == "ok"

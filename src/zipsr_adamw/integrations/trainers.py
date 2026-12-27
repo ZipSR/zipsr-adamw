@@ -483,12 +483,69 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
             if in_window and progress_ok and lr_ok:
                 self.ema.update(step=step, progress=progress, lr=cur_lr, lr_max=lr_max)
         return control
+def attach_zipsr_fullft(
+    trainer: Any,
+    *,
+    vram_budget_gb: float | None = None,
+    preset: str = "sft_low_forget",
+    tail_switch: bool = True,
+    tail_switch_kwargs: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Attach `enable_fast_full_ft` (+ optional `ZipSRTailSwitchCallback`) to an HF/TRL Trainer."""
+    from ..runtime.presets import enable_fast_full_ft
+    args = getattr(trainer, "args", None)
+    lr = float(kwargs.pop("lr", getattr(args, "learning_rate", 1e-5)))
+    bundle = enable_fast_full_ft(trainer.model, lr=lr, preset=preset, vram_budget_gb=vram_budget_gb, **kwargs)
+    trainer.optimizer = bundle.optimizer
+    if bundle.chunked_ce_loss_fn is not None:
+        trainer.zipsr_chunked_ce_loss_fn = bundle.chunked_ce_loss_fn
+    if bundle.controller is not None:
+        trainer.zipsr_controller = bundle.controller
+    if tail_switch and callable(getattr(trainer, "add_callback", None)):
+        trainer.add_callback(ZipSRTailSwitchCallback(**dict(tail_switch_kwargs or {})))
+    trainer.zipsr_fast_ft_bundle = bundle
+    return bundle
+def build_llamafactory_zipsr_optimizer(
+    model: nn.Module,
+    training_args: Any | None = None,
+    **kwargs: Any,
+) -> ZipSRAdamW:
+    """Zero-dependency LLaMA-Factory optimizer factory delegating to `ZipSROptimizerFactory`."""
+    return ZipSROptimizerFactory(mode="bf16_sr_noeco", use_cautious=True, cautious_2d_only=True, emb_state_fp32=False, use_l1_lut=True, **kwargs)(model, training_args)
+def register_llamafactory_v1_plugin(registry: dict[str, Any] | None = None, *, name: str = "zipsr_adamw_4bit") -> dict[str, Any]:
+    """Register `ZipSROptimizerFactory` into a LLaMA-Factory optimizer registry dict."""
+    target = {} if registry is None else registry
+    target[name] = build_llamafactory_zipsr_optimizer
+    return target
+class ZipSRAxolotlPlugin:
+    """Zero-dependency Axolotl plugin hook exposing `ZipSROptimizerFactory` and chunked CE config."""
+    optimizer_name: str = "zipsr_adamw_4bit"
+    def __init__(self, **defaults: Any) -> None:
+        self.factory = ZipSROptimizerFactory(**defaults)
+    def get_optimizer_cls_and_kwargs(self, cfg: Any = None, model: nn.Module | None = None) -> tuple[Any, dict[str, Any]]:
+        kw = dict(self.factory._defaults)
+        if cfg is not None:
+            for src_k, dst_k in (("learning_rate", "lr"), ("weight_decay", "weight_decay"), ("gradient_accumulation_steps", "grad_accum")):
+                if (val := getattr(cfg, src_k, None)) is not None:
+                    kw.setdefault(dst_k, val)
+        return (self.factory(model, cfg, **kw) if model is not None else ZipSRAdamW), kw
+    def pre_model_load(self, cfg: Any) -> Any:
+        return cfg
+    def post_trainer_create(self, cfg: Any, trainer: Any) -> Any:
+        if getattr(cfg, "zipsr_vram_budget_gb", None) is not None:
+            attach_zipsr_fullft(trainer, vram_budget_gb=float(cfg.zipsr_vram_budget_gb))
+        return trainer
 __all__ = [
     "AccelerateZipSRBridge",
+    "ZipSRAxolotlPlugin",
     "ZipSROptimizerFactory",
     "ZipSRTailSwitchCallback",
     "ZipSRTrainerMixin",
+    "attach_zipsr_fullft",
+    "build_llamafactory_zipsr_optimizer",
     "compute_chunked_ce_loss",
     "make_zipsr_factory",
+    "register_llamafactory_v1_plugin",
     "resolve_base_and_lm_head",
 ]

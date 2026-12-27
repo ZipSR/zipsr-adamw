@@ -168,6 +168,21 @@ PRESET_CONFIGS: dict[str, dict[str, Any]] = {
         },
         "lr_rules": None,
     },
+    "small_cluster_fsdp2": {
+        "mode": "bf16_sr_noeco",
+        "use_cautious": False,
+        "cautious_2d_only": True,
+        "emb_state_mode": "row_v_int8_m",
+        "state_format": "subclass",
+        "weight_decay": 0.0,
+        "lr": 1e-4,
+        "conv_fp32_max_numel": 65536,
+        "enable_ema_default": False,
+        "ema_config": None,
+        "target_ema_config": None,
+        "enable_anchor_default": False,
+        "lr_rules": None,
+    },
     # Vals RSI Index Task-04 / Qwen3.6-35B-A3B anti-forgetting MoE post-training recipe:
     # bf16_int8_kahan + row_v_int8_m (248K vocab) + 3D/4D MoE lazy cold-expert skip +
     # NF4-block128 HostAnchorW0 (0.53 B/p host RAM, skip_cold_experts=True).
@@ -205,7 +220,7 @@ def resolve_domain_preset(preset: str) -> str:
         )
     return canon
 def _build_preset_kwargs(cfg: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
-    keys = ("mode", "use_cautious", "cautious_2d_only", "emb_state_mode", "conv_fp32_max_numel", "lr_rules", "weight_decay", "lr", "expert_chunked_3d", "lazy_expert_step")
+    keys = ("mode", "use_cautious", "cautious_2d_only", "emb_state_mode", "state_format", "conv_fp32_max_numel", "lr_rules", "weight_decay", "lr", "expert_chunked_3d", "lazy_expert_step")
     kw = {k: cfg[k] for k in keys if k in cfg}
     kw.update(overrides)
     kw["emb_state_mode"], _ = normalize_emb_state_mode(kw.get("emb_state_mode"), emb_state_fp32=bool(kw.get("emb_state_fp32", False)))
@@ -242,6 +257,7 @@ class FastFullFTBundle:
     liger_applied: bool
     packing_backend: PackingBackend
     estimated_vram_gb: float
+    chunked_ce_loss_fn: Callable[..., torch.Tensor] | None = None
     _detached: bool = field(default=False, init=False, repr=False)
     def detach(self) -> None:
         """Idempotently detach hooks and close owned host-memory handles (`RT2-06`/`RT2-07`)."""
@@ -449,14 +465,39 @@ def _resolve_ft_anchor_ema(pcfg: dict[str, Any], anchor_decay: float | None, anc
             m_anc.setdefault("anchor_decay", float(anchor_decay))
     m_ema = {**_DEFAULT_EMA_KWARGS, **(ema_kwargs or {})} if (use_ema or ema_kwargs is not None) else None
     return want_anc, anc_arg, m_anc, m_ema
-def _setup_paged_fast_ft(model: nn.Module, pcfg: dict[str, Any], consumer_vram_gb: float, lr: float, pin_memory: bool, gradient_checkpointing: bool, want_anc: bool, m_anc: dict[str, Any], m_ema: dict[str, Any] | None, kwargs: dict[str, Any]) -> tuple[Any, None, Any, Any, float]:
+def _model_param_split_counts(model: nn.Module, vocab_threshold: int = 32768) -> tuple[int, int, bool]:
+    emb_ids = {id(p) for m in model.modules() if isinstance(m, nn.Embedding) and int(m.num_embeddings) >= vocab_threshold for p in m.parameters(recurse=False)}
+    seen, n_trunk, n_emb = set(), 0, 0
+    for name, p in model.named_parameters(remove_duplicate=False):
+        if id(p) in seen:
+            continue
+        seen.add(id(p))
+        is_v = id(p) in emb_ids or (p.ndim == 2 and int(p.shape[0]) >= vocab_threshold and any(k in name.lower() for k in ("embed", "lm_head", "wte")))
+        n_emb, n_trunk = (n_emb + int(p.numel()), n_trunk) if is_v else (n_emb, n_trunk + int(p.numel()))
+    return n_trunk, n_emb, n_emb > 0
+def _select_resident_layers(model: nn.Module, eff_budget_gb: float, mode: str, n_trunk: int, n_emb: int, use_emb_rowv: bool) -> int | None:
+    from ..distributed.layer_pager_hooks import _discover_transformer_layers
+    bpp = _estimate_bytes_per_param(mode)
+    emb_bpp = 3.03 if use_emb_rowv else 14.0
+    m_base = (n_trunk * bpp + n_emb * emb_bpp) / float(1024**3)
+    m_avail = eff_budget_gb - max(2.5, 0.22 * eff_budget_gb)
+    if m_base <= m_avail:
+        return None
+    layers = _discover_transformer_layers(model, dedup=False)
+    if not layers:
+        return 0
+    per_layer = max(1e-6, (n_trunk * bpp / float(1024**3)) / float(len(layers)))
+    fixed = (n_emb * emb_bpp) / float(1024**3)
+    fit = int(max(0.0, (m_avail - fixed) // per_layer))
+    return min(max(0, fit), max(0, len(layers) - 1))
+def _setup_paged_fast_ft(model: nn.Module, pcfg: dict[str, Any], consumer_vram_gb: float, lr: float, pin_memory: bool, gradient_checkpointing: bool, want_anc: bool, m_anc: dict[str, Any], m_ema: dict[str, Any] | None, kwargs: dict[str, Any], *, step_in_backward: bool = False, resident_layer_count: int | None = None) -> tuple[Any, None, Any, Any, float]:
     pkw = dict(kwargs)
     pkw.setdefault("mode", pcfg.get("mode", "bf16_int8_kahan"))
     pkw.setdefault("emb_state_mode", pcfg.get("emb_state_mode", "row_v_int8_m"))
     pkw.setdefault("weight_decay", pcfg.get("weight_decay", 0.0))
     if gradient_checkpointing:
         pkw.setdefault("enable_hf_checkpointing", False)
-    opt = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=float(consumer_vram_gb), lr=lr, pin_memory=pin_memory, **pkw)
+    opt = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=float(consumer_vram_gb), lr=lr, pin_memory=pin_memory, step_in_backward=step_in_backward, resident_layer_count=resident_layer_count, **pkw)
     anc_obj = ema_obj = None
     if want_anc:
         from ..anchor import HostAnchorW0
@@ -468,56 +509,67 @@ def _setup_paged_fast_ft(model: nn.Module, pcfg: dict[str, Any], consumer_vram_g
     rep = opt.report_host_vs_device_bytes()
     max_lb = max((sum(int(hw.numel() * hw.element_size()) for p in rec.unique_params if (hw := opt.host_weights.get(p)) is not None) for rec in getattr(opt, "_layer_records", ())), default=0)
     return opt, None, anc_obj, ema_obj, float(int(rep["device_resident_bytes"]) + max_lb * opt.prefetch_depth) / float(1024**3)
-def _setup_resident_fast_ft(model: nn.Module, preset: str, lr: float, step_in_backward: bool, want_anc: bool, anc_arg: bool | None, m_anc: dict[str, Any], m_ema: dict[str, Any] | None, kwargs: dict[str, Any]) -> tuple[Any, Any, Any, Any, float]:
+def _setup_resident_fast_ft(model: nn.Module, preset: str, lr: float, step_in_backward: bool, want_anc: bool, anc_arg: bool | None, m_anc: dict[str, Any], m_ema: dict[str, Any] | None, kwargs: dict[str, Any], *, nonfinite_guard: str = "off") -> tuple[Any, Any, Any, Any, float]:
     bundle = build_zipsr_preset(model, preset, lr=lr, step_in_backward=step_in_backward, enable_ema=m_ema is not None, ema_kwargs=m_ema, enable_anchor=False if (step_in_backward and want_anc) else anc_arg, anchor_kwargs=m_anc if (want_anc and not step_in_backward and m_anc) else None, **kwargs)
     anc_obj, ema_obj = bundle.anchor, bundle.ema
     if step_in_backward and want_anc:
         from ..anchor import HostAnchorW0
         anc_obj = HostAnchorW0(model, **m_anc)
         bundle.optimizer.register_plugin(anc_obj)
+    if step_in_backward and nonfinite_guard != "off":
+        from .grad_pipeline import NonFiniteGradGuard
+        bundle.optimizer.register_plugin(NonFiniteGradGuard(step_in_backward_mode=nonfinite_guard))  # type: ignore[arg-type]
     if m_ema is not None and ema_obj is None:
         ema_obj = HostPolyakEMA(model, **m_ema)
     est = float(_dedup_param_count(model)) * _estimate_bytes_per_param(str(getattr(bundle.optimizer, "mode", kwargs.get("mode", "bf16_sr_noeco")))) / float(1024**3)
     return bundle.optimizer, bundle.controller, anc_obj, ema_obj, est
+def _apply_vram_budget_defaults(
+    model: nn.Module, eff_budget_gb: float, eff_kw: dict[str, Any], anchor_decay: float | None,
+    anchor_kwargs: dict[str, Any] | None, eff_gc: bool, eff_offload: bool, n_trunk: int, n_emb: int,
+) -> tuple[float | None, dict[str, Any] | None, int | None, bool, bool, bool]:
+    eff_kw.setdefault("mode", "bf16_sr_noeco")
+    if anchor_decay is None and anchor_kwargs is None:
+        anchor_decay = 0.01
+        anchor_kwargs = {"anchor_decay": 0.01, "pull_every": 16, "storage_dtype": ("nf4_block128" if eff_budget_gb <= 24.0 else "bf16")}
+    res_cnt = _select_resident_layers(model, eff_budget_gb, str(eff_kw["mode"]), n_trunk, n_emb, str(eff_kw.get("emb_state_mode", "row_v_int8_m")) == "row_v_int8_m")
+    m_base = (n_trunk * _estimate_bytes_per_param(str(eff_kw["mode"])) + n_emb * 3.03) / float(1024**3)
+    return anchor_decay, anchor_kwargs, res_cnt, (eff_gc or eff_budget_gb <= 24.0 or m_base > 0.65 * eff_budget_gb), (eff_offload or eff_budget_gb <= 16.0 or (res_cnt is not None and eff_budget_gb <= 24.0)), True
 def enable_fast_full_ft(
-    model: nn.Module,
-    *,
-    lr: float = 1e-5,
-    preset: str = "sft_low_forget",
-    use_liger: bool | str = True,
-    lm_head_backend: LMHeadBackend = "zipsr",
-    packing: str = "auto",
-    step_in_backward: bool = False,
-    activation_offload: bool = False,
-    activation_offload_min_bytes: int = 65536,
-    pin_memory: bool = True,
-    anchor_decay: float | None = None,
-    use_ema: bool = False,
-    consumer_vram_gb: float | None = None,
-    gradient_checkpointing: bool = False,
-    ema_kwargs: dict[str, Any] | None = None,
-    anchor_kwargs: dict[str, Any] | None = None,
-    **kwargs: Any,
+    model: nn.Module, *, lr: float = 1e-5, preset: str = "sft_low_forget", use_liger: bool | str = True,
+    lm_head_backend: LMHeadBackend = "zipsr", packing: str = "auto", step_in_backward: bool = False,
+    activation_offload: bool = False, activation_offload_min_bytes: int = 65536, pin_memory: bool = True,
+    anchor_decay: float | None = None, use_ema: bool = False, consumer_vram_gb: float | None = None,
+    gradient_checkpointing: bool = False, ema_kwargs: dict[str, Any] | None = None,
+    anchor_kwargs: dict[str, Any] | None = None, vram_budget_gb: float | None = None,
+    auto_emb_rowv: bool = True, auto_chunked_ce: bool = True,
+    nonfinite_guard: Literal["off", "per_tensor", "zdr2_rollback"] = "per_tensor", **kwargs: Any,
 ) -> FastFullFTBundle:
     """Configure a model for masterless fast full-parameter fine-tuning."""
-    if lm_head_backend not in _VALID_LM_HEAD_BACKENDS:
-        raise ValueError(f"Unsupported lm_head_backend={lm_head_backend!r}; expected one of {sorted(_VALID_LM_HEAD_BACKENDS)}.")
+    if lm_head_backend not in _VALID_LM_HEAD_BACKENDS or nonfinite_guard not in ("off", "per_tensor", "zdr2_rollback"):
+        raise ValueError(f"Invalid lm_head_backend={lm_head_backend!r} or nonfinite_guard={nonfinite_guard!r}.")
     if anchor_decay is not None and float(anchor_decay) < 0.0:
         raise ValueError(f"anchor_decay must be >= 0.0, got {anchor_decay}")
-    liger_applied = _try_apply_liger_kernel(model, use_liger=use_liger, lm_head_backend=lm_head_backend)
-    packing_backend = _probe_packing_backend(packing)
-    if gradient_checkpointing:
+    if vram_budget_gb is not None and consumer_vram_gb is not None and float(vram_budget_gb) != float(consumer_vram_gb):
+        raise ValueError(f"Conflicting vram_budget_gb={vram_budget_gb} vs consumer_vram_gb={consumer_vram_gb}.")
+    eff_budget_gb = float(vram_budget_gb) if vram_budget_gb is not None else (float(consumer_vram_gb) if consumer_vram_gb is not None else None)
+    eff_kw, res_cnt = dict(kwargs), None
+    n_trunk, n_emb, has_large_v = _model_param_split_counts(model)
+    if auto_emb_rowv and has_large_v and "emb_state_mode" not in eff_kw:
+        eff_kw["emb_state_mode"] = "row_v_int8_m"
+    eff_gc, eff_offload, eff_sib = bool(gradient_checkpointing), bool(activation_offload), bool(step_in_backward)
+    if vram_budget_gb is not None:
+        assert eff_budget_gb is not None
+        anchor_decay, anchor_kwargs, res_cnt, eff_gc, eff_offload, eff_sib = _apply_vram_budget_defaults(model, eff_budget_gb, eff_kw, anchor_decay, anchor_kwargs, eff_gc, eff_offload, n_trunk, n_emb)
+    if eff_gc:
         _enable_grad_checkpointing(model)
-    pcfg = PRESET_CONFIGS[resolve_domain_preset(preset)]
-    want_anc, anc_arg, m_anc, m_ema = _resolve_ft_anchor_ema(pcfg, anchor_decay, anchor_kwargs, use_ema, ema_kwargs)
-    if consumer_vram_gb is not None:
-        if step_in_backward:
-            raise ValueError("consumer_vram_gb cannot be combined with step_in_backward=True; LayerPagedZipSR uses deferred host-slab updates.")
-        opt, ctrl, anc, ema, est = _setup_paged_fast_ft(model, pcfg, consumer_vram_gb, lr, pin_memory, gradient_checkpointing, want_anc, m_anc, m_ema, kwargs)
+    anc_cfg = _resolve_ft_anchor_ema(PRESET_CONFIGS[resolve_domain_preset(preset)], anchor_decay, anchor_kwargs, use_ema, ema_kwargs)
+    if (consumer_vram_gb is not None) or (vram_budget_gb is not None and res_cnt is not None):
+        assert eff_budget_gb is not None
+        res = _setup_paged_fast_ft(model, PRESET_CONFIGS[resolve_domain_preset(preset)], eff_budget_gb, lr, pin_memory, eff_gc, anc_cfg[0], anc_cfg[2], anc_cfg[3], eff_kw, step_in_backward=eff_sib, resident_layer_count=res_cnt)
     else:
-        opt, ctrl, anc, ema, est = _setup_resident_fast_ft(model, preset, lr, step_in_backward, want_anc, anc_arg, m_anc, m_ema, kwargs)
-    offload_ctx = functools.partial(activation_offload_context, enabled=bool(activation_offload), pin_memory=bool(pin_memory), min_bytes=int(activation_offload_min_bytes), model=model)
-    return FastFullFTBundle(model, opt, ctrl, anc, ema, offload_ctx, liger_applied, packing_backend, est)
+        res = _setup_resident_fast_ft(model, preset, lr, eff_sib, anc_cfg[0], anc_cfg[1], anc_cfg[2], anc_cfg[3], eff_kw, nonfinite_guard=nonfinite_guard)
+    ce_fn = importlib.import_module("..losses.chunked_ce", __package__).chunked_linear_cross_entropy if (auto_chunked_ce and lm_head_backend == "zipsr") else None
+    return FastFullFTBundle(model, *res[:4], functools.partial(activation_offload_context, enabled=eff_offload, pin_memory=bool(pin_memory), min_bytes=int(activation_offload_min_bytes), model=model), _try_apply_liger_kernel(model, use_liger=use_liger, lm_head_backend=lm_head_backend), _probe_packing_backend(packing), res[4], chunked_ce_loss_fn=ce_fn)
 __all__ = [
     "FastFullFTBundle",
     "LMHeadBackend",

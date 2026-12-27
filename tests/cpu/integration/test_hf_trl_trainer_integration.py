@@ -287,3 +287,27 @@ def test_tail_switch_handles_unstepped_scheduler_attribute_error() -> None:
         lr_scheduler=_UnsteppedScheduler(),
     )
     assert opt.mode == "bf16_int8_kahan"
+def test_s4_attach_fullft_axolotl_and_llamafactory_hooks() -> None:
+    from zipsr_adamw.integrations import ZipSRAxolotlPlugin, attach_zipsr_fullft, build_llamafactory_zipsr_optimizer, register_llamafactory_v1_plugin
+    class _FakeTrainer:
+        def __init__(self) -> None:
+            self.model = nn.Sequential(nn.Embedding(32, 16), nn.Linear(16, 16))
+            self.args = type("A", (), {"learning_rate": 2e-5, "weight_decay": 0.01, "gradient_accumulation_steps": 2})()
+            self.optimizer = None
+            self.callbacks: list[Any] = []
+        def add_callback(self, cb: Any) -> None:
+            self.callbacks.append(cb)
+    tr = _FakeTrainer()
+    b = attach_zipsr_fullft(tr, vram_budget_gb=16.0, use_liger=False, pin_memory=False)
+    try:
+        assert tr.optimizer is b.optimizer and len(tr.callbacks) == 1
+        assert hasattr(tr, "zipsr_chunked_ce_loss_fn")
+    finally:
+        b.detach()
+    reg = register_llamafactory_v1_plugin()
+    assert "zipsr_adamw_4bit" in reg
+    opt_lf = build_llamafactory_zipsr_optimizer(nn.Linear(8, 8), tr.args, use_triton=False)
+    assert opt_lf.param_groups
+    ax = ZipSRAxolotlPlugin(use_triton=False)
+    opt_ax, kw = ax.get_optimizer_cls_and_kwargs(tr.args, nn.Linear(8, 8))
+    assert opt_ax.param_groups and kw["grad_accum"] == 2

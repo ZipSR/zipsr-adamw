@@ -261,11 +261,14 @@
     "ZipSRMuon",
     "ZipSRState4Bit",
     "__version__",
+    "apply_zipsr_delta",
     "build_zipsr_adamw",
     "build_zipsr_preset",
     "chunked_linear_cross_entropy",
     "enable_fast_full_ft",
-    "split_zipsr_param_groups"
+    "export_zipsr_delta",
+    "split_zipsr_param_groups",
+    "swap_zipsr_delta"
   ],
   "top_level_exports": {
     "HostAnchorW0": {
@@ -561,6 +564,18 @@
           "name": "promote_dtypes"
         },
         {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "step_in_backward"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "resident_layer_count"
+        },
+        {
           "default_canonical": null,
           "has_default": false,
           "kind": "VAR_KEYWORD",
@@ -805,6 +820,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "max_ortho_batch"
+        },
+        {
+          "default_canonical": "'none'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_precond"
         }
       ]
     },
@@ -1447,6 +1468,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "max_ortho_batch"
+        },
+        {
+          "default_canonical": "'none'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_precond"
         }
       ]
     },
@@ -1496,6 +1523,48 @@
       "defining_module": "zipsr_adamw",
       "kind": "constant",
       "params": []
+    },
+    "apply_zipsr_delta": {
+      "defining_module": "zipsr_adamw.sync.delta_artifact",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model_or_state"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "delta_path"
+        },
+        {
+          "default_canonical": "1.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "alpha"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "inplace"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "verify_base_hash"
+        },
+        {
+          "default_canonical": "'linear'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "wise_ft_mode"
+        }
+      ]
     },
     "build_zipsr_adamw": {
       "defining_module": "zipsr_adamw.runtime.builder",
@@ -2174,10 +2243,100 @@
           "name": "anchor_kwargs"
         },
         {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "vram_budget_gb"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "auto_emb_rowv"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "auto_chunked_ce"
+        },
+        {
+          "default_canonical": "'per_tensor'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "nonfinite_guard"
+        },
+        {
           "default_canonical": null,
           "has_default": false,
           "kind": "VAR_KEYWORD",
           "name": "kwargs"
+        }
+      ]
+    },
+    "export_zipsr_delta": {
+      "defining_module": "zipsr_adamw.sync.delta_artifact",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "base_source"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "ft_source"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "out_path"
+        },
+        {
+          "default_canonical": "'zdr2_exact'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "mode"
+        },
+        {
+          "default_canonical": "1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "min_ulp"
+        },
+        {
+          "default_canonical": "128",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "block_size"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "topk_block_frac"
+        },
+        {
+          "default_canonical": "0.35",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sparse_density_threshold"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "include_non_bf16"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "metadata"
         }
       ]
     },
@@ -2310,6 +2469,36 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "fp32_guard_action"
+        }
+      ]
+    },
+    "swap_zipsr_delta": {
+      "defining_module": "zipsr_adamw.sync.delta_artifact",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "model"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "active_delta_path"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "next_delta_path"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "verify_base_hash"
         }
       ]
     }

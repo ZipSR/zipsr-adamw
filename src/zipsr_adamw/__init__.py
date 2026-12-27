@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from .runtime.ema import HostPolyakEMA as HostPolyakEMA
     from .runtime.presets import build_zipsr_preset as build_zipsr_preset
     from .runtime.presets import enable_fast_full_ft as enable_fast_full_ft
+    from .sync.delta_artifact import apply_zipsr_delta as apply_zipsr_delta
+    from .sync.delta_artifact import export_zipsr_delta as export_zipsr_delta
+    from .sync.delta_artifact import swap_zipsr_delta as swap_zipsr_delta
 __version__ = "0.2.9"
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "HostAnchorW0": (".anchor", "HostAnchorW0"),
@@ -33,11 +36,14 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "ZipSRMonitor": (".monitor", "ZipSRMonitor"),
     "ZipSRMuon": (".integrations.muon", "MuonWithZipSRAux"),
     "ZipSRState4Bit": (".core.state_subclass", "ZipSRState4Bit"),
+    "apply_zipsr_delta": (".sync.delta_artifact", "apply_zipsr_delta"),
     "build_zipsr_adamw": (".runtime.builder", "build_zipsr_adamw"),
     "build_zipsr_preset": (".runtime.presets", "build_zipsr_preset"),
     "chunked_linear_cross_entropy": (".losses", "chunked_linear_cross_entropy"),
     "enable_fast_full_ft": (".runtime.presets", "enable_fast_full_ft"),
+    "export_zipsr_delta": (".sync.delta_artifact", "export_zipsr_delta"),
     "split_zipsr_param_groups": (".grouping", "split_zipsr_param_groups"),
+    "swap_zipsr_delta": (".sync.delta_artifact", "swap_zipsr_delta"),
 }
 _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "ADAMW4BIT_BLOCK_SIZE": (".quant", "ADAMW4BIT_BLOCK_SIZE"),

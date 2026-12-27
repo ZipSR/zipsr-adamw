@@ -114,6 +114,18 @@ def _compute_host_state_bytes(host_state: dict[Any, Any], host_weights: dict[Any
     return tot, paged
 class LayerPagedZipSR(torch.optim.Optimizer):
     """Stream transformer layers from 4KB-aligned host slabs with ZipSR masterless BF16 +..."""
+    def _resolve_layers(self, model: nn.Module, layers: Sequence[nn.Module] | None, resident_layer_count: int | None) -> tuple[int, list[nn.Module], list[nn.Module]]:
+        if resident_layer_count is not None and int(resident_layer_count) < 0:
+            raise ValueError(f"resident_layer_count must be >= 0, got {resident_layer_count}")
+        if layers is not None:
+            raw_layers = list(layers)
+            if not raw_layers or not all(isinstance(m, nn.Module) for m in raw_layers):
+                raise ValueError("layers must be a non-empty sequence of nn.Module objects")
+        else:
+            raw_layers = _discover_transformer_layers(model, dedup=False)
+        res_cnt = 0 if resident_layer_count is None else min(int(resident_layer_count), len(raw_layers))
+        paged_raw = raw_layers[res_cnt:] if res_cnt > 0 else raw_layers
+        return res_cnt, paged_raw, (_dedup_layers(paged_raw) if paged_raw else [])
     def __init__(
         self,
         model: nn.Module,
@@ -132,47 +144,31 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         emb_state_fp32: bool = True,
         emb_state_mode: str | None = None,
         promote_dtypes: bool = True,
+        step_in_backward: bool = False,
+        resident_layer_count: int | None = None,
         **optimizer_kwargs: Any,
     ) -> None:
         _assert_no_ddp(model)
         if int(prefetch_depth) < 1:
             raise ValueError(f"prefetch_depth must be >= 1, got {prefetch_depth}")
-        if layers is not None:
-            raw_layers = list(layers)
-            if not raw_layers or not all(isinstance(m, nn.Module) for m in raw_layers):
-                raise ValueError("layers must be a non-empty sequence of nn.Module objects")
-        else:
-            raw_layers = _discover_transformer_layers(model, dedup=False)
-        layer_list = _dedup_layers(raw_layers)
-        self.model = model
-        self.use_pin_memory = bool(pin_memory)
-        self.prefetch_depth = max(1, int(prefetch_depth))
-        self.min_numel = int(min_numel)
-        self.demote_to_bf16 = bool(demote_to_bf16)
-        self.auto_checkpoint = bool(auto_checkpoint)
+        res_cnt, paged_raw, layer_list = self._resolve_layers(model, layers, resident_layer_count)
+        self.model, self.use_pin_memory = model, bool(pin_memory)
+        self.prefetch_depth, self.min_numel = max(1, int(prefetch_depth)), int(min_numel)
+        self.demote_to_bf16, self.auto_checkpoint = bool(demote_to_bf16), bool(auto_checkpoint)
+        self.step_in_backward, self.resident_layer_count = bool(step_in_backward), res_cnt
         self._slab_pool = _AlignedSlabPool(prefetch_depth=max(2, self.prefetch_depth))
         self._copy_streams: dict[tuple[str, int], list[Any]] = {}
-        quant_groups, fp32_groups, _emb_ids, _norm_ids = split_zipsr_param_groups(
-            model,
-            lr=lr,
-            weight_decay=weight_decay,
-            betas=betas,
-            eps=eps,
-            promote_embeddings=True,
-            promote_norms=True,
-            promote_dtypes=promote_dtypes,
-            emb_state_fp32=emb_state_fp32,
-            emb_state_mode=emb_state_mode,
-        )
-        all_groups = [*quant_groups, *fp32_groups]
+        q_g, f_g, _, _ = split_zipsr_param_groups(model, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, promote_embeddings=True, promote_norms=True, promote_dtypes=promote_dtypes, emb_state_fp32=emb_state_fp32, emb_state_mode=emb_state_mode)
         if emb_state_mode is not None:
             optimizer_kwargs["emb_state_mode"] = emb_state_mode
         optimizer_kwargs.setdefault("min_numel", self.min_numel)
         optimizer_kwargs.setdefault("use_triton", True)
-        self.base_optimizer = ZipSRAdamW(all_groups, mode=mode, **optimizer_kwargs)
+        self.base_optimizer = ZipSRAdamW([*q_g, *f_g], mode=mode, **optimizer_kwargs)
         self._init_pager_registries()
-        self._attach_layers(layer_list, _collect_eligible_paged_ids(model, raw_layers, self.base_optimizer.param_groups, self.min_numel))
+        self._attach_layers(layer_list, _collect_eligible_paged_ids(model, paged_raw, self.base_optimizer.param_groups, self.min_numel))
         self.base_optimizer._rebuild_param_index_cache()
+        if self.step_in_backward:
+            self._install_resident_sib_hooks()
         set_layer_pager(model, self)
     def _init_pager_registries(self) -> None:
         self._optimizer_step_pre_hooks: OrderedDict[int, Any] = OrderedDict()
@@ -191,7 +187,46 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         self._ckpt_layers, self._fwd_seen_layers, self._active_fwd_tokens, self._unckpt_fwd_layers = set(), set(), set(), set()
         self._next_fwd_tok = self.max_pinned_layers_seen = self.bwd_pin_hits = 0
         self.bytes_transferred_h2d = self.bytes_transferred_d2h = 0
-        self._layer_records, self._warned_unckpt, self._detached = [], False, False
+        self._layer_records, self._resident_hook_handles, self._warned_unckpt, self._detached = [], [], False, False
+    def _find_param_slot(self, p: nn.Parameter) -> tuple[dict[str, Any], int, int] | None:
+        g_idx = 0
+        for grp in self.base_optimizer.param_groups:
+            for l_idx, q in enumerate(grp["params"]):
+                if q is p:
+                    return grp, l_idx, g_idx
+                g_idx += 1
+        return None
+    def _try_sib_paged_step(self, p: nn.Parameter) -> None:
+        g_host = self._pending_grads.pop(p, None)
+        if g_host is None or p not in self.host_weights or self._detached:
+            return
+        found = self._find_param_slot(p)
+        if found is None:
+            return
+        grp, l_idx, g_idx = found
+        lr_f = float(grp["lr"].item() if isinstance(grp["lr"], torch.Tensor) else grp["lr"])
+        if lr_f != 0.0 or float(grp["weight_decay"]) != 0.0:
+            self._step_paged_param(p, g_host, grp, l_idx, g_idx, lr_scale=None, scale_val=1.0)
+    def _install_resident_sib_hooks(self) -> None:
+        g_idx = 0
+        for grp in self.base_optimizer.param_groups:
+            for l_idx, p in enumerate(grp["params"]):
+                cur_g = g_idx
+                g_idx += 1
+                if p in self.host_weights or not p.requires_grad or not hasattr(p, "register_post_accumulate_grad_hook"):
+                    continue
+                def _res_hook(t: torch.Tensor, _p: nn.Parameter = p, _g: dict[str, Any] = grp, _li: int = l_idx, _gi: int = cur_g) -> None:
+                    if t.grad is None or self._detached:
+                        return
+                    from .layer_pager_hooks import _is_inside_checkpoint_recompute
+                    if _is_inside_checkpoint_recompute():
+                        return
+                    lr_r = _g["lr"]
+                    lr_f = float(lr_r.item() if isinstance(lr_r, torch.Tensor) else lr_r)
+                    if lr_f != 0.0 or float(_g["weight_decay"]) != 0.0:
+                        self._step_resident_param(_p, _g, _li, _gi, lr_scale=None)
+                    t.grad = None
+                self._resident_hook_handles.append(p.register_post_accumulate_grad_hook(_res_hook))
     @classmethod
     def for_consumer_gpu(
         cls, model: nn.Module, *, vram_gb: float = 24.0, lr: float = 1e-5, weight_decay: float = 0.0,
@@ -509,6 +544,9 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 self.base_optimizer._mt_cache.clear()
                 clear_layer_pager(self.model, expected=self)
     def _unwrap_and_restore_records(self) -> None:
+        for h in self._resident_hook_handles:
+            h.remove()
+        self._resident_hook_handles.clear()
         for rec in reversed(self._layer_records):
             rec.module.forward = rec.orig_forward
             for h in (rec.sd_hook_handle, rec.ld_hook_handle, rec.ld_post_hook_handle, *rec.grad_hook_handles):

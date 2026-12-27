@@ -419,6 +419,8 @@ def _register_layer_hooks(pager: Any, rec: _PagedLayerRecord) -> None:
             assert acc is not None
             pager._pending_grads[p_sent] = acc
         p_sent.grad = None
+        if getattr(pager, "step_in_backward", False) and not _is_inside_checkpoint_recompute():
+            pager._try_sib_paged_step(p_sent)
     rec.sd_hook_handle = rec.module._register_state_dict_hook(_sd_hook)
     rec.ld_hook_handle = rec.module._register_load_state_dict_pre_hook(_ld_pre_hook)
     rec.ld_post_hook_handle = rec.module.register_load_state_dict_post_hook(_ld_post_hook)

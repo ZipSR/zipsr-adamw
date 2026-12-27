@@ -1,6 +1,7 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Drop-in Muon + `ZipSRAdamW` auxiliary optimizer wrapper."""
 from __future__ import annotations
+import math
 import warnings
 import copy
 from collections import defaultdict
@@ -18,7 +19,7 @@ from ..core.grouping_policy import (
 )
 from ..core.primitives import unwrap_local as _unwrap_local
 from .muon_int8_triton import MUON_INT8_BLOCK_SIZE, decode_e8m0_to_f32, encode_f32_to_e8m0
-from .muon_ortho import wrap_normuon_v_dtensor
+from .muon_ortho import batched_polar_express_3d, wrap_normuon_v_dtensor
 from ..grouping import (
     _DIRECT_EMBED_PARAM_TOKENS,
     _EMBED_NAME_TOKENS,
@@ -33,7 +34,19 @@ from ..grouping import (
 _VALID_MUON_MOMENTUM_MODES: tuple[str, ...] = ("fp32", "int8_block128")
 _VALID_MUON_WEIGHT_MODES: tuple[str, ...] = ("fp32", "bf16_sr")
 _VALID_MUON_SCALE_DTYPES: tuple[str, ...] = ("fp32", "e8m0")
-_VALID_MUON_ADJUST_LR_MODES: tuple[str, ...] = ("match_shape", "moonlight", "none")
+_VALID_MUON_ADJUST_LR_MODES: tuple[str, ...] = ("match_shape", "moonlight", "none", "rms_matched")
+_VALID_MUON_ORTHO_PRECONDS: tuple[str, ...] = ("none", "aurora_diag")
+# Bounded RMS-matched LR anchored to Moonlight (Liu et al., arXiv:2502.16982v1, Section 2.2):
+# full-rank semi-orthogonal outputs satisfy 0.2 / rms(O) == 0.2 * sqrt(max(M, N)).
+MUON_RMS_MATCHED_TARGET_RMS: float = 0.2
+MUON_RMS_MATCHED_MAX_GAIN_MULT: float = 1.50
+MUON_RMS_MATCHED_MIN_RMS: float = 1e-8
+def _resolve_rms_matched_eff_lr(lr: float, rows: int, cols: int, rms_val: float) -> float:
+    """Compute bounded RMS-matched eff_lr, anchored to Moonlight (arXiv:2502.16982v1 Sec 2.2)."""
+    if not math.isfinite(rms_val) or rms_val <= MUON_RMS_MATCHED_MIN_RMS:
+        return 0.0
+    moonlight_gain = MUON_RMS_MATCHED_TARGET_RMS * math.sqrt(float(max(1, rows, cols)))
+    return float(lr) * min(MUON_RMS_MATCHED_TARGET_RMS / rms_val, MUON_RMS_MATCHED_MAX_GAIN_MULT * moonlight_gain)
 def _wrap_row_state_dtensor(
     local_t: torch.Tensor,
     p: torch.Tensor,
@@ -72,12 +85,19 @@ def _wrap_row_state_dtensor(
         shape=g_shape,
         stride=g_stride,
     ).to(p.device)
+def _run_ns5_ortho(mat: torch.Tensor, ns_steps: int, compute_dtype: torch.dtype | None, ortho_precond: str) -> torch.Tensor:
+    if ortho_precond == "aurora_diag":
+        w_dt = compute_dtype if compute_dtype is not None else (torch.bfloat16 if mat.dtype == torch.bfloat16 else torch.float32)
+        return batched_polar_express_3d(mat.unsqueeze(0), ortho_method="ns5", steps=ns_steps, work_dtype=w_dt, ortho_precond=ortho_precond).squeeze(0)
+    return newton_schulz_5(mat, steps=ns_steps, compute_dtype=compute_dtype)
 def _all_gather_and_ortho(
     upd_local: torch.Tensor,
     p: torch.Tensor,
     ns_steps: int,
     *,
     compute_dtype: torch.dtype | None = None,
+    ortho_precond: str = "none",
+    rms_out: dict[int, float] | None = None,
 ) -> torch.Tensor:
     """Compute global Newton-Schulz orthogonalization for plain or sharded `DTensor` params."""
     if hasattr(p, "device_mesh") and hasattr(p, "placements"):
@@ -88,26 +108,22 @@ def _all_gather_and_ortho(
             g_shape = torch.Size(tuple(int(d) for d in p.shape))
             g_stride = (max(1, int(g_shape[1])), 1)
             upd_dt = DTensor.from_local(
-                upd_local.contiguous(),
-                device_mesh=mesh,
-                placements=placements,
-                run_check=False,
-                shape=g_shape,
-                stride=g_stride,
+                upd_local.contiguous(), device_mesh=mesh, placements=placements,
+                run_check=False, shape=g_shape, stride=g_stride,
             )
-            full_upd = upd_dt.full_tensor()
-            full_ortho = newton_schulz_5(full_upd, steps=ns_steps, compute_dtype=compute_dtype)
+            full_ortho = _run_ns5_ortho(upd_dt.full_tensor(), ns_steps, compute_dtype, ortho_precond)
+            if rms_out is not None:
+                rms_out[id(p)] = float(full_ortho.to(torch.float32).square().mean().sqrt().item())
             rep = [Replicate() for _ in placements]
             ortho_dt = DTensor.from_local(
-                full_ortho.contiguous(),
-                device_mesh=mesh,
-                placements=rep,
-                run_check=False,
-                shape=g_shape,
-                stride=g_stride,
+                full_ortho.contiguous(), device_mesh=mesh, placements=rep,
+                run_check=False, shape=g_shape, stride=g_stride,
             ).redistribute(mesh, placements)
             return ortho_dt.to_local().contiguous()
-    return newton_schulz_5(upd_local, steps=ns_steps, compute_dtype=compute_dtype)
+    ortho = _run_ns5_ortho(upd_local, ns_steps, compute_dtype, ortho_precond)
+    if rms_out is not None:
+        rms_out[id(p)] = float(ortho.to(torch.float32).square().mean().sqrt().item())
+    return ortho
 class _MuonLiveStateDict(defaultdict[torch.Tensor, Any]):
     """Persistent `defaultdict` backing `MuonWithZipSRAux.state` so external writes survive."""
     def __init__(self, owner: Any) -> None:

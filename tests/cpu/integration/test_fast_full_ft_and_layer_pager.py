@@ -340,3 +340,40 @@ def test_layer_paged_for_consumer_gpu_presets_and_meminfo_guard(tmp_path: Path) 
 
     with pytest.raises(ValueError, match="vram_gb"):
         LayerPagedZipSR.for_consumer_gpu(_TinyLM(), vram_gb=0.0, check_host_ram=False)
+def test_s1_vram_budget_auto_emb_rowv_chunked_ce_and_conflict() -> None:
+    class _BigVocabTiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(32768, 8)
+            self.layers = nn.ModuleList([nn.Linear(8, 8, bias=False)])
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.layers[0](self.emb(x))
+    m = _BigVocabTiny().to(torch.bfloat16)
+    with pytest.raises(ValueError, match="Conflicting"):
+        enable_fast_full_ft(m, vram_budget_gb=16.0, consumer_vram_gb=24.0, use_liger=False)
+    b = enable_fast_full_ft(m, vram_budget_gb=16.0, use_liger=False, pin_memory=False)
+    try:
+        assert b.chunked_ce_loss_fn is not None and b.anchor is not None and b.controller is not None
+        assert b.anchor.storage_dtype == "nf4_block128" and b.controller.step_in_backward is True
+        assert getattr(b.optimizer, "emb_state_mode", None) == "row_v_int8_m"
+        assert getattr(b.optimizer, "mode", None) == "bf16_sr_noeco"
+    finally:
+        b.detach()
+def test_s1_layer_paged_sib_resident_split() -> None:
+    torch.manual_seed(5)
+    m = _TinyLM(vocab=64, d=64, n_layers=3).to(torch.bfloat16)
+    opt = LayerPagedZipSR(m, lr=1e-3, weight_decay=0.0, pin_memory=False, step_in_backward=True, resident_layer_count=1, min_numel=64, use_triton=False)
+    try:
+        assert opt.resident_layer_count == 1 and len(opt._layer_records) == 2
+        w_res0 = m.layers[0].proj_in.weight.detach().clone()
+        paged_p = opt._layer_records[0].unique_params[0]
+        w_pg0 = opt.host_weights[paged_p].detach().clone()
+        x = torch.randint(0, 64, (2, 4))
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            m(x).float().square().mean().backward()
+        opt.step()
+        assert not torch.equal(m.layers[0].proj_in.weight.detach(), w_res0)
+        assert not torch.equal(opt.host_weights[paged_p].detach(), w_pg0)
+        assert torch.isfinite(m.layers[0].proj_in.weight).all() and torch.isfinite(opt.host_weights[paged_p]).all()
+    finally:
+        opt.detach_layer_hooks()

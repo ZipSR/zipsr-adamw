@@ -14,6 +14,7 @@ from ..core.primitives import (
     DELTA_MODE_SIGNED_ULP_MOD16,
     derive_hsdp_sr_seed,
     extract_dtensor_shard_coord,
+    is_xla_device,
 )
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.runtime_hooks import get_param_name
@@ -34,6 +35,8 @@ from ..quant import DEFAULT_PHILOX_ROUNDS
 from .muon_ops import convert_loaded_muon_entry
 from .muon_ops import (
     _VALID_MUON_ADJUST_LR_MODES as _VALID_MUON_ADJUST_LR_MODES,
+    _VALID_MUON_ORTHO_PRECONDS as _VALID_MUON_ORTHO_PRECONDS,
+    _resolve_rms_matched_eff_lr,
 )
 from .muon_ops import (
     _VALID_MUON_MOMENTUM_MODES as _VALID_MUON_MOMENTUM_MODES,
@@ -77,10 +80,12 @@ from .muon_ortho import (
 def _validate_muon_init_modes(
     ortho_method: str, polar_express_variant: str, normuon_dtype: str, normuon_beta2: float,
     normuon_eps: float, ortho_work_dtype: str, muon_momentum_mode: str, muon_weight_mode: str,
-    muon_scale_dtype: str, adjust_lr: bool, muon_adjust_lr_mode: str | None,
+    muon_scale_dtype: str, adjust_lr: bool, muon_adjust_lr_mode: str | None, ortho_precond: str = "none",
 ) -> tuple[torch.dtype, str]:
     if ortho_method not in ("ns5", "polar_express"):
         raise ValueError(f"Unsupported ortho_method={ortho_method!r}")
+    if ortho_precond not in _VALID_MUON_ORTHO_PRECONDS:
+        raise ValueError(f"Unsupported ortho_precond={ortho_precond!r}; expected one of {_VALID_MUON_ORTHO_PRECONDS}")
     if polar_express_variant not in POLAR_EXPRESS_COEFFS:
         raise ValueError(f"Unsupported polar_express_variant={polar_express_variant!r}")
     if normuon_dtype not in ("float32", "bfloat16"):
@@ -143,7 +148,7 @@ class MuonWithZipSRAux(Optimizer):
         muon_momentum_mode: Literal["fp32", "int8_block128"] = "fp32",
         muon_weight_mode: Literal["fp32", "bf16_sr"] = "fp32",
         muon_scale_dtype: Literal["fp32", "e8m0"] = "fp32",
-        muon_adjust_lr_mode: Literal["match_shape", "moonlight", "none"] | None = None,
+        muon_adjust_lr_mode: Literal["match_shape", "moonlight", "none", "rms_matched"] | None = None,
         global_seed: int = 0, philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
         promote_embeddings: bool = True, promote_norms: bool = True, promote_dtypes: bool = True,
         exempt_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
@@ -158,8 +163,9 @@ class MuonWithZipSRAux(Optimizer):
         ortho_work_dtype: Literal["bfloat16", "float32"] = "bfloat16",
         max_ortho_bucket_bytes: int = DEFAULT_MAX_BUCKET_BYTES,
         max_ortho_batch: int = DEFAULT_MAX_BUCKET_BATCH,
+        ortho_precond: Literal["none", "aurora_diag"] = "none",
     ) -> None:
-        eff_ortho_dt, eff_adj = _validate_muon_init_modes(ortho_method, polar_express_variant, normuon_dtype, normuon_beta2, normuon_eps, ortho_work_dtype, muon_momentum_mode, muon_weight_mode, muon_scale_dtype, adjust_lr, muon_adjust_lr_mode)
+        eff_ortho_dt, eff_adj = _validate_muon_init_modes(ortho_method, polar_express_variant, normuon_dtype, normuon_beta2, normuon_eps, ortho_work_dtype, muon_momentum_mode, muon_weight_mode, muon_scale_dtype, adjust_lr, muon_adjust_lr_mode, ortho_precond)
         muon_groups, aux_groups, emb_ids, norm_ids = split_muon_and_zipsr_param_groups(
             model, muon_lr=muon_lr, aux_lr=aux_lr, weight_decay=weight_decay, aux_weight_decay=aux_weight_decay,
             betas=betas, eps=eps, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps,
@@ -175,6 +181,7 @@ class MuonWithZipSRAux(Optimizer):
         self.normuon_dtype = torch.float32 if normuon_dtype == "float32" else torch.bfloat16
         self.normuon_dtype_name, self.cwd_2d_only, self.ortho_work_dtype = str(normuon_dtype), bool(cwd_2d_only), eff_ortho_dt
         self.max_ortho_bucket_bytes, self.max_ortho_batch = int(max_ortho_bucket_bytes), int(max_ortho_batch)
+        self.ortho_precond = str(ortho_precond)
         self._delta_attachments: dict[int, tuple[DeltaBuffers, int]] = {}
         self._global_seed, self._philox_rounds = int(global_seed), int(philox_rounds)
         self._aux_lr = float(aux_lr)
@@ -276,11 +283,24 @@ class MuonWithZipSRAux(Optimizer):
             self._zero_builtin_muon_grads(set_to_none)
         if self.aux_optimizer is not None:
             self.aux_optimizer.zero_grad(set_to_none=set_to_none)
+    def _resolve_sr_seed_and_step(self, p: torch.Tensor, p_loc: torch.Tensor, p_name: str, step_num: int) -> tuple[int, int | torch.Tensor]:
+        coords = extract_dtensor_shard_coord(p)
+        if is_xla_device(p_loc.device):
+            st = self.muon_state.setdefault(p, {})
+            step_t = st.get("xla_sr_step")
+            if not isinstance(step_t, torch.Tensor):
+                step_t = torch.zeros((), dtype=torch.float32, device=p_loc.device)
+                st["xla_sr_step"] = step_t
+            step_t.add_(1.0)
+            st["step"] = step_t
+            return derive_hsdp_sr_seed(self._global_seed, 0, p_name, coords), step_t
+        return derive_hsdp_sr_seed(self._global_seed, step_num, p_name, coords), step_num
     def _compute_eff_lr(self, lr: float, rows: int, cols: int) -> float:
         if self.muon_adjust_lr_mode == "match_shape":
             return lr * math.sqrt(max(1.0, float(rows) / float(max(1, cols))))
         if self.muon_adjust_lr_mode == "moonlight":
             return lr * 0.2 * math.sqrt(float(max(rows, cols)))
+        # "rms_matched" resolves post-ortho using global rms(full_o); placeholder lr here.
         return lr
     def attach_delta_buffers(
         self,
@@ -310,6 +330,8 @@ class MuonWithZipSRAux(Optimizer):
             meta["polar_express_variant"] = self.polar_express_variant
             meta["use_normuon"] = self.use_normuon
             meta["cwd_2d_only"] = self.cwd_2d_only
+        if self.ortho_precond != "none":
+            meta["ortho_precond"] = self.ortho_precond
         return meta
     def _validate_muon_meta(self, meta: Any) -> None:
         if not isinstance(meta, dict):
@@ -320,6 +342,7 @@ class MuonWithZipSRAux(Optimizer):
         filled.setdefault("polar_express_variant", "nanochat_prebaked_1p02")
         filled.setdefault("use_normuon", False)
         filled.setdefault("cwd_2d_only", False)
+        filled.setdefault("ortho_precond", "none")
         expected = {
             "muon_momentum_mode": self.muon_momentum_mode,
             "muon_weight_mode": self.muon_weight_mode,
@@ -329,6 +352,7 @@ class MuonWithZipSRAux(Optimizer):
             "polar_express_variant": self.polar_express_variant,
             "use_normuon": self.use_normuon,
             "cwd_2d_only": self.cwd_2d_only,
+            "ortho_precond": self.ortho_precond,
         }
         for k, exp_v in expected.items():
             if k not in filled or filled[k] != exp_v:
@@ -340,15 +364,22 @@ class MuonWithZipSRAux(Optimizer):
         """Run 3D batched Polar Express (global-shape buckets) or NS-5, then post-ortho NorMuon."""
         if not entries:
             return []
-        pe_map = ortho_batch_polar_express([(e[2], e[4]) for e in entries], variant=self.polar_express_variant, steps=int(entries[0][0].get("ns_steps", 5)), work_dtype=self.ortho_work_dtype, use_normuon=self.use_normuon, max_bucket_bytes=self.max_ortho_bucket_bytes, max_batch=self.max_ortho_batch) if self.ortho_method == "polar_express" else None  # fmt: skip
-        return [self._finish_ortho_entry(e, pe_map) for e in entries]
-    def _finish_ortho_entry(self, entry: Any, pe_map: dict[int, Any] | None) -> Any:
+        rms_out: dict[int, float] | None = {} if self.muon_adjust_lr_mode == "rms_matched" else None
+        pe_map = ortho_batch_polar_express([(e[2], e[4]) for e in entries], variant=self.polar_express_variant, steps=int(entries[0][0].get("ns_steps", 5)), work_dtype=self.ortho_work_dtype, use_normuon=self.use_normuon, max_bucket_bytes=self.max_ortho_bucket_bytes, max_batch=self.max_ortho_batch, ortho_precond=self.ortho_precond, rms_out=rms_out) if self.ortho_method == "polar_express" else None  # fmt: skip
+        return [self._finish_ortho_entry(e, pe_map, rms_out) for e in entries]
+    def _finish_ortho_entry(self, entry: Any, pe_map: dict[int, Any] | None, rms_out: dict[int, float] | None = None) -> Any:
         p = entry[2]
-        o_t, vm = pe_map[id(p)] if pe_map is not None else (_all_gather_and_ortho(entry[4], p, int(entry[0].get("ns_steps", 5))), None)  # fmt: skip
+        o_t, vm = pe_map[id(p)] if pe_map is not None else (_all_gather_and_ortho(entry[4], p, int(entry[0].get("ns_steps", 5)), ortho_precond=self.ortho_precond, rms_out=rms_out), None)  # fmt: skip
         if self.use_normuon:
             o_t, v_new = apply_normuon_post_ortho_local(o_t, self.muon_state[p].get("normuon_v"), beta2=self.normuon_beta2, eps=self.normuon_eps, v_dtype=self.normuon_dtype, v_mean_override=vm)  # fmt: skip
             self.muon_state[p]["normuon_v"] = wrap_normuon_v_dtensor(v_new, p)
-        return (*entry[:4], o_t, *entry[5:])
+        eff_lr = entry[8]
+        if self.muon_adjust_lr_mode == "rms_matched":
+            # Moonlight (arXiv:2502.16982v1 Sec 2.2) bounded RMS-matched LR; decoupled WD stays 1 - lr*wd.
+            pre_rms = 1.0 if hasattr(p, "device_mesh") else float(entry[4].to(torch.float32).square().mean().sqrt().item())
+            rms_v = 0.0 if pre_rms <= 1e-8 else (rms_out[id(p)] if (rms_out is not None and id(p) in rms_out) else float(o_t.to(torch.float32).square().mean().sqrt().item()))
+            eff_lr = _resolve_rms_matched_eff_lr(float(entry[6]), int(p.shape[0]), int(p.shape[1]), rms_v)
+        return (*entry[:4], o_t, entry[5], entry[6], entry[7], eff_lr)
     def _writeback_entry(
         self,
         g: dict[str, Any],
@@ -368,8 +399,7 @@ class MuonWithZipSRAux(Optimizer):
                 if isinstance(names, list) and idx < len(names)
                 else (get_param_name(p, g) or f"muon_{idx}")
             )
-            coords = extract_dtensor_shard_coord(p)
-            base_seed = derive_hsdp_sr_seed(self._global_seed, step_num, p_name, coords)
+            base_seed, sc_arg = self._resolve_sr_seed_and_step(p, p_loc, p_name, step_num)
             att = self._delta_attachments.get(id(p))
             launch_muon_bf16_sr_writeback(
                 p_loc,
@@ -378,7 +408,7 @@ class MuonWithZipSRAux(Optimizer):
                 eff_lr=eff_lr,
                 weight_decay=wd,
                 base_seed=base_seed,
-                step_counter=step_num,
+                step_counter=sc_arg,
                 philox_rounds=self._philox_rounds,
                 use_triton=self._use_triton,
                 epilogue=4 if att is not None else 0,
@@ -399,21 +429,27 @@ class MuonWithZipSRAux(Optimizer):
                     p_loc.mul_(1.0 - lr * wd)
             if eff_lr != 0.0:
                 p_loc.add_(ortho.to(dtype=p_loc.dtype), alpha=-eff_lr)
-    def _prepare_int8_momentum(self, p: torch.Tensor, g_loc: torch.Tensor, mom: float, nesterov: bool) -> tuple[torch.Tensor, int]:
+    def _alloc_int8_state(self, p: torch.Tensor, g_loc: torch.Tensor) -> dict[str, Any]:
         rows, cols = g_loc.shape
         n_blk = (cols + MUON_INT8_BLOCK_SIZE - 1) // MUON_INT8_BLOCK_SIZE
-        st = self.muon_state.get(p)
-        if st is None:
-            s_dt = torch.uint8 if self.muon_scale_dtype == "e8m0" else torch.float32
-            s_fill = 127 if self.muon_scale_dtype == "e8m0" else 1.0
-            mq = torch.zeros((rows, cols), dtype=torch.int8, device=g_loc.device)
-            ms = torch.full((rows, n_blk), s_fill, dtype=s_dt, device=g_loc.device)
-            st = {"step": 0, "m_q": _wrap_row_state_dtensor(mq, p, is_scale=False), "m_scale": _wrap_row_state_dtensor(ms, p, is_scale=True)}
-            self.muon_state[p] = st
-        step_num = int(st["step"]) + 1
-        st["step"] = step_num
-        upd_in = torch.empty((rows, cols), dtype=torch.bfloat16, device=g_loc.device)
-        launch_muon_int8_prepare(g_loc, _unwrap_local(st["m_q"]), _unwrap_local(st["m_scale"]), upd_in, beta=mom, nesterov=nesterov, is_first=(step_num == 1), scale_dtype=self.muon_scale_dtype, use_triton=self._use_triton)
+        s_dt, s_fill = (torch.uint8, 127) if self.muon_scale_dtype == "e8m0" else (torch.float32, 1.0)
+        st = {
+            "step": 0,
+            "m_q": _wrap_row_state_dtensor(torch.zeros((rows, cols), dtype=torch.int8, device=g_loc.device), p, is_scale=False),
+            "m_scale": _wrap_row_state_dtensor(torch.full((rows, n_blk), s_fill, dtype=s_dt, device=g_loc.device), p, is_scale=True),
+        }
+        self.muon_state[p] = st
+        return st
+    def _prepare_int8_momentum(self, p: torch.Tensor, g_loc: torch.Tensor, mom: float, nesterov: bool) -> tuple[torch.Tensor, int]:
+        st = self.muon_state.get(p) or self._alloc_int8_state(p, g_loc)
+        if is_xla_device(g_loc.device):
+            is_first = not bool(st.get("_xla_inited", False))
+            st["_xla_inited"], step_num = True, (1 if is_first else 2)
+        else:
+            step_num = int(st["step"]) + 1
+            st["step"], is_first = step_num, (step_num == 1)
+        upd_in = torch.empty(g_loc.shape, dtype=torch.bfloat16, device=g_loc.device)
+        launch_muon_int8_prepare(g_loc, _unwrap_local(st["m_q"]), _unwrap_local(st["m_scale"]), upd_in, beta=mom, nesterov=nesterov, is_first=is_first, scale_dtype=self.muon_scale_dtype, use_triton=self._use_triton)
         return upd_in, step_num
     def _prepare_fp32_momentum(self, p: torch.Tensor, g_loc: torch.Tensor, mom: float, nesterov: bool) -> tuple[torch.Tensor, int]:
         st = self.muon_state.get(p)
@@ -424,9 +460,13 @@ class MuonWithZipSRAux(Optimizer):
         g_f32 = g_loc.to(dtype=torch.float32)
         buf.lerp_(g_f32, 1.0 - mom)
         upd_in = g_f32.lerp(buf, mom) if nesterov else buf
-        step_num = int(st.get("step", 0)) + 1
-        if self.muon_weight_mode == "bf16_sr":
-            st["step"] = step_num
+        if is_xla_device(g_loc.device):
+            is_first = not bool(st.get("_xla_inited", False))
+            st["_xla_inited"], step_num = True, (1 if is_first else 2)
+        else:
+            step_num = int(st.get("step", 0)) + 1
+            if self.muon_weight_mode == "bf16_sr":
+                st["step"] = step_num
         return upd_in, step_num
     def _step_builtin_muon(self) -> None:
         prepared: list[tuple[Any, ...]] = []

@@ -371,12 +371,7 @@ def _compute_bucket_dedup_norm(
     shard_axes = deduplicated_mesh_axes(placements)
     if not shard_axes or mesh is None:
         return n_loc.to(dtype=torch.float64)
-    if math.isinf(norm_type):
-        acc = n_loc.to(dtype=torch.float64)
-        for ax in shard_axes:
-            acc = _reduce_scalar_over_group(acc, _get_group_safe(mesh, ax), norm_type)
-        return acc
-    if norm_type == 0.0:
+    if math.isinf(norm_type) or norm_type == 0.0:
         acc = n_loc.to(dtype=torch.float64)
         for ax in shard_axes:
             acc = _reduce_scalar_over_group(acc, _get_group_safe(mesh, ax), norm_type)
@@ -437,28 +432,14 @@ def clip_grad_norm_4d_mesh(parameters: torch.Tensor | Iterable[torch.Tensor], ma
         raise RuntimeError(f"The total norm of order {nt} for gradients from `parameters` is non-finite, so it cannot be clipped.")
     _apply_clip_scale_local(grads, torch.clamp(float(max_norm) / (total_norm + 1e-6), max=1.0), eff_fe)
     return total_norm
-def _should_preserve_fp32_param(
-    name: str,
-    param: torch.Tensor | None,
-    explicit_names: frozenset[str],
-) -> bool:
-    if name in explicit_names:
-        return True
-    if _name_matches_patterns(name, _DIRECT_EMBED_PARAM_TOKENS):
-        return True
-    if _name_matches_patterns(name, _ROUTER_TOKENS):
-        return True
-    if _name_matches_patterns(name, _SSM_FP32_TOKENS):
+def _should_preserve_fp32_param(name: str, param: torch.Tensor | None, explicit_names: frozenset[str]) -> bool:
+    if name in explicit_names or _name_matches_patterns(name, (*_DIRECT_EMBED_PARAM_TOKENS, *_ROUTER_TOKENS, *_SSM_FP32_TOKENS)):
         return True
     if param is not None and _is_conv_param_name(name, param):
         return True
-    if param is None and _name_matches_patterns(
-        name, ("conv", "conv1d", "short_conv", "dconv", "causal_conv")
-    ):
+    if param is None and _name_matches_patterns(name, ("conv", "conv1d", "short_conv", "dconv", "causal_conv")):
         return True
-    if _is_norm_param_name(name) and (param is None or unwrap_local(param).ndim <= 1):
-        return True
-    return False
+    return _is_norm_param_name(name) and (param is None or unwrap_local(param).ndim <= 1)
 def build_zipsr_mp_policy_kwargs(
     preserve_dtype_params: nn.Module | Iterable[str] | None = None,
 ) -> dict[str, Any]:
@@ -493,7 +474,135 @@ def make_zipsr_fsdp2_mp_policy(
     sig_params = set(inspect.signature(MixedPrecisionPolicy).parameters.keys())
     policy_kw = {k: v for k, v in kw.items() if k in sig_params}
     return MixedPrecisionPolicy(**policy_kw), override_fn
+def _ls_zdr2_pg_info(pg: Any) -> tuple[int, bool, torch.device]:
+    if not (dist.is_available() and dist.is_initialized()):
+        return 1, False, torch.device("cpu")
+    ws = int(dist.get_world_size(group=pg))
+    is_nccl = str(dist.get_backend(group=pg)).lower() == "nccl"
+    dev = torch.device("cuda", torch.cuda.current_device()) if (is_nccl and torch.cuda.is_available()) else torch.device("cpu")
+    return ws, ws > 1, dev
+def _ls_zdr2_sr_u16(w_sync_u16: torch.Tensor, delta_f32: torch.Tensor, name: str, sync_seed: int, outer_step: int) -> torch.Tensor:
+    from ..core.primitives import bf16_to_mono_u16, derive_hsdp_sr_seed
+    from ..quant import philox4x32
+    from ..sync.delta_math import mono_u16_to_bf16_u16
+    ord_f32 = torch.clamp(bf16_to_mono_u16(w_sync_u16.view(-1)).to(torch.float32) + delta_f32.reshape(-1), min=0.0, max=65535.0)
+    base_ord = torch.floor(ord_f32)
+    seed = derive_hsdp_sr_seed(int(sync_seed), int(outer_step), name, ())
+    offs = torch.arange(int(ord_f32.numel()), dtype=torch.int64, device=ord_f32.device)
+    r16 = (philox4x32(seed, offs, step_counter=int(outer_step))[0] & 0xFFFF).to(torch.float32) / 65536.0
+    rounded = torch.clamp(base_ord + (r16 < (ord_f32 - base_ord)).to(torch.float32), min=0.0, max=65535.0).to(torch.int32)
+    return mono_u16_to_bf16_u16(rounded).view(w_sync_u16.shape)
+class LocalStepsZDR2Wrapper:
+    """Bandwidth-compressed DiLoCo-style local-steps outer sync via exact ZDR2 ULP deltas."""
+    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, *, local_steps: int = 16, outer_lr: float = 0.7, outer_momentum: float = 0.9, min_ulp: int = 1, sparse_threshold: float = 0.15, process_group: Any | None = None, sync_seed: int = 0) -> None:
+        if not (1 <= int(local_steps) <= 256 and 0.0 < float(outer_lr) <= 2.0 and 0.0 <= float(outer_momentum) < 1.0 and int(min_ulp) >= 1 and 0.0 <= float(sparse_threshold) <= 1.0):
+            raise ValueError("Invalid LocalStepsZDR2Wrapper hyperparameters.")
+        self.model, self.optimizer, self.process_group, self.sync_seed = model, optimizer, process_group, int(sync_seed)
+        self.local_steps, self.outer_lr, self.outer_momentum, self.min_ulp, self.sparse_threshold = int(local_steps), float(outer_lr), float(outer_momentum), int(min_ulp), float(sparse_threshold)
+        self._local_step, self._outer_step, self._outer_buf, self.last_sync_report = 0, 0, {}, {}
+        self._params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        self._w_sync: dict[str, torch.Tensor] = {n: unwrap_local(p).detach().cpu().clone() for n, p in self._params}
+    @property
+    def local_step(self) -> int:
+        return self._local_step
+    @property
+    def outer_step(self) -> int:
+        return self._outer_step
+    def sync_context(self) -> Any:
+        import contextlib
+        no_sync = getattr(self.model, "no_sync", None)
+        return no_sync() if (callable(no_sync) and self._local_step < self.local_steps - 1) else contextlib.nullcontext()
+    def _update_outer_buf(self, name: str, mean_du_f32: torch.Tensor) -> torch.Tensor:
+        if self.outer_momentum == 0.0:
+            return mean_du_f32 * self.outer_lr
+        buf = self._outer_buf.get(name)
+        buf = mean_du_f32.clone() if buf is None else buf.mul(self.outer_momentum).add_(mean_du_f32)
+        self._outer_buf[name] = buf
+        return (mean_du_f32 + buf * self.outer_momentum) * self.outer_lr
+    def _gather_sparse_ulp(self, idx_l: torch.Tensor, val_l: torch.Tensor, n_el: int, ws: int, cdev: torch.device) -> torch.Tensor:
+        cnts = [torch.zeros(1, dtype=torch.int64, device=cdev) for _ in range(ws)]
+        dist.all_gather(cnts, torch.tensor([int(idx_l.numel())], dtype=torch.int64, device=cdev), group=self.process_group)
+        max_n, acc = max(int(c.item()) for c in cnts), torch.zeros(n_el, dtype=torch.int64)
+        if max_n == 0:
+            return acc.to(torch.float32) / float(ws)
+        def _ag(src: torch.Tensor, dt: torch.dtype, mult: int) -> list[torch.Tensor]:
+            pad = torch.zeros(max_n * mult, dtype=dt, device=cdev)
+            if src.numel() > 0:
+                flat = src.reshape(-1).view(dt) if mult == 2 else src.reshape(-1).to(dtype=dt)
+                pad[: src.numel() * mult].copy_(flat.to(device=cdev))
+            bufs = [torch.zeros_like(pad) for _ in range(ws)]
+            dist.all_gather(bufs, pad, group=self.process_group)
+            return bufs
+        for c_t, gi, gv in zip(cnts, _ag(idx_l, torch.int32, 1), _ag(val_l, torch.uint8, 2), strict=True):
+            if (rn := int(c_t.item())) > 0:
+                acc.index_add_(0, gi[:rn].cpu().to(torch.int64), gv[: rn * 2].cpu().view(torch.int16).to(torch.int64))
+        return acc.to(torch.float32) / float(ws)
+    def _reduce_bf16_ulp(self, du_i16: torch.Tensor, nz: torch.Tensor, ws: int, dist_on: bool, cdev: torch.device) -> tuple[torch.Tensor, bool]:
+        dens_t = torch.tensor([float(nz.numel()) / float(max(1, int(du_i16.numel())))], dtype=torch.float32, device=cdev)
+        if dist_on:
+            dist.all_reduce(dens_t, op=dist.ReduceOp.MAX, group=self.process_group)
+        use_sp = float(dens_t.item()) <= self.sparse_threshold
+        if not dist_on:
+            return du_i16.to(torch.float32), use_sp
+        if use_sp:
+            return self._gather_sparse_ulp(nz, du_i16.index_select(0, nz), int(du_i16.numel()), ws, cdev), True
+        du_sum = du_i16.to(device=cdev, dtype=torch.int64)
+        dist.all_reduce(du_sum, op=dist.ReduceOp.SUM, group=self.process_group)
+        return du_sum.cpu().to(torch.float32) / float(ws), False
+    def _sync_bf16_param(self, name: str, p: nn.Parameter, ws: int, dist_on: bool, cdev: torch.device) -> tuple[int, bool]:
+        from ..core.primitives import bf16_to_mono_u16
+        w_sync, p_loc = self._w_sync[name], unwrap_local(p)
+        old_u16 = w_sync.view(-1).view(torch.uint16)
+        du_i16 = ((bf16_to_mono_u16(p_loc.detach().cpu().contiguous().view(-1).view(torch.uint16)) - bf16_to_mono_u16(old_u16)) & 0xFFFF).to(torch.uint16).view(torch.int16)
+        du_i16 = torch.where(du_i16.to(torch.int32).abs() >= self.min_ulp, du_i16, torch.zeros_like(du_i16)) if self.min_ulp > 1 else du_i16
+        nz = torch.nonzero(du_i16 != 0, as_tuple=False).flatten()
+        mean_du, used_sp = self._reduce_bf16_ulp(du_i16, nz, ws, dist_on, cdev)
+        w_new = _ls_zdr2_sr_u16(old_u16.reshape(w_sync.shape), self._update_outer_buf(name, mean_du), name, self.sync_seed, self._outer_step).view(torch.bfloat16).contiguous()
+        self._w_sync[name] = w_new
+        p_loc.copy_(w_new.to(device=p_loc.device))
+        return int(nz.numel()), used_sp
+    def _sync_fp32_param(self, name: str, p_loc: torch.Tensor, ws: int, dist_on: bool, cdev: torch.device) -> None:
+        w_sync = self._w_sync[name]
+        diff = p_loc.detach().cpu().to(torch.float32) - w_sync.to(torch.float32)
+        if dist_on:
+            d_red = diff.to(device=cdev)
+            dist.all_reduce(d_red, op=dist.ReduceOp.SUM, group=self.process_group)
+            diff = d_red.cpu() / float(ws)
+        w_new = (w_sync.to(torch.float32) + self._update_outer_buf(name, diff)).to(dtype=p_loc.dtype).contiguous()
+        self._w_sync[name] = w_new
+        p_loc.copy_(w_new.to(device=p_loc.device))
+    @torch.no_grad()
+    def sync_now(self) -> dict[str, Any]:
+        ws, dist_on, cdev = _ls_zdr2_pg_info(self.process_group)
+        self._outer_step += 1
+        stats = [0, 0, 0]
+        for name, p in self._params:
+            p_loc = unwrap_local(p)
+            if p_loc.dtype == torch.bfloat16 and p_loc.is_contiguous():
+                nnz, sp = self._sync_bf16_param(name, p, ws, dist_on, cdev)
+                stats = [stats[0] + int(sp), stats[1] + int(not sp), stats[2] + nnz]
+            else:
+                self._sync_fp32_param(name, p_loc, ws, dist_on, cdev)
+                stats[1] += 1
+        self.last_sync_report = {"outer_step": self._outer_step, "world_size": ws, "sparse_params": stats[0], "dense_params": stats[1], "total_nnz": stats[2]}
+        return self.last_sync_report
+    def step(self, closure: Callable[[], Any] | None = None) -> Any:
+        loss = self.optimizer.step(closure) if closure is not None else self.optimizer.step()
+        self._local_step += 1
+        if self._local_step >= self.local_steps:
+            self.sync_now()
+            self._local_step = 0
+        return loss
+    def state_dict(self) -> dict[str, Any]:
+        return {"local_step": self._local_step, "outer_step": self._outer_step, "w_sync": {k: v.clone() for k, v in self._w_sync.items()}, "outer_buf": {k: v.clone() for k, v in self._outer_buf.items()}, "last_sync_report": dict(self.last_sync_report)}
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self._local_step, self._outer_step = int(state_dict["local_step"]), int(state_dict["outer_step"])
+        self._w_sync = {k: v.detach().cpu().clone() for k, v in state_dict["w_sync"].items()}
+        self._outer_buf = {k: v.detach().cpu().clone() for k, v in state_dict["outer_buf"].items()}
+        self.last_sync_report = dict(state_dict.get("last_sync_report", {}))
 __all__ = [
+    "DDPTransientFP32GradController",
+    "LocalStepsZDR2Wrapper",
     "build_zipsr_mp_policy_kwargs",
     "clip_grad_norm_4d_mesh",
     "deduplicated_mesh_axes",

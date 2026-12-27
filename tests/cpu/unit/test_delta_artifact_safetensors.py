@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from zipsr_adamw.cli.convert import _load_obj
-from zipsr_adamw.sync.checkpoint_delta import ZDELTA_MAGIC, apply_delta, pack_ulp_diff_bytes, unpack_ulp_diff_bytes
+from zipsr_adamw.sync.delta_artifact import ZDELTA_MAGIC, apply_delta, pack_ulp_diff_bytes, unpack_ulp_diff_bytes
 from zipsr_adamw.sync.checkpoint_io import _load_pt_safe, load_state_dict_source
 
 class _UntrustedEvilPickle:
@@ -115,3 +115,45 @@ def test_weight_map_path_traversal_and_symlink_rejected(tmp_path: Path) -> None:
     (ckpt / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "evil.pt"}}), encoding="utf-8")
     with pytest.raises(ValueError, match="Unsafe shard path|safetensors"):
         load_state_dict_source(ckpt)
+def test_s2_zipsr_delta_roundtrip_16k_align_swap_wise_ft_and_lazy(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    from tests.conftest import REPO_ROOT
+    from zipsr_adamw import apply_zipsr_delta, export_zipsr_delta, swap_zipsr_delta
+    import torch.nn as nn
+    probe = "import sys; sys.path[:0]=[sys.argv[1]]; sys.modules['safetensors']=None; import zipsr_adamw as z; assert hasattr(z, 'export_zipsr_delta'); print('OK')"
+    res = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(REPO_ROOT / "src")], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "OK" in res.stdout, res.stderr
+    torch.manual_seed(3)
+    base = nn.Sequential(nn.Linear(64, 64, bias=False), nn.LayerNorm(64))
+    base[0].weight.data = base[0].weight.data.to(torch.bfloat16)
+    w_base = {k: v.detach().clone() for k, v in base.named_parameters()}
+    ft_a = {k: (v.clone() if v.dtype != torch.bfloat16 else v.clone()) for k, v in w_base.items()}
+    ft_a["0.weight"].view(-1)[:32].add_(0.05)  # sparse (< 0.35)
+    ft_a["1.weight"].add_(0.1)  # fp32_diff
+    ft_b = {k: (v.clone() if v.dtype != torch.bfloat16 else (v + 0.25).to(torch.bfloat16)) for k, v in w_base.items()}  # dense (> 0.35)
+    d_a, d_b, d_blk = tmp_path / "a.safetensors", tmp_path / "b.safetensors", tmp_path / "blk.safetensors"
+    export_zipsr_delta(base, ft_a, d_a)
+    export_zipsr_delta(base, ft_b, d_b)
+    export_zipsr_delta(base, ft_b, d_blk, mode="zdr2_sparse_block", topk_block_frac=0.25)
+    for p in (d_a, d_b, d_blk):
+        raw = p.read_bytes()
+        (hl,) = struct.unpack("<Q", raw[:8])
+        assert (8 + hl) % 16384 == 0, f"unaligned header on {p}"
+    apply_zipsr_delta(base, d_a)
+    for k, p in base.named_parameters():
+        assert torch.equal(p.detach().view(torch.uint8), ft_a[k].view(torch.uint8))
+    swap_zipsr_delta(base, d_a, d_b)
+    for k, p in base.named_parameters():
+        assert torch.equal(p.detach().view(torch.uint8), ft_b[k].view(torch.uint8))
+    swap_zipsr_delta(base, d_b, None)
+    for k, p in base.named_parameters():
+        assert torch.equal(p.detach().view(torch.uint8), w_base[k].view(torch.uint8))
+    for wm in ("linear", "slerp"):
+        out = apply_zipsr_delta(base, d_a, alpha=0.5, inplace=False, wise_ft_mode=wm)
+        assert all(torch.isfinite(t).all() for t in out["state"].values())
+    bad = {k: (v + 1.0).to(v.dtype) for k, v in w_base.items()}
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        apply_zipsr_delta(bad, d_a)
+    with pytest.raises(ValueError, match="non-reversible"):
+        swap_zipsr_delta(base, d_blk, None)

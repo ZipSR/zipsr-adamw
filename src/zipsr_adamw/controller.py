@@ -60,6 +60,10 @@ class ZipsrEmb32StepController:
         self._step_has_nonfinite_t = self._step_nf_count_t = self._has_prev_norm_t = self._last_lagged_norm_t = None
         self._has_prev_norm = self._awaiting_step_finalize = False
         self._final_step_touched_pids: set[int] = set()
+        self._zdr2_patches: list[tuple[nn.Parameter, Any]] = []
+        self._zdr2_state_snaps: list[tuple[nn.Parameter, dict[str, Any] | None]] = []
+        self._zdr2_deferred: list[tuple[nn.Parameter, torch.Tensor, int]] = []
+        self._zdr2_table: Any = None
         if self.step_in_backward:
             self._validate_step_in_backward()
         getattr(optimizer, "base_optimizer", optimizer)._step_controller = self
@@ -69,18 +73,15 @@ class ZipsrEmb32StepController:
             self.install_backward_hooks()
     def _validate_step_in_backward(self) -> None:
         base_opt_chk: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
-        if self.scaler is not None or getattr(base_opt_chk, "_grad_scaler", None) is not None:
-            raise ValueError(
-                "step_in_backward=True cannot be combined with GradScaler (requires global unscale)."
-            )
         for pl in (getattr(base_opt_chk, "_plugins", None) or {}).values():
             if type(pl).__name__ == "NonFiniteGradGuard":
-                if getattr(pl, "step_in_backward_mode", "reject") != "per_tensor":
+                gm = getattr(pl, "step_in_backward_mode", "reject")
+                if gm not in ("per_tensor", "zdr2_rollback"):
                     raise ValueError(
                         "step_in_backward=True is incompatible with NonFiniteGradGuard "
                         "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
                     )
-                if not getattr(pl, "_warned_sib_per_tensor", False):
+                if gm == "per_tensor" and not getattr(pl, "_warned_sib_per_tensor", False):
                     pl._warned_sib_per_tensor = True
                     warnings.warn(
                         "NonFiniteGradGuard(step_in_backward_mode='per_tensor'): without ZDR2, in-place "
@@ -89,6 +90,10 @@ class ZipsrEmb32StepController:
                         UserWarning,
                         stacklevel=3,
                     )
+        if self.scaler is not None or getattr(base_opt_chk, "_grad_scaler", None) is not None:
+            raise ValueError(
+                "step_in_backward=True cannot be combined with GradScaler (requires global unscale)."
+            )
         if self.max_grad_norm is not None and not self.lagged_global_clip:
             raise ValueError(
                 "step_in_backward=True is incompatible with global max_grad_norm; "
@@ -112,8 +117,8 @@ class ZipsrEmb32StepController:
         ):
             raise ValueError(
                 "step_in_backward=True is incompatible with DistributedDataParallel (DDP fires "
-                "post_accumulate_grad_hook before bucket all-reduce); use "
-                "DDPTransientFP32GradController without step_in_backward."
+                "post_accumulate_grad_hook before bucket all-reduce); switch to "
+                "preset='small_cluster_fsdp2' (FSDP2 post-reduce-scatter) or LocalStepsZDR2Wrapper."
             )
         for p in self._params:
             if _is_dtensor(p):
@@ -207,21 +212,19 @@ class ZipsrEmb32StepController:
             self._step_nf_count_t.zero_()
         self._awaiting_step_finalize = False
         self._final_step_touched_pids.clear()
-    def _per_tensor_guard(self) -> Any:
+    def _sib_guard_mode(self) -> str | None:
         base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
-        for opt_obj in (self.optimizer, base_opt):
-            plugins = getattr(opt_obj, "_plugins", None)
-            if not isinstance(plugins, dict):
-                continue
-            for pl in plugins.values():
-                if (
-                    type(pl).__name__ == "NonFiniteGradGuard"
-                    and getattr(pl, "step_in_backward_mode", "reject") == "per_tensor"
-                ):
-                    return pl
+        objs = (self.optimizer, base_opt)
+        plugins = [pl for o in objs if isinstance(getattr(o, "_plugins", None), dict) for pl in o._plugins.values()]
+        for pl in plugins:
+            gm = getattr(pl, "step_in_backward_mode", "reject") if type(pl).__name__ == "NonFiniteGradGuard" else None
+            if gm in ("per_tensor", "zdr2_rollback"):
+                return str(gm)
         return None
+    def _per_tensor_guard(self) -> Any:
+        return self._sib_guard_mode()
     def _per_tensor_nonfinite_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
-        if not self.step_in_backward or self._per_tensor_guard() is None:
+        if not self.step_in_backward or self._sib_guard_mode() is None:
             return None
         g_f32 = g_used if g_used.dtype is torch.float32 else g_used.float()
         is_fin = torch.isfinite(torch.linalg.vector_norm(g_f32))
@@ -382,11 +385,59 @@ class ZipsrEmb32StepController:
         self._clip_per_param_inplace(g_ov)
         eff_ls = self._resolve_eff_lr_scale(g_ov)
         t.grad = None
-        if hasattr(self.optimizer, "step_single_param"):
+        if self._sib_guard_mode() == "zdr2_rollback" and hasattr(self.optimizer, "step_single_param"):
+            self._step_param_zdr2(param, g_ov, eff_ls, pid)
+        elif hasattr(self.optimizer, "step_single_param"):
             self.optimizer.step_single_param(param, grad_override=g_ov, **({"lr_scale": eff_ls} if eff_ls is not None else {}))
         if hasattr(self.optimizer, "prefetch_param") and (p_pos := self._param_pos_by_id.get(pid)) is not None and p_pos > 0:
             self.optimizer.prefetch_param(self._params[p_pos - 1])
         self._touched_ids.discard(pid)
+    def _step_param_zdr2(self, param: nn.Parameter, g_ov: torch.Tensor, eff_ls: torch.Tensor | None, pid: int) -> None:
+        if param.dtype != torch.bfloat16 or not param.is_contiguous():
+            # [BG-V029P1-5]: defer FP32 / non-BF16 islands until nf_cnt == 0 in finalize.
+            self._zdr2_deferred.append((param, g_ov, eff_ls, pid))
+            return
+        from .sync.branch_table import WeightBranchTable
+        from .sync.delta_math import compute_signed_ulp_delta
+        from .sync.ring import VersionedDeltaRing
+        base_opt: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
+        st_map = getattr(base_opt, "state", None)
+        old_st = st_map.get(param) if isinstance(st_map, dict) else None
+        snap = None if not old_st else {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in old_st.items()}
+        w_before = param.detach().clone()
+        self.optimizer.step_single_param(param, grad_override=g_ov, **({"lr_scale": eff_ls} if eff_ls is not None else {}))
+        patch = compute_signed_ulp_delta(str(pid), w_before, param.detach())
+        if self._zdr2_table is None:
+            self._zdr2_table = WeightBranchTable(VersionedDeltaRing(capacity=4))
+            self._zdr2_table.branch("sib_step", version=0)
+        if patch.indices_i32.numel() > 0:
+            self._zdr2_table.append_branch_step("sib_step", [patch], clone=False)
+            self._zdr2_patches.append((param, patch))
+        self._zdr2_state_snaps.append((param, snap))
+    def _rollback_zdr2_state(self) -> None:
+        if self._zdr2_table is not None and self._zdr2_patches:
+            target_map = {str(id(p)): p.detach() for p, _ in self._zdr2_patches}
+            self._zdr2_table.checkout_delta("sib_step", ("sib_step", 0), target_params=target_map)
+        base_opt: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
+        st_map = getattr(base_opt, "state", None)
+        if not isinstance(st_map, dict):
+            return
+        for p, snap in reversed(self._zdr2_state_snaps):
+            st_map.pop(p, None) if snap is None else st_map.__setitem__(p, snap)
+    def _finalize_zdr2_step(self, nf_detected: bool) -> None:
+        if self._sib_guard_mode() != "zdr2_rollback":
+            return
+        try:
+            if nf_detected:
+                self._rollback_zdr2_state()
+            else:
+                for p, g_ov, eff_ls, _pid in self._zdr2_deferred:
+                    self.optimizer.step_single_param(p, grad_override=g_ov, **({"lr_scale": eff_ls} if eff_ls is not None else {}))
+        finally:
+            self._zdr2_table = None
+            self._zdr2_patches.clear()
+            self._zdr2_state_snaps.clear()
+            self._zdr2_deferred.clear()
     def _accum_transient_from_hook(self, t: torch.Tensor, pid: int) -> None:
         g_f32 = t.grad.detach().to(dtype=torch.float32) if t.grad is not None else torch.empty(0)
         if self._inv_ga() != 1.0:
@@ -452,6 +503,10 @@ class ZipsrEmb32StepController:
             yield
         except BaseException:
             self._reset_lagged_accum()
+            self._zdr2_table = None
+            self._zdr2_patches.clear()
+            self._zdr2_state_snaps.clear()
+            self._zdr2_deferred.clear()
             raise
         else:
             if is_final_ms:
@@ -609,10 +664,15 @@ class ZipsrEmb32StepController:
             if not nf_detected and not self.lagged_global_clip and self._step_has_nonfinite_t is not None and self._per_tensor_guard() is not None:
                 nf_detected = bool(float(cast(float, self._step_has_nonfinite_t.tolist())) > 0.0)
                 self._step_has_nonfinite_t.zero_()
+            self._finalize_zdr2_step(nf_detected)
             if hasattr(self.optimizer, "flush_async"):
                 self.optimizer.flush_async()
         except BaseException:
             self._reset_lagged_accum()
+            self._zdr2_table = None
+            self._zdr2_patches.clear()
+            self._zdr2_state_snaps.clear()
+            self._zdr2_deferred.clear()
             raise
         finally:
             self._awaiting_step_finalize = False

@@ -105,3 +105,24 @@ def test_emb_rowv_moe3d_and_advance_step_xla_zero_item(monkeypatch: pytest.Monke
             oe.step(); om.step()
         adv = _backend.advance_step_and_validate_lr(st, lr=1e-3, beta1=0.9, beta2=0.999, dev=torch.device("cpu"), capturable=False)
     assert adv.ok and adv.use_cap and obs.item_calls == [] and obs.dtype_view_calls == [] and obs.foreach_calls == []
+def test_muon_xla_e8m0_and_zero_item_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zipsr_adamw.integrations import MuonWithZipSRAux, muon as _muon_mod, muon_int8_triton as _mi
+    from zipsr_adamw.kernels.epilogue_delta_ema import allocate_delta_buffers
+    scales = torch.tensor([0.0, 1e-38, 1e-6, 0.3, 1.0, 3.7, 1e10, float("inf"), float("nan")], dtype=torch.float32)
+    br, sr = _mi.encode_f32_to_e8m0(scales)
+    bx, sx = _mi._encode_f32_to_e8m0_xla(scales)
+    assert torch.equal(br, bx) and torch.equal(sr.nan_to_num(), sx.nan_to_num())
+    monkeypatch.setattr(_mi, "is_xla_device", lambda _d: True)
+    with pytest.raises(RuntimeError, match="unsupported on XLA"):
+        _mi._validate_muon_epilogue(4, 0, allocate_delta_buffers(16, "cpu"), torch.zeros(4, 4, dtype=torch.bfloat16), torch.zeros(4, 4, dtype=torch.bfloat16))
+    for mm in ("int8_block128", "fp32"):
+        torch.manual_seed(9)
+        m = nn.Sequential(nn.Linear(64, 64, bias=False)).to(torch.bfloat16)
+        opt = MuonWithZipSRAux(m, muon_lr=1e-2, weight_decay=0.01, muon_momentum_mode=mm, muon_weight_mode="bf16_sr", muon_scale_dtype="e8m0", use_triton=False)
+        monkeypatch.setattr(_muon_mod, "is_xla_device", lambda _d: True)
+        with _force_mock_xla(monkeypatch), _MockXLAObserver() as obs:
+            for _ in range(2):
+                m[0].weight.grad = torch.randn_like(m[0].weight) * 0.1
+                opt.step()
+        assert obs.item_calls == [] and obs.dtype_view_calls == [] and obs.foreach_calls == []
+        assert torch.isfinite(m[0].weight).all()
