@@ -37,7 +37,7 @@ jobs:
             index_url: "https://download.pytorch.org/whl/cpu"
             torch_spec: "torch==2.4.1+cpu"
             extra_pip: ""
-            pytest_cmd: "tests/cpu/test_p0_contracts.py tests/cpu/test_golden_checkpoints.py tests/cpu/test_ast_layer_boundaries.py tests/cpu/test_v028_1_2d_devicemesh_cpu.py tests/cpu/test_v028_1_wiring_and_fdp.py"
+            pytest_cmd: "tests/cpu/contracts/test_public_abi_and_lazy_imports.py tests/cpu/contracts/test_repo_governance.py tests/cpu/unit/test_golden_checkpoints_and_convert.py tests/cpu/contracts/test_ast_layer_boundaries.py tests/cpu/integration/test_fsdp2_gloo_multirank.py tests/cpu/integration/test_fast_full_ft_and_layer_pager.py"
             allow_fail: false
           - name: py311-torch26
             python: "3.11"

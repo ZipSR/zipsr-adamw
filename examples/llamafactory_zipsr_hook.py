@@ -11,18 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""LLaMA-Factory / HF `Trainer` mixin re-exporting `zipsr_adamw.staging.adapters.llamafactory`."""
+"""LLaMA-Factory / HF `Trainer` mixin re-exporting `zipsr_adamw.integrations`."""
 
 from __future__ import annotations
 
-from zipsr_adamw.staging.adapters.llamafactory import (
+from zipsr_adamw.integrations import (
     ZipSRTrainerMixin,
     build_llamafactory_zipsr_optimizer,
-    patch_llamafactory_custom_trainer,
+    register_llamafactory_v1_plugin,
 )
 
 __all__ = [
     "ZipSRTrainerMixin",
     "build_llamafactory_zipsr_optimizer",
-    "patch_llamafactory_custom_trainer",
+    "register_llamafactory_v1_plugin",
 ]

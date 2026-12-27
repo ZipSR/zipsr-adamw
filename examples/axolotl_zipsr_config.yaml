@@ -12,7 +12,7 @@ bf16: true
 
 # Register ZipSRAxolotlPlugin so `optimizer: zipsr_adamw_4bit` resolves cleanly
 plugins:
-  - zipsr_adamw.staging.adapters.axolotl.ZipSRAxolotlPlugin
+  - zipsr_adamw.integrations.ZipSRAxolotlPlugin
 
 optimizer: zipsr_adamw_4bit
 zipsr_chunked_ce: true

@@ -86,7 +86,7 @@ jobs:
           done
 
           "${RUNNER_TEMP}/venv-rel/bin/python" -B scripts/generate_golden_checkpoints.py --verify-only
-          CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" "${RUNNER_TEMP}/venv-rel/bin/pytest" tests/cpu/test_golden_checkpoints.py -v
+          CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" "${RUNNER_TEMP}/venv-rel/bin/pytest" tests/cpu/unit/test_golden_checkpoints_and_convert.py -v
 
           # Generate CycloneDX SBOM as a release asset for OpenSSF Scorecard SBOM=10/10.
           uv venv "${RUNNER_TEMP}/venv-sbom"

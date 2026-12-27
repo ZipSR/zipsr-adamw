@@ -34,11 +34,12 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.filesystem import FileSystemReader, FileSystemWriter
 
-from zipsr_adamw.staging.fdp_storage import (
+# Optional FDP storage helpers were archived under extras/staging_archive/fdp_storage/.
+from extras.staging_archive.fdp_storage import (
     ZipSRIOUringFDPStorageReader,
     ZipSRIOUringFDPStorageWriter,
 )
-from zipsr_adamw.staging.fdp_storage.iouring_fdp import (
+from extras.staging_archive.fdp_storage.iouring_fdp import (
     fsync_dir,
     fsync_fd,
     probe_iouring_fdp_capabilities,

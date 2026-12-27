@@ -524,7 +524,7 @@ def _build_snippets(
         "# Works on unpatched Axolotl today via plugin hook (post-PR adds optimizer: zipsr_adamw_4bit)\n"
         "optimizer: adamw_torch\n"
         "plugins:\n"
-        "  - zipsr_adamw.staging.adapters.axolotl.ZipSRAxolotlPlugin\n"
+        "  - zipsr_adamw.integrations.ZipSRAxolotlPlugin\n"
         "\n"
         f"gradient_checkpointing: {str(grad_ckpt).lower()}\n"
         f"micro_batch_size: {bs}\n"

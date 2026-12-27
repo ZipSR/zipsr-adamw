@@ -124,6 +124,7 @@ def test_s2_zipsr_delta_roundtrip_16k_align_swap_wise_ft_and_lazy(tmp_path: Path
     probe = "import sys; sys.path[:0]=[sys.argv[1]]; sys.modules['safetensors']=None; import zipsr_adamw as z; assert hasattr(z, 'export_zipsr_delta'); print('OK')"
     res = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(REPO_ROOT / "src")], capture_output=True, text=True, check=False)
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr
+    pytest.importorskip("safetensors")
     torch.manual_seed(3)
     base = nn.Sequential(nn.Linear(64, 64, bias=False), nn.LayerNorm(64))
     base[0].weight.data = base[0].weight.data.to(torch.bfloat16)

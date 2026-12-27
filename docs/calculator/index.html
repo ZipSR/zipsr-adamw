@@ -2609,7 +2609,7 @@
           "# Works on unpatched Axolotl today via plugin hook (post-PR adds optimizer: zipsr_adamw_4bit)",
           "optimizer: adamw_torch",
           "plugins:",
-          "  - zipsr_adamw.staging.adapters.axolotl.ZipSRAxolotlPlugin",
+          "  - zipsr_adamw.integrations.ZipSRAxolotlPlugin",
           "",
           "gradient_checkpointing: " + ymlBool(gradCkpt),
           "micro_batch_size: " + bs,
