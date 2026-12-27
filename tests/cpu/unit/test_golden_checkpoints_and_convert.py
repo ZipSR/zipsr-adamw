@@ -32,8 +32,12 @@ import warnings
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+try:
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+    _HAS_PUBLIC_DTENSOR = True
+except ImportError:
+    _HAS_PUBLIC_DTENSOR = False
 from zipsr_adamw import build_zipsr_adamw
 import importlib.util
 import subprocess
@@ -514,6 +518,8 @@ def _uneven_full_tensor_worker(rank: int, world_size: int, port: int, q: mp.Queu
     finally:
         dist.destroy_process_group()
 def test_uneven_dtensor_zipsr_state_4bit_full_tensor_2rank_gloo() -> None:
+    if not _HAS_PUBLIC_DTENSOR:
+        pytest.skip("requires torch.distributed.tensor (PyTorch >= 2.5)")
     port = _free_port()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
@@ -813,6 +819,8 @@ def test_kahan_folding_and_export_hf_zero_residue(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="custom ZipSR keys leaked"):
         _assert_no_zipsr_keys(["layers.0.weight", "layers.0.kahan_i8"])
 def test_gloo_2x2_dcp_roundtrip(tmp_path: Path) -> None:
+    if not _HAS_PUBLIC_DTENSOR:
+        pytest.skip("requires torch.distributed.tensor (PyTorch >= 2.5)")
     port = _conv_free_port()
     dcp_dir = str(tmp_path / "dcp_2x2")
     ok_file = str(tmp_path / "dcp_ok.txt")

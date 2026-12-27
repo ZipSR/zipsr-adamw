@@ -55,9 +55,17 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+def _require_public_dtensor() -> None:
+    try:
+        from torch.distributed.tensor import DTensor as _DT
+        del _DT
+    except ImportError:
+        pytest.skip("requires torch.distributed.tensor (PyTorch >= 2.5)")
 def _muon_dcp_2to1_worker(rank: int, world_size: int, port: int, dcp_dir: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.set_num_threads(1)
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         from torch.distributed.tensor import DTensor, Shard, init_device_mesh
@@ -219,6 +227,7 @@ def test_muon_int8_bf16_casting_moonlight_and_meta_mismatch() -> None:
     with pytest.raises(ValueError, match="zipsr_muon_meta mismatch"):
         opt_fp32.load_state_dict(sd, strict_meta=True)
 def test_muon_int8_dcp_2to1_resharding(tmp_path: Path) -> None:
+    _require_public_dtensor()
     port = _find_free_port()
     dcp_dir = str(tmp_path / "muon_dcp")
     mp.spawn(_muon_dcp_2to1_worker, args=(2, port, dcp_dir), nprocs=2, join=True)
@@ -670,6 +679,8 @@ def _muon_fsdp_parity_worker(
 ) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.set_num_threads(1)
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         from torch.distributed.tensor import DTensor, Shard, init_device_mesh
@@ -701,6 +712,7 @@ def _muon_fsdp_parity_worker(
     finally:
         dist.destroy_process_group()
 def test_rt20_15_muon_fsdp2_shard0_parity_and_shard1_no_crash(tmp_path: Path) -> None:
+    _require_public_dtensor()
     torch.manual_seed(42)
     w_init = torch.randn(64, 32, dtype=torch.float32)
     g_init = torch.randn(64, 32, dtype=torch.float32)
