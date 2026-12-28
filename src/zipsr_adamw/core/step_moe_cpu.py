@@ -25,10 +25,10 @@ from ..quant import (
     quantize_m_sr_codes,
 )
 from .moe_lazy_decay import (
-    VALID_COLD_WD_POLICIES,
-    _apply_lazy_wd_to_row,
+    VALID_COLD_WD_POLICIES as VALID_COLD_WD_POLICIES,
+    _apply_lazy_wd_to_row as _apply_lazy_wd_to_row,
     compute_step_log_decay,
-    flush_lazy_expert_decay_state,
+    flush_lazy_expert_decay_state as flush_lazy_expert_decay_state,
     normalize_active_expert_mask,
     validate_cold_wd_policy,
 )

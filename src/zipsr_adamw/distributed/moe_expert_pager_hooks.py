@@ -166,7 +166,7 @@ class _SplitPassMoEFn(torch.autograd.Function):
     """Split-Pass forward (hot hit overlap + async H2D misses) & exact backward prefetch."""
 
     @staticmethod
-    def forward(  # type: ignore[override]
+    def forward(
         ctx: Any,
         x: torch.Tensor,
         topk_ids: torch.Tensor,
@@ -190,7 +190,7 @@ class _SplitPassMoEFn(torch.autograd.Function):
         return _reduce_deterministic_tk(x, topk_ids, topk_weights, partial, pager.layer_out_dim(layer_idx))
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:  # type: ignore[override]
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
         x, topk_ids, topk_weights = ctx.saved_tensors
         pager, layer_idx = ctx.pager, ctx.layer_idx
         active = pager.pop_active_for_backward(layer_idx)

@@ -78,10 +78,8 @@ from .muon_ops import (
 from .muon_ortho import (
     DEFAULT_MAX_BUCKET_BATCH,
     DEFAULT_MAX_BUCKET_BYTES,
-    POLAR_EXPRESS_COEFFS,
     apply_normuon_post_ortho_local,
     ortho_batch_polar_express,
-    validate_ortho_dtype,
     wrap_normuon_v_dtensor,
 )
 def _cast_muon_groups_bf16(groups: list[dict[str, Any]]) -> None:
