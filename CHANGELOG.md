@@ -3,6 +3,21 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.10] - 2026-12-29
+
+### Added
+- **Wave 1 defenses & formal verification gates (`8c3890b`)**: fail-closed vLLM `StaticBufferPool` / `offload_group_size>0` guards, `scripts/verify_triton_formal.py` and `scripts/verify_tla_trace_refinement.py`, warp-ballot zero-dirty-write skip with inline `ZDR2` bitmap, and `LayerPagedZipSR` fixes.
+- **`Decoupled ZipSR-Dion ColNorm` (`90e6838`, `bc4a3b1`)**: added `integrations/dion.py` and `integrations/dion_ops.py` (`+0 core LOC`), plus step-0 guard rejecting foreign top-level `*_meta` headers.
+- **Track U1–U4 (`da1f81e..d2e17c6`)**: split-pass async dual-stream `MoeExpertPager` with exact backward prefetch and closed grad-to-optimizer loop (`8e786a5`, `d2e17c6`); unified `float64 cum_log_wd` + `uint32 last_step[E]` $O(1)$ lazy expert decay across AdamW/Muon/Dion (`1e61f32`, `153487c`); zero-load `0 B`-error static `plan_memory()` + `auto_plan=True` + `cli/plan_memory.py` (`28fff7b`, `5193573`); `ologan-sleek>=0.2.3` pin (avoiding yanked `0.2.2`) and `ExpertSlotSyncGuard` contract checks (`da1f81e`).
+- **Ologan trilogy public-link backfill (`README.md`)**: replaced `[PENDING_PUBLIC_RECEIPT: ZipSR-Muon / ZipSR-Dion]` with the three published `ologan/sleek-experiments` (`ecbf7f6e`) blog links and strict scope/attribution boundaries, and synced `tests/cpu/unit/test_expert_slot_sync_contract.py`.
+
+### Fixed
+- **`SmolLM3-3B` `LayerPagedZipSR` + `memory_planner` `3+1` fixes (`26bf831`)**: priced promoted embeddings as FP32 (`promote_embeddings=True` from `_consume_auto_plan`), lazily imported `kernels.emb_rowv` when `emb_state_mode` resolves to `row_v_int8_m`, recognized `use_reentrant=False` checkpoint stack frames with `auto_checkpoint=False` default under HF gradient checkpointing, and added cross-stream `ev_alloc.record(cur_s); st_s.wait_event(ev_alloc)` fencing to fix cold-start stale-memory `NaN` (RX 7800 XT 15-step verification: `10.9967 GiB` driver peak `< 11.18 GiB`).
+- **PyTorch 2.4 compatibility (`89b4a82`, `714508a`)**: handled FP8 zeros and `dcp.save`/`load` without `no_dist` on PyTorch `2.4`.
+
+### Notes
+- **Excluded / deferred to `v0.3.0`**: `FU-W1-NV-NOFTZ` and `Split-MXFP8` (`Pilot A`) are **not** included in `v0.2.10`.
+
 ## [0.2.9.1] - 2026-12-28
 
 ### Added

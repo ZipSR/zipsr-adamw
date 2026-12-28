@@ -70,9 +70,13 @@ def test_ologan_sleek_pins_and_readme_attribution() -> None:
         "jundot/omlx",
         "NVIDIA-NeMo/Automodel",
         "microsoft/dion",
-        "[PENDING_PUBLIC_RECEIPT: ZipSR-Muon / ZipSR-Dion]",
+        "https://ologan.com/blog/zipsr-part-1-adamw-scaling/",
+        "https://ologan.com/blog/zipsr-part-2-muon/",
+        "https://ologan.com/blog/zipsr-part-3-dion/",
+        "ecbf7f6e",
     ):
         assert marker in readme, f"missing attribution marker {marker!r}"
+    assert "[PENDING_PUBLIC_RECEIPT: ZipSR-Muon / ZipSR-Dion]" not in readme
 
 
 def test_validate_expert_slot_sync_header_happy_and_fail_closed() -> None:

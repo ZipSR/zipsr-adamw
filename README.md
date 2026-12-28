@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="ZipSR-AdamW v0.2.9.1 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
+  <img alt="ZipSR-AdamW v0.2.10 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](https://github.com/a2o-labs/zipsr-adamw/blob/main/CHANGELOG.md)
 
 <p align="center">
-  <img alt="ZipSR-AdamW v0.2.9.1 Core Architecture and Benchmark" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/hero-mechanism.svg" width="840">
+  <img alt="ZipSR-AdamW v0.2.10 Core Architecture and Benchmark" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/hero-mechanism.svg" width="840">
 </p>
 
 ## Quickstart
@@ -120,9 +120,16 @@ Additional `r116` findings:
 4. **Compute vs persistent precision:** `r119` NVFP4 applies strictly to forward/backward GEMM compute; persistent weights remain BF16 (2.002 B/stored_p; 355M optimizer state 2.6888 B/stored_p, combined 4.6906 B/stored_p including FP32 embeddings/norms).
 5. **Horizon scope:** 355M is single-seed 600 steps (39.32M tokens); 774M (60 steps) and 1.0B (40 steps) are 16 GiB fit, FP32 OOM control, and 0-bit CUDA-Graph parity checks rather than long-horizon convergence proofs.
 6. **Algorithmic Attribution (`BG-V0210-05`, clean-room zero-code-copy):** Reference concepts draw strictly on permissive upstream works (`jundot/omlx` `Apache-2.0`, `ologan/sleek` `BSD-3-Clause` `v0.2.3`, `NVIDIA-NeMo/Automodel` `Apache-2.0`, `Dao-AILab/flash-attention`, `microsoft/dion` `MIT`, `huggingface/peft` `Apache-2.0`) with zero third-party source copied into this repository.
-7. **Future external slot:** `[PENDING_PUBLIC_RECEIPT: ZipSR-Muon / ZipSR-Dion]` (intentionally left blank until public repository artifacts ship).
+7. **Ologan Trilogy (`Sleek v0.2.3`, [`ologan/sleek-experiments`](https://github.com/ologan/sleek-experiments) commit `ecbf7f6e`, `BSD-3-Clause`):**
+   - **Part 1 (`ZipSR-AdamW` scaling):** [`zipsr-part-1-adamw-scaling`](https://ologan.com/blog/zipsr-part-1-adamw-scaling/) — `Sleek v0.2.3`, RTX 5070 Ti `355M`, `100.01M` tok, seed `42`: `noC` raw FineWeb `4.6582` vs FP32 `4.6498` (`+0.0084` nats, isolating `Cautious-2D` at `-0.0793` nats); `-4.041 GiB` refers specifically to `driver_peak_vram_gib` (accounted peak `-2.981 GiB`); `774M`/`1.0B` single-card `16 GiB` fits ran `zipsr_sr_cautious2d` only (vs isolated FP32 OOM probes). Only raw validation loss is cited (`fp32_adamw` SWA is marked `swa_valid=false` upstream).
+   - **Part 2 (`ZipSR + Muon`, Joint Study with A2O Labs):** [`zipsr-part-2-muon`](https://ologan.com/blog/zipsr-part-2-muon/) — `3.008 B/2D-p` and `5/5` SHA-256 cross-stack parity; **`1.069x` covers the isolated cold-L2 optimizer kernel only** (end-to-end step ratios are `1.004x` `124M` / `1.001x` `355M`, historical `Sleek 0.2.1` receipts); `1.0B` (`13.22 GiB` accounted / `14.98 GiB` driver peak vs `19.12 GiB` planned FP32 Muon OOM) is a `20`-step residency, OOM, and `0-bit` CUDA Graph check, not long-horizon pretraining convergence.
+   - **Part 3 (`ZipSR + Dion`):** [`zipsr-part-3-dion`](https://ologan.com/blog/zipsr-part-3-dion/) — `256x256` square `200`-step synthetic numeric oracle only (`rho_perp = 1.0025` `b64` / `1.0030` `b128` vs `bf16_mt` `1.0777`; all `4` coupled INT8 arms failed), GPT-2 `1.0B` `r/d=1/8` analytic memory ledger (`2.020 GiB`, `5.45x` vs FP32 AdamW), and `120/120` README-declared zero-spill Blackwell PTX cubins with `732.6–797.3 GB/s` cold-L2 BF16-I/O single-kernel microbenchmarks; no LLM pretraining convergence and no `1.0B` live-GPU fit.
 
-## Latest Release (`v0.2.9.1`)
+## Latest Release (`v0.2.10`)
+
+`v0.2.10` delivers Wave 1 defenses and formal verification (`8c3890b`: vLLM `StaticBufferPool` / `offload_group_size>0` fail-closed guards, `scripts/verify_triton_formal.py`, `scripts/verify_tla_trace_refinement.py`, warp-ballot zero-dirty skip + inline `ZDR2` bitmap), `Decoupled ZipSR-Dion ColNorm` (`90e6838`, `bc4a3b1`: `+0 core LOC` + step-0 foreign `*_meta` header guard), Track U1–U4 (`da1f81e..d2e17c6`: split-pass async dual-stream `MoeExpertPager` with backward prefetch, unified `float64 cum_log_wd` + `uint32 last_step[E]` lazy expert decay across AdamW/Muon/Dion, zero-load `0 B`-error static `plan_memory()` + `auto_plan=True` + `cli/plan_memory.py`, `ologan-sleek>=0.2.3` pin, `ExpertSlotSyncGuard` contract checks), PyTorch `2.4` compatibility fixes (`89b4a82`, `714508a`), `SmolLM3-3B` `LayerPagedZipSR` + `memory_planner` `3+1` fixes (`26bf831`: including cross-stream `ev_alloc.record(cur_s); st_s.wait_event(ev_alloc)` fencing, RX 7800 XT 15-step `10.9967 GiB < 11.18 GiB`), and backfills the three Ologan trilogy (`ologan/sleek-experiments@ecbf7f6e`) public blog links above. `FU-W1-NV-NOFTZ` and `Split-MXFP8` (`Pilot A`) are excluded and deferred to `v0.3.0`.
+
+### Previous Release (`v0.2.9.1`)
 
 `v0.2.9.1` completes the single-GPU QLoRA-killer & slimming release (`core_total_loc = 13,551 / 16,000`, `checkpatch 603 -> 231`, `76` fossil tests & `25` mocks purged): `enable_fast_full_ft` with auto `emb_rowv`, `chunked_linear_cross_entropy`, `step_in_backward`, chunked `HostAnchorW0(nf4_block128)`, `LayerPagedZipSR`, and `NonFiniteGradGuard`; streaming `16 KiB`-aligned zero-pickle `export/apply/swap_zipsr_delta` with `fp32_mod32` bit-exact `zdr2_exact` round-trips; `small_cluster_fsdp2` + `LocalStepsZDR2Wrapper`; Trainer/Axolotl/LLaMA-Factory integrations; 2D-tile `sm_90`/`sm_100`/`sm_120` Triton defaults + Wave-4 XLA; Moonlight `rms_matched` + Aurora Stage-2 op-norm `<= 1.0`; and verified RX 7800 XT `Qwen2.5-1.5B` (`9.3325 GiB`, `495.14 ms/step`, `val_loss=6.9105` vs cleanroom QLoRA NF4 `r=16` `587.43 ms/step`, `7.3888`).
 
