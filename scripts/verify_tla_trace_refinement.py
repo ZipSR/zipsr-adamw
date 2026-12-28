@@ -217,14 +217,6 @@ def _invoke_verify_trace(
     if plant_fault is not None:
         cmd.extend(["--plant-fault", plant_fault])
     env = dict(os.environ)
-    if not env.get("Z3_BIN") and shutil.which("z3") is None:
-        fallback_z3 = Path.home() / ".local" / "venvs" / "np-oracles-2026-11-30" / "bin" / "z3"
-        if fallback_z3.is_file():
-            env["Z3_BIN"] = str(fallback_z3)
-            env.setdefault(
-                "LD_LIBRARY_PATH",
-                "/nix/store/0vqb1mcas5j8dv6bhbrshinlgsg6bvgi-gcc-15.3.0-lib/lib",
-            )
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120, check=False)
     try:
         payload = json.loads(proc.stdout)
