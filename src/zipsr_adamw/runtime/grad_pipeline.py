@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from ..controller import ZipsrEmb32StepController
+from ..core.grad_source import resolve_param_grad
 from ..core.primitives import unwrap_local
 from ..core.runtime_hooks import ParamStepStats, StepContext
 from ..distributed.fsdp2_controller import (
@@ -271,10 +272,15 @@ def _check_not_capturable(
             )
 def _iter_active_grads(optimizer: Any) -> list[torch.Tensor]:
     overrides: dict[int, torch.Tensor] = getattr(optimizer, "_transient_grad_overrides", {}) or {}
+    use_main_grad = bool(getattr(optimizer, "use_main_grad", False))
     grads: list[torch.Tensor] = []
     for group in getattr(optimizer, "param_groups", ()):
         for p in group.get("params", ()):
-            g = overrides.get(id(p), getattr(p, "grad", None))
+            g = resolve_param_grad(
+                p,
+                use_main_grad=use_main_grad,
+                grad_override=overrides.get(id(p)),
+            )
             if g is not None:
                 grads.append(g)
     return grads

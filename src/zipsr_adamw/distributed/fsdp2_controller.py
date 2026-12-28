@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from ..core.grad_source import validate_main_grad_controller_compat
 from ..core.primitives import get_device_module, is_accelerator_tensor
 from ..core.primitives import is_dtensor as _is_dtensor
 from ..core.primitives import unwrap_local as _unwrap_local
@@ -323,6 +324,7 @@ class FSDP2StepInBackwardController:
         self.strict_shard_invariant, self.on_nonfinite, self.process_group = bool(strict_shard_invariant), on_nonfinite, process_group
         self.clipper = ZeroSyncInBackwardClipper(clip_mode=clip_mode, agc_clip_factor=agc_clip_factor, agc_eps=agc_eps, agc_exempt_1d=agc_exempt_1d, ema_beta=ema_beta, ema_clip_mult=ema_clip_mult, ema_warmup_steps=ema_warmup_steps, ema_min_norm=ema_min_norm, per_param_clip_norm=per_param_clip_norm)
         base_opt = _validate_fsdp2_controller_guards(root_module, optimizer, scaler, global_max_grad_norm)
+        validate_main_grad_controller_compat(bool(getattr(base_opt, "use_main_grad", False)), self)
         self._all_params, self._tied_param_ids = _collect_unique_and_tied_params(root_module)
         _validate_fsdp2_param_layout(self._all_params, base_opt, self.process_group)
         self._param_clip_mode = _resolve_param_clip_modes(self._all_params, self.clipper.clip_mode, self.clipper.agc_exempt_1d, self.strict_shard_invariant)

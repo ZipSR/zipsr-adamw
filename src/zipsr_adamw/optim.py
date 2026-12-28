@@ -21,6 +21,12 @@ from .core.config import (
     resolve_optimizer_configs,
     warn_mps_fallback_once,
 )
+from .core.grad_source import (
+    clear_main_grads,
+    resolve_param_grad,
+    validate_main_grad_controller_compat,
+    validate_use_main_grad,
+)
 from .core.grouping_policy import resolve_preset
 from .core.moe_lazy_decay import (
     LazyDecaySchedule,
@@ -184,6 +190,7 @@ class ZipSRAdamW(Optimizer):
         kernel_backend: str | ZipSRKernelBackend | None = None,
         cautious_max_scale: float | None = _UNSET,
         fp32_island_cautious: bool | None = _UNSET,
+        use_main_grad: bool = False,
     ) -> None:  # fmt: skip
         if warn_non_multiple not in ("summary", "once", "per_param", "silent"):
             raise ValueError(f"Invalid warn_non_multiple={warn_non_multiple!r}")
@@ -231,6 +238,8 @@ class ZipSRAdamW(Optimizer):
         self.capturable, self.global_seed = k_cfg.capturable, int(global_seed)
         self.sharded_optimizer, self.rank = bool(sharded_optimizer), int(rank)
         self._step_controller: StepControllerProtocol | None = step_controller
+        self.use_main_grad: bool = validate_use_main_grad(use_main_grad)
+        validate_main_grad_controller_compat(self.use_main_grad, step_controller)
         self._plugins: dict[str, ZipSRPlugin] = OrderedDict()
         self.monitor = monitor
         self._monitor_step_idx: int = 0
@@ -474,6 +483,8 @@ class ZipSRAdamW(Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear native gradients and release controller transient FP32 buffers."""
         super().zero_grad(set_to_none=set_to_none)
+        if self.use_main_grad:
+            clear_main_grads(self.param_groups, set_to_none=set_to_none)
         if self._step_controller is not None:
             self._step_controller.release_transient_grads(clear_native_grads=set_to_none)
     def _effective_weight_mode(self, p_local: torch.Tensor, group: dict[str, Any] | None = None) -> int:  # fmt: skip
@@ -604,7 +615,7 @@ class ZipSRAdamW(Optimizer):
         self, p: torch.Tensor, group: dict[str, Any], p_idx: int, global_p_idx: int, *,
         grad_override: torch.Tensor | None = None, lr_scale: torch.Tensor | None = None,
     ) -> None:  # fmt: skip
-        g = grad_override if grad_override is not None else self._transient_grad_overrides.get(id(p), p.grad)  # fmt: skip
+        g = resolve_param_grad(p, use_main_grad=self.use_main_grad, grad_override=grad_override, transient_overrides=self._transient_grad_overrides)  # fmt: skip
         if g is None:
             return
         if g.is_sparse:
@@ -697,7 +708,7 @@ class ZipSRAdamW(Optimizer):
                 eps, wd = float(group["eps"]), float(group["weight_decay"])
                 capturable = bool(group.get("capturable", self.capturable))
                 for local_idx, p in enumerate(group["params"]):
-                    g = self._transient_grad_overrides.get(id(p), p.grad)
+                    g = resolve_param_grad(p, use_main_grad=self.use_main_grad, transient_overrides=self._transient_grad_overrides)  # fmt: skip
                     if (
                         not use_mt_or_foreach
                         or g is None

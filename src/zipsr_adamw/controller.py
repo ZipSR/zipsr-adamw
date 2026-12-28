@@ -9,6 +9,7 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from .core.grad_source import validate_main_grad_controller_compat
 from .core.primitives import is_dtensor as _is_dtensor
 DEFAULT_TRANSIENT_FP32_MIN_GA: int = 5
 def _validate_controller_init(grad_accum: int, use_transient: bool | str, ema_beta: float, lagged_clip: bool, max_norm: float | None) -> None:
@@ -73,6 +74,7 @@ class ZipsrEmb32StepController:
         if self.step_in_backward:
             self._validate_step_in_backward()
         opt_base: Any = getattr(optimizer, "base_optimizer", optimizer)
+        validate_main_grad_controller_compat(bool(getattr(opt_base, "use_main_grad", False)), self)
         opt_base._step_controller = self
         if self.step_in_backward and self.lagged_global_clip:
             self._ensure_lagged_clip_buffers()

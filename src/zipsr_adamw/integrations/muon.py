@@ -10,6 +10,7 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 from torch.optim import Optimizer
+from ..core.grad_source import resolve_param_grad
 from ..core.moe_lazy_decay import validate_muon_lazy_mode
 from ..core.primitives import (
     DELTA_MODE_SIGNED_ULP_MOD16,
@@ -460,12 +461,16 @@ class MuonWithZipSRAux(Optimizer):
             lr, wd = float(g["lr"]), float(g.get("weight_decay", 0.0))
             mom, nesterov = float(g.get("momentum", 0.95)), bool(g.get("nesterov", True))
             for idx, p in enumerate(g["params"]):
-                if p.grad is None or (lr == 0.0 and wd == 0.0):
+                grad = resolve_param_grad(p, use_main_grad=False)
+                if grad is None or (lr == 0.0 and wd == 0.0):
                     continue
-                p_loc, g_loc = _unwrap_local(p), _unwrap_local(p.grad.detach())
+                p_loc, g_loc = _unwrap_local(p), _unwrap_local(grad.detach())
                 eff_lr = self._compute_eff_lr(lr, int(p.shape[0]), int(p.shape[1]))
-                prep_fn = self._prepare_int8_momentum if self.muon_momentum_mode == "int8_block128" else self._prepare_fp32_momentum
-                upd_in, step_num = prep_fn(p, g_loc, mom, nesterov)
+                upd_in, step_num = (
+                    self._prepare_int8_momentum(p, g_loc, mom, nesterov)
+                    if self.muon_momentum_mode == "int8_block128"
+                    else self._prepare_fp32_momentum(p, g_loc, mom, nesterov)
+                )
                 prepared.append((g, idx, p, p_loc, upd_in, step_num, lr, wd, eff_lr))
         for item in self._ortho_and_normuon(prepared):
             self._writeback_entry(*item)

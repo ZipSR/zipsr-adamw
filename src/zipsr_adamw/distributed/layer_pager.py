@@ -10,6 +10,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ..core.grad_source import validate_main_grad_controller_compat
 from ..core.primitives import get_device_module
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.runtime_hooks import (
@@ -179,6 +180,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         optimizer_kwargs.setdefault("min_numel", self.min_numel)
         optimizer_kwargs.setdefault("use_triton", True)
         self.base_optimizer = ZipSRAdamW([*q_g, *f_g], mode=mode, **optimizer_kwargs)
+        validate_main_grad_controller_compat(bool(getattr(self.base_optimizer, "use_main_grad", False)), self)
         self._init_pager_registries()
         self._attach_layers(layer_list, _collect_eligible_paged_ids(model, paged_raw, self.base_optimizer.param_groups, self.min_numel))
         self.base_optimizer._rebuild_param_index_cache()

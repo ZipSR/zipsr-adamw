@@ -1132,6 +1132,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "fp32_island_cautious"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_main_grad"
         }
       ]
     },

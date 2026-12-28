@@ -114,6 +114,13 @@ def _unswizzle_te_workspace(t: FP8EpilogueTarget, _step: int) -> None:
         ws._with_gemm_swizzled_scales = False
 
 
+def _is_te_2d32_compact_workspace(ws: Any) -> tuple[bool, bool]:
+    """Inspect whether a TE workspace uses `2D 32x32` quantization and compact unswizzled scales."""
+    is_2d = bool(getattr(getattr(ws, "_quantizer", None), "with_2d_quantization", False))
+    is_compact = not bool(getattr(ws, "_with_gemm_swizzled_scales", False))
+    return is_2d, is_compact
+
+
 def _bind_te_workspace(
     mod: nn.Module,
     target: FP8EpilogueTarget,
@@ -139,11 +146,14 @@ def _bind_te_workspace(
     if ws is None:
         _unbind_target(target)
         return False
-    if getattr(getattr(ws, "_quantizer", None), "with_2d_quantization", False):
+    is_2d, is_compact = _is_te_2d32_compact_workspace(ws)
+    if is_2d:
         _unbind_target(target)
+        layout = "compact unswizzled" if is_compact else "gemm swizzled"
         _warn_te_once(
             "with_2d_quantization",
-            "TransformerEngine workspace uses with_2d_quantization=True; refusing to bind FP8 workspace.",
+            f"TransformerEngine workspace uses with_2d_quantization=True ({layout} 2D 32x32); "
+            "refusing to bind FP8 workspace until 2D tile-scale writeback is explicitly enabled.",
         )
         return False
     is_swizzled = bool(getattr(ws, "_with_gemm_swizzled_scales", False))

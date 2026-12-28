@@ -166,6 +166,7 @@ class FP8EpilogueTarget:
     col_transposed: bool = True
     swizzle_32_4_4: bool = False
     name: str = "fp8_epilogue_target"
+    is_2d_block32: bool = False
     _on_fresh: list[Callable[[FP8EpilogueTarget, int], None]] = field(default_factory=list, repr=False)
     _te_unswizzle_ws: Any = field(default=None, repr=False)
     _ao_base_cls: type[Any] | None = field(default=None, repr=False)

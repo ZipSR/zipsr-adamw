@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 from torch.optim import Optimizer
 
+from ..core.grad_source import resolve_param_grad
 from ..core.grouping_policy import normalize_emb_state_mode
 from ..core.primitives import derive_hsdp_sr_seed, unwrap_local
 from ..core.runtime_hooks import get_param_name
@@ -419,13 +420,17 @@ class ZipSRDionWithAux(Optimizer):
             self.aux_optimizer.zero_grad(set_to_none=set_to_none)
 
     def _step_dion_group(self, grp: dict[str, Any]) -> None:
-        active = [(idx, p) for idx, p in enumerate(grp["params"]) if p.grad is not None]
+        active = [
+            (idx, p, grad)
+            for idx, p in enumerate(grp["params"])
+            if (grad := resolve_param_grad(p, use_main_grad=False)) is not None
+        ]
         if not active:
             return
         step_num = int(grp.get("step", 0)) + 1
         grp["step"] = step_num
         names = grp.get("param_names")
-        for idx, p in active:
+        for idx, p, grad in active:
             p_name = str(names[idx]) if isinstance(names, list) and idx < len(names) else (get_param_name(p, grp) or f"dion_{idx}")
             assert_non_sharded_dion_param(p, p_name)
             p_loc = unwrap_local(p)
@@ -436,19 +441,18 @@ class ZipSRDionWithAux(Optimizer):
             if st is None:
                 st = init_dion_param_state(p_loc, r, block_size=MUON_INT8_BLOCK_SIZE)
                 self.dion_state[p] = st
-            seed = derive_hsdp_sr_seed(
-                self._global_seed, step_num, p_name, (), use_global_block_offset=True
-            )
             dion_step_single_tensor(
                 p_loc,
-                unwrap_local(p.grad.detach()),
+                unwrap_local(grad.detach()),
                 st,
                 lr=float(grp["lr"]),
                 weight_decay=float(grp.get("weight_decay", 0.0)),
                 momentum=float(grp.get("momentum", 0.95)),
                 rank=r,
                 step_num=step_num,
-                seed=seed,
+                seed=derive_hsdp_sr_seed(
+                    self._global_seed, step_num, p_name, (), use_global_block_offset=True
+                ),
                 philox_rounds=self._philox_rounds,
                 colnorm_eps=self.colnorm_eps,
                 gamma_perp=self.gamma_perp,
