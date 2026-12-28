@@ -11,6 +11,8 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw.cli.plan_memory import main as plan_cli_main
+from zipsr_adamw.core.grouping_policy import ArchProfile, register_arch_profile
+from zipsr_adamw.grouping import split_zipsr_param_groups
 from zipsr_adamw.integrations.dion import ZipSRDionWithAux
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
@@ -19,6 +21,7 @@ from zipsr_adamw.runtime.memory_planner import (
     ModelMemorySpec,
     TensorMemoryEntry,
     plan_memory,
+    spec_from_module,
 )
 from zipsr_adamw.runtime.presets import enable_fast_full_ft
 
@@ -213,3 +216,51 @@ def test_tier_waterfall_cli_and_auto_plan_pop(tmp_path: Path, capsys: pytest.Cap
 
     with pytest.raises(MemoryError, match="infeasible"):
         enable_fast_full_ft(tiny, use_liger=False, auto_plan=True, vram_budget_gb=0.000001, use_triton=False)
+
+
+def test_custom_arch_profile_non_embedding_vocab_module_classified_as_emb() -> None:
+    prof_name = "custom_vocab_table_test_profile"
+    prof_obj = ArchProfile(name=prof_name, embed_module_tokens=("vocab_table",))
+    register_arch_profile(prof_obj)
+
+    class _VocabTableModule(nn.Module):
+        def __init__(self, vocab: int = 128, dim: int = 64) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(vocab, dim, dtype=torch.bfloat16))
+
+    class _CustomVocabModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vocab_table = _VocabTableModule(128, 64)
+            self.proj = nn.Linear(64, 64, bias=False).to(dtype=torch.bfloat16)
+
+    model = _CustomVocabModel()
+    spec = spec_from_module(model, profile=prof_name)
+    by_name = {e.name: e for e in spec.entries}
+    assert by_name["vocab_table.weight"].role == "emb"
+
+    plan = plan_memory(
+        model,
+        optimizer="zipsr_adamw",
+        mode="bf16_sr_noeco",
+        emb_state_mode="row_v_int8_m",
+        min_numel=256,
+        profile=prof_name,
+    )
+    q_g, f_g, _, _ = split_zipsr_param_groups(
+        model, lr=1e-3, profile=prof_obj, emb_state_mode="row_v_int8_m", promote_dtypes=False
+    )
+    opt = ZipSRAdamW(
+        q_g + f_g,
+        lr=1e-3,
+        mode="bf16_sr_noeco",
+        emb_state_mode="row_v_int8_m",
+        min_numel=256,
+        use_triton=False,
+        quiet_startup_summary=True,
+    )
+    for p in model.parameters():
+        p.grad = torch.ones_like(p)
+    opt.step()
+    assert plan.static_weight_bytes == _actual_weight_bytes(model)
+    assert plan.static_optimizer_state_bytes == _actual_state_bytes(opt.state)

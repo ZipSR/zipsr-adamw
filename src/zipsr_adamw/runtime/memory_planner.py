@@ -148,7 +148,7 @@ def _classify_module_param(
 ) -> tuple[str, bool]:
     if is_moe_grouped_tensor(name, p, mod, block_size=ADAMW4BIT_BLOCK_SIZE, profile=prof):
         return "moe_3d", True
-    if mod is not None and is_embedding_module(mod, prof):
+    if mod is not None and is_embedding_module(mod, name, prof):
         return "emb", False
     low = name.lower()
     if p.ndim == 2 and ("lm_head" in low or "embed" in low or "wte" in low):
