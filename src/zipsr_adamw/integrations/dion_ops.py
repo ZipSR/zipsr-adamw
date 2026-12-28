@@ -91,9 +91,10 @@ def resolve_dion_rank(
 
 def assert_non_sharded_dion_param(param: torch.Tensor, name: str = "") -> None:
     """Fail-closed on sharded FSDP2/DTensor 2D parameters without explicit distributed Dion mode."""
-    if is_dtensor(param) and any(is_shard_placement(pl) for pl in param.placements):
+    pls = getattr(param, "placements", ())
+    if is_dtensor(param) and any(is_shard_placement(pl) for pl in pls):
         raise ValueError(
-            f"Sharded DTensor parameter {name!r} (placements={param.placements!r}) is not "
+            f"Sharded DTensor parameter {name!r} (placements={pls!r}) is not "
             "supported by default Decoupled ZipSR-Dion without an explicit distributed_dion_mode."
         )
 

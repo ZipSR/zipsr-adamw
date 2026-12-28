@@ -168,7 +168,7 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         prof = BackendProfile("xpu", 4, 1, 4, 4, True, ".ca", -1, None, False)
     elif dev.type == "cuda" and hip_ver is not None:
         fam = _detect_hip_family(dev)
-        prof = BackendProfile(fam, 2 if fam in ("cdna4", "cdna3", "cdna2") else 1, 1, 8 if fam == "rdna34" else 4, 4, True, ".ca", -1, 2, False)  # fmt: skip
+        prof = BackendProfile(fam, 2 if fam in ("cdna4", "cdna3", "cdna2") else 1, 1, 8 if fam == "rdna34" else (1 if fam == "cdna3" else 4), 4, True, ".ca", -1, 2, False)  # fmt: skip
     elif dev.type == "cuda":
         prof = _resolve_cuda_profile(dev)
     else:

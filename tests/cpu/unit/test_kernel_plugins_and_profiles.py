@@ -625,7 +625,7 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
     ("arch", "family", "num_warps", "bpp", "bpp_mt"),
     [
         ("gfx1101:sramecc+:xnack-", "rdna34", 1, 8, 4),
-        ("gfx942", "cdna3", 2, 4, 4),
+        ("gfx942", "cdna3", 2, 1, 4),
         ("gfx90a", "cdna2", 2, 4, 4),
         ("gfx803", "hip_generic", 1, 4, 4),
     ],
