@@ -4,17 +4,18 @@ from __future__ import annotations
 import importlib
 from typing import Any
 __all__ = [
-    "AsyncDMAEngine", "FP8EpilogueTarget", "GradPipeline", "HostMemoryBudget",
-    "NonFiniteGradGuard", "PRESET_CONFIGS", "PinnedSlabArena", "TargetEMAEpilogueHandle",
-    "ZipSRBundle", "attach_target_encoder_ema_epilogue",
-    "attach_torchao_fp8_epilogue", "build_zipsr_adamw", "build_zipsr_preset",
-    "unfreeze_module_for_zipsr", "attach_nonfinite_grad_guard",
+    "AsyncDMAEngine", "FP8EpilogueTarget", "GradPipeline", "HostMemoryBudget", "MemoryPlan",
+    "ModelMemorySpec", "NonFiniteGradGuard", "PRESET_CONFIGS", "PinnedSlabArena",
+    "TargetEMAEpilogueHandle", "TensorMemoryEntry", "ZipSRBundle",
+    "attach_target_encoder_ema_epilogue", "attach_torchao_fp8_epilogue", "build_zipsr_adamw",
+    "build_zipsr_preset", "plan_memory", "unfreeze_module_for_zipsr", "attach_nonfinite_grad_guard",
 ]  # fmt: skip
 _MAP = {
     ".builder": frozenset({"ZipSRBundle", "build_zipsr_adamw", "unfreeze_module_for_zipsr"}),
     ".epilogue_plugins": frozenset({"FP8EpilogueTarget", "TargetEMAEpilogueHandle", "attach_target_encoder_ema_epilogue", "attach_torchao_fp8_epilogue"}),
     ".grad_pipeline": frozenset({"GradPipeline", "NonFiniteGradGuard", "attach_nonfinite_grad_guard"}),
     ".host_dma": frozenset({"AsyncDMAEngine", "HostMemoryBudget", "PinnedSlabArena"}),
+    ".memory_planner": frozenset({"MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory"}),
     ".presets": frozenset({"PRESET_CONFIGS", "build_zipsr_preset"}),
 }  # fmt: skip
 def __getattr__(name: str) -> Any:

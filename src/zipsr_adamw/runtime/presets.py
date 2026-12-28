@@ -262,6 +262,7 @@ class FastFullFTBundle:
     packing_backend: PackingBackend
     estimated_vram_gb: float
     chunked_ce_loss_fn: Callable[..., torch.Tensor] | None = None
+    memory_plan: Any | None = None
     _detached: bool = field(default=False, init=False, repr=False)
     def detach(self) -> None:
         """Idempotently detach hooks and close owned host-memory handles (`RT2-06`/`RT2-07`)."""
@@ -541,6 +542,33 @@ def _apply_vram_budget_defaults(
     res_cnt = _select_resident_layers(model, eff_budget_gb, str(eff_kw["mode"]), n_trunk, n_emb, str(eff_kw.get("emb_state_mode", "row_v_int8_m")) == "row_v_int8_m")
     m_base = (n_trunk * _estimate_bytes_per_param(str(eff_kw["mode"])) + n_emb * 3.03) / float(1024**3)
     return anchor_decay, anchor_kwargs, res_cnt, (eff_gc or eff_budget_gb <= 24.0 or m_base > 0.65 * eff_budget_gb), (eff_offload or eff_budget_gb <= 16.0 or (res_cnt is not None and eff_budget_gb <= 24.0)), True
+def _consume_auto_plan(
+    model: nn.Module, preset: str, eff_kw: dict[str, Any], eff_budget_gb: float | None,
+    eff_gc: bool, eff_offload: bool, eff_sib: bool,
+) -> tuple[Any | None, int | None, bool, bool, bool]:
+    auto_plan = bool(eff_kw.pop("auto_plan", False))
+    p_kw = {k: eff_kw.pop(k) for k in ("plan_optimizer", "plan_host_ram_budget_gb", "plan_batch_size", "plan_seq_len", "plan_vram_reserve_fraction") if k in eff_kw}
+    if not auto_plan:
+        return None, None, eff_gc, eff_offload, eff_sib
+    from .memory_planner import plan_memory
+    mp = plan_memory(
+        model, optimizer=str(p_kw.get("plan_optimizer", "zipsr_adamw")),
+        mode=str(eff_kw.get("mode", PRESET_CONFIGS[resolve_domain_preset(preset)].get("mode", "bf16_sr_noeco"))),
+        emb_state_mode=str(eff_kw.get("emb_state_mode", "4bit")), vram_budget_gb=eff_budget_gb,
+        host_ram_budget_gb=p_kw.get("plan_host_ram_budget_gb"), vram_reserve_fraction=float(p_kw.get("plan_vram_reserve_fraction", 0.12)),
+        batch_size=int(p_kw.get("plan_batch_size", 1)), seq_len=int(p_kw.get("plan_seq_len", 512)),
+        gradient_checkpointing=eff_gc, step_in_backward=eff_sib,
+    )
+    if mp.recommended_tier == "infeasible":
+        raise MemoryError(f"auto_plan refused infeasible configuration ({mp.reason}): shortfall_bytes={mp.shortfall_bytes}")
+    if mp.recommended_tier == "resident_emb_rowv":
+        eff_kw.setdefault("emb_state_mode", "row_v_int8_m")
+        return mp, None, eff_gc, eff_offload, eff_sib
+    if mp.recommended_tier == "layer_pager":
+        return mp, mp.recommended_kwargs.get("resident_layer_count"), True, True, True
+    return mp, None, eff_gc, eff_offload, eff_sib
+
+
 def enable_fast_full_ft(
     model: nn.Module, *, lr: float = 1e-5, preset: str = "sft_low_forget", use_liger: bool | str = True,
     lm_head_backend: LMHeadBackend = "zipsr", packing: str = "auto", step_in_backward: bool = False,
@@ -564,7 +592,8 @@ def enable_fast_full_ft(
     if auto_emb_rowv and has_large_v and "emb_state_mode" not in eff_kw:
         eff_kw["emb_state_mode"] = "row_v_int8_m"
     eff_gc, eff_offload, eff_sib = bool(gradient_checkpointing), bool(activation_offload), bool(step_in_backward)
-    if vram_budget_gb is not None:
+    mem_plan, res_cnt, eff_gc, eff_offload, eff_sib = _consume_auto_plan(model, preset, eff_kw, eff_budget_gb, eff_gc, eff_offload, eff_sib)
+    if vram_budget_gb is not None and mem_plan is None:
         assert eff_budget_gb is not None
         anchor_decay, anchor_kwargs, res_cnt, eff_gc, eff_offload, eff_sib = _apply_vram_budget_defaults(model, eff_budget_gb, eff_kw, anchor_decay, anchor_kwargs, eff_gc, eff_offload, n_trunk, n_emb)
     if eff_gc:
@@ -576,7 +605,7 @@ def enable_fast_full_ft(
     else:
         res = _setup_resident_fast_ft(model, preset, lr, eff_sib, anc_cfg[0], anc_cfg[1], anc_cfg[2], anc_cfg[3], eff_kw, nonfinite_guard=nonfinite_guard)
     ce_fn = importlib.import_module("..losses.chunked_ce", __package__).chunked_linear_cross_entropy if (auto_chunked_ce and lm_head_backend == "zipsr") else None
-    return FastFullFTBundle(model, *res[:4], functools.partial(activation_offload_context, enabled=eff_offload, pin_memory=bool(pin_memory), min_bytes=int(activation_offload_min_bytes), model=model), _try_apply_liger_kernel(model, use_liger=use_liger, lm_head_backend=lm_head_backend), _probe_packing_backend(packing), res[4], chunked_ce_loss_fn=ce_fn)
+    return FastFullFTBundle(model, *res[:4], functools.partial(activation_offload_context, enabled=eff_offload, pin_memory=bool(pin_memory), min_bytes=int(activation_offload_min_bytes), model=model), _try_apply_liger_kernel(model, use_liger=use_liger, lm_head_backend=lm_head_backend), _probe_packing_backend(packing), res[4], chunked_ce_loss_fn=ce_fn, memory_plan=mem_plan)
 __all__ = [
     "FastFullFTBundle",
     "LMHeadBackend",
