@@ -19,13 +19,6 @@ TLA_TRACE_SCRIPT = REPO_ROOT / "scripts" / "verify_tla_trace_refinement.py"
 def _solver_env() -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
-    z3_cand = Path.home() / ".local" / "venvs" / "np-oracles-2026-11-30" / "bin" / "z3"
-    if not env.get("Z3_BIN") and z3_cand.is_file():
-        env["Z3_BIN"] = str(z3_cand)
-        env.setdefault(
-            "LD_LIBRARY_PATH",
-            "/nix/store/0vqb1mcas5j8dv6bhbrshinlgsg6bvgi-gcc-15.3.0-lib/lib",
-        )
     return env
 
 
