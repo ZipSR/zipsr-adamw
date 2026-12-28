@@ -10,6 +10,7 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 from torch.optim import Optimizer
+from ..core.moe_lazy_decay import validate_muon_lazy_mode
 from ..core.primitives import (
     DELTA_MODE_SIGNED_ULP_MOD16,
     derive_hsdp_sr_seed,
@@ -32,7 +33,13 @@ from .muon_int8_triton import (
 )
 from ..optim import ZipSRAdamW
 from ..quant import DEFAULT_PHILOX_ROUNDS
-from .muon_ops import convert_loaded_muon_entry
+from .muon_ops import (
+    _init_muon_moe3d_lazy_entry,
+    _validate_muon_init_modes,
+    convert_loaded_muon_entry,
+    flush_muon_moe3d_lazy_entry,
+    step_muon_moe3d_lazy_inactive_wd,
+)
 from .muon_ops import (
     _VALID_MUON_ADJUST_LR_MODES as _VALID_MUON_ADJUST_LR_MODES,
     _VALID_MUON_ORTHO_PRECONDS as _VALID_MUON_ORTHO_PRECONDS,
@@ -77,31 +84,6 @@ from .muon_ortho import (
     validate_ortho_dtype,
     wrap_normuon_v_dtensor,
 )
-def _validate_muon_init_modes(
-    ortho_method: str, polar_express_variant: str, normuon_dtype: str, normuon_beta2: float,
-    normuon_eps: float, ortho_work_dtype: str, muon_momentum_mode: str, muon_weight_mode: str,
-    muon_scale_dtype: str, adjust_lr: bool, muon_adjust_lr_mode: str | None, ortho_precond: str = "none",
-) -> tuple[torch.dtype, str]:
-    if ortho_method not in ("ns5", "polar_express"):
-        raise ValueError(f"Unsupported ortho_method={ortho_method!r}")
-    if ortho_precond not in _VALID_MUON_ORTHO_PRECONDS:
-        raise ValueError(f"Unsupported ortho_precond={ortho_precond!r}; expected one of {_VALID_MUON_ORTHO_PRECONDS}")
-    if polar_express_variant not in POLAR_EXPRESS_COEFFS:
-        raise ValueError(f"Unsupported polar_express_variant={polar_express_variant!r}")
-    if normuon_dtype not in ("float32", "bfloat16"):
-        raise ValueError(f"Unsupported normuon_dtype={normuon_dtype!r}")
-    if not (0.0 <= float(normuon_beta2) < 1.0) or float(normuon_eps) <= 0.0:
-        raise ValueError("normuon_beta2 must be in [0, 1) and normuon_eps > 0.")
-    if muon_momentum_mode not in _VALID_MUON_MOMENTUM_MODES:
-        raise ValueError(f"Unsupported muon_momentum_mode={muon_momentum_mode!r}; expected one of {_VALID_MUON_MOMENTUM_MODES} (4-bit Muon momentum is forbidden by NEG-MM-01).")
-    if muon_weight_mode not in _VALID_MUON_WEIGHT_MODES:
-        raise ValueError(f"Unsupported muon_weight_mode={muon_weight_mode!r}; expected one of {_VALID_MUON_WEIGHT_MODES}")
-    if muon_scale_dtype not in _VALID_MUON_SCALE_DTYPES:
-        raise ValueError(f"Unsupported muon_scale_dtype={muon_scale_dtype!r}; expected one of {_VALID_MUON_SCALE_DTYPES}")
-    eff_adj = ("match_shape" if adjust_lr else "none") if muon_adjust_lr_mode is None else str(muon_adjust_lr_mode)
-    if eff_adj not in _VALID_MUON_ADJUST_LR_MODES:
-        raise ValueError(f"Unsupported muon_adjust_lr_mode={eff_adj!r}; expected one of {_VALID_MUON_ADJUST_LR_MODES}")
-    return validate_ortho_dtype(ortho_work_dtype), eff_adj
 def _cast_muon_groups_bf16(groups: list[dict[str, Any]]) -> None:
     for mg in groups:
         for p in mg["params"]:
@@ -182,6 +164,9 @@ class MuonWithZipSRAux(Optimizer):
         self.normuon_dtype_name, self.cwd_2d_only, self.ortho_work_dtype = str(normuon_dtype), bool(cwd_2d_only), eff_ortho_dt
         self.max_ortho_bucket_bytes, self.max_ortho_batch = int(max_ortho_bucket_bytes), int(max_ortho_batch)
         self.ortho_precond = str(ortho_precond)
+        self.lazy_expert_step = False
+        self.lazy_muon_mode = "inactive_wd_only"
+        self._lazy_moe3d_entries: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
         self._delta_attachments: dict[int, tuple[DeltaBuffers, int]] = {}
         self._global_seed, self._philox_rounds = int(global_seed), int(philox_rounds)
         self._aux_lr = float(aux_lr)
@@ -540,8 +525,23 @@ class MuonWithZipSRAux(Optimizer):
             if uid is not None:
                 unified_state[uid] = a_st
         return aux_sd
+    def enable_lazy_moe3d(self, enabled: bool = True, *, mode: str = "inactive_wd_only") -> None:
+        """Enable 3D MoE `inactive_wd_only` lazy mode (preserves `PUBLIC_ABI.json` 0-Diff)."""
+        self.lazy_muon_mode = validate_muon_lazy_mode(mode)
+        self.lazy_expert_step = bool(enabled)
+    def step_moe3d_lazy(self, param: torch.Tensor, grad: torch.Tensor, *, lr: float | None = None, weight_decay: float | None = None, momentum: float | None = None, nesterov: bool = True, ns_steps: int = 5, active_mask: torch.Tensor | None = None) -> int:
+        """Step a 3D MoE expert param under `inactive_wd_only` semantics (NOT dense Muon)."""
+        pair = self._lazy_moe3d_entries.get(id(param))
+        entry = pair[1] if pair is not None else self._lazy_moe3d_entries.setdefault(id(param), (param, _init_muon_moe3d_lazy_entry(_unwrap_local(param), self.muon_scale_dtype, float(self.defaults["momentum"] if momentum is None else momentum), self.lazy_muon_mode)))[1]
+        cfg = {"lr": float(self.defaults["lr"] if lr is None else lr), "wd": float(self.defaults["weight_decay"] if weight_decay is None else weight_decay), "nesterov": bool(nesterov), "ns_steps": int(ns_steps)}
+        return step_muon_moe3d_lazy_inactive_wd(param, grad, entry, cfg, active_mask=active_mask)
+    def flush_lazy_experts(self) -> int:
+        """Flush 3D MoE Muon `inactive_wd_only` slots (no ortho) and delegate to `aux_optimizer`."""
+        total = sum(flush_muon_moe3d_lazy_entry(p, e) for p, e in self._lazy_moe3d_entries.values())
+        return total + (int(self.aux_optimizer.flush_lazy_experts()) if (self.aux_optimizer is not None and hasattr(self.aux_optimizer, "flush_lazy_experts")) else 0)
     def state_dict(self) -> dict[str, Any]:
         """Return unified PyTorch `{"state", "param_groups"}` schema plus shared `"muon"`/`"a..."""
+        self.flush_lazy_experts()
         aux_pgs = self.aux_optimizer.param_groups if self.aux_optimizer is not None else []
         unified_groups, param_to_uid = _remap_groups_with_ids(self._muon_groups + aux_pgs)
         unified_state: dict[int, dict[str, Any]] = {}

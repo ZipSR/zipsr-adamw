@@ -17,9 +17,22 @@ from ..core.grouping_policy import (
     is_moe_router_param_name,
     is_ssm_fp32_param_name,
 )
+from ..core.moe_lazy_decay import (
+    LazyDecaySchedule,
+    LazySlotTracker,
+    apply_lazy_wd_to_row,
+    normalize_active_expert_mask,
+    scale_int8_e8m0_decay,
+    validate_muon_lazy_mode,
+)
 from ..core.primitives import unwrap_local as _unwrap_local
 from .muon_int8_triton import MUON_INT8_BLOCK_SIZE, decode_e8m0_to_f32, encode_f32_to_e8m0
-from .muon_ortho import batched_polar_express_3d, wrap_normuon_v_dtensor
+from .muon_ortho import (
+    POLAR_EXPRESS_COEFFS,
+    batched_polar_express_3d,
+    validate_ortho_dtype,
+    wrap_normuon_v_dtensor,
+)
 from ..grouping import (
     _DIRECT_EMBED_PARAM_TOKENS,
     _EMBED_NAME_TOKENS,
@@ -490,3 +503,110 @@ def convert_loaded_muon_entry(
             return _attach_normuon(out_dec, st_saved, p_live)
     out = {k: (_place_state(v, p_live, is_scale=(k == "m_scale")) if isinstance(v, torch.Tensor) else copy.deepcopy(v)) for k, v in st_saved.items() if k != "normuon_v"}  # fmt: skip
     return _attach_normuon(out, st_saved, p_live)
+
+
+def _validate_muon_init_modes(
+    ortho_method: str, polar_express_variant: str, normuon_dtype: str, normuon_beta2: float,
+    normuon_eps: float, ortho_work_dtype: str, muon_momentum_mode: str, muon_weight_mode: str,
+    muon_scale_dtype: str, adjust_lr: bool, muon_adjust_lr_mode: str | None, ortho_precond: str = "none",
+) -> tuple[torch.dtype, str]:
+    if ortho_method not in ("ns5", "polar_express"):
+        raise ValueError(f"Unsupported ortho_method={ortho_method!r}")
+    if ortho_precond not in _VALID_MUON_ORTHO_PRECONDS:
+        raise ValueError(f"Unsupported ortho_precond={ortho_precond!r}; expected one of {_VALID_MUON_ORTHO_PRECONDS}")
+    if polar_express_variant not in POLAR_EXPRESS_COEFFS:
+        raise ValueError(f"Unsupported polar_express_variant={polar_express_variant!r}")
+    if normuon_dtype not in ("float32", "bfloat16"):
+        raise ValueError(f"Unsupported normuon_dtype={normuon_dtype!r}")
+    if not (0.0 <= float(normuon_beta2) < 1.0) or float(normuon_eps) <= 0.0:
+        raise ValueError("normuon_beta2 must be in [0, 1) and normuon_eps > 0.")
+    if muon_momentum_mode not in _VALID_MUON_MOMENTUM_MODES:
+        raise ValueError(f"Unsupported muon_momentum_mode={muon_momentum_mode!r}; expected one of {_VALID_MUON_MOMENTUM_MODES} (4-bit Muon momentum is forbidden by NEG-MM-01).")
+    if muon_weight_mode not in _VALID_MUON_WEIGHT_MODES:
+        raise ValueError(f"Unsupported muon_weight_mode={muon_weight_mode!r}; expected one of {_VALID_MUON_WEIGHT_MODES}")
+    if muon_scale_dtype not in _VALID_MUON_SCALE_DTYPES:
+        raise ValueError(f"Unsupported muon_scale_dtype={muon_scale_dtype!r}; expected one of {_VALID_MUON_SCALE_DTYPES}")
+    eff_adj = ("match_shape" if adjust_lr else "none") if muon_adjust_lr_mode is None else str(muon_adjust_lr_mode)
+    if eff_adj not in _VALID_MUON_ADJUST_LR_MODES:
+        raise ValueError(f"Unsupported muon_adjust_lr_mode={eff_adj!r}; expected one of {_VALID_MUON_ADJUST_LR_MODES}")
+    return validate_ortho_dtype(ortho_work_dtype), eff_adj
+
+
+def _init_muon_moe3d_lazy_entry(p_loc: torch.Tensor, scale_dtype: str, beta: float, mode: str) -> dict[str, Any]:
+    e_cnt, rows, cols = int(p_loc.shape[0]), int(p_loc.shape[1]), int(p_loc.shape[2])
+    n_blk = (cols + MUON_INT8_BLOCK_SIZE - 1) // MUON_INT8_BLOCK_SIZE
+    s_dt, s_fill = (torch.uint8, 127) if scale_dtype == "e8m0" else (torch.float32, 1.0)
+    return {
+        "schedule": LazyDecaySchedule(),
+        "tracker": LazySlotTracker(e_cnt, device=p_loc.device),
+        "m_q": torch.zeros((e_cnt, rows, cols), dtype=torch.int8, device=p_loc.device),
+        "m_scale": torch.full((e_cnt, rows, n_blk), s_fill, dtype=s_dt, device=p_loc.device),
+        "beta": float(beta), "mode": validate_muon_lazy_mode(mode),
+    }
+
+
+def _step_one_muon_moe3d_expert(
+    p_e: torch.Tensor,
+    g_e: torch.Tensor,
+    entry: dict[str, Any],
+    e_id: int,
+    s_prev: int,
+    cfg: dict[str, Any],
+) -> None:
+    sched = entry["schedule"]
+    fac = sched.factor(s_prev, sched.step - 1) if s_prev < sched.step - 1 else 1.0
+    if fac != 1.0:
+        apply_lazy_wd_to_row(p_e, fac)
+    if s_prev > 0 and (dt := max(0, (sched.step - 1) - s_prev)) > 0:
+        scale_int8_e8m0_decay(entry["m_q"][e_id], entry["m_scale"][e_id], dt, entry["beta"])
+    elif s_prev == 0:
+        entry["m_q"][e_id].zero_()
+        entry["m_scale"][e_id].fill_(127 if entry["m_scale"].dtype == torch.uint8 else 1.0)
+    buf = _dequant_int8_to_f32(entry["m_q"][e_id], entry["m_scale"][e_id]).lerp(g_e.float(), 1.0 - entry["beta"])
+    upd = g_e.float().lerp(buf, entry["beta"]) if cfg["nesterov"] else buf
+    mq_n, ms_n = _quant_buf_to_int8(buf, "e8m0" if entry["m_scale"].dtype == torch.uint8 else "fp32")
+    entry["m_q"][e_id].copy_(mq_n)
+    entry["m_scale"][e_id].copy_(ms_n)
+    ortho = newton_schulz_5(upd, steps=cfg["ns_steps"], compute_dtype=torch.float32)
+    p_e.copy_((p_e.float() * (1.0 - cfg["lr"] * cfg["wd"]) - cfg["lr"] * ortho).to(dtype=p_e.dtype))
+
+
+@torch.no_grad()
+def step_muon_moe3d_lazy_inactive_wd(
+    param: torch.Tensor,
+    grad: torch.Tensor,
+    entry: dict[str, Any],
+    cfg: dict[str, Any],
+    active_mask: torch.Tensor | None = None,
+) -> int:
+    """Sparse 3D MoE Muon `inactive_wd_only` step (NOT equivalent to dense Muon)."""
+    p_loc, g_loc = _unwrap_local(param), _unwrap_local(grad)
+    cur_step = entry["schedule"].advance(cfg["lr"], cfg["wd"])
+    mask = ((g_loc.view(int(p_loc.shape[0]), -1) != 0).any(dim=1) if active_mask is None else normalize_active_expert_mask(active_mask, int(p_loc.shape[0]), p_loc.device) > 0)
+    active_ids = [int(i) for i in torch.nonzero(mask, as_tuple=False).reshape(-1).tolist()]
+    ls_cpu = entry["tracker"].i32_view(cur_step).detach().cpu().tolist()
+    for e_id in active_ids:
+        _step_one_muon_moe3d_expert(p_loc[e_id], g_loc[e_id], entry, e_id, int(ls_cpu[e_id]), cfg)
+    entry["tracker"].mark_active(cur_step, mask)
+    return len(active_ids)
+
+
+@torch.no_grad()
+def flush_muon_moe3d_lazy_entry(param: torch.Tensor, entry: dict[str, Any]) -> int:
+    """Flush lagging 3D MoE Muon slots via exact `D_wd(s, T)` and momentum decay (no ortho)."""
+    sched, tracker = entry["schedule"], entry["tracker"]
+    cur_step = sched.step
+    pending = tracker.pending_indices(cur_step)
+    if not pending:
+        return 0
+    p_loc = _unwrap_local(param)
+    ls_cpu = tracker.i32_view(cur_step).detach().cpu().tolist()
+    for e_id in pending:
+        s_prev = int(ls_cpu[e_id])
+        fac = sched.factor(s_prev, cur_step)
+        if fac != 1.0:
+            apply_lazy_wd_to_row(p_loc[e_id], fac)
+        if s_prev > 0:
+            scale_int8_e8m0_decay(entry["m_q"][e_id], entry["m_scale"][e_id], cur_step - s_prev, entry["beta"])
+    tracker.mark_all_synced(cur_step)
+    return len(pending)

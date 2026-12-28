@@ -41,8 +41,6 @@
     "A2O-W02|kernels/plugin_api.py|nesting:discover_kernel_backends": 1,
     "A2O-W02|kernels/plugin_api.py|nesting:resolve_kernel_backend": 1,
     "A2O-W02|monitor.py|nesting:_emit_from_host_mirror": 1,
-    "A2O-W02|optim.py|nesting:flush_lazy_expert_decay": 1,
-    "A2O-W02|optim.py|nesting:state_dict": 1,
     "A2O-W02|optim.py|nesting:step": 1,
     "A2O-W02|optim.py|nesting:switch_mode": 1,
     "A2O-W02|runtime/ema/engine.py|nesting:_await_future_batch": 1,
@@ -91,7 +89,6 @@
     "A2O-W03|core/step_moe_cpu.py|fn_locals_hard:_moe3d_expert_step_math": 1,
     "A2O-W03|core/step_moe_cpu.py|fn_locals_hard:_run_moe3d_cpu_ref": 1,
     "A2O-W03|core/step_moe_cpu.py|fn_locals_hard:flush_fp32_foreach_bucket": 1,
-    "A2O-W03|core/step_moe_cpu.py|fn_locals_soft:flush_lazy_expert_decay_state": 1,
     "A2O-W03|distributed/fsdp2_controller.py|fn_locals_soft:_clip_ema_norm": 1,
     "A2O-W03|distributed/layer_pager.py|fn_locals_soft:_copy_hw_to_device_slot": 1,
     "A2O-W03|distributed/layer_pager.py|fn_locals_soft:report_host_vs_device_bytes": 1,
@@ -232,9 +229,9 @@
   },
   "rule_counts": {
     "A2O-W01": 19,
-    "A2O-W02": 30,
-    "A2O-W03": 183
+    "A2O-W02": 28,
+    "A2O-W03": 181
   },
   "schema_version": 1,
-  "total_findings": 231
+  "total_findings": 228
 }

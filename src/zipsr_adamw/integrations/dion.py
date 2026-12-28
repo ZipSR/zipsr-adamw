@@ -553,8 +553,16 @@ class ZipSRDionWithAux(Optimizer):
                 unified_state[param_to_uid[id(p_obj)]] = a_st
         return aux_sd
 
+    def flush_lazy_experts(self) -> int:
+        """Validate 2D Dion checkpoint state and delegate 3D MoE lazy flush to `aux_optimizer`."""
+        self.synchronize_for_checkpoint()
+        if self.aux_optimizer is not None and hasattr(self.aux_optimizer, "flush_lazy_experts"):
+            return int(self.aux_optimizer.flush_lazy_experts())
+        return 0
+
     def state_dict(self) -> dict[str, Any]:
         """Return unified state dict plus isolated top-level `'dion_meta'` namespace."""
+        self.flush_lazy_experts()
         aux_pgs = self.aux_optimizer.param_groups if self.aux_optimizer is not None else []
         unified_groups, param_to_uid = _remap_groups(self._dion_groups + aux_pgs)
         unified_state: dict[int, dict[str, Any]] = {}

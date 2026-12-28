@@ -9,6 +9,7 @@ import math
 import warnings
 from typing import Any
 import torch
+from ..core.moe_lazy_decay import LazyDecaySchedule, LazySlotTracker
 from ..core.primitives import to_signed_i64
 from ..core.step_cpu import (
     _step_moe3d_cpu_ref_capturable,
@@ -420,10 +421,24 @@ def launch_zipsr_moe3d_step(
         **lkwargs,
     )  # fmt: skip
     state["step"] = int(state.get("step", 0)) + 1
+def compute_moe3d_f64_catchup_vector(
+    schedule: LazyDecaySchedule,
+    tracker: LazySlotTracker,
+    cur_step: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Compute exact per-expert FP32 catch-up factors from float64 `cum_log_wd` prefix sum."""
+    ls_cpu = tracker.i32_view(cur_step).detach().cpu().tolist()
+    prev = max(0, int(cur_step) - 1)
+    vals = [schedule.factor(int(s), prev) for s in ls_cpu]
+    return torch.tensor(vals, dtype=torch.float32, device=device)
+
+
 __all__ = [
     "DEFAULT_BLOCKS_PER_PROGRAM", "WEIGHT_MODE_BF16_INT8_KAHAN", "WEIGHT_MODE_BF16_SR_NOECO",
     "_MOE3D_CUSTOM_OP_MODE", "_philox4x32_scalar_hi", "_step_moe3d_captured_impl",
-    "_step_moe3d_cpu_ref_capturable", "derive_expert_seed", "detect_active_expert_mask",
+    "_step_moe3d_cpu_ref_capturable", "compute_moe3d_f64_catchup_vector",
+    "derive_expert_seed", "detect_active_expert_mask",
     "init_moe3d_expert_state", "launch_zipsr_moe3d_step", "moe_expert_state_geometry",
     "step_moe3d_cpu_ref", "view_moe_experts_2d", "zipsr_adamw_4bit_moe3d_v3_kernel",
 ]  # fmt: skip

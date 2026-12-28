@@ -22,6 +22,13 @@ from .core.config import (
     warn_mps_fallback_once,
 )
 from .core.grouping_policy import resolve_preset
+from .core.moe_lazy_decay import (
+    LazyDecaySchedule,
+    LazySlotTracker,
+    flush_lazy_slot_table,
+    step_sparse_slot_table_adamw,
+    validate_adamw_lazy_policy,
+)
 from .core.primitives import (
     compute_ddp_sr_step_seed,
     derive_hsdp_sr_seed,
@@ -237,6 +244,7 @@ class ZipSRAdamW(Optimizer):
         self.expert_chunked_3d, self.lazy_expert_step = m_cfg.expert_chunked_3d, m_cfg.lazy_expert_step  # fmt: skip
         self.cold_wd_policy: str = validate_cold_wd_policy(m_cfg.cold_wd_policy)
         self._active_expert_masks: dict[int, torch.Tensor] = {}
+        self._lazy_slot_tables: dict[int, dict[str, Any]] = {}
         self._warned_non_multiple_ids: set[int] = set()
         self.warn_non_multiple = str(warn_non_multiple)
         self._odd_dim_fp32_fallback_map: dict[int, tuple[str, int]] = {}
@@ -327,17 +335,16 @@ class ZipSRAdamW(Optimizer):
     def _validate_state_tensor_dtypes(self, state_map: dict[Any, dict[str, Any]]) -> None:
         validate_state_tensor_dtypes(state_map)
     def flush_lazy_wd(self) -> int:
-        """Alias for `flush_lazy_expert_decay()`."""
-        return self.flush_lazy_expert_decay()
+        """Alias for `flush_lazy_experts()`."""
+        return self.flush_lazy_experts()
     def state_dict(self) -> dict[str, Any]:
         """Return Schema v2 `state_dict` preserving exact dtypes and flushing pending lazy WD."""
-        if self.lazy_expert_step and self.cold_wd_policy == "lazy_exact":
-            for st in self.state.values():
-                if isinstance(st, dict) and "expert_log_decay_acc" in st and "log_decay_acc" in st:
-                    if any(_is_cuda_capturing(_unwrap_local(p).device) for g in self.param_groups for p in g["params"]):  # fmt: skip
-                        raise RuntimeError("Cannot flush lazy_exact WD in state_dict() during active CUDA Graph capture.")  # fmt: skip
-                    self.flush_lazy_expert_decay()
-                    break
+        has_legacy = any(
+            isinstance(st, dict) and "expert_log_decay_acc" in st and "log_decay_acc" in st
+            for st in self.state.values()
+        )
+        if (self.lazy_expert_step and self.cold_wd_policy == "lazy_exact" and has_legacy) or self._lazy_slot_tables:  # fmt: skip
+            self.flush_lazy_experts()
         return serialize_state_dict(self, super().state_dict())
     def load_state_dict(
         self, state_dict: dict[str, Any], *, load_hparams: bool = True, strict_meta: bool = True,
@@ -427,16 +434,43 @@ class ZipSRAdamW(Optimizer):
         if not isinstance(mask, torch.Tensor):
             raise TypeError(f"active_expert_mask must be a torch.Tensor or None, got {type(mask).__name__}")  # fmt: skip
         self._active_expert_masks[id(param)] = mask
-    def flush_lazy_expert_decay(self) -> int:
-        """Flush closed-form cold-expert weight decay catch-up before eval or checkpoint save."""
-        total = 0
+    def register_lazy_slot_table(
+        self, param: torch.Tensor, num_slots: int, *, policy: str = "momentum_decay_only",
+        cold_wd_policy: str = "lazy_exact", betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
+    ) -> dict[str, Any]:  # fmt: skip
+        """Register a 2D external memory table (e.g. Engram) for unified O(1) lazy slot decay."""
+        p_loc = _unwrap_local(param)
+        entry = {
+            "param": param, "schedule": LazyDecaySchedule(),
+            "tracker": LazySlotTracker(num_slots, device=p_loc.device),
+            "m_state": torch.zeros((num_slots, p_loc.numel() // max(1, num_slots)), dtype=torch.float32, device=p_loc.device),  # fmt: skip
+            "v_state": torch.zeros((num_slots, p_loc.numel() // max(1, num_slots)), dtype=torch.float32, device=p_loc.device),  # fmt: skip
+            "beta1": float(betas[0]), "beta2": float(betas[1]), "eps": float(eps),
+            "policy": validate_adamw_lazy_policy(policy),
+            "cold_wd_policy": validate_cold_wd_policy(cold_wd_policy),
+        }
+        self._lazy_slot_tables[id(param)] = entry
+        return entry
+    def step_sparse_slots(
+        self, param: torch.Tensor, active_slot_ids: torch.Tensor, grad_slices: torch.Tensor,
+        *, lr: float, wd: float = 0.0,
+    ) -> int:  # fmt: skip
+        """Update only active rows of a registered lazy slot table using float64 `cum_log_wd`."""
+        entry = self._lazy_slot_tables.get(id(param))
+        if entry is None:
+            raise KeyError("Parameter is not registered via register_lazy_slot_table().")
+        return step_sparse_slot_table_adamw(param, active_slot_ids, grad_slices, entry, lr=lr, wd=wd)
+    def flush_lazy_experts(self) -> int:
+        """Flush closed-form cold-expert and sparse slot-table catch-up (0-bit idempotent)."""
+        if any(_is_cuda_capturing(_unwrap_local(p).device) for g in self.param_groups for p in g["params"]):  # fmt: skip
+            raise RuntimeError("Cannot flush lazy experts during active CUDA Graph capture.")
         with torch.no_grad():
-            for group in self.param_groups:
-                for p in group["params"]:
-                    st = self.state.get(p)
-                    if st is not None:
-                        total += flush_lazy_expert_decay_state(p, st)
+            total = sum(flush_lazy_expert_decay_state(p, st) for g in self.param_groups for p in g["params"] if (st := self.state.get(p)) is not None)  # fmt: skip
+            total += sum(flush_lazy_slot_table(e["param"], e) for e in self._lazy_slot_tables.values())  # fmt: skip
         return total
+    def flush_lazy_expert_decay(self) -> int:
+        """Alias for `flush_lazy_experts()`."""
+        return self.flush_lazy_experts()
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear native gradients and release controller transient FP32 buffers."""
         super().zero_grad(set_to_none=set_to_none)

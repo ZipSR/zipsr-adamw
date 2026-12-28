@@ -24,61 +24,19 @@ from ..quant import (
     quantize_m_rtn_codes,
     quantize_m_sr_codes,
 )
+from .moe_lazy_decay import (
+    VALID_COLD_WD_POLICIES,
+    _apply_lazy_wd_to_row,
+    compute_step_log_decay,
+    flush_lazy_expert_decay_state,
+    normalize_active_expert_mask,
+    validate_cold_wd_policy,
+)
 from .primitives import is_xla_device, to_signed_i64, unwrap_local
-VALID_COLD_WD_POLICIES: tuple[str, ...] = ("lazy_exact", "skip")
 _EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
 def _sc():
     from . import step_cpu as _s
     return _s
-def validate_cold_wd_policy(policy: str) -> str:
-    val = str(policy).strip().lower()
-    if val not in VALID_COLD_WD_POLICIES:
-        raise ValueError(f"Unsupported cold_wd_policy={policy!r}; expected {VALID_COLD_WD_POLICIES}")  # fmt: skip
-    return val
-def normalize_active_expert_mask(mask_or_counts: torch.Tensor, n_slots: int, device: torch.device) -> torch.Tensor:  # fmt: skip
-    """Normalize bool mask, uint8 mask, or `tokens_per_expert` counts to `[n_slots]` `uint8`."""
-    if mask_or_counts.numel() != int(n_slots):
-        raise ValueError(f"active_expert_mask length mismatch: got {mask_or_counts.numel()}, expected {n_slots}")  # fmt: skip
-    return (mask_or_counts > 0).to(device=device, dtype=torch.uint8).reshape(int(n_slots))
-def compute_step_log_decay(lr_f: float, wd: float) -> float:
-    """Return `log(1 - lr_f * wd)` using `log1p` (0.0 when inactive)."""
-    prod = float(lr_f) * float(wd)
-    return 0.0 if prod == 0.0 else (math.log1p(-prod) if prod < 1.0 else math.log(1e-30))
-def _apply_lazy_wd_to_row(p_row: torch.Tensor, factor: float, kahan_row: torch.Tensor | None = None) -> None:  # fmt: skip
-    if kahan_row is not None and p_row.dtype == torch.bfloat16:
-        wf, kp = p_row.to(dtype=torch.float32), kahan_row.to(dtype=torch.float32)
-        w_eff = (wf + (kp * (1.0 / 127.0)) * bf16_half_ulp_f32(wf)) * factor
-        w_bf = w_eff.to(dtype=torch.bfloat16)
-        w_bf_f = w_bf.to(dtype=torch.float32)
-        kahan_row.copy_(pack_kahan_i8_rtn(w_eff - w_bf_f, bf16_half_ulp_f32(w_bf_f)))
-        p_row.copy_(w_bf)
-    else:
-        p_row.copy_((p_row.to(dtype=torch.float32) * factor).to(dtype=p_row.dtype))
-@torch.no_grad()
-def flush_lazy_expert_decay_state(param: torch.Tensor, state: dict[str, Any]) -> int:
-    """Apply pending closed-form cold-expert weight decay catch-up before eval or save."""
-    acc = state.get("expert_log_decay_acc")
-    if not isinstance(acc, torch.Tensor) or "log_decay_acc" not in state:
-        return 0
-    l_raw = state["log_decay_acc"]
-    l_cur = float(l_raw.detach().item() if isinstance(l_raw, torch.Tensor) else l_raw)
-    l_cmp = float(torch.tensor(l_cur, dtype=torch.float32).item())
-    p_loc = unwrap_local(param)
-    if p_loc.numel() == 0 or p_loc.ndim < 3:
-        return 0
-    p_2d, num_experts, _ = view_moe_experts_2d(p_loc)
-    k_raw = state.get("kahan_i8")
-    k_buf = unwrap_local(k_raw) if isinstance(k_raw, torch.Tensor) else None
-    acc_loc, flushed = unwrap_local(acc), 0
-    n_check = min(num_experts, int(acc_loc.numel()))
-    if n_check == 0 or l_cmp == 0.0 or not bool((acc_loc[:n_check] > l_cmp).any().item()):
-        return 0
-    for e_id in range(n_check):
-        delta = l_cmp - float(acc_loc[e_id].item())
-        if delta < 0.0:
-            _apply_lazy_wd_to_row(p_2d[e_id], math.exp(delta), k_buf[e_id] if k_buf is not None else None)  # fmt: skip
-            acc_loc[e_id], flushed = l_cur, flushed + 1
-    return flushed
 def view_moe_experts_2d(tensor: torch.Tensor) -> tuple[torch.Tensor, int, int]:
     """Strict zero-copy view of a 3D `[E, O, I]` or 4D `[E, 2, F, D]` MoE tensor as `[E, expert_numel]`."""
     if tensor.ndim < 3:
