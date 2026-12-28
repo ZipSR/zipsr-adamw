@@ -246,7 +246,29 @@ def _hf_layer_entries(i: int, dims: dict[str, Any]) -> list[TensorMemoryEntry]:
     return out
 
 
-def spec_from_hf_config(cfg: Mapping[str, Any] | Any) -> ModelMemorySpec:
+def _promote_emb_entries(spec: ModelMemorySpec) -> ModelMemorySpec:
+    entries = tuple(
+        TensorMemoryEntry(
+            e.name, e.shape, "float32", e.role, e.is_moe_3d, e.layer_idx, e.requires_grad
+        )
+        if (e.role == "emb" and any(t in e.dtype.lower() for t in ("bf", "fp", "float", "half")))
+        else e
+        for e in spec.entries
+    )
+    return ModelMemorySpec(
+        entries=entries,
+        num_layers=spec.num_layers,
+        hidden_size=spec.hidden_size,
+        vocab_size=spec.vocab_size,
+        num_experts=spec.num_experts,
+        num_experts_per_tok=spec.num_experts_per_tok,
+        label=spec.label,
+    )
+
+
+def spec_from_hf_config(
+    cfg: Mapping[str, Any] | Any, *, promote_embeddings: bool = True
+) -> ModelMemorySpec:
     """Build a zero-load `ModelMemorySpec` from an HF `PretrainedConfig` or config dict."""
     h = int(_cfg_get(cfg, "hidden_size", "n_embd", "d_model", default=0))
     nl = int(_cfg_get(cfg, "num_hidden_layers", "n_layer", "num_layers", default=0))
@@ -262,9 +284,14 @@ def spec_from_hf_config(cfg: Mapping[str, Any] | Any) -> ModelMemorySpec:
         "n_exp": int(_cfg_get(cfg, "num_experts", "num_local_experts", "n_routed_experts", default=0)),
         "dt": str(_cfg_get(cfg, "torch_dtype", "dtype", default="bfloat16")),
     }
-    items = [TensorMemoryEntry("model.embed_tokens.weight", (v, h), dims["dt"], "emb")]
+    dims["emb_dt"] = (
+        "float32"
+        if (promote_embeddings and any(t in dims["dt"].lower() for t in ("bf", "fp", "float", "half")))
+        else dims["dt"]
+    )
+    items = [TensorMemoryEntry("model.embed_tokens.weight", (v, h), dims["emb_dt"], "emb")]
     if not bool(_cfg_get(cfg, "tie_word_embeddings", default=False)):
-        items.append(TensorMemoryEntry("lm_head.weight", (v, h), dims["dt"], "emb"))
+        items.append(TensorMemoryEntry("lm_head.weight", (v, h), dims["emb_dt"], "emb"))
     for i in range(nl):
         items.extend(_hf_layer_entries(i, dims))
     items.append(TensorMemoryEntry("model.norm.weight", (h,), "float32", "fp32_island"))
@@ -275,12 +302,19 @@ def spec_from_hf_config(cfg: Mapping[str, Any] | Any) -> ModelMemorySpec:
     )
 
 
-def _normalize_spec(model_or_spec: nn.Module | ModelMemorySpec | Mapping[str, Any] | Any, profile: str) -> ModelMemorySpec:
+def _normalize_spec(
+    model_or_spec: nn.Module | ModelMemorySpec | Mapping[str, Any] | Any,
+    profile: str,
+    *,
+    promote_embeddings: bool | None = None,
+) -> ModelMemorySpec:
     if isinstance(model_or_spec, ModelMemorySpec):
-        return model_or_spec
+        return _promote_emb_entries(model_or_spec) if promote_embeddings else model_or_spec
     if isinstance(model_or_spec, nn.Module):
-        return spec_from_module(model_or_spec, profile=profile)
-    return spec_from_hf_config(model_or_spec)
+        sp = spec_from_module(model_or_spec, profile=profile)
+        return _promote_emb_entries(sp) if promote_embeddings else sp
+    eff_pe = True if promote_embeddings is None else bool(promote_embeddings)
+    return spec_from_hf_config(model_or_spec, promote_embeddings=eff_pe)
 
 
 def _entry_adamw_state_bytes(
@@ -564,10 +598,11 @@ def plan_memory(
     dion_rank_fraction: float = 0.25,
     profile: str = "default",
     check_host_ram: bool = False,
+    promote_embeddings: bool | None = None,
 ) -> MemoryPlan:
     """Compute exact 0-byte persistent static memory ledger and deterministic execution tier."""
     eff_emb, _ = normalize_emb_state_mode(emb_state_mode)
-    spec = _normalize_spec(model_or_spec, profile=profile)
+    spec = _normalize_spec(model_or_spec, profile=profile, promote_embeddings=promote_embeddings)
     lkw: dict[str, Any] = {
         "optimizer": _norm_opt_name(optimizer), "mode": mode, "min_numel": int(min_numel),
         "expert_chunked_3d": bool(expert_chunked_3d),

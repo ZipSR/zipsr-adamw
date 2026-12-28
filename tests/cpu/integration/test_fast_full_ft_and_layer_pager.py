@@ -385,6 +385,7 @@ def test_s1_layer_paged_sib_resident_split() -> None:
         opt.detach_layer_hooks()
 
 
+
 def test_layer_pager_slab_h2d_staging_matches_host_bytes_4718592() -> None:
     """Zero-mock regression test for v0.2.9p2 _stage_hw_to_slab_pair (BG-W1-08)."""
     from zipsr_adamw.distributed.layer_pager import _stage_hw_to_slab_pair
@@ -435,3 +436,85 @@ def test_layer_pager_slab_h2d_staging_matches_host_bytes_4718592() -> None:
             )
     finally:
         opt.detach_layer_hooks()
+
+
+def test_paged_fast_ft_registers_emb_rowv_without_manual_import() -> None:
+    import os
+    import subprocess
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[3] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_dir
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    code = (
+        "import torch, torch.nn as nn\n"
+        "from zipsr_adamw.runtime.presets import enable_fast_full_ft\n"
+        "class M(nn.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.embed_tokens = nn.Embedding(64, 128).to(torch.bfloat16)\n"
+        "        self.layers = nn.ModuleList([nn.Linear(128, 128, bias=False).to(torch.bfloat16)])\n"
+        "    def forward(self, x):\n"
+        "        h = self.embed_tokens(x).to(torch.bfloat16)\n"
+        "        for l in self.layers: h = l(h)\n"
+        "        return h\n"
+        "m = M()\n"
+        "b = enable_fast_full_ft(m, lr=1e-3, mode='bf16_sr_noeco', emb_state_mode='row_v_int8_m', consumer_vram_gb=16.0, step_in_backward=True, check_host_ram=False, pin_memory=False, use_liger=False, use_triton=False)\n"
+        "try:\n"
+        "    x = torch.randint(0, 64, (1, 8))\n"
+        "    m(x).float().sum().backward()\n"
+        "    assert any('v_row' in st for st in b.optimizer.host_state.values())\n"
+        "finally:\n"
+        "    b.detach()\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+
+
+def test_use_reentrant_false_checkpoint_detection_and_no_double_ckpt() -> None:
+    from torch.utils.checkpoint import checkpoint
+    from zipsr_adamw.distributed.layer_pager_hooks import _is_inside_checkpoint_forward
+
+    seen_flags: list[bool] = []
+
+    def _probe(t: torch.Tensor) -> torch.Tensor:
+        seen_flags.append(_is_inside_checkpoint_forward())
+        return t * 2.0
+
+    inp = torch.randn(4, requires_grad=True)
+    checkpoint(_probe, inp, use_reentrant=False).sum().backward()
+    assert seen_flags and seen_flags[0] is True
+
+    m = _TinyLM(vocab=64, d=64, n_layers=2)
+    b = enable_fast_full_ft(
+        m,
+        lr=1e-4,
+        mode="bf16_sr_noeco",
+        gradient_checkpointing=True,
+        consumer_vram_gb=16.0,
+        check_host_ram=False,
+        pin_memory=False,
+        use_liger=False,
+        use_triton=False,
+    )
+    try:
+        assert isinstance(b.optimizer, LayerPagedZipSR)
+        assert b.optimizer.auto_checkpoint is False
+        assert len(m.ckpt_calls) == 1
+    finally:
+        b.detach()
+
+
+def test_copy_hw_to_device_slot_orders_cur_to_copy_stream_event() -> None:
+    import inspect
+    import textwrap
+    from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
+    from zipsr_adamw.distributed.layer_pager_hooks import _step_paged_slab_dev
+
+    for fn in (LayerPagedZipSR._copy_hw_to_device_slot, _step_paged_slab_dev):
+        src = textwrap.dedent(inspect.getsource(fn))
+        i_rec = src.index("ev_alloc.record(cur_s)")
+        i_wait = src.index("st_s.wait_event(ev_alloc)")
+        i_copy = src.index(".copy_(", i_wait)
+        assert i_rec < i_wait < i_copy, f"{fn.__name__}: missing WAR/WAW alloc event fence before H2D copy"

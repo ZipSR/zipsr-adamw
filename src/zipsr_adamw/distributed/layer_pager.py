@@ -342,7 +342,10 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         h_used, d_used, d_v = _stage_hw_to_slab_pair(h_slot, d_slot, hw)
         mod, streams = get_device_module(target_dev), self._get_copy_streams(target_dev)
         st_s, cur_s = streams[s_idx % len(streams)], mod.current_stream(target_dev)
+        ev_alloc = create_device_event(target_dev, device_mod=mod)
+        ev_alloc.record(cur_s)
         with mod.stream(st_s):
+            st_s.wait_event(ev_alloc)
             d_used.copy_(h_used, non_blocking=h_slot.is_pinned)
             ev = create_device_event(target_dev, device_mod=mod)
             ev.record(st_s)

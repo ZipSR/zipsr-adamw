@@ -134,7 +134,7 @@ def _is_inside_checkpoint_forward(max_depth: int = 24) -> bool:
     depth = 0
     while frame is not None and depth < max_depth:
         fn = frame.f_code.co_filename.replace("\\", "/")
-        if fn.endswith("torch/utils/checkpoint.py") and frame.f_code.co_name in ("forward", "_checkpoint_impl"):
+        if fn.endswith("torch/utils/checkpoint.py") and frame.f_code.co_name in ("forward", "_checkpoint_impl", "checkpoint"):
             return True
         frame = frame.f_back
         depth += 1
@@ -502,7 +502,10 @@ def _step_paged_slab_dev(pager: Any, hw: torch.Tensor, g_host: torch.Tensor, hos
             dev_st[k] = v.to(device=target_dev, dtype=torch.float32).reshape(()) if (k == "step" and isinstance(v, torch.Tensor)) else v
     mod, streams = get_device_module(target_dev), pager._get_copy_streams(target_dev)
     st_s, cur_s = streams[s_idx % len(streams)], mod.current_stream(target_dev)
+    ev_alloc = create_device_event(target_dev, device_mod=mod)
+    ev_alloc.record(cur_s)
     with mod.stream(st_s):
+        st_s.wait_event(ev_alloc)
         d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
         ev_h2d = create_device_event(target_dev, device_mod=mod)
         ev_h2d.record(st_s)

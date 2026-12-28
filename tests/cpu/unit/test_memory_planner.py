@@ -264,3 +264,36 @@ def test_custom_arch_profile_non_embedding_vocab_module_classified_as_emb() -> N
     opt.step()
     assert plan.static_weight_bytes == _actual_weight_bytes(model)
     assert plan.static_optimizer_state_bytes == _actual_state_bytes(opt.state)
+
+
+def test_hf_config_and_auto_plan_promote_embeddings_fp32() -> None:
+    smollm3_cfg = {
+        "model_type": "smollm3",
+        "hidden_size": 2048,
+        "num_hidden_layers": 36,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "vocab_size": 128256,
+        "intermediate_size": 11008,
+        "tie_word_embeddings": True,
+        "torch_dtype": "bfloat16",
+    }
+    p_def = plan_memory(
+        smollm3_cfg, optimizer="zipsr_adamw", mode="bf16_sr_noeco", emb_state_mode="row_v_int8_m",
+        vram_budget_gb=10.8, batch_size=1, seq_len=512, gradient_checkpointing=True,
+    )
+    p_raw = plan_memory(
+        smollm3_cfg, optimizer="zipsr_adamw", mode="bf16_sr_noeco", emb_state_mode="row_v_int8_m",
+        vram_budget_gb=10.8, batch_size=1, seq_len=512, gradient_checkpointing=True,
+        promote_embeddings=False,
+    )
+    emb_delta = 128256 * 2048 * 2
+    assert p_def.static_weight_bytes - p_raw.static_weight_bytes == emb_delta
+    assert p_def.static_weight_bytes == 6675832832
+    assert p_def.static_optimizer_state_bytes == 3260634112
+    assert p_def.static_persistent_bytes == 9936466944
+
+    model = _ToyLM(vocab=128, dim=64, n_layers=1)
+    p_mod = plan_memory(model, emb_state_mode="row_v_int8_m", promote_embeddings=True)
+    split_zipsr_param_groups(model, lr=1e-3, emb_state_mode="row_v_int8_m", promote_embeddings=True, promote_dtypes=True)
+    assert p_mod.static_weight_bytes == _actual_weight_bytes(model)

@@ -499,12 +499,15 @@ def _select_resident_layers(model: nn.Module, eff_budget_gb: float, mode: str, n
 def _setup_paged_fast_ft(model: nn.Module, pcfg: dict[str, Any], consumer_vram_gb: float, lr: float, pin_memory: bool, gradient_checkpointing: bool, want_anc: bool, m_anc: dict[str, Any], m_ema: dict[str, Any] | None, kwargs: dict[str, Any], *, step_in_backward: bool = False, resident_layer_count: int | None = None, nonfinite_guard: str = "per_tensor") -> tuple[Any, None, Any, Any, float]:
     if nonfinite_guard == "zdr2_rollback":
         raise ValueError("LayerPagedZipSR does not support nonfinite_guard='zdr2_rollback' (cross-slab atomic rollback is not wired); use 'per_tensor' or 'off'.")
-    pkw = dict(kwargs)
-    pkw.setdefault("mode", pcfg.get("mode", "bf16_int8_kahan"))
-    pkw.setdefault("emb_state_mode", pcfg.get("emb_state_mode", "row_v_int8_m"))
-    pkw.setdefault("weight_decay", pcfg.get("weight_decay", 0.0))
-    if gradient_checkpointing:
-        pkw.setdefault("enable_hf_checkpointing", False)
+    pkw = {
+        "mode": pcfg.get("mode", "bf16_int8_kahan"),
+        "emb_state_mode": pcfg.get("emb_state_mode", "row_v_int8_m"),
+        "weight_decay": pcfg.get("weight_decay", 0.0),
+        **({"enable_hf_checkpointing": False, "auto_checkpoint": False} if gradient_checkpointing else {}),
+        **kwargs,
+    }
+    if normalize_emb_state_mode(pkw.get("emb_state_mode"))[0] == "row_v_int8_m":
+        importlib.import_module("..kernels.emb_rowv", __package__)
     opt = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=float(consumer_vram_gb), lr=lr, pin_memory=pin_memory, step_in_backward=step_in_backward, resident_layer_count=resident_layer_count, **pkw)
     anc_obj = ema_obj = None
     if want_anc:
@@ -558,6 +561,7 @@ def _consume_auto_plan(
         host_ram_budget_gb=p_kw.get("plan_host_ram_budget_gb"), vram_reserve_fraction=float(p_kw.get("plan_vram_reserve_fraction", 0.12)),
         batch_size=int(p_kw.get("plan_batch_size", 1)), seq_len=int(p_kw.get("plan_seq_len", 512)),
         gradient_checkpointing=eff_gc, step_in_backward=eff_sib,
+        promote_embeddings=bool(eff_kw.get("promote_embeddings", True) and eff_kw.get("promote_dtypes", True)),
     )
     if mp.recommended_tier == "infeasible":
         raise MemoryError(f"auto_plan refused infeasible configuration ({mp.reason}): shortfall_bytes={mp.shortfall_bytes}")
@@ -607,14 +611,7 @@ def enable_fast_full_ft(
     ce_fn = importlib.import_module("..losses.chunked_ce", __package__).chunked_linear_cross_entropy if (auto_chunked_ce and lm_head_backend == "zipsr") else None
     return FastFullFTBundle(model, *res[:4], functools.partial(activation_offload_context, enabled=eff_offload, pin_memory=bool(pin_memory), min_bytes=int(activation_offload_min_bytes), model=model), _try_apply_liger_kernel(model, use_liger=use_liger, lm_head_backend=lm_head_backend), _probe_packing_backend(packing), res[4], chunked_ce_loss_fn=ce_fn, memory_plan=mem_plan)
 __all__ = [
-    "FastFullFTBundle",
-    "LMHeadBackend",
-    "PRESET_ALIASES",
-    "PRESET_CONFIGS",
-    "PackingBackend",
-    "VLA_CONTINUOUS_TOKENS",
-    "activation_offload_context",
-    "build_zipsr_preset",
-    "enable_fast_full_ft",
-    "resolve_domain_preset",
+    "FastFullFTBundle", "LMHeadBackend", "PRESET_ALIASES", "PRESET_CONFIGS",
+    "PackingBackend", "VLA_CONTINUOUS_TOKENS", "activation_offload_context",
+    "build_zipsr_preset", "enable_fast_full_ft", "resolve_domain_preset",
 ]
