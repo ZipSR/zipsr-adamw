@@ -1,0 +1,433 @@
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Split-Pass async dual-stream `MoeExpertPager` with exact backward prefetch (`U1`).
+
+All host pinning, 4KB-aligned staging slabs, streams, and events route exclusively
+through `zipsr_adamw.runtime.host_dma` (`BG-V0210-01`).
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from ..core.moe_lazy_decay import LazyDecaySchedule, LazySlotTracker, apply_lazy_wd_to_row
+from ..core.primitives import get_device_module, unwrap_local
+from ..core.runtime_hooks import (
+    clear_expert_pager,
+    get_expert_pager,
+    get_layer_pager,
+    set_expert_pager,
+)
+from ..runtime.host_dma import (
+    HostMemoryBudget,
+    PinnedSlabArena,
+    allocate_aligned_host_tensor,
+    create_device_event,
+    create_device_stream,
+)
+from ..sync.expert_slot_guard import ExpertSlotSyncGuard
+from .moe_expert_pager_hooks import (
+    SlotFence,
+    current_device_stream,
+    discover_moe_expert_params,
+    partition_active_experts,
+    run_split_pass_moe_linear,
+    sync_stream_wait,
+)
+
+
+class ExpertBackingStore(ABC):
+    """Abstract backing store for cold/paged MoE experts."""
+
+    kind: str
+
+    @abstractmethod
+    def read_expert(self, expert_id: int) -> torch.Tensor: ...
+
+    @abstractmethod
+    def write_expert(self, expert_id: int, data: torch.Tensor) -> None: ...
+
+    @property
+    @abstractmethod
+    def num_experts(self) -> int: ...
+
+    @property
+    @abstractmethod
+    def expert_nbytes(self) -> int: ...
+
+    @abstractmethod
+    def host_tensor(self) -> torch.Tensor: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class PinnedHostExpertStore(ExpertBackingStore):
+    """Default 4KB-aligned host slab backing store (zero SSD writes / zero TBW wear)."""
+
+    kind = "pinned_host"
+
+    def __init__(
+        self,
+        layer_name: str,
+        weight: torch.Tensor,
+        *,
+        use_pinned_mem: bool = True,
+        target_device: torch.device | None = None,
+        budget: HostMemoryBudget | None = None,
+    ) -> None:
+        self.layer_name = str(layer_name)
+        self._num_experts = int(weight.shape[0])
+        self._slab, self._raw = allocate_aligned_host_tensor(
+            weight, pin_memory=use_pinned_mem, target_device=target_device,
+            budget=budget, owner=f"moe_pager:{self.layer_name}",
+        )
+        self._expert_nbytes = int(self._slab[0].numel() * self._slab.element_size())
+
+    @property
+    def num_experts(self) -> int:
+        return self._num_experts
+
+    @property
+    def expert_nbytes(self) -> int:
+        return self._expert_nbytes
+
+    def read_expert(self, expert_id: int) -> torch.Tensor:
+        return self._slab[int(expert_id)]
+
+    def write_expert(self, expert_id: int, data: torch.Tensor) -> None:
+        src = data.detach().to(device="cpu", dtype=self._slab.dtype) if data.device.type != "cpu" else data.detach().to(dtype=self._slab.dtype)
+        self._slab[int(expert_id)].copy_(src)
+
+    def host_tensor(self) -> torch.Tensor:
+        return self._slab
+
+    def close(self) -> None:
+        self._slab = torch.empty(0, dtype=torch.uint8)
+        self._raw = torch.empty(0, dtype=torch.uint8)
+
+
+class ColdMmapExpertStore(ExpertBackingStore):
+    """Placeholder interface for future explicit opt-in mmap cold storage (unused by default)."""
+
+    kind = "mmap_cold"
+
+    def __init__(self, path: str) -> None:
+        raise NotImplementedError(
+            f"ColdMmapExpertStore({path!r}) is reserved only; default v0.2.10 keeps experts in pinned host RAM (zero SSD TBW)."
+        )
+
+    @property
+    def num_experts(self) -> int:
+        return 0
+
+    @property
+    def expert_nbytes(self) -> int:
+        return 0
+
+    def read_expert(self, expert_id: int) -> torch.Tensor:
+        raise NotImplementedError
+
+    def write_expert(self, expert_id: int, data: torch.Tensor) -> None:
+        raise NotImplementedError
+
+    def host_tensor(self) -> torch.Tensor:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return None
+
+
+def _build_layer_state(
+    name: str,
+    param: nn.Parameter,
+    k_hot: int,
+    dev: torch.device,
+    store: PinnedHostExpertStore,
+) -> dict[str, Any]:
+    e_cnt = int(param.shape[0])
+    k_eff = max(0, min(int(k_hot), e_cnt))
+    hot_pool = {e: store.read_expert(e).to(device=dev).clone() for e in range(k_eff)}
+    return {
+        "name": name, "param": param, "store": store, "num_experts": e_cnt,
+        "out_dim": int(param.shape[1]), "hot_ids": set(range(k_eff)), "hot_pool": hot_pool,
+        "window_cache": {}, "window_grads": {}, "active_stack": [], "prefetched": {},
+        "schedule": LazyDecaySchedule(), "tracker": LazySlotTracker(e_cnt, device="cpu"),
+        "dirty_mask": 0, "slot_version": 0,
+    }
+
+
+def _mount_layers(
+    found: list[tuple[str, nn.Parameter]],
+    k_hot: int,
+    dev: torch.device,
+    use_pinned: bool,
+    budget: HostMemoryBudget | None,
+) -> tuple[list[dict[str, Any]], dict[torch.Tensor, torch.Tensor]]:
+    layers: list[dict[str, Any]] = []
+    hw_map: dict[torch.Tensor, torch.Tensor] = {}
+    for nm, p in found:
+        store = PinnedHostExpertStore(nm, unwrap_local(p), use_pinned_mem=use_pinned, target_device=dev, budget=budget)
+        layers.append(_build_layer_state(nm, p, k_hot, dev, store))
+        hw_map[p] = store.host_tensor()
+    return layers, hw_map
+
+
+class MoeExpertPager:
+    """Split-Pass async dual-stream MoE expert pager with exact backward prefetch."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        moe_params: Sequence[tuple[str, nn.Parameter]] | None = None,
+        hot_expert_slots_per_layer: int = 0,
+        grad_accum_steps: int = 1,
+        reuse_staged_experts_in_accum: bool = True,
+        device: torch.device | str | None = None,
+        use_pinned_mem: bool = True,
+        host_budget: HostMemoryBudget | None = None,
+    ) -> None:
+        if get_layer_pager(model) is not None:
+            raise ValueError("Cannot mount MoeExpertPager on a model with LayerPagedZipSR attached.")
+        if get_expert_pager(model) is not None:
+            raise ValueError("Model already has a MoeExpertPager attached.")
+        found = discover_moe_expert_params(model, moe_params)
+        if not found:
+            raise ValueError("MoeExpertPager found no 3D/4D MoE expert parameters.")
+        self.model = model
+        self.device = torch.device(found[0][1].device if device is None else device)
+        self.hot_slots = max(0, int(hot_expert_slots_per_layer))
+        self.grad_accum_steps = max(1, int(grad_accum_steps))
+        self.reuse_in_accum = bool(reuse_staged_experts_in_accum)
+        self.layers, self.host_weights = _mount_layers(found, self.hot_slots, self.device, use_pinned_mem, host_budget)
+        max_eb = max(ls["store"].expert_nbytes for ls in self.layers)
+        self.arena = PinnedSlabArena(slab_bytes=0, prefetch_depth=2, device=self.device, budget=host_budget, owner="moe_staging", use_pinned_mem=use_pinned_mem)
+        self._max_expert_bytes = max_eb
+        self.fences = [SlotFence(0), SlotFence(1)]
+        self._h2d_stream = create_device_stream(self.device) if self.device.type in ("cuda", "xpu") else None
+        self._d2h_stream = create_device_stream(self.device) if self.device.type in ("cuda", "xpu") else None
+        self._telemetry = {"bytes_h2d": 0, "bytes_d2h": 0, "prefetch_hits": 0, "prefetch_misses": 0, "cold_skipped": 0, "reuse_hits": 0}
+        self._window_active = False
+        self._window_remaining = 0
+        self._closed = False
+        set_expert_pager(model, self)
+
+    def layer_out_dim(self, layer_idx: int) -> int:
+        return int(self.layers[layer_idx]["out_dim"])
+
+    def forward_layer(self, layer_idx: int, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+        return run_split_pass_moe_linear(x, topk_ids, topk_weights, self, layer_idx)
+
+    def begin_accum_window(self, grad_accum_steps: int | None = None) -> None:
+        self._window_active = True
+        self._window_remaining = max(1, int(self.grad_accum_steps if grad_accum_steps is None else grad_accum_steps))
+
+    def end_accum_window(self, *, writeback: bool = True) -> None:
+        self._window_active = False
+        self._window_remaining = 0
+        if writeback:
+            self.flush_dirty_experts()
+
+    def _resident_set(self, ls: dict[str, Any]) -> set[int]:
+        return set(ls["hot_ids"]) | (set(ls["window_cache"].keys()) if self._window_active and self.reuse_in_accum else set())
+
+    def prepare_forward_layer(self, layer_idx: int, topk_ids: torch.Tensor, dev: torch.device) -> tuple[list[int], list[int], list[int]]:
+        del dev
+        ls = self.layers[layer_idx]
+        active, hits, misses = partition_active_experts(topk_ids, self._resident_set(ls), ls["num_experts"])
+        self._telemetry["cold_skipped"] += max(0, ls["num_experts"] - len(active))
+        self._telemetry["reuse_hits"] += sum(1 for e in hits if e in ls["window_cache"])
+        return active, hits, misses
+
+    def _copy_h2d_one(self, ls: dict[str, Any], e_id: int, dev: torch.device, stream: Any) -> torch.Tensor:
+        src = ls["store"].read_expert(e_id)
+        self._telemetry["bytes_h2d"] += int(ls["store"].expert_nbytes)
+        if dev.type in ("cuda", "xpu") and stream is not None:
+            mod = get_device_module(dev)
+            with mod.stream(stream):
+                dst = src.to(device=dev, non_blocking=bool(src.is_pinned()))
+                dst.record_stream(stream)
+            return dst
+        return src.to(device=dev).clone()
+
+    def start_async_h2d(self, layer_idx: int, miss_ids: list[int], dev: torch.device) -> tuple[dict[int, torch.Tensor], Any]:
+        ls = self.layers[layer_idx]
+        fence = self.fences[layer_idx % 2]
+        fence.acquire_h2d(layer_idx)
+        staged = {e: self._copy_h2d_one(ls, e, dev, self._h2d_stream) for e in miss_ids}
+        ev = create_device_event(dev) if (dev.type in ("cuda", "xpu") and self._h2d_stream is not None) else None
+        if ev is not None:
+            ev.record(self._h2d_stream)
+        return staged, ev
+
+    def get_resident_weights(self, layer_idx: int, hit_ids: list[int], dev: torch.device) -> dict[int, torch.Tensor]:
+        del dev
+        ls = self.layers[layer_idx]
+        return {e: (ls["hot_pool"][e] if e in ls["hot_pool"] else ls["window_cache"][e]) for e in hit_ids}
+
+    def await_staged_weights(self, layer_idx: int, miss_ids: list[int], h2d_tok: Any, dev: torch.device) -> dict[int, torch.Tensor]:
+        staged, ev = h2d_tok
+        ls = self.layers[layer_idx]
+        fence = self.fences[layer_idx % 2]
+        sync_stream_wait(dev, current_device_stream(dev), ev)
+        fence.transition_to_compute(layer_idx)
+        if self._window_active and self.reuse_in_accum:
+            for e in miss_ids:
+                ls["window_cache"][e] = staged[e]
+        elif layer_idx == len(self.layers) - 1:
+            for e in miss_ids:
+                ls["prefetched"][e] = staged[e]
+        return staged
+
+    def finish_forward_layer(self, layer_idx: int, active: list[int], hits: list[int], misses: list[int]) -> None:
+        del hits
+        self.layers[layer_idx]["active_stack"].append(list(active))
+        if layer_idx == len(self.layers) - 1:
+            self._telemetry["prefetch_hits"] += len(active)
+        if misses:
+            ev = create_device_event(self.device) if self.device.type in ("cuda", "xpu") else None
+            if ev is not None:
+                ev.record(current_device_stream(self.device))
+            self.fences[layer_idx % 2].release(event=ev)
+
+    def pop_active_for_backward(self, layer_idx: int) -> list[int]:
+        return list(self.layers[layer_idx]["active_stack"].pop())
+
+    def prefetch_prev_layer_backward(self, prev_idx: int, dev: torch.device) -> None:
+        ls = self.layers[prev_idx]
+        if not ls["active_stack"]:
+            return
+        needed = ls["active_stack"][-1]
+        res = self._resident_set(ls) | set(ls["prefetched"].keys())
+        for e in needed:
+            if e in res:
+                self._telemetry["prefetch_hits"] += 1
+            else:
+                ls["prefetched"][e] = self._copy_h2d_one(ls, e, dev, self._h2d_stream)
+                self._telemetry["prefetch_hits"] += 1
+
+    def fetch_for_backward(self, layer_idx: int, active: list[int], dev: torch.device) -> dict[int, torch.Tensor]:
+        ls = self.layers[layer_idx]
+        out: dict[int, torch.Tensor] = {}
+        for e in active:
+            if e in ls["hot_pool"]:
+                out[e] = ls["hot_pool"][e]
+            elif e in ls["window_cache"]:
+                out[e] = ls["window_cache"][e]
+            elif e in ls["prefetched"]:
+                out[e] = ls["prefetched"].pop(e)
+            else:
+                self._telemetry["prefetch_misses"] += 1
+                out[e] = self._copy_h2d_one(ls, e, dev, self._h2d_stream)
+        return out
+
+    def commit_backward_grads(self, layer_idx: int, grad_map: dict[int, torch.Tensor]) -> None:
+        ls = self.layers[layer_idx]
+        for e_id, dw in grad_map.items():
+            prev = ls["window_grads"].get(e_id)
+            ls["window_grads"][e_id] = dw.detach().clone() if prev is None else (prev + dw.detach())
+            ls["dirty_mask"] |= 1 << e_id
+        if not self._window_active:
+            self._writeback_dirty_layer(ls)
+
+    def _writeback_dirty_layer(self, ls: dict[str, Any]) -> int:
+        cnt = 0
+        for e_id in sorted(ls["window_grads"]):
+            src = ls["hot_pool"].get(e_id, ls["window_cache"].get(e_id))
+            if src is not None:
+                ls["store"].write_expert(e_id, src)
+                self._telemetry["bytes_d2h"] += int(ls["store"].expert_nbytes)
+                cnt += 1
+        ls["window_grads"].clear()
+        ls["window_cache"].clear()
+        ls["prefetched"].clear()
+        if cnt > 0:
+            ls["slot_version"] += 1
+        return cnt
+
+    def flush_dirty_experts(self) -> int:
+        return sum(self._writeback_dirty_layer(ls) for ls in self.layers)
+
+    def step_lazy_schedule(self, layer_idx: int, active_ids: Sequence[int], lr: float, wd: float) -> int:
+        ls = self.layers[layer_idx]
+        cur = ls["schedule"].advance(lr, wd)
+        mask = torch.zeros(ls["num_experts"], dtype=torch.uint8)
+        for e in active_ids:
+            mask[int(e)] = 1
+        ls["tracker"].mark_active(cur, mask)
+        return cur
+
+    def has_pending_lazy_experts(self) -> bool:
+        return any(bool(ls["tracker"].pending_indices(ls["schedule"].step)) for ls in self.layers)
+
+    def flush_lazy_experts(self) -> int:
+        """Apply lazy WD catch-up in-place on pinned host slab (zero GPU round-trip, 0-bit idempotent)."""
+        total = 0
+        for ls in self.layers:
+            cur = ls["schedule"].step
+            pending = ls["tracker"].pending_indices(cur)
+            if not pending:
+                continue
+            ls_cpu = ls["tracker"].i32_view(cur).detach().cpu().tolist()
+            for e_id in pending:
+                fac = ls["schedule"].factor(int(ls_cpu[e_id]), cur)
+                if fac != 1.0:
+                    apply_lazy_wd_to_row(ls["store"].read_expert(e_id), fac)
+            ls["tracker"].mark_all_synced(cur)
+            ls["slot_version"] += 1
+            total += len(pending)
+        return total
+
+    def export_slot_sync_guards(self) -> list[ExpertSlotSyncGuard]:
+        guards: list[ExpertSlotSyncGuard] = []
+        for ls in self.layers:
+            width = max(1, (ls["num_experts"] + 3) // 4)
+            guards.append(
+                ExpertSlotSyncGuard(
+                    layer_name=ls["name"], num_experts=ls["num_experts"],
+                    slot_version=int(ls["slot_version"]),
+                    dirty_expert_mask_hex=f"0x{ls['dirty_mask']:0{width}x}",
+                    lazy_flushed=not bool(ls["tracker"].pending_indices(ls["schedule"].step)),
+                    backing_store_kind=ls["store"].kind,
+                )
+            )
+        return guards
+
+    def report_transfer_telemetry(self) -> dict[str, Any]:
+        hits, misses = self._telemetry["prefetch_hits"], self._telemetry["prefetch_misses"]
+        tot = hits + misses
+        h2d, d2h = self._telemetry["bytes_h2d"], self._telemetry["bytes_d2h"]
+        return {
+            **self._telemetry,
+            "prefetch_hit_rate": 100.0 if tot == 0 else (100.0 * hits / tot),
+            "slot_reuse_ratio": float(self._telemetry["reuse_hits"]) / max(1.0, float(hits + misses + self._telemetry["reuse_hits"])),
+            "total_transfer_bytes": int(h2d + d2h),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for ls in self.layers:
+            ls["hot_pool"].clear()
+            ls["window_cache"].clear()
+            ls["window_grads"].clear()
+            ls["prefetched"].clear()
+            ls["store"].close()
+        self.arena.close()
+        self._h2d_stream = None
+        self._d2h_stream = None
+        clear_expert_pager(self.model, expected=self)
+
+
+__all__ = [
+    "ColdMmapExpertStore",
+    "ExpertBackingStore",
+    "MoeExpertPager",
+    "PinnedHostExpertStore",
+    "SlotFence",
+]
