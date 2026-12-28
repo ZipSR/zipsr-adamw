@@ -18,6 +18,7 @@ from ..kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
 )
+from .expert_slot_guard import ExpertSlotSyncGuard, validate_expert_slot_sync_header  # noqa: F401
 
 CHECKPOINT_LAYOUT: str = "checkpoint_layout"
 REPACKED_MOE_LAYOUT: str = "repacked_moe"

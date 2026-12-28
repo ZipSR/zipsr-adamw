@@ -32,6 +32,7 @@ from .delta_math import (
     _UNSAFE_REPACKED_MOE_BACKENDS,
     assert_vllm_static_buffer_pool_safe,
     compute_layout_signature,
+    validate_expert_slot_sync_header,
     validate_sparse_delta_layout,
 )
 
@@ -429,10 +430,25 @@ class ZipSRWeightSync:
         meta["offset"] = st["b_used"]
         st["b_meta"].append(meta)
         st["b_used"] += n_el
+    def _validate_expert_pager_sync(self) -> dict[str, Any] | None:
+        ep = get_expert_pager(self.model)
+        if ep is None:
+            return None
+        assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync.expert_pager")
+        pending_fn = getattr(ep, "has_pending_lazy_experts", None)
+        if callable(pending_fn) and bool(pending_fn()):
+            raise RuntimeError(
+                "ZipSRWeightSync refused unsynced lazy experts; call expert_pager.flush_lazy_experts() before push_weights()."
+            )
+        export_fn = getattr(ep, "export_slot_sync_guards", None)
+        if callable(export_fn):
+            return validate_expert_slot_sync_header(export_fn(), require_flushed=True)
+        return None
     def push_weights(self, *, wake_tags: list[str] | None = None) -> dict[str, Any]:
         """Push live weights to rollout engine and return transfer telemetry."""
         if self.backend == "vllm_v1":
             assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync.push_weights")
+        expert_slot_sync = self._validate_expert_pager_sync()
         t0 = time.perf_counter()
         self._sync_step += 1
         if wake_tags is not None:
@@ -474,6 +490,9 @@ class ZipSRWeightSync:
             if end_fn is not None:
                 end_fn()
         denom = float(max(1, st["bytes"]))
+        layout_sig = compute_layout_signature(seen_names, moe_backend=self.moe_backend, w13_layout_tag=self.w13_layout_tag, process_weights_applied=self.process_weights_applied)
+        if expert_slot_sync is not None:
+            layout_sig["expert_slot_sync"] = expert_slot_sync
         return {
             "sync_ms": float((time.perf_counter() - t0) * 1000.0), "bytes_pushed": int(st["bytes"]),
             "zero_copy_bf16_pct": round(100.0 * float(st["zc"]) / denom, 4),
@@ -481,7 +500,7 @@ class ZipSRWeightSync:
             "n_buckets": int(st["n_buckets"]), "nonfinite_count": int(st["nonfinite"]),
             "fp32_cast_mode": self.fp32_cast_mode, "use_flattened_bucket": bool(self.use_flattened_bucket),
             "n_flattened_buckets": int(st["n_flat"]), "used_sglang_flattened_bucket": bool(st["used_sg"]),
-            "layout_signature": compute_layout_signature(seen_names, moe_backend=self.moe_backend, w13_layout_tag=self.w13_layout_tag, process_weights_applied=self.process_weights_applied),
+            "layout_signature": layout_sig,
         }
 __all__ = [
     "FlattenedTensorMetadata",

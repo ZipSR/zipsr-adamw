@@ -255,7 +255,7 @@ def filter_opt_kwargs(bk: Any, method_name: str, kw: dict[str, Any]) -> dict[str
         drop = frozenset() if has_vk else frozenset(k for k in _OPT_KW_KEYS if k not in ps)  # fmt: skip
     return kw if not drop else {k: v for k, v in kw.items() if k not in drop}
 class _KwMultiTensorBridge:
-    """Compat bridge adapting kw-unpacked `prepare_multi(m_qs=...)` plugins (e.g. `ologan-sleek>=0.2.1`)."""
+    """Compat bridge adapting kw-unpacked `prepare_multi(m_qs=...)` plugins (`ologan-sleek>=0.2.3`, `!=0.2.2`)."""
     _is_kw_mt_bridge: bool = True
     def __init__(self, inner: Any) -> None:
         self._inner = inner
@@ -415,7 +415,7 @@ class _KwMultiTensorBridge:
                 call_kw = {k: v for k, v in call_kw.items() if k in ps}
             self._inner.step_multi(**call_kw)
 def adapt_kw_multitensor_backend(bk: Any) -> Any:
-    """Wrap plugins whose `prepare_multi` takes kw-unpacked `m_qs=` (e.g. `ologan-sleek>=0.2.1`)."""
+    """Wrap plugins whose `prepare_multi` takes kw-unpacked `m_qs=` (`ologan-sleek>=0.2.3`, `!=0.2.2`)."""
     if getattr(bk, "_is_kw_mt_bridge", False):
         return bk
     pm = getattr(bk, "prepare_multi", None)

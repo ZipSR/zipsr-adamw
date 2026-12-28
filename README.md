@@ -73,9 +73,54 @@ On **NVIDIA RTX PRO 6000 Blackwell** (`Gemma-4-E2B-it` GRPO, `seed=42`, `GSM8K d
 1. **Zero-`W_old` Async RL Sparse Delta (`EPILOGUE=4`)**: Single-pass dirty/XOR emission inside both `Single` and `MultiTensor` Triton shells (`zstd -1` XOR ratio `0.35–0.48` on `Single`; MT GPU `0`-spill verification deferred to `v0.3.0`), aligned with vLLM `v0.35.0` & SGLang `v1.0.1` (`__zipsr_idx` / `__zipsr_val_xor` / `__zipsr_val_ow`).
 2. **`io_uring O_DIRECT` / NVMe FDP DCP**: Pure-Python Linux `x86_64` and ARM64 3-tier safety (`liburing-ffi.so.2` → `libatomic.so.1` → `pwrite_odirect`), pure-JSON `.metadata` (zero `pickle`), `8.617×` vs FP32 POSIX on `x86_64` NVMe (`ext4`, Linux `6.18.37`; live `aarch64` hardware verification deferred to `v0.3.0`), one-click `AsyncZipSRCheckpointAdapter(storage_backend="iouring_fdp")`.
 3. **`0 B` GPU VRAM Tail-Averaging & RLVR Memory**: `HostPolyakEMA` (`polyak_window`, `0 B` GPU VRAM: `113.94` vs `115.23` LAMBADA PPL, `+16` hits, `−3.60 GiB` VRAM on A100 `124M 4k` WSD [`bench_gpt2_124m_wsd_4k.py`](https://github.com/a2o-labs/zipsr-adamw/blob/main/benchmarks/bench_gpt2_124m_wsd_4k.py); raw `bf16_int8_kahan` cooldown hits `3.5151` vs `3.5221` FineWeb val & `50.14` vs `51.28` WT-103 PPL; prior Cosine `-5.38` PPL on `124M`), `HostAnchorW0` + `WiSE-FT`, `emb_state_mode="row_v_int8_m"` (`1.032 B/p` opt state), and zero-graph-break `chunked_linear_cross_entropy`.
-4. **Formal Verification, Blackwell Fusion & Plugin ABI**: `12/12` TLC TLA+ checks, capturable MT CUDA Graph fusion (`704 → 2` launches, `2.974×` on RX 7800 XT), and opt-in `kernel_backend` / `ZIPSR_KERNEL_BACKEND` plugin dispatch compatible with **`ologan-sleek>=0.2.1`** (live Blackwell joint run deferred to `v0.3.0`; do **not** install unrelated PyPI package `sleek==0.0.1`).
+4. **Formal Verification, Blackwell Fusion & Plugin ABI**: `12/12` TLC TLA+ checks, capturable MT CUDA Graph fusion (`704 → 2` launches, `2.974×` on RX 7800 XT), and opt-in `kernel_backend` / `ZIPSR_KERNEL_BACKEND` plugin dispatch compatible with **`ologan-sleek>=0.2.3`** (skipping yanked `0.2.2` / `apache-tvm-ffi==0.1.14.post1`; live Blackwell joint run deferred to `v0.3.0`; do **not** install unrelated PyPI package `sleek==0.0.1`).
 
 </details>
+
+## Independent Third-Party Blackwell Replications (`ologan/sleek-experiments`)
+
+> **Provenance & Stack Separation:** Every number below is reproduced from the independent public repository [`ologan/sleek-experiments`](https://github.com/ologan/sleek-experiments) (`BSD-3-Clause`, zero-PyTorch Sleek 0.2.1 stack, commits `4f1dadedc1f3` and `5d238c144552`). These runs are **external replications**, not native `a2o-labs/zipsr-adamw` PyTorch/Triton benchmarks. If installing the optional Sleek backend plugin, pin **`ologan-sleek>=0.2.3`** (version 0.2.2 fails fresh installs because `apache-tvm-ffi==0.1.14.post1` was yanked on PyPI; 0.2.3 pins `apache-tvm-ffi>=0.1.16,<0.2`).
+
+### 1. Single-Card 16 GiB Scaling & Modal B200 Check (`r116`, commit `4f1dadedc1f3`)
+
+Measured on RTX 5070 Ti (15.526 GiB, `sm_120a`, Sleek 0.2.1, `mxfp8_hybrid`):
+
+| Model / Arm | Cautious-2D | Opt State (GiB / Compression) | Accounted / Driver Peak (GiB) | Throughput (tok/s) & Wall | FineWeb Val (raw FP32 / Tail-50% SWA / BF16 Cast) |
+| :--- | :---: | ---: | ---: | ---: | :--- |
+| 355M A0 (vanilla FP32 AdamW, 600 steps) | Off | 3.966 (1.000x) | 8.634 / 9.631 | 29,673.2 / 1,414.68 s | 5.765074 / 5.767985 (+0.002911) / 5.767975 (-0.000010) |
+| 355M A1 (`bf16_sr_noeco`, 600 steps) | On | 0.889 (4.463x) | 5.556 / 6.535 (-3.096) | 29,616.2 (0.998x) / 1,404.52 s | 5.610231 (-0.154843) / 5.614848 (+0.004617) / 5.614824 (-0.000023) |
+| 355M A2 (`bf16_int8_kahan`, 600 steps) | On | 1.170 (3.390x) | 5.837 / 6.818 (-2.813) | 29,332.1 (0.989x) / 1,409.48 s | 5.600117 (-0.164957 vs A0; -0.010114 vs A1) / 5.604469 (+0.004351) / 5.604352 (-0.000116) |
+| 774M active (60 steps, 1.97M tok) | On | 1.439 (6.011x) | 10.476 / 11.477 (FP32 17.688 OOM) | 18,483.0 / 173.43 s | 11.106301 -> 7.529408 (0-bit parity, 2,310 nodes) |
+| 1.0B active (985.4M, 40 steps, 655.4K tok) | On | 1.782 (6.179x) | 13.176 / 14.164 (FP32 22.407 OOM) | 14,783.5 / 116.35 s | 11.070128 -> 7.822145 (0-bit parity, 2,050 nodes) |
+
+Additional `r116` findings:
+- **Modal B200 (`sm_100a`, 178.36 GiB HBM3e):** Cold-L2 (128 MiB flush) **isolated optimizer kernel** speedup of `zipsr_sr` (`cvt.rs.bf16x2.f32`) over FP32 AdamW scales from **1.013x** (124M, 0.7783 vs 0.7885 ms) to **1.025x** (355M, 2.1351 vs 2.1883 ms) and **1.026x** (774M, 4.5943 vs 4.7140 ms; 1.0B, 5.8020 vs 5.9531 ms). End-to-end single-graph BF16 trainer step ratios stay near parity (**0.983x–1.009x**: 124M 1.009x, 355M 0.983x, 774M 1.004x, 1.0B 0.994x). At 1.0B, HBM3e usage drops by **9.231 GiB accounted** (30.137 -> 20.906 GiB) / **9.250 GiB driver peak** (30.904 -> 21.654 GiB), with **6.179x** optimizer-state compression.
+- **Looped H-Net (`looped-hnet-smol`, `scale60m` S1, 56.42M params):** Optimizer state shrinks to 93.81 MiB (6.883x vs same-size FP32 645.73 MiB; 26.244x vs dense 215M FP32 2,461.91 MiB), saving 551.92 MiB total VRAM (3,405.82 vs 3,957.74 MiB).
+
+### 2. Compute-Layer 2D 16x16 NVFP4 + Persistent BF16 ZipSR (`r119`, commit `5d238c144552`)
+
+`r119` pairs 2D 16x16 NVFP4 **forward/backward GEMM compute** with persistent **BF16** weights (2.002 B/stored_p; ~3.0625 B/p trunk with 4-bit ZipSR states):
+
+| Scale / Arm | ms/step | tok/s | vs BF16 | Peak VRAM (MiB) | Param / Opt State (MiB) | Graph Nodes (0-bit Parity) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| 124M `bf16_adamw` | 427.577 | 76,636.5 | 1.00x | 5,889.16 | 237.65 / 1,424.53 | 1,902 (PASS) |
+| 124M `mxfp8_hybrid_zipsr_sr` | 347.024 | 94,425.8 | 1.23x | 5,169.83 | 237.65 / 538.12 | 2,224 (PASS) |
+| 124M `nvfp4_hybrid_zipsr_sr` | 341.475 | 95,960.1 | 1.25x | 5,062.26 | 237.65 / 538.12 | 3,824 (PASS) |
+| 124M `nvfp4_full_zipsr_sr` | 298.961 | 109,606.3 | 1.43x | 5,077.45 | 237.65 / 538.12 | 4,784 (PASS) |
+| 355M `bf16_adamw` | 676.860 | 24,205.9 | 1.00x | 8,056.18 | 677.48 / 4,061.21 | 4,990 (PASS) |
+| 355M `mxfp8_hybrid_zipsr_sr` | 458.360 | 35,744.8 | 1.48x | 5,437.09 | 677.48 / 909.96 | 5,872 (PASS) |
+| 355M `nvfp4_hybrid_zipsr_sr` | 438.083 | 37,399.3 | 1.55x | 4,927.47 | 677.48 / 909.96 | 12,192 (PASS) |
+| 355M `nvfp4_full_zipsr_sr` | 392.245 | 41,769.8 | 1.726x | 4,927.47 (-38.84%) | 677.48 / 909.96 | 13,632 (PASS) |
+
+### Attribution Boundaries (Read Before Citing)
+
+1. **Cautious-2D confounder:** `r116` 355M A1/A2 and all 5 `r119` 124M ZipSR arms enabled `cautious_2d_only=True`, while vanilla FP32 AdamW baselines left it off. Do not attribute the -0.154843 / -0.164957 nats gap to pure 4-bit compression; the controlled precision comparison in `r116` is **A2 vs A1 (-0.010114 nats raw / -0.010379 nats SWA)**, and in `r119` (124M, 800 steps) compare strictly among the 5 ZipSR arms (`mxfp8_zipsr_sr` 5.488128, `nvfp4_hybrid_zipsr_kahan` 5.496821, `nvfp4_hybrid_zipsr_sr` 5.500863, `nvfp4_hybrid_no_rht_sr` 5.505251, `nvfp4_full_zipsr_sr` 5.514300; BF16 FP32-opt baseline without Cautious-2D was 5.620612).
+2. **Kernel vs end-to-end speedup:** Modal B200 1.013x–1.026x covers the **isolated cold-L2 optimizer kernel** only; end-to-end single-graph BF16 step ratios are 0.983x–1.009x.
+3. **`HostPolyakEMA` Tail-50% SWA:** At 0 B GPU VRAM (host RAM 2.841 GiB on A1/A2), linear `weighted_swa` did **not** outperform raw final weights on FineWeb val; it halved the SWA-vs-raw penalty from +0.008711 nats (124M uniform Polyak) down to +0.004617 (A1) / +0.004351 (A2) nats, with near-zero BF16 cast delta (-0.000010 to -0.000116 nats).
+4. **Compute vs persistent precision:** `r119` NVFP4 applies strictly to forward/backward GEMM compute; persistent weights remain BF16 (2.002 B/stored_p; 355M optimizer state 2.6888 B/stored_p, combined 4.6906 B/stored_p including FP32 embeddings/norms).
+5. **Horizon scope:** 355M is single-seed 600 steps (39.32M tokens); 774M (60 steps) and 1.0B (40 steps) are 16 GiB fit, FP32 OOM control, and 0-bit CUDA-Graph parity checks rather than long-horizon convergence proofs.
+6. **Algorithmic Attribution (`BG-V0210-05`, clean-room zero-code-copy):** Reference concepts draw strictly on permissive upstream works (`jundot/omlx` `Apache-2.0`, `ologan/sleek` `BSD-3-Clause` `v0.2.3`, `NVIDIA-NeMo/Automodel` `Apache-2.0`, `Dao-AILab/flash-attention`, `microsoft/dion` `MIT`, `huggingface/peft` `Apache-2.0`) with zero third-party source copied into this repository.
+7. **Future external slot:** `[PENDING_PUBLIC_RECEIPT: ZipSR-Muon / ZipSR-Dion]` (intentionally left blank until public repository artifacts ship).
 
 ## Latest Release (`v0.2.9.1`)
 

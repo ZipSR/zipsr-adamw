@@ -20,4 +20,4 @@ By contrast, **ZipSR-AdamW** eliminates the FP32 master copy completely (`3.0625
 
 ## Ecosystem Plugins
 
-- **`ologan-sleek>=0.2.1`** (`@OloganAI`, `BSD-3-Clause`, `https://github.com/ologan/sleek`): PTX clean-room backend primitives. Note: PyPI `sleek==0.0.1` is an unrelated placeholder package and must never be installed.
+- **`ologan-sleek>=0.2.3`** (`@OloganAI`, `BSD-3-Clause`, `https://github.com/ologan/sleek`): PTX clean-room backend primitives (skipping `0.2.2`, which breaks fresh installs due to yanked `apache-tvm-ffi==0.1.14.post1`; `0.2.3` pins `apache-tvm-ffi>=0.1.16,<0.2`). Note: PyPI `sleek==0.0.1` is an unrelated placeholder package and must never be installed.

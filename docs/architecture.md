@@ -23,7 +23,7 @@ This document holds the detailed design summary, optional feature snippets, and 
 
 - Resolved once in `ZipSRAdamW.__init__` (opt-in only: unset `ZIPSR_KERNEL_BACKEND` never scans/loads `entry_points`): **P1** explicit `ZipSRKernelBackend` instance > **P2** explicit string (`"auto"`, `"triton"`, `"none"`, plugin name; unknown explicit string raises `LookupError`) > **P3** explicit `ZIPSR_KERNEL_BACKEND` env var (`use_triton=False` disables `"auto"` plugin discovery; `"none"` disables Triton across all paths). First external selection logs backend name and distribution once.
 - Zero-overhead bool short-circuit when built-in Triton is active.
-- External plugins (such as `@OloganAI`'s **`ologan-sleek>=0.2.1`** — never unrelated PyPI `sleek==0.0.1`) receive 0-D device scalars (`lr_t, inv_bc1_t, inv_bc2_t, step_pre_t`, 0-based pre-step). `adapt_kw_multitensor_backend()` bridges kw-unpacked `prepare_multi(m_qs=...)` plugins with scalar `wd`/`seed_u64` and missing `min_mt` (default `1`).
+- External plugins (such as `@OloganAI`'s **`ologan-sleek>=0.2.3`** — skipping yanked `0.2.2`, never unrelated PyPI `sleek==0.0.1`) receive 0-D device scalars (`lr_t, inv_bc1_t, inv_bc2_t, step_pre_t`, 0-based pre-step). `adapt_kw_multitensor_backend()` bridges kw-unpacked `prepare_multi(m_qs=...)` plugins with scalar `wd`/`seed_u64` and missing `min_mt` (default `1`).
 
 ## Memory-Efficient Loss & Grouping
 
