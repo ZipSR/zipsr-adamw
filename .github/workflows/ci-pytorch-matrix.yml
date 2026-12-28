@@ -92,7 +92,7 @@ jobs:
             read -r -a extra_args <<< "${EXTRA_PIP}"
           fi
           uv pip install --python .venv-mat/bin/python "${extra_args[@]}" --index-url "${INDEX_URL}" "${TORCH_SPEC}"
-          uv pip install --python .venv-mat/bin/python "numpy>=1.26" "pytest-rerunfailures>=14.0" "pytest>=8.0" "ruff>=0.6" "mypy>=1.11" "safetensors>=0.4"
+          uv pip install --python .venv-mat/bin/python "numpy>=1.26" "pytest-rerunfailures>=14.0" "pytest>=8.0" "ruff>=0.6" "mypy>=1.11" "safetensors>=0.4" "z3-solver>=4.12"
           uv pip install --python .venv-mat/bin/python --no-deps -e .
 
       - name: Run CPU matrix test suite
