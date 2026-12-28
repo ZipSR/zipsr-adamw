@@ -15,9 +15,6 @@
 
 from __future__ import annotations
 
-# antimock-boundary: meminfo
-from tests.conftest import REPO_ROOT
-
 import subprocess
 import sys
 import types
@@ -29,10 +26,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# antimock-boundary: meminfo
+from tests.conftest import REPO_ROOT
+
 import zipsr_adamw
 from zipsr_adamw import (
-    FastFullFTBundle, HostAnchorW0, HostPolyakEMA, LayerPagedZipSR, activation_offload_context, enable_fast_full_ft,
+    FastFullFTBundle,
+    HostAnchorW0,
+    HostPolyakEMA,
+    LayerPagedZipSR,
+    activation_offload_context,
+    enable_fast_full_ft,
 )
+
 
 class _TinyBlock(nn.Module):
     def __init__(self, d: int = 64) -> None:
@@ -375,5 +381,57 @@ def test_s1_layer_paged_sib_resident_split() -> None:
         assert not torch.equal(m.layers[0].proj_in.weight.detach(), w_res0)
         assert not torch.equal(opt.host_weights[paged_p].detach(), w_pg0)
         assert torch.isfinite(m.layers[0].proj_in.weight).all() and torch.isfinite(opt.host_weights[paged_p]).all()
+    finally:
+        opt.detach_layer_hooks()
+
+
+def test_layer_pager_slab_h2d_staging_matches_host_bytes_4718592() -> None:
+    """Zero-mock regression test for v0.2.9p2 _stage_hw_to_slab_pair (BG-W1-08)."""
+    from zipsr_adamw.distributed.layer_pager import _stage_hw_to_slab_pair
+    from zipsr_adamw.runtime.host_dma import SlabSlot
+
+    class _TwoLayerBF16(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(1536, 1536, bias=False)])
+
+    torch.manual_seed(11)
+    model = _TwoLayerBF16().to(torch.bfloat16)
+    opt = LayerPagedZipSR(
+        model,
+        lr=1e-3,
+        layers=model.layers,
+        min_numel=128,
+        pin_memory=False,
+        use_triton=False,
+    )
+    try:
+        w = model.layers[0].weight
+        assert w in opt.host_weights
+        assert w.data.numel() == 0
+        hw = opt.host_weights[w]
+        nbytes = hw.numel() * hw.element_size()
+        assert nbytes == 4_718_592
+        h_slot = SlabSlot(cap_bytes=nbytes, device=torch.device("cpu"), pin_memory=False)
+        d_slot = SlabSlot(cap_bytes=nbytes, device=torch.device("cpu"), pin_memory=False)
+        h_slot.reset()
+        d_slot.reset()
+        h_used, d_used, d_v = _stage_hw_to_slab_pair(h_slot, d_slot, hw)
+        assert h_used.numel() == 4_718_592
+        assert d_used.numel() == 4_718_592
+        d_used.copy_(h_used, non_blocking=False)
+        assert d_v.shape == (1536, 1536)
+        assert d_v.dtype == torch.bfloat16
+        assert torch.equal(d_v, hw)
+        # Verify explicit zdr2_rollback guard on paged fast FT (BG-W1-08)
+        with pytest.raises(ValueError, match="zdr2_rollback"):
+            enable_fast_full_ft(
+                _TinyLM(vocab=64, d=64, n_layers=2),
+                consumer_vram_gb=16.0,
+                check_host_ram=False,
+                pin_memory=False,
+                use_liger=False,
+                nonfinite_guard="zdr2_rollback",
+            )
     finally:
         opt.detach_layer_hooks()

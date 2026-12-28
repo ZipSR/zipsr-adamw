@@ -1,14 +1,17 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Clean-room ZipSR-AdamW optimizer (`Schema v2`, `capturable`, HSDP SR seeds, Triton v3)."""
 from __future__ import annotations
+
 import math
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any
+
 import torch
 import torch.nn as nn
 from torch.optim import Optimizer
+
 from .core.config import (
     KernelConfig,
     MoEConfig,
@@ -111,6 +114,7 @@ from .kernels.triton_v3 import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )
+
 __all__ = [
     "SUPPORTED_MODES", "ZIPSRSynthAdamW", "ZIPSR_STATE_SCHEMA_VERSION", "ZipSRAdamW",
     "_MODE_TO_INT", "_REQUIRED_META_KEYS", "_STATE_KEY_EXPECTED_DTYPES",
@@ -492,8 +496,11 @@ class ZipSRAdamW(Optimizer):
         names = group.get("param_names")
         fqn = names[p_idx] if (names is not None and p_idx < len(names)) else f"p{global_p_idx}"
         shard_coord = extract_dtensor_shard_coord(p)
-        if shard_coord or self.global_seed != 0:
-            return derive_hsdp_sr_seed(self.global_seed, step_int, fqn, shard_coord)
+        use_gbo = bool(group.get("global_block_offset_mode", False))
+        if shard_coord or use_gbo or self.global_seed != 0:
+            return derive_hsdp_sr_seed(
+                self.global_seed, step_int, fqn, shard_coord, use_global_block_offset=use_gbo
+            )
         return compute_ddp_sr_step_seed(step_int, global_p_idx, rank=self.rank, sharded_optimizer=self.sharded_optimizer)  # fmt: skip
     def _init_param_state(self, p: torch.Tensor, group: dict[str, Any], *, use_fp32_state: bool, capturable: bool) -> dict[str, Any]:  # fmt: skip
         return init_param_state(

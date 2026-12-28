@@ -8,14 +8,28 @@ Guardrails:
     so FSDP2 `Shard(0)` and DCP `2->1` / `2->4` resharding work natively via `DTensor`.
 """
 from __future__ import annotations
+
 import math
 from collections.abc import Callable
+
 import torch
-from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, is_xla_device, to_signed_i64
-from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
+
+from ..core.primitives import (
+    DELTA_MODE_SIGNED_ULP_MOD16,
+    bf16_to_mono_u16,
+    is_xla_device,
+    to_signed_i64,
+)
 from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton, triton_launch_kwargs
-from ..kernels.epilogue_delta_ema import DELTA_MODE_MONO_TRIT_1ULP, DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16, DeltaBuffers
+from ..kernels.epilogue_delta_ema import (
+    DELTA_MODE_MONO_TRIT_1ULP,
+    DELTA_MODE_OVERWRITE_U16,
+    DELTA_MODE_XOR_U16,
+    DeltaBuffers,
+)
 from ..kernels.triton_v3 import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
+from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
+
 MUON_INT8_BLOCK_SIZE: int = 128
 _I32_MAX: int = (1 << 31) - 1
 _VALID_SCALE_DTYPES: tuple[str, ...] = ("fp32", "e8m0")
@@ -157,7 +171,13 @@ def _muon_int8_momentum_prepare_kernel(
             exp_u8 = tl.load(ms_ptr + s_idx, mask=(r < rows_64) & (bc < n_blk_64), other=127).to(
                 tl.int32
             )
-            s_prev = tl.where(exp_u8 == 0, 1.0, tl.math.exp2((exp_u8 - 127).to(tl.float32)))
+            s_prev = tl.where(
+                exp_u8 == 0,
+                1.0,
+                (tl.minimum(tl.maximum(exp_u8, 1), 254).to(tl.uint32) << 23).to(
+                    tl.float32, bitcast=True
+                ),
+            )
             # Guard 2^-127 (subnormal) against CUDA ex2.approx.ftz.f32 / ROCm FTZ flush using normal 2^-126.
             m_prev = tl.where(
                 exp_u8 == 0, (mq_prev * 1.1754943508222875e-38) * 0.5, mq_prev * s_prev
@@ -184,14 +204,20 @@ def _muon_int8_momentum_prepare_kernel(
         raw_e = tl.minimum(tl.maximum(raw_e, 0), 254)
         exp_b = tl.where(is_ftz_zero, 0, raw_e)
         exp_i = tl.where(is_zero, 127, exp_b)
-        s_safe = tl.where(is_zero | (exp_i == 0), 1.0, tl.math.exp2((exp_i - 127).to(tl.float32)))
+        s_safe = tl.where(
+            is_zero | (exp_i == 0),
+            1.0,
+            (tl.minimum(tl.maximum(exp_i, 1), 254).to(tl.uint32) << 23).to(
+                tl.float32, bitcast=True
+            ),
+        )
         tl.store(ms_ptr + s_idx, exp_i.to(tl.uint8), mask=(r < rows_64) & (bc < n_blk_64))
         # Avoid dividing by subnormal 2^-127 under FTZ: multiply by normal 2^127 (0x7f000000).
-        raw_scaled = tl.where(exp_i == 0, m_new * 1.7014118346046923e38, m_new / s_safe)
+        raw_scaled = tl.where(exp_i == 0, m_new * 1.7014118346046923e38, tl.div_rn(m_new, s_safe))
     else:
-        s_eff = tl.where(is_zero, 1.0, tl.maximum(amax / 127.0, 1e-30))
+        s_eff = tl.where(is_zero, 1.0, tl.maximum(tl.div_rn(amax, 127.0), 1e-30))
         tl.store(ms_ptr + s_idx, s_eff.to(tl.float32), mask=(r < rows_64) & (bc < n_blk_64))
-        raw_scaled = m_new / s_eff
+        raw_scaled = tl.div_rn(m_new, s_eff)
     scaled = tl.minimum(tl.maximum(raw_scaled, -127.0), 127.0)
     # Cross-backend pure-Triton IEEE-754 ties-to-even rint (avoids absent tl.math.rint & CUDA-only libdevice.rint).
     f_val = tl.floor(scaled)

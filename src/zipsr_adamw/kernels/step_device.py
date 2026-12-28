@@ -9,7 +9,10 @@ Every addressing shell (`Single`, `MultiTensor`, `MoE3D`, and `MXFP8Dual`) invok
   - `EPILOGUE_DIRTY_XOR_DELTA = 4` (supported in `Single` and `MultiTensor` shells; `MoE3D` fail-closed)
 """
 from __future__ import annotations
+
 from .backend import _triton_jit, tl
+
+
 @_triton_jit
 def _philox4x32_scalar_hi(
     seed_u64,
@@ -77,7 +80,7 @@ def _fp32_to_bf16_sr_u16_triton(x_f32, r16_u32):
 def _pack_kahan_i8_rtn_triton(res_f32, half_ulp):
     valid = half_ulp > 0.0
     safe_hu = tl.where(valid, half_ulp, 1.0)
-    q_raw = tl.where(valid, (res_f32 / safe_hu) * 127.0, 0.0)
+    q_raw = tl.where(valid, tl.div_rn(res_f32, safe_hu) * 127.0, 0.0)
     q_raw = tl.minimum(tl.maximum(q_raw, -127.0), 127.0)
     q_int = tl.minimum(tl.maximum(tl.floor(q_raw + 0.5), -127.0), 127.0)
     return q_int.to(tl.int8)
@@ -168,7 +171,7 @@ def _quant_dynsigned_rtn_reg_mul(val, inv_s):
 @_triton_jit
 def _quant_sr_finish(y, lo, lo_val, hi_val, u_rand):
     span = tl.maximum(hi_val - lo_val, 1e-30)
-    prob_hi = tl.minimum(tl.maximum((y - lo_val) / span, 0.0), 1.0)
+    prob_hi = tl.minimum(tl.maximum(tl.div_rn(y - lo_val, span), 0.0), 1.0)
     return tl.where(u_rand < prob_hi, lo + 1, lo).to(tl.uint8) & 0x0F
 @_triton_jit
 def _quant_nf4_sr_reg_mul(val, inv_s, u_rand):
@@ -280,7 +283,7 @@ def _f32_to_e8m0_rceil_triton(amax):
     """Exact bit-level round-up UE8M0 conversion matching `f32_to_e8m0_rceil_ref`."""
     is_special_zero = (amax != amax) | (amax <= 0.0)
     is_pos_inf = amax == float("inf")
-    ratio = tl.where(is_special_zero | is_pos_inf, 1.0, amax / 448.0)
+    ratio = tl.where(is_special_zero | is_pos_inf, 1.0, tl.div_rn(amax, 448.0))
     u = ratio.to(tl.uint32, bitcast=True)
     exp_bits = (u >> 23) & 0xFF
     mant = u & 0x7FFFFF
@@ -303,7 +306,7 @@ def _pack_kahan_i8_sr_triton(res_f32, half_ulp, r16_u32):
     """Unbiased stochastic rounding of sub-ULP residual into signed INT8 `[-127, 127]`."""
     valid = half_ulp > 0.0
     safe_hu = tl.where(valid, half_ulp, 1.0)
-    q_raw = tl.where(valid, (res_f32 / safe_hu) * 127.0, 0.0)
+    q_raw = tl.where(valid, tl.div_rn(res_f32, safe_hu) * 127.0, 0.0)
     q_raw = tl.minimum(tl.maximum(q_raw, -127.0), 127.0)
     u_f = r16_u32.to(tl.float32) * 1.52587890625e-05
     q_fl = tl.floor(q_raw)
@@ -352,7 +355,9 @@ def _zipsr_adamw_block_step_device(
     ALWAYS_RT_FIRST: tl.constexpr = False, M_CODEBOOK: tl.constexpr = 0,
     delta_idx_ptr=None, delta_val_ptr=None, delta_cursor_ptr=None, delta_ovf_ptr=None,
     delta_max_entries=0, DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
-    CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
+    CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, IN_PLACE_DONATED: tl.constexpr = True,
+    SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
+    dirty_bitmap_ptr=None,
 ):  # fmt: skip
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
     Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_flip_add, mon_valid_add, mon_rho_add)`.
@@ -360,6 +365,10 @@ def _zipsr_adamw_block_step_device(
     flt_max_f: tl.constexpr = 3.4028234663852886e38
     tgt_seed_xor: tl.constexpr = 0x517CC1B727220A95
     tl.static_assert(not (EPILOGUE == 4 and WEIGHT_MODE == 0), "EPILOGUE=4 forbids FP32_MASTER")
+    tl.static_assert(
+        not (SKIP_ZERO_DIRTY_STORE and not IN_PLACE_DONATED),
+        "SKIP_ZERO_DIRTY_STORE requires IN_PLACE_DONATED=True",
+    )
     if HAS_MASK:
         w = tl.load(p_blk + offs_128, mask=mask_128, other=0.0).to(tl.float32)
         g = tl.load(g_blk + offs_128, mask=mask_128, other=0.0).to(tl.float32)
@@ -431,20 +440,20 @@ def _zipsr_adamw_block_step_device(
         m_new = b1_f * m_prev + one_m_b1 * g
         v_new = b2_f * v_prev + one_m_b2 * (g * g)
         v_pos = tl.maximum(v_new, 0.0)
-    sqrt_v_bc2 = tl.sqrt(v_pos) * inv_sbc2_f
+    sqrt_v_bc2 = tl.sqrt_rn(v_pos) * inv_sbc2_f
     den = sqrt_v_bc2 + eps_f
-    inv_den = 1.0 / den
+    inv_den = tl.div_rn(1.0, den)
     upd = (m_new * inv_bc1_f) * inv_den
     if USE_CAUTIOUS:
         if HAS_MASK:
             cm = ((m_new * g) > 0.0).to(tl.float32) * valid_f
             act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
             valid_cnt = tl.maximum(tl.sum(valid_f, axis=0), 1.0)
-            c_scale = valid_cnt / act_c
+            c_scale = tl.div_rn(valid_cnt, act_c)
         else:
             cm = tl.where((m_new * g) > 0.0, 1.0, 0.0)
             act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
-            c_scale = 128.0 / act_c
+            c_scale = tl.div_rn(128.0, act_c)
         if CAUTIOUS_MAX_SCALE > 0.0:
             c_scale = tl.minimum(c_scale, CAUTIOUS_MAX_SCALE)
         upd = upd * cm * c_scale
@@ -459,7 +468,7 @@ def _zipsr_adamw_block_step_device(
         if HAS_MASK:
             _mon_sub = ((_abs_dw < _mon_hu).to(tl.float32)) * valid_f
             mon_sub_add = tl.sum(_mon_sub, axis=0)
-            _rho_v = tl.where((_mon_hu > 0.0) & mask_128, tl.minimum(_abs_dw / _safe_ulp, 1.0e6), 0.0)  # fmt: skip
+            _rho_v = tl.where((_mon_hu > 0.0) & mask_128, tl.minimum(tl.div_rn(_abs_dw, _safe_ulp), 1.0e6), 0.0)  # fmt: skip
             mon_rho_add = tl.sum(_rho_v, axis=0)
             if USE_CAUTIOUS:
                 mon_caut_add = tl.sum(cm, axis=0)
@@ -469,7 +478,7 @@ def _zipsr_adamw_block_step_device(
         else:
             _mon_sub = (_abs_dw < _mon_hu).to(tl.float32)
             mon_sub_add = tl.sum(_mon_sub, axis=0)
-            _rho_v = tl.where(_mon_hu > 0.0, tl.minimum(_abs_dw / _safe_ulp, 1.0e6), 0.0)
+            _rho_v = tl.where(_mon_hu > 0.0, tl.minimum(tl.div_rn(_abs_dw, _safe_ulp), 1.0e6), 0.0)
             mon_rho_add = tl.sum(_rho_v, axis=0)
             if USE_CAUTIOUS:
                 mon_caut_add = tl.sum(cm, axis=0)
@@ -484,14 +493,11 @@ def _zipsr_adamw_block_step_device(
     u0 = r0.to(tl.uint32, bitcast=True)
     u1 = r1.to(tl.uint32, bitcast=True)
     u2 = r2.to(tl.uint32, bitcast=True)
+    skip_p_store_enabled: tl.constexpr = IN_PLACE_DONATED and SKIP_ZERO_DIRTY_STORE
     if WEIGHT_MODE == 0:
         w_dec = w * decay_f
         w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         w_new_out = w_ideal.to(p_blk.dtype.element_ty)
-        if HAS_MASK:
-            tl.store(p_blk + offs_128, w_new_out, mask=mask_128)
-        else:
-            tl.store(p_blk + offs_128, w_new_out)
         w_post_f32 = w_new_out.to(tl.float32)
         m_store = m_new
     elif WEIGHT_MODE == 1:
@@ -499,10 +505,7 @@ def _zipsr_adamw_block_step_device(
         w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         r16_128 = tl.reshape(tl.join(u0 & 0xFFFF, (u0 >> 16) & 0xFFFF), (128,))
         w_new = _fp32_to_bf16_sr_u16_triton(w_ideal, r16_128)
-        if HAS_MASK:
-            tl.store(p_blk + offs_128, w_new.to(p_blk.dtype.element_ty), mask=mask_128)
-        else:
-            tl.store(p_blk + offs_128, w_new.to(p_blk.dtype.element_ty))
+        w_new_out = w_new.to(p_blk.dtype.element_ty)
         w_post_f32 = w_new.to(tl.float32)
         m_store = m_new
     elif WEIGHT_MODE == 2:
@@ -520,22 +523,19 @@ def _zipsr_adamw_block_step_device(
         skip_kahan = (eff_lr_f == 0.0) & (decay_f == 1.0)
         w_store = tl.where(skip_kahan, w.to(tl.bfloat16), w_new)
         k_store = tl.where(skip_kahan, k_prev_i8, k_new)
+        w_new_out = w_store.to(p_blk.dtype.element_ty)
         w_post_f32 = w_store.to(tl.float32)
+        # BG-W1-07: Kahan residual k_blk MUST always write back even when p_blk is clean.
         if HAS_MASK:
-            tl.store(p_blk + offs_128, w_store.to(p_blk.dtype.element_ty), mask=mask_128)
             tl.store(k_blk + offs_128, k_store, mask=mask_128)
         else:
-            tl.store(p_blk + offs_128, w_store.to(p_blk.dtype.element_ty))
             tl.store(k_blk + offs_128, k_store)
         m_store = m_new
     else:
         w_dec = w * decay_f
         w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         w_new = w_ideal.to(tl.bfloat16)
-        if HAS_MASK:
-            tl.store(p_blk + offs_128, w_new.to(p_blk.dtype.element_ty), mask=mask_128)
-        else:
-            tl.store(p_blk + offs_128, w_new.to(p_blk.dtype.element_ty))
+        w_new_out = w_new.to(p_blk.dtype.element_ty)
         w_post_f32 = w_new.to(tl.float32)
         fb_raw = eco_gain_f * (w_post_f32 - w_ideal) * den * bc1_f * inv_lr_f
         fb = tl.where(nonzero_lr, fb_raw, 0.0)
@@ -544,8 +544,7 @@ def _zipsr_adamw_block_step_device(
             m_store = (m_new + tl.minimum(tl.maximum(fb, -cap), cap)) * valid_f
         else:
             m_store = m_new + tl.minimum(tl.maximum(fb, -cap), cap)
-    mon_flip_add = 0.0
-    if EPILOGUE == 3 or EPILOGUE == 4:
+    if skip_p_store_enabled or HAS_DIRTY_BITMAP or EPILOGUE == 3 or EPILOGUE == 4:
         if WEIGHT_MODE == 0:
             _w_old_bits = w.to(tl.uint32, bitcast=True)
             _w_new_bits = w_post_f32.to(tl.uint32, bitcast=True)
@@ -553,26 +552,38 @@ def _zipsr_adamw_block_step_device(
             _w_old_bits = w.to(tl.bfloat16).to(tl.uint16, bitcast=True)
             _w_new_bits = w_post_f32.to(tl.bfloat16).to(tl.uint16, bitcast=True)
         _dirty_b = (_w_old_bits ^ _w_new_bits) != 0
-        if EPILOGUE == 3:
-            _mon_flip = _dirty_b.to(tl.float32) * valid_f if HAS_MASK else _dirty_b.to(tl.float32)
-            mon_flip_add = tl.sum(_mon_flip, axis=0)
+        _dm = (_dirty_b & mask_128) if HAS_MASK else _dirty_b
+        _bc = tl.sum(_dm.to(tl.int32), axis=0)
+        _any_dirty = _bc != 0
+    else:
+        _dirty_b = offs_128 < 0
+        _dm = _dirty_b
+        _bc = tl.full((), 0, dtype=tl.int32)
+        _any_dirty = True
+    if (not skip_p_store_enabled) or _any_dirty:
+        if HAS_MASK:
+            tl.store(p_blk + offs_128, w_new_out, mask=mask_128)
         else:
-            _dm = (_dirty_b & mask_128) if HAS_MASK else _dirty_b
-            _di = _dm.to(tl.int32)
-            _bc = tl.sum(_di, axis=0)
-            if _bc > 0:
-                _bd = tl.atomic_add(delta_cursor_ptr, _bc)
-                if (_bd.to(tl.int64) >= 0) & (
-                    _bd.to(tl.int64) + _bc.to(tl.int64) <= delta_max_entries
-                ):
-                    _lp = tl.maximum(tl.cumsum(_di, axis=0) - 1, 0)
-                    _emit = (_w_old_bits ^ _w_new_bits) if DELTA_MODE == 1 else _w_new_bits
-                    tl.store(
-                        delta_idx_ptr + _bd + _lp, (elem_base + offs_128).to(tl.int32), mask=_dm
-                    )
-                    tl.store(delta_val_ptr + _bd + _lp, _emit.to(tl.uint16), mask=_dm)
-                else:
-                    tl.atomic_or(delta_ovf_ptr, 1)
+            tl.store(p_blk + offs_128, w_new_out)
+    if HAS_DIRTY_BITMAP and _any_dirty:
+        _bm_word_idx = blk_id_64 >> 5
+        _bm_bit_mask = tl.full((), 1, dtype=tl.uint32) << (blk_id_64 & 31).to(tl.uint32)
+        tl.atomic_or(dirty_bitmap_ptr + _bm_word_idx, _bm_bit_mask)
+    mon_flip_add = 0.0
+    if EPILOGUE == 3:
+        _mon_flip = _dirty_b.to(tl.float32) * valid_f if HAS_MASK else _dirty_b.to(tl.float32)
+        mon_flip_add = tl.sum(_mon_flip, axis=0)
+    elif EPILOGUE == 4:
+        if _bc > 0:
+            _bd64 = tl.atomic_add(delta_cursor_ptr, _bc).to(tl.int64)
+            _elem_ok = (elem_base + 127) <= 0x7FFFFFFF
+            if _elem_ok & (_bd64 >= 0) & (_bd64 + _bc.to(tl.int64) <= delta_max_entries):
+                _lp64 = tl.maximum(tl.cumsum(_dm.to(tl.int32), axis=0) - 1, 0).to(tl.int64)
+                _emit = (_w_old_bits ^ _w_new_bits) if DELTA_MODE == 1 else _w_new_bits
+                tl.store(delta_idx_ptr + _bd64 + _lp64, (elem_base + offs_128.to(tl.int64)).to(tl.int32), mask=_dm)  # fmt: skip
+                tl.store(delta_val_ptr + _bd64 + _lp64, _emit.to(tl.uint16), mask=_dm)
+            else:
+                tl.atomic_or(delta_ovf_ptr, 1)
     cta_amax_out = cta_amax_in
     if EPILOGUE == 1:
         if FP8_SUBMODE == 0 or FP8_SUBMODE == 3:
@@ -597,7 +608,7 @@ def _zipsr_adamw_block_step_device(
         elif FP8_SUBMODE == 1:
             row_id = elem_base // n_cols_64
             r_sc = tl.load(fp8_row_scale_ptr + row_id).to(tl.float32)
-            r_mul = (1.0 / tl.maximum(r_sc, 1e-30)) if SCALE_IS_INV else r_sc
+            r_mul = tl.div_rn(1.0, tl.maximum(r_sc, 1e-30)) if SCALE_IS_INV else r_sc
             q_128 = tl.minimum(tl.maximum(w_post_f32 * r_mul, -448.0), 448.0).to(tl.float8e4nv)
             tl.store(fp8_row_data_ptr + elem_base + offs_128, q_128)
             if HAS_AMAX_OUT:
@@ -625,9 +636,9 @@ def _zipsr_adamw_block_step_device(
     m_sc_new = tl.minimum(tl.maximum(tl.max(tl.abs(m_store), axis=0), 1e-12), flt_max_f)
     v_sc_new = tl.minimum(tl.maximum(tl.max(v_pos, axis=0), 1e-12), flt_max_f)
     inv_m_sc = tl.div_rn(1.0, m_sc_new)
-    inv_v_sc = 1.0 / v_sc_new
-    scale_sqrt_bc2 = tl.sqrt(v_sc_new) * inv_sbc2_f
-    inv_scale_sqrt_bc2 = 1.0 / tl.maximum(scale_sqrt_bc2, 1e-30)
+    inv_v_sc = tl.div_rn(1.0, v_sc_new)
+    scale_sqrt_bc2 = tl.sqrt_rn(v_sc_new) * inv_sbc2_f
+    inv_scale_sqrt_bc2 = tl.div_rn(1.0, tl.maximum(scale_sqrt_bc2, 1e-30))
     if M_STOCHASTIC:
         u3 = r3.to(tl.uint32, bitcast=True)
         um_128 = tl.reshape(

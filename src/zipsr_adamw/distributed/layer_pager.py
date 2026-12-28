@@ -1,12 +1,15 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """MegaTrain-orthogonal layer-streaming trainer/optimizer wrapper (`LayerPagedZipSR`)."""
 from __future__ import annotations
+
 import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
 from typing import Any
+
 import torch
 import torch.nn as nn
+
 from ..core.primitives import get_device_module
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..core.runtime_hooks import (
@@ -37,9 +40,21 @@ from .layer_pager_hooks import (
     _step_paged_param_impl,
     _tensor_bytes_and_pinned,
 )
+
 _MEGATRAIN_FP32_BPP: float = 12.0  # 4.0 FP32 master + 4.0 m + 4.0 v
 _ZIPSR_TRUNK_BPP: float = 3.0625  # 2.0 BF16 SR weight + 1.0625 NF4/Dyn4 state
 _HOST_RAM_GUARD_FRACTION: float = 0.85
+def _stage_hw_to_slab_pair(
+    h_slot: Any, d_slot: Any, hw: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    h_slot.view(hw.dtype, hw.shape).copy_(hw)
+    d_v = d_slot.view(hw.dtype, hw.shape)
+    h_used, d_used = h_slot.used_slice(), d_slot.used_slice()
+    if d_used.numel() != h_used.numel() or d_used.numel() == 0:
+        raise RuntimeError(
+            f"LayerPagedZipSR slab cursor mismatch: d_used={d_used.numel()} vs h_used={h_used.numel()}"
+        )
+    return h_used, d_used, d_v
 def estimate_megatrain_vs_zipsr_host_ram(num_params_b: float, *, host_ram_gb: float = 176.0, gpu_vram_gb: float = 96.0, emb_share: float = 0.02, pinned_overhead_gb: float = 6.0) -> dict[str, Any]:
     """Compare MegaTrain FP32 CPU master host RAM vs ZipSR masterless host pool."""
     if float(num_params_b) <= 0.0 or float(host_ram_gb) <= 0.0 or float(gpu_vram_gb) < 0.0 or float(pinned_overhead_gb) < 0.0 or not (0.0 <= float(emb_share) <= 1.0):
@@ -324,16 +339,15 @@ class LayerPagedZipSR(torch.optim.Optimizer):
     def _copy_hw_to_device_slot(self, hw: torch.Tensor, target_dev: torch.device, compute_dtype: torch.dtype, slot_hint: int) -> torch.Tensor:
         s_idx, h_slot, d_slot = self._slab_pool.acquire_slot(target_dev, self._slab_pool.estimate_packed_bytes([(hw.dtype, hw.shape)]), slot_idx=slot_hint, need_device=True, use_pin_memory=self.use_pin_memory)
         assert d_slot is not None
-        h_slot.view(hw.dtype, hw.shape).copy_(hw)
+        h_used, d_used, d_v = _stage_hw_to_slab_pair(h_slot, d_slot, hw)
         mod, streams = get_device_module(target_dev), self._get_copy_streams(target_dev)
         st_s, cur_s = streams[s_idx % len(streams)], mod.current_stream(target_dev)
         with mod.stream(st_s):
-            d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
+            d_used.copy_(h_used, non_blocking=h_slot.is_pinned)
             ev = create_device_event(target_dev, device_mod=mod)
             ev.record(st_s)
         h_slot.event = ev
         cur_s.wait_event(ev)
-        d_v = d_slot.view(hw.dtype, hw.shape)
         w_out = d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
         ev_use = create_device_event(target_dev, device_mod=mod)
         ev_use.record(cur_s)

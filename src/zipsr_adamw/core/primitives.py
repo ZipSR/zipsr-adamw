@@ -1,13 +1,18 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Layer-0 device, DTensor, deterministic seed, and BF16 ordinal primitives."""
 from __future__ import annotations
+
 import hashlib
 import struct
 import weakref
 from collections.abc import Sequence
 from typing import Any
+
 import torch
+
 from ..quant import is_xla_device as is_xla_device
+from .step_dirty import validate_fsdp2_global_offset_layout, write_p_with_dirty_bitmap
+
 DELTA_MODE_SIGNED_ULP_MOD16: int = 3
 _MOD16_MASK: int = 0xFFFF
 def bf16_to_mono_u16(values: torch.Tensor) -> torch.Tensor:
@@ -317,20 +322,22 @@ def compute_ddp_sr_step_seed(
     payload = struct.pack("<qqq", int(step), int(param_idx), eff_rank)
     digest = hashlib.blake2b(payload, digest_size=8, person=b"zipsr-ddp-v2").digest()
     return int(struct.unpack("<Q", digest)[0])
+
+
 def derive_hsdp_sr_seed(
     global_seed: int,
     step: int,
     canonical_fqn: str,
     shard_coord_tuple: Sequence[int] = (),
+    *,
+    use_global_block_offset: bool = False,
 ) -> int:
     """Derive a deterministic full 64-bit SR seed for HSDP / FSDP2 / TP / EP topologies.
-    Uses stdlib `blake2b` (64-bit digest, independent of `PYTHONHASHSEED`) over
-    `(global_seed, canonical_fqn, shard_coord_tuple, step)`. Pass `0` in
-    `shard_coord_tuple` for `Replicate` mesh dimensions and `mesh.get_local_rank(dim)`
-    for `Shard` dimensions so replicated owners stay bit-identical while distinct
-    shards receive statistically independent streams.
+    When `use_global_block_offset=True`, `shard_coord_tuple` is omitted so sharded ranks
+    share parameter-level seeds and rely solely on `global_elem_offset // 128` block IDs
+    for 0-bit single-GPU vs multi-GPU concatenation parity (`BG-W1-06`).
     """
-    coords = tuple(int(c) for c in shard_coord_tuple)
+    coords = () if use_global_block_offset else tuple(int(c) for c in shard_coord_tuple)
     fqn_bytes = str(canonical_fqn).encode("utf-8")
     h = hashlib.blake2b(digest_size=8, person=b"zipsr-hsdp-v1")
     h.update(struct.pack("<qqI", int(global_seed), int(step), len(fqn_bytes)))
@@ -412,6 +419,8 @@ __all__ = [
     "split_seed64_to_u32_pair",
     "to_signed_i64",
     "unwrap_local",
+    "validate_fsdp2_global_offset_layout",
+    "write_p_with_dirty_bitmap",
     "wrap_host_tensor_for_dtensor",
     "wrap_like_dtensor",
 ]

@@ -1,9 +1,12 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Pure PyTorch CPU/eager step math and writeback policies for `ZipSRAdamW`."""
 from __future__ import annotations
+
 import math
 from typing import Any
+
 import torch
+
 from ..quant import (
     ADAMW4BIT_BLOCK_SIZE,
     DYN4_LEVELS_TUPLE,
@@ -26,6 +29,9 @@ from ..quant import (
     quantize_m_sr_codes,
 )
 from .primitives import is_xla_device, unwrap_local
+from .step_dirty import validate_fsdp2_global_offset_layout, write_p_with_dirty_bitmap
+
+
 def is_zero_lr(lr: float | torch.Tensor) -> bool:
     """Return True if `lr` is known zero on CPU without forcing GPU synchronization."""
     if isinstance(lr, torch.Tensor):
@@ -327,10 +333,17 @@ def step_quant_cpu_or_eager(
     lr_scale: torch.Tensor | None = None,
     m_codebook: str = "nf4",
     cautious_max_scale: float | None = None,
+    global_elem_offset: int = 0,
+    in_place_donated: bool = True,
+    skip_zero_dirty_store: bool = False,
+    dirty_bitmap: torch.Tensor | None = None,
 ) -> None:
     """Execute one quantized 4-bit ZipSR-AdamW step using PyTorch CPU/eager ops."""
+    if not in_place_donated and skip_zero_dirty_store:
+        raise ValueError("skip_zero_dirty_store=True requires in_place_donated=True.")
     if str(m_codebook) == "dyn_signed" and m_nf4_sr:
         raise ValueError("m_codebook='dyn_signed' rejects m_nf4_sr=True (asymmetric -0.8875).")
+    g_blk_off = validate_fsdp2_global_offset_layout(p_local, global_elem_offset, block_size=block_size) if int(global_elem_offset) else 0  # fmt: skip
     numel = p_local.numel()
     n_blk = numel // block_size
     dev = p_local.device
@@ -445,7 +458,7 @@ def step_quant_cpu_or_eager(
         upd = apply_cautious_block128(
             upd, m_new, g_flat, block_size=block_size, cautious_max_scale=cautious_max_scale
         )
-    pair_offs = torch.arange(numel // 2, device=dev, dtype=(torch.int32 if is_xla_device(dev) else torch.int64))  # fmt: skip
+    pair_offs = torch.arange(numel // 2, device=dev, dtype=(torch.int32 if is_xla_device(dev) else torch.int64)) + (g_blk_off * (block_size // 2))  # fmt: skip
     r0, r1, r2, r3 = philox4x32(
         base_seed, pair_offs, step_counter=step_counter, n_rounds=philox_rounds
     )
@@ -522,10 +535,12 @@ def step_quant_cpu_or_eager(
             m_store = torch.where(nz_lr_t, m_eco, m_new)
         else:
             m_store = m_eco if nz_lr_b else m_new
-    if valid_lr_sc is not None:
-        p_local.copy_(torch.where(valid_lr_sc, w_out.view_as(p_local), p_local))
-    else:
-        p_local.copy_(w_out.view_as(p_local))
+    write_p_with_dirty_bitmap(
+        p_local,
+        torch.where(valid_lr_sc, w_out.view_as(p_local), p_local) if valid_lr_sc is not None else w_out.view_as(p_local),
+        n_blk, block_size, in_place_donated=in_place_donated,
+        skip_zero_dirty_store=skip_zero_dirty_store, dirty_bitmap=dirty_bitmap,
+    )  # fmt: skip
     m_2d = m_store.view(n_blk, block_size)
     v_2d = v_pos.view(n_blk, block_size)
     m_sc_new = torch.clamp(m_2d.abs().amax(dim=1), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
@@ -566,15 +581,11 @@ def step_quant_cpu_or_eager(
     m_q_new = pack_uint4(q_m)
     v_q_new = pack_uint4(q_v)
     if valid_lr_sc is not None:
-        m_q.copy_(torch.where(valid_lr_sc, m_q_new, m_q))
-        v_q.copy_(torch.where(valid_lr_sc, v_q_new, v_q))
-        m_scale.copy_(torch.where(valid_lr_sc, m_sc_new, m_scale))
-        v_scale.copy_(torch.where(valid_lr_sc, v_sc_new, v_scale))
+        for dst, src in ((m_q, m_q_new), (v_q, v_q_new), (m_scale, m_sc_new), (v_scale, v_sc_new)):
+            dst.copy_(torch.where(valid_lr_sc, src, dst))
     else:
-        m_q.copy_(m_q_new)
-        v_q.copy_(v_q_new)
-        m_scale.copy_(m_sc_new)
-        v_scale.copy_(v_sc_new)
+        for dst, src in ((m_q, m_q_new), (v_q, v_q_new), (m_scale, m_sc_new), (v_scale, v_sc_new)):
+            dst.copy_(src)
 from .step_moe_cpu import (  # noqa: E402, F401
     _apply_lazy_wd_to_row,
     _deq_expert_mv,

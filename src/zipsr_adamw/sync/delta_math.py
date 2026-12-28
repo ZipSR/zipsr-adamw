@@ -1,6 +1,7 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Lossless BF16 ULP/mod-16 delta math, layout guards, dataclasses, and zstd1 codecs."""
 from __future__ import annotations
+
 import re
 import shutil
 import subprocess
@@ -9,12 +10,15 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
+
 import torch
+
 from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16
 from ..kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16,
     DELTA_MODE_XOR_U16,
 )
+
 CHECKPOINT_LAYOUT: str = "checkpoint_layout"
 REPACKED_MOE_LAYOUT: str = "repacked_moe"
 SCHEMA_VER_ZDR_V3: str = "zdr_layout_v3"
@@ -342,6 +346,78 @@ class ZipSRSparseWeightPatch:
     indices: torch.Tensor
     values: torch.Tensor
     full_shape: tuple[int, ...]
+def _inspect_static_buffer_pool_node(label: str, obj: Any) -> str:
+    cname = type(obj).__name__
+    if "StaticBufferPool" in cname:
+        return f"{label}:type={cname}"
+    og = getattr(obj, "offload_group_size", None)
+    if isinstance(og, int) and not isinstance(og, bool) and og > 0:
+        return f"{label}.offload_group_size={og}"
+    for attr in ("pool", "buffer_pool", "static_buffer_pool"):
+        sub = getattr(obj, attr, None)
+        if sub is not None and "StaticBufferPool" in type(sub).__name__:
+            return f"{label}.{attr}:type={type(sub).__name__}"
+    if callable(getattr(obj, "named_parameters", None)):
+        for _pn, p in obj.named_parameters():
+            p_og = getattr(p, "offload_group_size", 0)
+            if p_og and int(p_og) > 0:
+                return f"{label}.param.offload_group_size={int(p_og)}"
+            pool_h = getattr(p, "_static_buffer_pool", None) or getattr(p, "_prefetch_pool", None)
+            if pool_h is not None or "StaticBufferPool" in type(getattr(p, "_offload_pool", None)).__name__:
+                return f"{label}.param:StaticBufferPool"
+    return ""
+def detect_vllm_static_buffer_pool_offload(
+    engine: Any = None, model: Any | None = None
+) -> tuple[bool, str]:
+    """Detect vLLM StaticBufferPool / offload_group_size > 0 prefetch offload via reflection."""
+    cfg_attrs = ("vllm_config", "offload_config", "cache_config", "model_config", "parallel_config", "engine_args", "model_runner", "model_executor", "driver_worker", "offloader", "weight_offloader", "model")
+    seen: set[int] = set()
+    stack: list[tuple[str, Any]] = []
+    if engine is not None:
+        stack.append(("engine", engine))
+        if (eng_inner := getattr(engine, "llm_engine", None)) is not None:
+            stack.append(("llm_engine", eng_inner))
+    if model is not None:
+        stack.append(("model", model))
+    while stack:
+        label, obj = stack.pop()
+        if obj is None or isinstance(obj, (str, bytes, int, float, bool, torch.Tensor)) or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if (hit := _inspect_static_buffer_pool_node(label, obj)):
+            return True, hit
+        for attr in cfg_attrs:
+            child = getattr(obj, attr, None)
+            if child is not None and id(child) not in seen:
+                stack.append((f"{label}.{attr}", child))
+    return False, ""
+def assert_vllm_static_buffer_pool_safe(
+    engine: Any = None, model: Any | None = None, *, context: str = "ZipSRWeightSync"
+) -> None:
+    """Unconditionally fail closed on vLLM StaticBufferPool / offload_group_size > 0 offload."""
+    bad, detail = detect_vllm_static_buffer_pool_offload(engine, model)
+    if bad:
+        raise RuntimeError(
+            f"{context} refused unsafe vLLM StaticBufferPool prefetch offload ({detail}): "
+            "in-place reload risks stale prefetch slots, process_weights_after_loading layout "
+            "reordering mismatches, and ring-slot aliasing; bare CPU-storage writes are forbidden. "
+            "Use --cpu-offload-gb (with offload_group_size=0) for online RLVR weight sync and "
+            "verify step-0 reload parity via numdiff-kit weights_sha256."
+        )
+def extract_dirty_block_ids_from_bitmap(dirty_bitmap: torch.Tensor, n_blocks: int) -> torch.Tensor:
+    """Extract sorted int64 block IDs whose bit is set in a uint32 inline ZDR2 dirty bitmap."""
+    nb = int(n_blocks)
+    if nb <= 0 or dirty_bitmap.numel() == 0:
+        return torch.empty(0, dtype=torch.int64, device=dirty_bitmap.device)
+    if dirty_bitmap.dtype != torch.uint32:
+        raise TypeError(f"dirty_bitmap must be uint32, got {dirty_bitmap.dtype}.")
+    n_words = (nb + 31) // 32
+    words = dirty_bitmap.reshape(-1)[:n_words].detach().to(device="cpu", dtype=torch.int64)
+    bits = ((words.unsqueeze(1) >> torch.arange(32, dtype=torch.int64)) & 1).reshape(-1)[:nb]
+    return torch.nonzero(bits, as_tuple=False).reshape(-1).to(device=dirty_bitmap.device, dtype=torch.int64)
+def reset_dirty_bitmap(dirty_bitmap: torch.Tensor) -> None:
+    """Idempotently zero an inline ZDR2 uint32 dirty-block bitmap after sync consumption."""
+    dirty_bitmap.zero_()
 def check_sparse_plannable(
     moe_backend: str | None = None,
     *,
@@ -349,6 +425,7 @@ def check_sparse_plannable(
     layout: str = CHECKPOINT_LAYOUT,
     use_load_plan: bool = True,
     model: Any | None = None,
+    engine: Any | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed vLLM/SGLang `SparsePlan` layout guard matching `formal/AsyncDeltaSync.tla`."""
     if layout != CHECKPOINT_LAYOUT:
@@ -360,6 +437,9 @@ def check_sparse_plannable(
         return False, "use_load_plan_required_for_moe"
     if is_moe and norm not in _ALLOWED_MOE_BACKENDS:
         return False, f"unverified_moe_backend:{norm or 'NONE'}"
+    off_bad, off_detail = detect_vllm_static_buffer_pool_offload(engine, model)
+    if off_bad:
+        return False, f"vllm_static_buffer_pool_offload:{off_detail}"
     if model is None:
         return True, "ok"
     for flag in ("enable_eplb", "quantizes_on_load", "allow_rocm_bf16x3_router_gemm"):

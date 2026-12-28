@@ -3,14 +3,26 @@
 Bit-exact with `step_device._zipsr_adamw_block_step_device` for `EPILOGUE in {0, 3}`.
 """
 from __future__ import annotations
+
 from .backend import _triton_jit, tl
 from .step_device import (
-    _bf16_half_ulp_f32, _dequant_dyn4_reg, _dequant_dynsigned_reg, _dequant_nf4_reg,
-    _fp32_to_bf16_sr_u16_triton, _pack_kahan_i8_rtn_triton, _quant_dynsigned_rtn_reg_mul,
-    _quant_dynsigned_sr_l1_mul, _quant_dynsigned_sr_reg_mul, _quant_nf4_rtn_reg_mul,
-    _quant_nf4_sr_l1_mul, _quant_nf4_sr_reg_mul, _quant_zipsr_dyn4_l1_nodiv,
+    _bf16_half_ulp_f32,
+    _dequant_dyn4_reg,
+    _dequant_dynsigned_reg,
+    _dequant_nf4_reg,
+    _fp32_to_bf16_sr_u16_triton,
+    _pack_kahan_i8_rtn_triton,
+    _quant_dynsigned_rtn_reg_mul,
+    _quant_dynsigned_sr_l1_mul,
+    _quant_dynsigned_sr_reg_mul,
+    _quant_nf4_rtn_reg_mul,
+    _quant_nf4_sr_l1_mul,
+    _quant_nf4_sr_reg_mul,
+    _quant_zipsr_dyn4_l1_nodiv,
     _quant_zipsr_dyn4_reg_nodiv,
 )
+
+
 @_triton_jit
 def _philox4x32_2d(
     seed_u64, c0, c1, c2_s, c3_s,
@@ -128,13 +140,13 @@ def _zipsr_adamw_tile2d_step_device(
         vp = tl.where(is_first_rt, zr, vd) if CAPTURED_TENSORS else vd
     m_new = b1_f * mp + one_m_b1 * g
     v_pos = tl.maximum(b2_f * vp + one_m_b2 * (g * g), 0.0)
-    sqrt_v = tl.sqrt(v_pos) * inv_sbc2_f
+    sqrt_v = tl.sqrt_rn(v_pos) * inv_sbc2_f
     den = sqrt_v + eps_f
-    inv_den = 1.0 / den
+    inv_den = tl.div_rn(1.0, den)
     upd = (m_new * inv_bc1_f) * inv_den
     if USE_CAUTIOUS:
         cm = tl.where((m_new * g) > 0.0, 1.0, 0.0)
-        cs = 128.0 / tl.maximum(tl.sum(cm, axis=1, keep_dims=True), 1.0)
+        cs = tl.div_rn(128.0, tl.maximum(tl.sum(cm, axis=1, keep_dims=True), 1.0))
         if CAUTIOUS_MAX_SCALE > 0.0:
             cs = tl.minimum(cs, CAUTIOUS_MAX_SCALE)
         upd = upd * cm * cs
@@ -155,9 +167,9 @@ def _zipsr_adamw_tile2d_step_device(
     m_sc = tl.minimum(tl.maximum(m_abs_max, 1e-12), 3.4028234663852886e38)
     v_sc = tl.minimum(tl.maximum(v_abs_max, 1e-12), 3.4028234663852886e38)
     inv_ms = tl.div_rn(1.0, m_sc)
-    inv_vs = 1.0 / v_sc
-    ss = tl.sqrt(v_sc) * inv_sbc2_f
-    inv_ss = 1.0 / tl.maximum(ss, 1e-30)
+    inv_vs = tl.div_rn(1.0, v_sc)
+    ss = tl.sqrt_rn(v_sc) * inv_sbc2_f
+    inv_ss = tl.div_rn(1.0, tl.maximum(ss, 1e-30))
     if M_STOCHASTIC:
         u3 = r3.to(tl.uint32, bitcast=True)
         sc_u = 1.52587890625e-05

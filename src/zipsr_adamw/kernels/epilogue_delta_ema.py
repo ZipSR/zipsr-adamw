@@ -1,11 +1,14 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unified single-pass delta (`EPILOGUE=4`) and Target-EMA (`EPILOGUE=3`) epilogue launchers."""
 from __future__ import annotations
+
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
 import torch
+
 from ..core.config import validate_config_matrix
 from ..core.primitives import (
     is_dtensor,
@@ -48,6 +51,7 @@ from .step_device import (
     EPILOGUE_TARGET_EMA,
     _pack_kahan_i8_sr_triton,
 )
+
 DELTA_MODE_OVERWRITE_U16: int = 0
 DELTA_MODE_XOR_U16: int = 1
 DELTA_MODE_MONO_TRIT_1ULP: int = 2
@@ -306,8 +310,12 @@ def launch_zipsr_delta_epilogue_step(
     waves_per_eu: int | None = None, lr_scale: torch.Tensor | None = None,
     use_triton: bool = True, capturable: bool = False, reset_buffers: bool = True,
     allow_sharded_dtensor: bool = False, cautious_max_scale: float | None = None,
+    in_place_donated: bool = True, skip_zero_dirty_store: bool = False,
+    dirty_bitmap: torch.Tensor | None = None,
 ) -> str:  # fmt: skip
     """Execute one BF16 ZipSR step emitting sparse dirty/XOR entries without snapshotting `W_old`."""
+    if not in_place_donated and skip_zero_dirty_store:
+        raise ValueError("skip_zero_dirty_store=True requires in_place_donated=True.")
     _validate_delta_common(weight_mode, delta_mode, m_codebook)
     p_plain, g_plain, m_q, m_sc, v_q, v_sc, k_plain, n_el, n_blk = _validate_bf16_tensor_and_state(
         p, g, state, weight_mode, allow_sharded_dtensor
@@ -327,7 +335,7 @@ def launch_zipsr_delta_epilogue_step(
         st_cpu = {**state, "m_q": m_q, "m_scale": m_sc, "v_q": v_q, "v_scale": v_sc}
         st_cpu["step"] = step_t if step_t is not None else (0 if is_first_step is True else ((int(step_counter) - 1) if step_counter is not None else st_cpu.get("step", 0)))  # fmt: skip
         w_old = p_plain.detach().clone()
-        step_quant_cpu_or_eager(p_plain, g_plain, st_cpu, lr=lr, b1=beta1, b2=beta2, eps=eps, wd=weight_decay, base_seed=base_seed, capturable=capturable, use_cautious=use_cautious, eff_mode=weight_mode, state_format="packed", block_size=ADAMW4BIT_BLOCK_SIZE, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr, eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale, m_codebook=m_codebook, cautious_max_scale=cautious_max_scale)  # fmt: skip
+        step_quant_cpu_or_eager(p_plain, g_plain, st_cpu, lr=lr, b1=beta1, b2=beta2, eps=eps, wd=weight_decay, base_seed=base_seed, capturable=capturable, use_cautious=use_cautious, eff_mode=weight_mode, state_format="packed", block_size=ADAMW4BIT_BLOCK_SIZE, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr, eco_ef_gain=eco_ef_gain, eco_ef_cap=eco_ef_cap, lr_scale=lr_scale, m_codebook=m_codebook, cautious_max_scale=cautious_max_scale, in_place_donated=in_place_donated, skip_zero_dirty_store=skip_zero_dirty_store, dirty_bitmap=dirty_bitmap)  # fmt: skip
         state["step"] = st_cpu.get("step", state.get("step", 0))
         _cpu_emit_into_slice(w_old, p_plain.detach(), delta_buffers.idx_i32, delta_buffers.val_u16, delta_buffers.cursor_i32, delta_buffers.overflow_i32, cap, delta_mode=int(delta_mode))  # fmt: skip
         return "cpu_ref"
@@ -361,7 +369,11 @@ def launch_zipsr_delta_epilogue_step(
         M_CODEBOOK=m_cb_id, delta_idx_ptr=delta_buffers.idx_i32, delta_val_ptr=delta_buffers.val_u16,
         delta_cursor_ptr=delta_buffers.cursor_i32, delta_ovf_ptr=delta_buffers.overflow_i32,
         delta_max_entries=cap, DELTA_MODE=int(delta_mode),
-        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkw,
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+        IN_PLACE_DONATED=bool(in_place_donated),
+        SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
+        HAS_DIRTY_BITMAP=(dirty_bitmap is not None),
+        dirty_bitmap_ptr=(dirty_bitmap if dirty_bitmap is not None else m_sc), **lkw,
     )  # fmt: skip
     return "triton"
 def launch_zipsr_multitensor_delta_epilogue_step(

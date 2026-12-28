@@ -4,50 +4,46 @@ All shells call `step_device._zipsr_adamw_block_step_device` with `tl.constexpr 
 `EPILOGUE_DIRTY_XOR_DELTA = 4` supports `Single` & `MultiTensor` (BF16 modes 1/2/3, `m_codebook="nf4"`); `MoE3D` is fail-closed.
 """
 from __future__ import annotations
+
 from typing import Any
+
 import torch
+
 from ..quant import ADAMW4BIT_BLOCK_SIZE
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
+from .shell_helpers import (
+    _HAS_CUSTOM_OP,
+    _HAS_TRITON_OP,
+    _build_extra_launch_kw,
+    _compute_bias_correction_rt,
+    _flush_monitor_epilogue,
+    _validate_lr_and_scale,
+    _wrap_launch,
+    check_epilogue_supported,
+)
 from .step_device import (
-    EPILOGUE_DIRTY_XOR_DELTA,
-    EPILOGUE_FP8_MXFP8,
-    EPILOGUE_MONITOR,
-    EPILOGUE_NONE,
-    EPILOGUE_TARGET_EMA,
+    EPILOGUE_DIRTY_XOR_DELTA as EPILOGUE_DIRTY_XOR_DELTA,
+)
+from .step_device import (
+    EPILOGUE_FP8_MXFP8 as EPILOGUE_FP8_MXFP8,
+)
+from .step_device import (
+    EPILOGUE_MONITOR as EPILOGUE_MONITOR,
+)
+from .step_device import (
+    EPILOGUE_NONE as EPILOGUE_NONE,
+)
+from .step_device import (
+    EPILOGUE_TARGET_EMA as EPILOGUE_TARGET_EMA,
+)
+from .step_device import (
     _f32_to_e8m0_rceil_triton,
     _swizzle_32_4_4_idx,
     _zipsr_adamw_block_step_device,
 )
 from .step_device_2d import _zipsr_adamw_tile2d_step_device
-_VALID_EPILOGUES: frozenset[int] = frozenset(
-    {EPILOGUE_NONE, EPILOGUE_FP8_MXFP8, EPILOGUE_TARGET_EMA, EPILOGUE_MONITOR, EPILOGUE_DIRTY_XOR_DELTA}
-)  # fmt: skip
-def check_epilogue_supported(epilogue: int) -> None:
-    """Validate `epilogue` constant (`0..4`)."""
-    if int(epilogue) not in _VALID_EPILOGUES:
-        raise ValueError(f"Unsupported EPILOGUE={int(epilogue)}; expected one of {sorted(_VALID_EPILOGUES)}.")
-@_triton_jit
-def _compute_bias_correction_rt(step_f, b1_f, b2_f):
-    b1_pow = tl.where(b1_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
-    b2_pow = tl.where(b2_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b2_f, 1e-30))), 0.0)
-    bc1_f = tl.maximum(1.0 - b1_pow, 1e-30)
-    return bc1_f, 1.0 / bc1_f, tl.rsqrt(tl.maximum(1.0 - b2_pow, 1e-30))
-@_triton_jit
-def _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR: tl.constexpr, HAS_LR_SCALE: tl.constexpr):  # fmt: skip
-    flt_max_f: tl.constexpr = 3.4028234663852886e38
-    ls_f = tl.load(lr_scale_ptr).to(tl.float32) if HAS_LR_SCALE else tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
-    ls_ok = ((ls_f == ls_f) & (ls_f > 0.0) & (ls_f < flt_max_f)) if HAS_LR_SCALE else True
-    lr_f = tl.load(lr_ptr).to(tl.float32) if HAS_LR_PTR else lr.to(tl.float32)
-    eff_lr_f = lr_f * ls_f
-    do_step = ls_ok & (lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f) & (eff_lr_f == eff_lr_f) & (eff_lr_f >= 0.0) & (tl.abs(eff_lr_f) < flt_max_f)  # fmt: skip
-    return do_step, eff_lr_f
-@_triton_jit
-def _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum):  # fmt: skip
-    if mon_valid_sum > 0.0:
-        tl.atomic_add(monitor_row_ptr + 0, mon_sub_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 0, 1.0)  # fmt: skip
-        tl.atomic_add(monitor_row_ptr + 1, mon_caut_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 1, 1.0)  # fmt: skip
-        tl.atomic_add(monitor_row_ptr + 8, mon_flip_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 8, 1.0)  # fmt: skip
-        tl.atomic_add(monitor_row_ptr + 11, mon_rho_sum / mon_valid_sum); tl.atomic_add(monitor_cnt_ptr + 11, 1.0)  # fmt: skip
+
+
 @_triton_jit
 def zipsr_single_shell_kernel(
     p_ptr, g_ptr, m_q_ptr, m_scale_ptr, v_q_ptr, v_scale_ptr, kahan_ptr, packed_tbl_ptr,
@@ -67,6 +63,9 @@ def zipsr_single_shell_kernel(
     delta_cursor_ptr=None, delta_ovf_ptr=None, delta_max_entries=0,
     DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
     CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, TILE_ROWS: tl.constexpr = 1,
+    IN_PLACE_DONATED: tl.constexpr = True, SKIP_ZERO_DIRTY_STORE: tl.constexpr = False,
+    HAS_DIRTY_BITMAP: tl.constexpr = False, dirty_bitmap_ptr=None,
+    HAS_GLOBAL_BLOCK_OFFSET: tl.constexpr = False, global_block_offset=0,
 ):  # fmt: skip
     """1D/2D contiguous addressing shell supporting `EPILOGUE` in `{0..4}` and `TILE_ROWS` in `{1, 4, 8}`."""
     tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
@@ -90,8 +89,12 @@ def zipsr_single_shell_kernel(
     else:
         tau_f, valid_tau, one_m_tau_f = tl.full((), 0.0, dtype=tl.float32), False, tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
     nonzero_lr, eps_f, decay_f = eff_lr_f != 0.0, eps.to(tl.float32), 1.0 - eff_lr_f * weight_decay.to(tl.float32)  # fmt: skip
-    eco_gain_f, eco_cap_f, inv_lr_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32), 1.0 / tl.maximum(eff_lr_f, 1e-8)  # fmt: skip
+    eco_gain_f, eco_cap_f, inv_lr_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32), tl.div_rn(1.0, tl.maximum(eff_lr_f, 1e-8))  # fmt: skip
     blk0_64 = (tl.zeros((), dtype=tl.int64) + tl.program_id(axis=0)) * BLOCKS_PER_PROGRAM
+    if HAS_GLOBAL_BLOCK_OFFSET:
+        g_blk_off_64 = tl.zeros((), dtype=tl.int64) + global_block_offset
+    else:
+        g_blk_off_64 = tl.zeros((), dtype=tl.int64)
     n_blk_64 = (tl.zeros((), dtype=tl.int64) + n_elements) // 128
     n_cols_64 = (tl.zeros((), dtype=tl.int64) + n_cols) if (EPILOGUE == 1 and (FP8_SUBMODE == 1 or (SWIZZLE_32_4_4 and (FP8_SUBMODE == 0 or FP8_SUBMODE == 3)))) else tl.full((), 1, dtype=tl.int64)  # fmt: skip
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
@@ -99,7 +102,7 @@ def zipsr_single_shell_kernel(
     seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64)
     if EPILOGUE == 1 and FP8_SUBMODE == 2:
         t_sc = tl.load(fp8_row_scale_ptr).to(tl.float32)
-        t_mul = (1.0 / tl.maximum(t_sc, 1e-30)) if SCALE_IS_INV else t_sc
+        t_mul = tl.div_rn(1.0, tl.maximum(t_sc, 1e-30)) if SCALE_IS_INV else t_sc
     else:
         t_mul = tl.full((), 1.0, dtype=tl.float32)
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
@@ -128,10 +131,11 @@ def zipsr_single_shell_kernel(
             blk_id_64 = blk0_64 + b_iter
             if blk_id_64 < n_blk_64:
                 elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
+                rng_byte_base = (blk_id_64 + g_blk_off_64) * 64
                 cta_amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                     p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
                     m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
-                    packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
+                    packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, rng_byte_base, blk_id_64,
                     eff_lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f,
                     eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt,
                     seed_u64, c2_scalar, c3_scalar, offs_128, offs_64, dummy_mask, dummy_vf,
@@ -149,6 +153,9 @@ def zipsr_single_shell_kernel(
                     delta_cursor_ptr=delta_cursor_ptr, delta_ovf_ptr=delta_ovf_ptr,
                     delta_max_entries=delta_max_entries, DELTA_MODE=DELTA_MODE,
                     SWIZZLE_32_4_4=SWIZZLE_32_4_4, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                    IN_PLACE_DONATED=IN_PLACE_DONATED,
+                    SKIP_ZERO_DIRTY_STORE=SKIP_ZERO_DIRTY_STORE,
+                    HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=dirty_bitmap_ptr,
                 )  # fmt: skip
                 if EPILOGUE == 3:
                     mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
@@ -205,7 +212,9 @@ def zipsr_multitensor_shell_kernel(
     delta_idx_slab_ptr=None, delta_val_slab_ptr=None, delta_cursors_ptr=None,
     delta_ovfs_ptr=None, delta_slab_offs_ptr=None, delta_caps_ptr=None,
     DELTA_MODE: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
-    TILE_ROWS: tl.constexpr = 1,
+    TILE_ROWS: tl.constexpr = 1, IN_PLACE_DONATED: tl.constexpr = True,
+    SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
+    dirty_bitmap_ptrs_ptr=None,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4` and `TILE_ROWS`)."""
     tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
@@ -226,19 +235,19 @@ def zipsr_multitensor_shell_kernel(
         step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
     if not ((lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)):
         return
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     if UNIFORM_CTAS_PER_TENSOR:
         t_idx = pid // UNIFORM_CTAS_PER_TENSOR
         cta_start = t_idx * UNIFORM_CTAS_PER_TENSOR
     else:
-        t_lo, t_hi = 0, n_tensors
+        t_lo, t_hi = tl.zeros((), dtype=tl.int64), tl.zeros((), dtype=tl.int64) + n_tensors
         for _ in tl.static_range(LOG2_T):
             t_mid = (t_lo + t_hi) >> 1
-            go_r = pid >= tl.load(cta_starts_ptr + t_mid)
+            go_r = pid >= tl.load(cta_starts_ptr + t_mid).to(tl.int64)
             t_lo, t_hi = tl.where(go_r, t_mid, t_lo), tl.where(go_r, t_hi, t_mid)
-        t_idx, cta_start = t_lo, tl.load(cta_starts_ptr + t_lo)
+        t_idx, cta_start = t_lo, tl.load(cta_starts_ptr + t_lo).to(tl.int64)
     n_blk_64 = tl.load(n_blks_ptr + t_idx).to(tl.int64)
-    blk0_64 = (pid - cta_start).to(tl.int64) * BLOCKS_PER_PROGRAM
+    blk0_64 = (pid - cta_start) * BLOCKS_PER_PROGRAM
     p_ptr = tl.load(p_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16 if P_IS_BF16 else tl.float32))  # fmt: skip
     g_ptr = tl.load(g_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16 if G_IS_BF16 else tl.float32))  # fmt: skip
     m_q_ptr = tl.load(mq_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint8))
@@ -253,7 +262,7 @@ def zipsr_multitensor_shell_kernel(
     nonzero_lr, eps_f = lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
-    inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
+    inv_lr_f = tl.div_rn(1.0, tl.maximum(lr_f, 1e-8))
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
@@ -292,6 +301,10 @@ def zipsr_multitensor_shell_kernel(
                 else:
                     d_idx_ptr, d_val_ptr = p_ptr, p_ptr
                     d_cur_ptr, d_ovf_ptr, d_max_e = cta_starts_ptr, cta_starts_ptr, 0
+                if HAS_DIRTY_BITMAP:
+                    bm_ptr = tl.load(dirty_bitmap_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint32))
+                else:
+                    bm_ptr = m_scale_ptr.to(tl.pointer_type(tl.uint32))
                 elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
                 _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                     p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
@@ -308,7 +321,9 @@ def zipsr_multitensor_shell_kernel(
                     CAPTURED_TENSORS=CAPTURED_SCALARS, ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
                     delta_idx_ptr=d_idx_ptr, delta_val_ptr=d_val_ptr, delta_cursor_ptr=d_cur_ptr,
                     delta_ovf_ptr=d_ovf_ptr, delta_max_entries=d_max_e, DELTA_MODE=DELTA_MODE,
-                    CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                    CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, IN_PLACE_DONATED=IN_PLACE_DONATED,
+                    SKIP_ZERO_DIRTY_STORE=SKIP_ZERO_DIRTY_STORE,
+                    HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=bm_ptr,
                 )  # fmt: skip
                 if EPILOGUE == 3:
                     mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
@@ -350,7 +365,7 @@ def zipsr_moe3d_shell_kernel(
     nonzero_lr, eps_f = lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
-    inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
+    inv_lr_f = tl.div_rn(1.0, tl.maximum(lr_f, 1e-8))
     orig_e_id = tl.load(expert_id_map_ptr + e_id).to(tl.int64) if HAS_EXPERT_ID_MAP else e_id
     pg_e_id = orig_e_id if (SPARSE_PG_INDEXING and HAS_EXPERT_ID_MAP) else e_id
     expert_seed_u64 = base_seed_u64.to(tl.uint64) ^ (orig_e_id.to(tl.uint64) * 0x9E3779B97F4A7C15)
@@ -425,7 +440,7 @@ def zipsr_mxfp8_dual_shell_kernel(
     nonzero_lr, eps_f = lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
-    inv_lr_f = 1.0 / tl.maximum(lr_f, 1e-8)
+    inv_lr_f = tl.div_rn(1.0, tl.maximum(lr_f, 1e-8))
     offs_32, offs_128, offs_64 = tl.arange(0, 32), tl.arange(0, 128), tl.arange(0, 64)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64)
@@ -465,21 +480,6 @@ def zipsr_mxfp8_dual_shell_kernel(
         tl.store(col_scale_ptr + tile_c * (n_rows_64 // 32) + pid_r, e8m0_c)
     else:
         tl.store(col_scale_ptr + pid_r * n_cols_64 + tile_c, e8m0_c)
-_HAS_TRITON_OP = hasattr(torch.library, "triton_op") and hasattr(torch.library, "wrap_triton")
-_HAS_CUSTOM_OP = hasattr(torch.library, "custom_op")
-def _wrap_launch(kernel_fn: Any) -> Any:
-    return torch.library.wrap_triton(kernel_fn) if _HAS_TRITON_OP else kernel_fn
-def _build_extra_launch_kw(
-    num_warps: int, num_stages: int, maxnreg: int, waves_per_eu: int, launch_pdl: bool = False
-) -> dict[str, Any]:  # fmt: skip
-    extra_kw: dict[str, Any] = {"num_warps": num_warps, "num_stages": num_stages}
-    if maxnreg > 0:
-        extra_kw["maxnreg"] = maxnreg
-    if waves_per_eu > 0:
-        extra_kw["waves_per_eu"] = waves_per_eu
-    if launch_pdl:
-        extra_kw["launch_pdl"] = True
-    return extra_kw
 def _step_single_impl(
     p: torch.Tensor, g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
     v_q: torch.Tensor, v_scale: torch.Tensor, kahan: torch.Tensor, lr_scale_t: torch.Tensor,

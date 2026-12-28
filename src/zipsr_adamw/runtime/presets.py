@@ -1,6 +1,7 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Turnkey cross-domain presets for VLA, Diffusion/Flow, World Models, VLM, and RLVR."""
 from __future__ import annotations
+
 import contextlib
 import copy
 import functools
@@ -12,16 +13,19 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
 import torch
 import torch.nn as nn
+
 from ..core.grouping_policy import normalize_emb_state_mode
 from ..core.primitives import get_device_module
 from ..core.runtime_hooks import get_host_weight, get_layer_pager
 from ..distributed.layer_pager import LayerPagedZipSR
 from ..runtime.ema import HostPolyakEMA
 from .builder import ZipSRBundle, build_zipsr_adamw
-from .host_dma import create_device_event, create_device_stream, safe_pin_memory
 from .epilogue_plugins import attach_target_encoder_ema_epilogue
+from .host_dma import create_device_event, create_device_stream, safe_pin_memory
+
 PackingBackend = Literal["flash_varlen", "flex_attention", "sdpa", "none"]
 LMHeadBackend = Literal["zipsr", "liger", "standard"]
 _VALID_LM_HEAD_BACKENDS: frozenset[str] = frozenset({"zipsr", "liger", "standard"})
@@ -491,7 +495,9 @@ def _select_resident_layers(model: nn.Module, eff_budget_gb: float, mode: str, n
     fixed = (n_emb * emb_bpp) / float(1024**3)
     fit = int(max(0.0, (m_avail - fixed) // per_layer))
     return min(max(0, fit), max(0, len(layers) - 1))
-def _setup_paged_fast_ft(model: nn.Module, pcfg: dict[str, Any], consumer_vram_gb: float, lr: float, pin_memory: bool, gradient_checkpointing: bool, want_anc: bool, m_anc: dict[str, Any], m_ema: dict[str, Any] | None, kwargs: dict[str, Any], *, step_in_backward: bool = False, resident_layer_count: int | None = None) -> tuple[Any, None, Any, Any, float]:
+def _setup_paged_fast_ft(model: nn.Module, pcfg: dict[str, Any], consumer_vram_gb: float, lr: float, pin_memory: bool, gradient_checkpointing: bool, want_anc: bool, m_anc: dict[str, Any], m_ema: dict[str, Any] | None, kwargs: dict[str, Any], *, step_in_backward: bool = False, resident_layer_count: int | None = None, nonfinite_guard: str = "per_tensor") -> tuple[Any, None, Any, Any, float]:
+    if nonfinite_guard == "zdr2_rollback":
+        raise ValueError("LayerPagedZipSR does not support nonfinite_guard='zdr2_rollback' (cross-slab atomic rollback is not wired); use 'per_tensor' or 'off'.")
     pkw = dict(kwargs)
     pkw.setdefault("mode", pcfg.get("mode", "bf16_int8_kahan"))
     pkw.setdefault("emb_state_mode", pcfg.get("emb_state_mode", "row_v_int8_m"))
@@ -566,7 +572,7 @@ def enable_fast_full_ft(
     anc_cfg = _resolve_ft_anchor_ema(PRESET_CONFIGS[resolve_domain_preset(preset)], anchor_decay, anchor_kwargs, use_ema, ema_kwargs)
     if (consumer_vram_gb is not None) or (vram_budget_gb is not None and res_cnt is not None):
         assert eff_budget_gb is not None
-        res = _setup_paged_fast_ft(model, PRESET_CONFIGS[resolve_domain_preset(preset)], eff_budget_gb, lr, pin_memory, eff_gc, anc_cfg[0], anc_cfg[2], anc_cfg[3], eff_kw, step_in_backward=eff_sib, resident_layer_count=res_cnt)
+        res = _setup_paged_fast_ft(model, PRESET_CONFIGS[resolve_domain_preset(preset)], eff_budget_gb, lr, pin_memory, eff_gc, anc_cfg[0], anc_cfg[2], anc_cfg[3], eff_kw, step_in_backward=eff_sib, resident_layer_count=res_cnt, nonfinite_guard=nonfinite_guard)
     else:
         res = _setup_resident_fast_ft(model, preset, lr, eff_sib, anc_cfg[0], anc_cfg[1], anc_cfg[2], anc_cfg[3], eff_kw, nonfinite_guard=nonfinite_guard)
     ce_fn = importlib.import_module("..losses.chunked_ce", __package__).chunked_linear_cross_entropy if (auto_chunked_ce and lm_head_backend == "zipsr") else None

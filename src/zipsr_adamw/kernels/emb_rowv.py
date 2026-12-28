@@ -5,10 +5,13 @@ FP32 dynamic range for row-level second moments and safe 64-bit indexing for `>2
 embedding tensors (e.g. `[262144, 8960]`).
 """
 from __future__ import annotations
+
 import math
 from typing import Any
+
 import torch
 import torch.nn.functional as F
+
 from ..core.grouping_policy import (
     EMB_ROWV_BLOCK_C,
     EMB_STATE_MODE_ALIASES,
@@ -22,7 +25,10 @@ from ..core.primitives import is_xla_device, to_signed_i64
 from ..core.runtime_hooks import register_emb_rowv_ops
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
+from .shell_helpers import _compute_bias_correction_rt
 from .step_device import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
+
+
 def init_emb_rowv_state(
     p_local: torch.Tensor,
     *,
@@ -103,10 +109,7 @@ def _emb_row_v_fp32_m_int8_kernel(
     b2_f = beta2.to(tl.float32)
     if CAPTURED_STEP:
         step_f = tl.load(step_ptr).to(tl.float32)
-        b1_pow = tl.where(b1_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b1_f, 1e-30))), 0.0)
-        b2_pow = tl.where(b2_f > 0.0, tl.exp(step_f * tl.log(tl.maximum(b2_f, 1e-30))), 0.0)
-        inv_bc1_f = 1.0 / tl.maximum(1.0 - b1_pow, 1e-30)
-        inv_sbc2_f = tl.rsqrt(tl.maximum(1.0 - b2_pow, 1e-30))
+        _bc1_unused, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f)
         is_first_rt = step_f <= 1.5
     else:
         inv_bc1_f = inv_bc1.to(tl.float32)
@@ -141,7 +144,7 @@ def _emb_row_v_fp32_m_int8_kernel(
         return
     v_new = b2_f * v_prev + one_m_beta2 * (sum_g2 * inv_cols)
     tl.store(v_row_ptr + r, v_new)
-    inv_den = 1.0 / (tl.sqrt(tl.maximum(v_new, 0.0)) * inv_sbc2_f + eps_f)
+    inv_den = tl.div_rn(1.0, tl.sqrt_rn(tl.maximum(v_new, 0.0)) * inv_sbc2_f + eps_f)
     # Pass 2: block-128 symmetric INT8 first moment m + decoupled weight decay update.
     decay_step = lr_f * wd_f
     pairs_per_row = (cols_64 + 1) // 2

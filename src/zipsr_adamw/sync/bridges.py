@@ -1,14 +1,17 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """vLLM V1 / SGLang sparse delta bridges, flattened buckets, Philox-7 SR cast, MoE & FSDP helpers."""
 from __future__ import annotations
+
 import contextlib
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+
 import torch
 import torch.nn as nn
+
 from ..core.primitives import to_signed_i64
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..kernels.backend import (
@@ -38,11 +41,14 @@ from .delta_math import (
     _validate_sparse_pair,
     _validate_target_bf16_contig,
     apply_xor_delta_inplace,
+    assert_vllm_static_buffer_pool_safe,
     bf16_to_mono_u16,
     check_sparse_plannable,
     mono_u16_to_bf16_u16,
     validate_sparse_delta_layout,
 )
+
+
 def _apply_signed_ulp_to_cur(cur: torch.Tensor, p_inv: torch.Tensor, vals_i16: torch.Tensor, ln: int) -> None:
     p_uniq, sub_inv = torch.unique(p_inv, sorted=True, return_inverse=True)
     du_i32 = vals_i16.view(torch.uint16).to(torch.int32)
@@ -188,17 +194,22 @@ def apply_vllm_sparse_patch(
     layout: str = CHECKPOINT_LAYOUT,
     use_load_plan: bool = True,
     model: Any | None = None,
+    engine: Any | None = None,
     header_sig: Mapping[str, Any] | None = None,
     target_w13_layout_tag: str = "canonical_gate_up",
     allow_repack_reload: bool = False,
 ) -> int:
     """Single-GPU / test helper applying `(indices_i32, values_bf16)` OVERWRITE patches."""
+    assert_vllm_static_buffer_pool_safe(engine, model, context="apply_vllm_sparse_patch")
+    for tgt in target_params.values():
+        if int(getattr(tgt, "offload_group_size", 0) or 0) > 0 or getattr(tgt, "_static_buffer_pool", None) is not None:
+            assert_vllm_static_buffer_pool_safe(tgt, context="apply_vllm_sparse_patch")
     if header_sig is not None:
         validate_sparse_delta_layout(
             header_sig, target_moe_backend=moe_backend, target_w13_layout_tag=target_w13_layout_tag,
             allow_repack_reload=allow_repack_reload, target_layer_names=target_params.keys(),
         )
-    ok, reason = check_sparse_plannable(moe_backend, is_moe=is_moe, layout=layout, use_load_plan=use_load_plan, model=model)
+    ok, reason = check_sparse_plannable(moe_backend, is_moe=is_moe, layout=layout, use_load_plan=use_load_plan, model=model, engine=engine)
     if not ok:
         raise AnchorFullSyncRequired(reason)
     validated: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []

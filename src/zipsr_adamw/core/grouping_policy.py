@@ -6,15 +6,19 @@ Stage 2 applies data-only `ArchProfile` token globs (built-ins: `llm_dense`, `vl
 registered in <= 5 lines via `register_arch_profile(ArchProfile(...))` or `from_json(...)`.
 """
 from __future__ import annotations
+
 import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
 import torch
 import torch.nn as nn
+
 from .primitives import unwrap_local as _unwrap_local
+
 CONV_MODULES = (nn.Conv1d, nn.Conv2d, nn.Conv3d)
 _NORM_TYPES: tuple[type[nn.Module], ...] = tuple(
     t
@@ -236,11 +240,11 @@ _SSM_CONTEXT_TOKENS: frozenset[str] = frozenset({"mamba", "ssm", "mixer", "delta
 _MOE_ROUTER_CONTEXT_TOKENS: frozenset[str] = frozenset({"moe", "experts", "routed_experts", "block_sparse_moe", "sparse_moe", "feed_forward", "mlp"})  # fmt: skip
 _SSM_TIER2_TOKENS: tuple[str, ...] = ("conv1d", "q_conv1d", "k_conv1d", "v_conv1d", "in_proj_a", "in_proj_b", "a_proj", "b_proj")  # fmt: skip
 def is_ssm_fp32_param_name(name: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
-    """Match Tier-1 SSM/GDN/Mamba2 scalars (`a_log`, `dt_bias`, and context-scoped `.d`)."""
+    """Match Tier-1 SSM/GDN/Mamba2 scalars (`a_log`, `dt_bias`, context `d`/`beta`/`beta_bias`)."""
     if name_matches_segments(name, profile.ssm_fp32_tokens):
         return True
     segs = tuple(s for s in str(name).lower().split(".") if s)
-    return bool(segs and segs[-1] == "d" and any(s in _SSM_CONTEXT_TOKENS for s in segs[:-1]))
+    return bool(segs and segs[-1] in ("d", "beta", "beta_bias") and any(s in _SSM_CONTEXT_TOKENS for s in segs[:-1]))  # fmt: skip
 def is_moe_router_param_name(name: str) -> bool:
     """Match Tier-1 MoE router params without catching dense MLP `gate_proj` weights."""
     segs = tuple(s for s in str(name).lower().split(".") if s)

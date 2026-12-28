@@ -4,9 +4,12 @@ All GPU step math lives strictly in `zipsr_adamw.kernels.step_device` and the
 addressing shells live in `zipsr_adamw.kernels.shells`.
 """
 from __future__ import annotations
+
 from typing import Any
+
 import torch
-from ..core.primitives import to_signed_i64
+
+from ..core.primitives import to_signed_i64, validate_fsdp2_global_offset_layout
 from ..core.primitives import unwrap_local as _unwrap_plain_tensor
 from ..quant import ADAMW4BIT_BLOCK_SIZE
 from . import backend as _backend
@@ -70,6 +73,7 @@ from .step_device import (
 from .step_device import (
     _zipsr_adamw_block_step_device as _zipsr_v3_tile_update,
 )
+
 __all__ = [
     "BackendProfile", "DEFAULT_BLOCKS_PER_PROGRAM", "TRITON_ZIPSR_AVAILABLE",
     "WEIGHT_MODE_BF16_INT8_KAHAN", "WEIGHT_MODE_BF16_RTN_ECO050", "WEIGHT_MODE_BF16_SR_NOECO",
@@ -148,8 +152,14 @@ def launch_zipsr_single_step(
     m_codebook: str = "nf4",
     cautious_max_scale: float | None = None,
     tile_rows: int | None = None,
+    in_place_donated: bool = True,
+    skip_zero_dirty_store: bool = False,
+    dirty_bitmap: torch.Tensor | None = None,
+    global_elem_offset: int = 0,
 ) -> None:
     """Launch the single-tensor Triton shell with strict validation and backend guards."""
+    if not in_place_donated and skip_zero_dirty_store:
+        raise ValueError("skip_zero_dirty_store=True requires in_place_donated=True.")
     check_epilogue_supported(epilogue)
     if int(epilogue) == EPILOGUE_MONITOR and _is_compiling():
         epilogue = EPILOGUE_NONE
@@ -167,6 +177,17 @@ def launch_zipsr_single_step(
     v_sc_plain = _unwrap_plain_tensor(v_scale)
     validate_triton_kernel_dtypes(p_plain, g_plain, strict=True)
     n_el = p_plain.numel()
+    g_blk_off = (
+        validate_fsdp2_global_offset_layout(p_plain, global_elem_offset, block_size=ADAMW4BIT_BLOCK_SIZE)
+        if int(global_elem_offset) != 0
+        else 0
+    )
+    if dirty_bitmap is not None:
+        if dirty_bitmap.dtype != torch.uint32 or not dirty_bitmap.is_contiguous():
+            raise ValueError("dirty_bitmap must be a contiguous uint32 tensor.")
+        req_words = ((n_el // ADAMW4BIT_BLOCK_SIZE) + 31) // 32
+        if dirty_bitmap.numel() < req_words:
+            raise ValueError(f"dirty_bitmap numel={dirty_bitmap.numel()} < required {req_words}.")
     if n_el == 0 or (n_el % ADAMW4BIT_BLOCK_SIZE) != 0:
         raise ValueError(
             f"launch_zipsr_single_step requires non-empty numel divisible by {ADAMW4BIT_BLOCK_SIZE}, got {n_el}."
@@ -248,21 +269,27 @@ def launch_zipsr_single_step(
             normalize_cautious_max_scale(cautious_max_scale), eff_tr,
         )  # fmt: skip
         return
-    if int(epilogue) == EPILOGUE_MONITOR:
+    if int(epilogue) == EPILOGUE_MONITOR or not in_place_donated or skip_zero_dirty_store or dirty_bitmap is not None or g_blk_off != 0:  # fmt: skip
         grid = (triton.cdiv(n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp),)
+        bm_arg = dirty_bitmap if dirty_bitmap is not None else m_sc_plain
         zipsr_adamw_4bit_single_v3_kernel[grid](
             p_plain, g_plain, m_q_plain, m_sc_plain, v_q_plain, v_sc_plain, k_plain, packed_tbl,
             sqrt_pair_u64, n_el, float(lr), p_plain, p_plain, lr_scale_t, int(step_counter),
             float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sqrt_bc2),
             float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
-            to_signed_i64(int(base_seed)), monitor_row_ptr=monitor_row, monitor_cnt_ptr=monitor_cnt,
+            to_signed_i64(int(base_seed)),
+            monitor_row_ptr=(monitor_row if monitor_row is not None else m_sc_plain),
+            monitor_cnt_ptr=(monitor_cnt if monitor_cnt is not None else m_sc_plain),
             BLOCKS_PER_PROGRAM=eff_bpp, IS_FIRST_STEP=bool(is_first_step),
             WEIGHT_MODE=int(weight_mode), USE_CAUTIOUS=bool(use_cautious),
             M_STOCHASTIC=bool(m_stochastic), USE_L1_LUT=bool(eff_lut),
             PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale,
-            LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=EPILOGUE_MONITOR, M_CODEBOOK=m_cb_id,
+            LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
             CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-            TILE_ROWS=eff_tr, **lkwargs,
+            TILE_ROWS=eff_tr, IN_PLACE_DONATED=bool(in_place_donated),
+            SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
+            HAS_DIRTY_BITMAP=(dirty_bitmap is not None), dirty_bitmap_ptr=bm_arg,
+            HAS_GLOBAL_BLOCK_OFFSET=(g_blk_off != 0), global_block_offset=g_blk_off, **lkwargs,
         )  # fmt: skip
         return
     run_fn = (

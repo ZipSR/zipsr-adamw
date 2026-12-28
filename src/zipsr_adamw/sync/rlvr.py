@@ -1,35 +1,41 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Zero-copy BF16 weight sync coordinator (`ZipSRWeightSync`) for vLLM V1 / SGLang RLVR loops."""
 from __future__ import annotations
+
 import inspect
 import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable
 from typing import Any, Literal
+
 import torch
 import torch.nn as nn
+
 from ..core.primitives import derive_hsdp_sr_seed
 from ..core.runtime_hooks import get_expert_pager, get_layer_pager, get_logical_shape
 from .bridges import (
     _VALID_BACKENDS,
     _VALID_CAST_MODES,
     _VALID_TRANSPORTS,
+    FlattenedTensorMetadata,
+    ZipSRFlattenedTensorBucket,
     _iter_fsdp_scopes,
     _storage_ptr,
     _sync_accelerator_stream,
     _unwrap_global,
     default_moe_weight_mapper,
-    sr_cast_fp32_to_bf16,
-    FlattenedTensorMetadata,
-    ZipSRFlattenedTensorBucket,
     pack_flattened_bucket_payloads,
+    sr_cast_fp32_to_bf16,
 )
 from .delta_math import (
     _UNSAFE_REPACKED_MOE_BACKENDS,
+    assert_vllm_static_buffer_pool_safe,
     compute_layout_signature,
     validate_sparse_delta_layout,
 )
+
+
 class ZipSRWeightSync:
     """Push live ZipSR weights to vLLM V1 or SGLang rollout engines (zero-copy BF16 + SR FP32)."""
     def __init__(
@@ -95,6 +101,8 @@ class ZipSRWeightSync:
             self.transport: Literal["colocate_ipc", "nccl_bucketed"] = self._infer_transport()
         else:
             self.transport = transport
+        if self.backend == "vllm_v1":
+            assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync.__init__")
     def _infer_transport(self) -> Literal["colocate_ipc", "nccl_bucketed"]:
         if self.backend == "vllm_v1":
             if hasattr(self.engine, "model_runner") or hasattr(self.engine, "llm_engine"):
@@ -249,6 +257,7 @@ class ZipSRWeightSync:
         has_lf = "load_format" in params
         return ("named_tensors" in params and has_lf), ("serialized_named_tensors" in params and (has_lf or has_varkw))
     def _send_colocate_vllm(self, eng: Any, named_tensors: list[tuple[str, torch.Tensor]]) -> tuple[bool, bool] | None:
+        assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync._send_colocate_vllm")
         runner = getattr(self.engine, "model_runner", None)
         if runner is None:
             ex = getattr(eng, "model_executor", None) if eng is not None else None
@@ -332,6 +341,7 @@ class ZipSRWeightSync:
         if self.backend != "vllm_v1":
             self._flush_sglang_bucket(eng, payload, meta)
             return
+        assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync._flush_bucket")
         wt_upd = self._vllm_wt_attr("update_weights")
         if callable(wt_upd):
             wt_upd(meta, payload)
@@ -421,6 +431,8 @@ class ZipSRWeightSync:
         st["b_used"] += n_el
     def push_weights(self, *, wake_tags: list[str] | None = None) -> dict[str, Any]:
         """Push live weights to rollout engine and return transfer telemetry."""
+        if self.backend == "vllm_v1":
+            assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync.push_weights")
         t0 = time.perf_counter()
         self._sync_step += 1
         if wake_tags is not None:
