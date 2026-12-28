@@ -245,6 +245,10 @@ def deserialize_load_state_dict(
     _map_device: torch.device | None = None,
 ) -> None:
     """Validate and load a Schema v2 `state_dict` into `optimizer`."""
+    if strict_meta and "dion_meta" in state_dict:
+        raise ValueError("Cross-optimizer load rejected: unexpected top-level 'dion_meta' (expected 'zipsr_meta').")
+    if strict_meta and "zipsr_muon_meta" in state_dict:
+        raise ValueError("Cross-optimizer load rejected: unexpected top-level 'zipsr_muon_meta' (expected 'zipsr_meta').")
     meta = state_dict.get("zipsr_meta")
     ema_ws: Any = None
     if meta is None:

@@ -580,6 +580,10 @@ class MuonWithZipSRAux(Optimizer):
             for g_live, g_hp in zip(ext_pgs, saved_hp, strict=True):
                 g_live.update(g_hp)
     def load_state_dict(self, state_dict: dict[str, Any], *, load_hparams: bool = True, strict_meta: bool = True) -> None:
+        if strict_meta and "dion_meta" in state_dict:
+            raise ValueError("Cross-optimizer load rejected: unexpected top-level 'dion_meta' (expected 'zipsr_muon_meta').")
+        if strict_meta and "zipsr_meta" in state_dict:
+            raise ValueError("Cross-optimizer load rejected: unexpected top-level 'zipsr_meta' (expected 'zipsr_muon_meta').")
         if strict_meta and "zipsr_muon_meta" in state_dict:
             self._validate_muon_meta(state_dict["zipsr_muon_meta"])
         if "muon" not in state_dict or "aux" not in state_dict:

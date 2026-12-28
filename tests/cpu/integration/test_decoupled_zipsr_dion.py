@@ -236,6 +236,53 @@ def test_cross_optimizer_meta_fail_closed() -> None:
         opt_a.load_state_dict(sd_d, strict_meta=True, allow_dcp_stripped=False)
 
 
+def test_step0_reverse_meta_guard_3x3_and_dcp_stripped_compat() -> None:
+    def _make_opts() -> dict[str, torch.optim.Optimizer]:
+        return {
+            "adamw": ZipSRAdamW(
+                nn.Sequential(nn.Linear(128, 128, bias=False)).parameters(),
+                lr=1e-3,
+                use_triton=False,
+                warn_untagged_params=False,
+            ),
+            "muon": MuonWithZipSRAux(
+                nn.Sequential(nn.Linear(128, 128, bias=False)),
+                use_triton=False,
+            ),
+            "dion": ZipSRDionWithAux(
+                nn.Sequential(nn.Linear(128, 128, bias=False)),
+                use_triton=False,
+            ),
+        }
+
+    src_opts = _make_opts()
+    dst_opts = _make_opts()
+    snapshots = {k: opt.state_dict() for k, opt in src_opts.items()}
+    assert snapshots["adamw"]["state"] == {}
+    assert snapshots["muon"]["state"] == {}
+    assert snapshots["dion"]["state"] == {}
+
+    for dst_name, dst_opt in dst_opts.items():
+        for src_name, sd in snapshots.items():
+            if dst_name == src_name:
+                dst_opt.load_state_dict(sd, strict_meta=True)
+            else:
+                with pytest.raises(ValueError, match="Cross-optimizer load rejected"):
+                    dst_opt.load_state_dict(sd, strict_meta=True)
+
+    # Legitimate DCP-stripped ZipSRAdamW snapshot (no foreign *_meta keys) remains loadable.
+    m_dcp = nn.Sequential(nn.Linear(128, 128, bias=False))
+    opt_dcp_src = ZipSRAdamW(m_dcp, lr=1e-3, use_triton=False)
+    m_dcp(torch.randn(2, 128)).pow(2).mean().backward()
+    opt_dcp_src.step()
+    opt_dcp_src.zero_grad(set_to_none=True)
+    sd_stripped = {k: v for k, v in opt_dcp_src.state_dict().items() if k != "zipsr_meta"}
+    assert "dion_meta" not in sd_stripped and "zipsr_muon_meta" not in sd_stripped
+    opt_dcp_dst = ZipSRAdamW(nn.Sequential(nn.Linear(128, 128, bias=False)), lr=1e-3, use_triton=False)
+    with pytest.warns(UserWarning, match="missing top-level 'zipsr_meta'"):
+        opt_dcp_dst.load_state_dict(sd_stripped, strict_meta=True, allow_dcp_stripped=True)
+
+
 def test_sharded_dtensor_fail_closed_and_block_offset(tmp_path: Path) -> None:
     t_ok = torch.zeros((256,), dtype=torch.bfloat16)
     assert validate_dion_block_offset(t_ok, 0) == 0
