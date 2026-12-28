@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw.distributed import MoeExpertPager
+from zipsr_adamw.optim import ZipSRAdamW
 
 
 class _GpuSparseMoE(nn.Module):
@@ -31,6 +32,11 @@ class _GpuSparseMoE(nn.Module):
 def test_moe_expert_pager_gpu_split_pass_and_accum() -> None:
     torch.cuda.reset_peak_memory_stats()
     model = _GpuSparseMoE(num_layers=4, num_experts=32, dim=128)
+    init_w0 = model.expert_weight(0).detach().clone()
+    opt = ZipSRAdamW(
+        model, lr=5e-3, weight_decay=0.0, expert_chunked_3d=True,
+        lazy_expert_step=True, global_seed=42, use_triton=False, quiet_startup_summary=True,
+    )
     params = [(f"layers.{i}.experts", model.expert_weight(i)) for i in range(4)]
     pager = MoeExpertPager(
         model, moe_params=params, hot_expert_slots_per_layer=8,
@@ -46,7 +52,14 @@ def test_moe_expert_pager_gpu_split_pass_and_accum() -> None:
                 h = pager.forward_layer(li, h, tk, tw)
             assert bool(torch.isfinite(h).all())
             h.float().sum().backward()
-        pager.end_accum_window(writeback=True)
+        pager.end_accum_window(writeback=False)
+        updated = pager.step_experts(opt)
+        assert updated == 4 * 5
+        hw0 = pager.host_weights[model.expert_weight(0)]
+        assert not torch.equal(hw0[1], init_w0[1])  # hot hit updated
+        assert not torch.equal(hw0[17], init_w0[17])  # non-hot miss updated
+        assert torch.equal(hw0[20], init_w0[20])  # cold untouched
+        assert torch.equal(pager.layers[0]["hot_pool"][1].cpu(), hw0[1])
         tel = pager.report_transfer_telemetry()
         assert tel["prefetch_hit_rate"] == 100.0
         assert tel["prefetch_misses"] == 0

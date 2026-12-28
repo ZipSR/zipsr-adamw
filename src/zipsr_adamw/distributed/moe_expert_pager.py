@@ -155,6 +155,7 @@ def _build_layer_state(
         "name": name, "param": param, "store": store, "num_experts": e_cnt,
         "out_dim": int(param.shape[1]), "hot_ids": set(range(k_eff)), "hot_pool": hot_pool,
         "window_cache": {}, "window_grads": {}, "active_stack": [], "prefetched": {},
+        "prefetch_event": None,
         "schedule": LazyDecaySchedule(), "tracker": LazySlotTracker(e_cnt, device="cpu"),
         "dirty_mask": 0, "slot_version": 0,
     }
@@ -286,8 +287,6 @@ class MoeExpertPager:
     def finish_forward_layer(self, layer_idx: int, active: list[int], hits: list[int], misses: list[int]) -> None:
         del hits
         self.layers[layer_idx]["active_stack"].append(list(active))
-        if layer_idx == len(self.layers) - 1:
-            self._telemetry["prefetch_hits"] += len(active)
         if misses:
             ev = create_device_event(self.device) if self.device.type in ("cuda", "xpu") else None
             if ev is not None:
@@ -297,32 +296,43 @@ class MoeExpertPager:
     def pop_active_for_backward(self, layer_idx: int) -> list[int]:
         return list(self.layers[layer_idx]["active_stack"].pop())
 
+    def _record_h2d_event(self, dev: torch.device) -> Any:
+        if dev.type in ("cuda", "xpu") and self._h2d_stream is not None:
+            ev = create_device_event(dev)
+            ev.record(self._h2d_stream)
+            return ev
+        return None
+
     def prefetch_prev_layer_backward(self, prev_idx: int, dev: torch.device) -> None:
         ls = self.layers[prev_idx]
         if not ls["active_stack"]:
             return
-        needed = ls["active_stack"][-1]
         res = self._resident_set(ls) | set(ls["prefetched"].keys())
-        for e in needed:
-            if e in res:
-                self._telemetry["prefetch_hits"] += 1
-            else:
+        copied = False
+        for e in ls["active_stack"][-1]:
+            if e not in res:
                 ls["prefetched"][e] = self._copy_h2d_one(ls, e, dev, self._h2d_stream)
-                self._telemetry["prefetch_hits"] += 1
+                copied = True
+        if copied and (ev := self._record_h2d_event(dev)) is not None:
+            ls["prefetch_event"] = ev
 
     def fetch_for_backward(self, layer_idx: int, active: list[int], dev: torch.device) -> dict[int, torch.Tensor]:
         ls = self.layers[layer_idx]
+        ev = ls.pop("prefetch_event", None)
+        if ev is not None:
+            sync_stream_wait(dev, current_device_stream(dev), ev)
         out: dict[int, torch.Tensor] = {}
+        missed = False
         for e in active:
-            if e in ls["hot_pool"]:
-                out[e] = ls["hot_pool"][e]
-            elif e in ls["window_cache"]:
-                out[e] = ls["window_cache"][e]
-            elif e in ls["prefetched"]:
-                out[e] = ls["prefetched"].pop(e)
+            if e in ls["hot_pool"] or e in ls["window_cache"] or e in ls["prefetched"]:
+                self._telemetry["prefetch_hits"] += 1
+                out[e] = ls["hot_pool"][e] if e in ls["hot_pool"] else (ls["window_cache"][e] if e in ls["window_cache"] else ls["prefetched"].pop(e))
             else:
                 self._telemetry["prefetch_misses"] += 1
                 out[e] = self._copy_h2d_one(ls, e, dev, self._h2d_stream)
+                missed = True
+        if missed and (m_ev := self._record_h2d_event(dev)) is not None:
+            sync_stream_wait(dev, current_device_stream(dev), m_ev)
         return out
 
     def commit_backward_grads(self, layer_idx: int, grad_map: dict[int, torch.Tensor]) -> None:
@@ -332,9 +342,10 @@ class MoeExpertPager:
             ls["window_grads"][e_id] = dw.detach().clone() if prev is None else (prev + dw.detach())
             ls["dirty_mask"] |= 1 << e_id
         if not self._window_active:
-            self._writeback_dirty_layer(ls)
+            ls["prefetched"].clear()
+            ls["prefetch_event"] = None
 
-    def _writeback_dirty_layer(self, ls: dict[str, Any]) -> int:
+    def _writeback_dirty_layer(self, ls: dict[str, Any], *, clear_grads: bool = False) -> int:
         cnt = 0
         for e_id in sorted(ls["window_grads"]):
             src = ls["hot_pool"].get(e_id, ls["window_cache"].get(e_id))
@@ -342,15 +353,73 @@ class MoeExpertPager:
                 ls["store"].write_expert(e_id, src)
                 self._telemetry["bytes_d2h"] += int(ls["store"].expert_nbytes)
                 cnt += 1
-        ls["window_grads"].clear()
+        if clear_grads:
+            ls["window_grads"].clear()
         ls["window_cache"].clear()
         ls["prefetched"].clear()
+        ls["prefetch_event"] = None
         if cnt > 0:
             ls["slot_version"] += 1
         return cnt
 
-    def flush_dirty_experts(self) -> int:
-        return sum(self._writeback_dirty_layer(ls) for ls in self.layers)
+    def materialize_expert_grads(self, *, zero_missing: bool = True) -> dict[nn.Parameter, torch.Tensor]:
+        """Populate `param.grad` from accumulated `window_grads` without dropping pending grads."""
+        out: dict[nn.Parameter, torch.Tensor] = {}
+        for ls in self.layers:
+            p = ls["param"]
+            if not ls["window_grads"]:
+                if zero_missing:
+                    p.grad = None
+                continue
+            g_buf = torch.zeros_like(p.data)
+            for e_id, dw in ls["window_grads"].items():
+                g_buf[e_id].copy_(dw.to(device=p.device, dtype=p.dtype))
+            p.grad = g_buf
+            out[p] = g_buf
+        return out
+
+    def _sync_layer_after_step(self, ls: dict[str, Any], cfg: tuple[bool, bool, bool]) -> int:
+        sync_hot, writeback, clear_grads = cfg
+        active_ids = sorted(ls["window_grads"])
+        for e_id in active_ids:
+            upd = ls["param"].data[e_id]
+            if writeback:
+                ls["store"].write_expert(e_id, upd)
+                self._telemetry["bytes_d2h"] += int(ls["store"].expert_nbytes)
+            if sync_hot and e_id in ls["hot_pool"]:
+                ls["hot_pool"][e_id].copy_(upd.to(device=self.device, dtype=ls["hot_pool"][e_id].dtype))
+        if active_ids:
+            ls["slot_version"] += 1
+        if clear_grads:
+            ls["window_grads"].clear()
+            ls["param"].grad = None
+        ls["window_cache"].clear()
+        ls["prefetched"].clear()
+        ls["prefetch_event"] = None
+        return len(active_ids)
+
+    def step_experts(
+        self,
+        optimizer: Any,
+        *,
+        sync_hot_pool: bool = True,
+        writeback: bool = True,
+        clear_grads: bool = True,
+    ) -> int:
+        """Consume `window_grads`, run `optimizer.step()`, and D2H-write updated experts back."""
+        self.materialize_expert_grads(zero_missing=True)
+        for ls in self.layers:
+            if hasattr(optimizer, "set_active_expert_mask"):
+                mask = torch.zeros(ls["num_experts"], dtype=torch.uint8, device=ls["param"].device)
+                for e_id in ls["window_grads"]:
+                    mask[e_id] = 1
+                optimizer.set_active_expert_mask(ls["param"], mask)
+        optimizer.step()
+        cfg = (bool(sync_hot_pool), bool(writeback), bool(clear_grads))
+        return sum(self._sync_layer_after_step(ls, cfg) for ls in self.layers)
+
+    def flush_dirty_experts(self, *, clear_grads: bool = False) -> int:
+        return sum(self._writeback_dirty_layer(ls, clear_grads=clear_grads) for ls in self.layers)
 
     def step_lazy_schedule(self, layer_idx: int, active_ids: Sequence[int], lr: float, wd: float) -> int:
         ls = self.layers[layer_idx]
