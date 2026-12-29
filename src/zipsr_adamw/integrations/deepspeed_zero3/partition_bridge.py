@@ -1,15 +1,17 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Zero-fork ZeRO-3 partition bridge closing `WBF-Z3-01..03` and Gap A/B/C."""
+"""Zero-fork ZeRO-3 partition bridge closing `WBF-Z3-01..03`, `P0-Z3-LIVE-02`, and Gap A/B/C."""
 from __future__ import annotations
 
+import math
 import warnings
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
 from ...core.primitives import derive_hsdp_sr_seed
-from ...core.step_cpu import step_quant_cpu_or_eager
+from ...core.step_cpu import step_fp32_state_param, step_quant_cpu_or_eager
 from ...kernels.triton_v3 import TRITON_ZIPSR_AVAILABLE, launch_zipsr_single_step
 from .version_guards import assert_zero_copy_alias
 
@@ -17,51 +19,33 @@ BLOCK_SIZE = 128
 
 
 def classify_zero3_param(
-    name: str,
-    orig_shape: tuple[int, ...],
-    ds_numel: int,
-    world_size: int,
-    *,
-    min_numel: int = 4096,
-    emb_state_mode: str = "4bit",
+    name: str, orig_shape: tuple[int, ...], ds_numel: int, world_size: int,
+    *, min_numel: int = 4096, emb_state_mode: str = "4bit",
 ) -> str:
     """Route ZeRO-3 param to `'trunk_4bit'`, `'emb_rowv'`, or `'fp32_island'`."""
     low = name.lower()
     if len(orig_shape) < 2 or "norm" in low or "bias" in low or "router" in low:
         return "fp32_island"
     if ("embed" in low or "lm_head" in low or "wte" in low) and emb_state_mode == "row_v_int8_m":
-        vocab = int(orig_shape[0])
-        if vocab % max(1, int(world_size)) == 0:
+        if int(orig_shape[0]) % max(1, int(world_size)) == 0:
             return "emb_rowv"
-        warnings.warn(
-            f"ZeRO-3 emb_rowv param {name!r} has vocab={vocab} not divisible by W={world_size}; falling back.",
-            UserWarning,
-            stacklevel=2,
-        )
+        warnings.warn(f"ZeRO-3 emb_rowv {name!r} vocab not divisible by W={world_size}; falling back.", UserWarning, stacklevel=2)  # fmt: skip
     align_unit = BLOCK_SIZE * max(1, int(world_size))
     if int(ds_numel) >= int(min_numel) and int(ds_numel) % align_unit == 0:
         return "trunk_4bit"
-    warnings.warn(
-        f"ZeRO-3 param {name!r} (numel={ds_numel}) not divisible by {align_unit}; routing to fp32_island.",
-        UserWarning,
-        stacklevel=2,
-    )
+    warnings.warn(f"ZeRO-3 param {name!r} (numel={ds_numel}) not divisible by {align_unit}; routing to fp32_island.", UserWarning, stacklevel=2)  # fmt: skip
     return "fp32_island"
 
 
 def wrap_partition_view_2d(
-    ds_tensor: torch.Tensor,
-    valid_numel: int,
-    *,
-    block_size: int = BLOCK_SIZE,
-    emb_rowv_cols: int | None = None,
+    ds_tensor: torch.Tensor, valid_numel: int,
+    *, block_size: int = BLOCK_SIZE, emb_rowv_cols: int | None = None,
 ) -> torch.Tensor:
     """Zero-copy 2D view of 1D `p.ds_tensor` (`WBF-Z3-01`) asserting unchanged `data_ptr()`."""
     n = int(valid_numel)
     if n <= 0 or n > int(ds_tensor.numel()):
         raise ValueError(f"Invalid valid_numel={n} for ds_tensor numel={ds_tensor.numel()}.")
-    base_ptr = int(ds_tensor.data_ptr())
-    sliced = ds_tensor[:n]
+    base_ptr, sliced = int(ds_tensor.data_ptr()), ds_tensor[:n]
     if emb_rowv_cols is not None:
         cols = int(emb_rowv_cols)
         if cols <= 0 or n % cols != 0:
@@ -77,22 +61,32 @@ def wrap_partition_view_2d(
 
 
 def _alloc_4bit_state(numel: int, device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
-    n_blk = numel // BLOCK_SIZE
     return {
         "step": 0,
         "m_q": torch.zeros((numel // 2,), dtype=torch.uint8, device=device),
-        "m_scale": torch.zeros((n_blk,), dtype=torch.float32, device=device),
+        "m_scale": torch.zeros((numel // BLOCK_SIZE,), dtype=torch.float32, device=device),
         "v_q": torch.zeros((numel // 2,), dtype=torch.uint8, device=device),
-        "v_scale": torch.zeros((n_blk,), dtype=torch.float32, device=device),
+        "v_scale": torch.zeros((numel // BLOCK_SIZE,), dtype=torch.float32, device=device),
         "kahan_i8": None,
         "weight_dtype": dtype,
     }
 
 
-def _reduce_cautious_scalar(local_active: int, process_group: Any) -> int:
+def _alloc_fp32_state(numel: int, device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
+    return {
+        "step": 0,
+        "exp_avg": torch.zeros((numel,), dtype=torch.float32, device=device),
+        "exp_avg_sq": torch.zeros((numel,), dtype=torch.float32, device=device),
+        "weight_dtype": dtype,
+        "fp32_island": True,
+    }
+
+
+def _reduce_cautious_scalar(local_active: int, device: torch.device, process_group: Any) -> int:
+    """Reduce cautious active count on `device` (`P1-Z3-LIVE-04(3)`, NCCL-safe)."""
     if process_group is None or not (dist.is_available() and dist.is_initialized()):
         return int(local_active)
-    buf = torch.tensor([int(local_active)], dtype=torch.int64)
+    buf = torch.tensor([int(local_active)], dtype=torch.int64, device=device)
     dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=process_group)
     return int(buf.item())
 
@@ -102,15 +96,14 @@ def _step_triton_direct(
     lr: float, b1: float, b2: float, eps: float, wd: float, seed: int,
     step_int: int, global_elem_offset: int, use_cautious: bool,
 ) -> None:
-    bc1 = 1.0 - (b1 ** step_int)
-    bc2 = 1.0 - (b2 ** step_int)
+    bc1, bc2 = 1.0 - (b1 ** step_int), 1.0 - (b2 ** step_int)
     launch_zipsr_single_step(
         p_view, g_view, st["m_q"], st["m_scale"], st["v_q"], st["v_scale"], st["kahan_i8"],
-        lr=float(lr), beta1=float(b1), beta2=float(b2),
-        inv_bc1=1.0 / bc1, bc1=bc1, inv_sqrt_bc2=1.0 / (bc2 ** 0.5),
-        eps=float(eps), weight_decay=float(wd), eco_ef_gain=0.0, eco_ef_cap=0.0,
-        base_seed=seed, step_counter=step_int, is_first_step=(step_int == 1),
-        use_cautious=use_cautious, global_elem_offset=global_elem_offset,
+        lr=float(lr), beta1=float(b1), beta2=float(b2), inv_bc1=1.0 / bc1, bc1=bc1,
+        inv_sqrt_bc2=1.0 / (bc2 ** 0.5), eps=float(eps), weight_decay=float(wd),
+        eco_ef_gain=0.0, eco_ef_cap=0.0, base_seed=seed, step_counter=step_int,
+        is_first_step=(step_int == 1), use_cautious=use_cautious,
+        global_elem_offset=global_elem_offset,
     )
     st["step"] = step_int
 
@@ -126,9 +119,9 @@ def step_zero3_partition(
     p_view = wrap_partition_view_2d(p_ds, valid_numel, block_size=BLOCK_SIZE)
     g_view = wrap_partition_view_2d(g_fp32, valid_numel, block_size=BLOCK_SIZE)
     g_off = int(rank) * int(partition_numel)
-    seed_u64 = derive_hsdp_sr_seed(
-        int(global_seed), int(step_int), param_name, (int(rank),), use_global_block_offset=True
-    )
+    # Reduce cautious scalar on p_ds.device BEFORE stepping (`P1-Z3-LIVE-04(3)`).
+    active = _reduce_cautious_scalar(int((g_view != 0).sum().item()), p_view.device, process_group) if use_cautious else 0
+    seed_u64 = derive_hsdp_sr_seed(int(global_seed), int(step_int), param_name, (int(rank),), use_global_block_offset=True)
     if use_triton and p_view.device.type == "cuda" and TRITON_ZIPSR_AVAILABLE:
         _step_triton_direct(
             p_view, g_view, st, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd, seed=seed_u64,
@@ -141,61 +134,161 @@ def step_zero3_partition(
             eff_mode=1, state_format="packed", block_size=BLOCK_SIZE, philox_rounds=7,
             m_nf4_sr=False, eco_ef_gain=0.0, eco_ef_cap=0.0, global_elem_offset=g_off,
         )
-    active = _reduce_cautious_scalar(int((g_view != 0).sum().item()), process_group) if use_cautious else 0
     return g_off, active
 
 
+def step_fp32_island_partition(
+    p_ds: torch.Tensor, g_fp32: torch.Tensor, st: dict[str, Any], *,
+    valid_numel: int, lr: float, b1: float = 0.9, b2: float = 0.999,
+    eps: float = 1e-8, wd: float = 0.0, use_cautious: bool = False,
+    global_seed: int = 0, process_group: Any = None,
+) -> int:
+    """Step one FP32-state ZeRO-3 shard (1D/norm/bias/non-aligned `P0-Z3-LIVE-02`)."""
+    p_sl, g_sl = p_ds[: int(valid_numel)], g_fp32[: int(valid_numel)]
+    active = _reduce_cautious_scalar(int((g_sl != 0).sum().item()), p_sl.device, process_group) if use_cautious else 0
+    step_fp32_state_param(
+        p_sl, g_sl, st, lr=float(lr), b1=float(b1), b2=float(b2), eps=float(eps), wd=float(wd),
+        capturable=False, use_cautious=use_cautious,
+        eff_mode=(0 if p_sl.dtype == torch.float32 else 1),
+        block_size=BLOCK_SIZE, philox_rounds=7, eco_ef_gain=0.0, eco_ef_cap=0.0,
+        base_seed=int(global_seed),
+    )
+    return active
+
+
 def capture_fp32_grad_view(
-    z3_optimizer: Any,
-    sub_group_idx: int,
-    *,
-    slice_offset: int = 0,
-    slice_numel: int | None = None,
-    preserve_fp32: bool = True,
+    z3_optimizer: Any, sub_group_idx: int,
+    *, slice_offset: int = 0, slice_numel: int | None = None, preserve_fp32: bool = True,
 ) -> torch.Tensor:
     """Capture raw FP32 gradient view before `stage3.py:2935` truncation (`WBF-Z3-03`)."""
     flat_bufs = getattr(z3_optimizer, "grad_partitions_flat_buffers", None)
-    grad_t: torch.Tensor | None = None
-    if isinstance(flat_bufs, dict) and torch.float32 in flat_bufs:
-        grad_t = flat_bufs[torch.float32]
-    else:
+    grad_t: torch.Tensor | None = flat_bufs.get(torch.float32) if isinstance(flat_bufs, dict) else None
+    if grad_t is None:
         avg_map = getattr(z3_optimizer, "averaged_gradients", None)
-        if avg_map is not None and sub_group_idx in avg_map:
-            entry = avg_map[sub_group_idx]
-            grad_t = entry[0] if isinstance(entry, (list, tuple)) else entry
+        entry = avg_map.get(sub_group_idx) if isinstance(avg_map, Mapping) else None
+        grad_t = (entry[0] if entry else None) if isinstance(entry, (list, tuple)) else entry
     if grad_t is None:
         raise RuntimeError(f"WBF-Z3-03: no gradient buffer found for subgroup {sub_group_idx}.")
     if preserve_fp32 and grad_t.dtype != torch.float32:
-        raise RuntimeError(
-            f"WBF-Z3-03: expected un-truncated FP32 grad buffer, got {grad_t.dtype}."
-        )
-    end = None if slice_numel is None else int(slice_offset) + int(slice_numel)
-    return grad_t[int(slice_offset) : end]
+        raise RuntimeError(f"WBF-Z3-03: expected un-truncated FP32 grad buffer, got {grad_t.dtype}.")
+    return grad_t[int(slice_offset) : (None if slice_numel is None else int(slice_offset) + int(slice_numel))]
+
+
+def _resolve_combined_scale(z3_opt: Any) -> float:
+    raw = getattr(z3_opt, "combined_scale", None)
+    if raw is not None:
+        scale = float(raw)
+    else:
+        clip = float(getattr(z3_opt, "clip_grad", 0.0) or 0.0)
+        gn = getattr(z3_opt, "_global_grad_norm", None)
+        scale = max(1.0, float(gn) / clip) if (clip > 0.0 and gn is not None) else 1.0
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise RuntimeError(f"P0-Z3-LIVE-02: invalid combined_scale={scale!r}.")
+    return scale
+
+
+def _resolve_rank_world(pg: Any, z3_opt: Any) -> tuple[int, int]:
+    if pg is not None and dist.is_available() and dist.is_initialized():
+        return int(dist.get_rank(pg)), int(dist.get_world_size(pg))
+    return int(getattr(z3_opt, "dp_rank", 0) or 0), max(1, int(getattr(z3_opt, "dp_world_size", 1) or 1))
+
+
+def _lookup_param_name(p: Any, sg: int, j: int, id_map: Mapping[int, str], ds_names: Any) -> str:
+    if id(p) in id_map:
+        return id_map[id(p)]
+    if isinstance(ds_names, Mapping):
+        if p in ds_names:
+            return str(ds_names[p])
+        if id(p) in ds_names:
+            return str(ds_names[id(p)])
+    return f"sg{sg}.p{j}"
+
+
+def _alias_fp32_subgroups(z3_optimizer: Any) -> int:
+    fp16_list = getattr(z3_optimizer, "fp16_partitioned_groups_flat", [])
+    fp32_list = getattr(z3_optimizer, "fp32_partitioned_groups_flat", [])
+    aliased = getattr(z3_optimizer, "aliased_fp32_sub_groups", None)
+    for idx, p16 in enumerate(fp16_list):
+        if p16 is not None and p16.dtype == torch.float32 and idx < len(fp32_list):
+            fp32_list[idx] = p16
+            if isinstance(aliased, set):
+                aliased.add(idx)
+            elif isinstance(aliased, list) and idx not in aliased:
+                aliased.append(idx)
+    return assert_zero_copy_alias(z3_optimizer)
+
+
+def _scale_grad_fp32(g_raw: torch.Tensor, valid_n: int, scale: float) -> torch.Tensor:
+    g_sl = g_raw[:valid_n]
+    return g_sl if scale == 1.0 else (g_sl.to(dtype=torch.float64) / scale).to(dtype=torch.float32)
 
 
 class ZipSRDeepSpeedZero3Bridge:
-    """Zero-fork bridge handling Gap A FP32 island aliasing, Gap B FP32 grads, and Gap C shards."""
+    """Zero-fork bridge handling Gap A aliasing, Stage3 subgroup hooks, and shard stepping."""
 
     def __init__(self, *, global_seed: int = 0, min_numel: int = 4096) -> None:
-        self.global_seed = int(global_seed)
-        self.min_numel = int(min_numel)
+        self.global_seed, self.min_numel = int(global_seed), int(min_numel)
         self.states: dict[str, dict[str, Any]] = {}
         self.captured_fp32_grads: dict[int, torch.Tensor] = {}
+        self._captured_param_grads: dict[int, list[torch.Tensor | None]] = {}
+        self._param_meta: dict[int, list[tuple[str, tuple[int, ...], int]]] = {}
+        self._z3_optimizer: Any = None
+        self._active_sg: int | None = None
+        self._active_combined_scale: float = 1.0
+        self.attached: bool = False
         self.step_count: int = 0
 
-    def attach(self, z3_optimizer: Any) -> int:
-        """Close Gap A (keep FP32 island subgroups aliased) and assert zero-copy pointers."""
-        fp16_list = getattr(z3_optimizer, "fp16_partitioned_groups_flat", [])
-        fp32_list = getattr(z3_optimizer, "fp32_partitioned_groups_flat", [])
-        aliased = getattr(z3_optimizer, "aliased_fp32_sub_groups", None)
-        for idx, p16 in enumerate(fp16_list):
-            if p16 is not None and p16.dtype == torch.float32 and idx < len(fp32_list):
-                fp32_list[idx] = p16
-                if isinstance(aliased, set):
-                    aliased.add(idx)
-                elif isinstance(aliased, list) and idx not in aliased:
-                    aliased.append(idx)
-        return assert_zero_copy_alias(z3_optimizer)
+    def _capture_subgroup_param_grads(self, z3_opt: Any, sg: int) -> list[torch.Tensor | None]:
+        avg_map = getattr(z3_opt, "averaged_gradients", None)
+        entry = avg_map.get(sg) if isinstance(avg_map, Mapping) else None
+        if entry is None:
+            raise RuntimeError(f"WBF-Z3-03: missing averaged_gradients for subgroup {sg}.")
+        items: list[torch.Tensor | None] = list(entry) if isinstance(entry, (list, tuple)) else [entry]
+        for j, t in enumerate(items):
+            if t is not None and t.dtype != torch.float32:
+                raise RuntimeError(f"WBF-Z3-03: subgroup {sg} param {j} grad truncated to {t.dtype}.")
+        saved: list[torch.Tensor | None] = [t.detach() if t is not None else None for t in items]
+        self._captured_param_grads[sg] = saved
+        return saved
+
+    def _install_stage3_hooks(self, z3_opt: Any) -> None:
+        if self._z3_optimizer is z3_opt:
+            return
+        orig_prep = getattr(z3_opt, "_prepare_sub_group", None)
+        if callable(orig_prep):
+            def _wrapped_prepare(sub_group_id: int, *args: Any, **kwargs: Any) -> Any:
+                self._capture_subgroup_param_grads(z3_opt, int(sub_group_id))
+                return orig_prep(sub_group_id, *args, **kwargs)
+            z3_opt._prepare_sub_group = _wrapped_prepare
+        orig_step = getattr(z3_opt, "_optimizer_step", None)
+        if callable(orig_step):
+            def _wrapped_opt_step(sub_group_id: int, *args: Any, **kwargs: Any) -> Any:
+                self._active_sg = int(sub_group_id)
+                self._active_combined_scale = _resolve_combined_scale(z3_opt)
+                try:
+                    return orig_step(sub_group_id, *args, **kwargs)
+                finally:
+                    self._active_sg, self._active_combined_scale = None, 1.0
+            z3_opt._optimizer_step = _wrapped_opt_step
+
+    def attach(self, z3_optimizer: Any, named_params: Iterable[tuple[str, Any]] | None = None) -> int:
+        """Close Gap A, map `fp16_groups[sg][j]`, and wrap Stage3 subgroup hooks."""
+        id_map = {id(p): str(n) for n, p in named_params} if named_params is not None else {}
+        ds_names = getattr(z3_optimizer, "param_names", None)
+        fp16_groups = getattr(z3_optimizer, "fp16_groups", []) or []
+        self._param_meta = {
+            sg: [
+                (_lookup_param_name(p, sg, j, id_map, ds_names),
+                 tuple(int(d) for d in getattr(p, "ds_shape", p.shape)),
+                 int(getattr(p, "ds_numel", p.numel())))
+                for j, p in enumerate(grp)
+            ]
+            for sg, grp in enumerate(fp16_groups)
+        }
+        checked = _alias_fp32_subgroups(z3_optimizer)
+        self._install_stage3_hooks(z3_optimizer)
+        self._z3_optimizer, self.attached = z3_optimizer, True
+        return checked
 
     def capture_pre_prepare_grads(self, z3_optimizer: Any, sub_group_idx: int) -> torch.Tensor:
         """Hook target invoked BEFORE `stage3.py:2935` `_prepare_fp32_grad_for_sub_group`."""
@@ -210,12 +303,56 @@ class ZipSRDeepSpeedZero3Bridge:
             self.states[param_name] = st
         return st
 
+    def get_or_init_fp32_state(self, param_name: str, valid_numel: int, p_ds: torch.Tensor) -> dict[str, Any]:
+        st = self.states.get(param_name)
+        if st is None:
+            st = _alloc_fp32_state(int(valid_numel), p_ds.device, p_ds.dtype)
+            self.states[param_name] = st
+        return st
+
+    def _step_one_param(self, p: Any, meta: tuple[str, tuple[int, ...], int], g_raw: torch.Tensor, opts: Mapping[str, Any]) -> None:
+        name, orig_shape, ds_numel = meta
+        pg = self._z3_optimizer._get_param_partition_group(p) if hasattr(self._z3_optimizer, "_get_param_partition_group") else getattr(self._z3_optimizer, "dp_process_group", None)  # fmt: skip
+        rank, world = _resolve_rank_world(pg, self._z3_optimizer)
+        p_ds = getattr(p, "ds_tensor", p)
+        valid_n = max(0, min(int(p_ds.numel()), ds_numel - rank * int(p_ds.numel())))
+        if valid_n <= 0:
+            return
+        g_sc = _scale_grad_fp32(g_raw, valid_n, self._active_combined_scale)
+        if classify_zero3_param(name, orig_shape, ds_numel, world, min_numel=self.min_numel) == "fp32_island":
+            st = self.get_or_init_fp32_state(name, valid_n, p_ds)
+            step_fp32_island_partition(
+                p_ds, g_sc, st, valid_numel=valid_n, lr=opts["lr"], b1=opts["b1"], b2=opts["b2"],
+                eps=opts["eps"],
+                wd=(0.0 if (len(orig_shape) < 2 or "norm" in name.lower() or "bias" in name.lower()) else float(opts["wd"])),
+                use_cautious=opts["use_cautious"], global_seed=self.global_seed, process_group=pg,
+            )
+        else:
+            st = self.get_or_init_4bit_state(name, valid_n, p_ds)
+            step_zero3_partition(
+                p_ds, g_sc, st, param_name=name, rank=rank, partition_numel=int(p_ds.numel()),
+                valid_numel=valid_n, global_seed=self.global_seed, step_int=int(st["step"]) + 1,
+                lr=opts["lr"], b1=opts["b1"], b2=opts["b2"], eps=opts["eps"], wd=opts["wd"],
+                use_cautious=opts["use_cautious"], use_triton=opts["use_triton"], process_group=pg,
+            )
+        self.step_count = max(self.step_count, int(st["step"]))
+
+    def step_active_subgroup(self, *, lr: float, b1: float, b2: float, eps: float, wd: float, use_cautious: bool, use_triton: bool) -> int:
+        """Step every sharded param inside the active Stage3 subgroup (`P0-Z3-LIVE-02`)."""
+        if not self.attached or self._z3_optimizer is None or self._active_sg is None:
+            raise RuntimeError("ZipSRDeepSpeedOptimizer.step() requires an attached Stage3 active subgroup.")
+        sg = self._active_sg
+        grads = self._captured_param_grads.get(sg) or self._capture_subgroup_param_grads(self._z3_optimizer, sg)
+        opts = {"lr": float(lr), "b1": float(b1), "b2": float(b2), "eps": float(eps), "wd": float(wd), "use_cautious": bool(use_cautious), "use_triton": bool(use_triton)}  # fmt: skip
+        params = self._z3_optimizer.fp16_groups[sg]
+        for p, meta, g_raw in zip(params, self._param_meta[sg], grads, strict=True):
+            if g_raw is not None:
+                self._step_one_param(p, meta, g_raw, opts)
+        return self.step_count
+
 
 __all__ = [
-    "BLOCK_SIZE",
-    "ZipSRDeepSpeedZero3Bridge",
-    "capture_fp32_grad_view",
-    "classify_zero3_param",
-    "step_zero3_partition",
+    "BLOCK_SIZE", "ZipSRDeepSpeedZero3Bridge", "capture_fp32_grad_view",
+    "classify_zero3_param", "step_fp32_island_partition", "step_zero3_partition",
     "wrap_partition_view_2d",
 ]

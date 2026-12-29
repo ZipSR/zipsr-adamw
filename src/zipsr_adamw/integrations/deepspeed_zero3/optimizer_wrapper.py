@@ -1,8 +1,8 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Zero-fork `ZipSRDeepSpeedOptimizer` wrapper and 5-trainer thin config factories."""
+"""Zero-fork `ZipSRDeepSpeedOptimizer(torch.optim.Optimizer)` wrapper and 5-trainer factories."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -46,28 +46,72 @@ def build_zipsr_ds_config(
     return cfg
 
 
-class ZipSRDeepSpeedOptimizer:
-    """Thin optimizer wrapper preserving FP32 grads (`preserve_grad_accum_dtype=True`) & meta."""
+def _normalize_opt_groups(params: Any) -> list[dict[str, Any]]:
+    if params is None:
+        return [{"params": []}]
+    items = list(params)
+    if not items:
+        return [{"params": []}]
+    if isinstance(items[0], Mapping):
+        return [dict(g) for g in items]
+    return [{"params": items}]
+
+
+class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
+    """`torch.optim.Optimizer` subclass driving `ZipSRDeepSpeedZero3Bridge` (`P0-Z3-LIVE-01`)."""
 
     preserve_grad_accum_dtype: bool = True
 
     def __init__(
         self,
-        bridge: ZipSRDeepSpeedZero3Bridge | None = None,
+        params: Any = None,
         *,
+        bridge: ZipSRDeepSpeedZero3Bridge | None = None,
         lr: float = 1e-4,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
         weight_decay: float = 0.0,
         global_seed: int = 0,
         use_cautious: bool = False,
         use_triton: bool = False,
     ) -> None:
+        if isinstance(params, ZipSRDeepSpeedZero3Bridge):
+            bridge, params = params, None
+        defaults = {
+            "lr": float(lr),
+            "betas": (float(betas[0]), float(betas[1])),
+            "eps": float(eps),
+            "weight_decay": float(weight_decay),
+        }
+        super().__init__(_normalize_opt_groups(params), defaults)
         self.bridge = bridge if bridge is not None else ZipSRDeepSpeedZero3Bridge(global_seed=global_seed)
         self.lr = float(lr)
+        self.betas = (float(betas[0]), float(betas[1]))
+        self.eps = float(eps)
         self.weight_decay = float(weight_decay)
         self.use_cautious = bool(use_cautious)
         self.use_triton = bool(use_triton)
         self.step_num: int = 0
-        self.param_groups: list[dict[str, Any]] = [{"lr": self.lr, "weight_decay": self.weight_decay, "params": []}]
+
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
+        """Execute active ZeRO-3 subgroup step; fail closed if `bridge.attach()` was not called."""
+        if not self.bridge.attached:
+            raise RuntimeError(
+                "ZipSRDeepSpeedOptimizer.step() called before bridge.attach(engine.optimizer, ...); "
+                "refusing silent flat 1D fallback."
+            )
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        self.step_num = max(
+            self.step_num,
+            self.bridge.step_active_subgroup(
+                lr=self.lr, b1=self.betas[0], b2=self.betas[1], eps=self.eps,
+                wd=self.weight_decay, use_cautious=self.use_cautious, use_triton=self.use_triton,
+            ),
+        )
+        return loss
 
     def step_shard(
         self,
@@ -86,7 +130,8 @@ class ZipSRDeepSpeedOptimizer:
             p_ds, g_fp32, st, param_name=param_name, rank=rank,
             partition_numel=partition_numel, valid_numel=valid_numel,
             global_seed=self.bridge.global_seed, step_int=next_step,
-            lr=self.lr, wd=self.weight_decay, use_cautious=self.use_cautious,
+            lr=self.lr, b1=self.betas[0], b2=self.betas[1], eps=self.eps,
+            wd=self.weight_decay, use_cautious=self.use_cautious,
             use_triton=self.use_triton, process_group=process_group,
         )
         self.step_num = max(self.step_num, next_step)
@@ -94,6 +139,7 @@ class ZipSRDeepSpeedOptimizer:
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         self.bridge.captured_fp32_grads.clear()
+        self.bridge._captured_param_grads.clear()
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -126,7 +172,8 @@ def make_zipsr_ds_optimizer(
     """HF Trainer + Accelerate factory (omits `'optimizer'` in `ds_config.json`)."""
     eff_lr = float(lr if lr is not None else getattr(training_args, "learning_rate", 1e-4))
     eff_wd = float(weight_decay if weight_decay is not None else getattr(training_args, "weight_decay", 0.0))
-    return ZipSRDeepSpeedOptimizer(lr=eff_lr, weight_decay=eff_wd, global_seed=global_seed, use_triton=use_triton)
+    params = model.parameters() if hasattr(model, "parameters") else None
+    return ZipSRDeepSpeedOptimizer(params, lr=eff_lr, weight_decay=eff_wd, global_seed=global_seed, use_triton=use_triton)
 
 
 def route_llamafactory_zipsr_ds(
