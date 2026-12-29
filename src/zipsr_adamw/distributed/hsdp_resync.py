@@ -50,7 +50,7 @@ def _broadcast_param_inplace(p: torch.Tensor, *, src_rank: int, group: Any) -> N
 
 
 def _resolve_hash_gather_device(tensors: list[torch.Tensor], backend: str) -> torch.device:
-    if "nccl" in backend.lower():
+    if any(tag in backend.lower() for tag in ("nccl", "rccl")):
         cuda_dev = next((unwrap_local(t).device for t in tensors if unwrap_local(t).device.type == "cuda"), None)
         return cuda_dev if cuda_dev is not None else torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")

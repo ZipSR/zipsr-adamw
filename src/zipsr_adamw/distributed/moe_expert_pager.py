@@ -518,7 +518,15 @@ class MoeExpertPager:
         if self._closed:
             return
         self._closed = True
+        for stream in (self._h2d_stream, self._d2h_stream):
+            if stream is not None and callable(sync_fn := getattr(stream, "synchronize", None)):
+                sync_fn()
+        for fence in self.fences:
+            fence.event = None
+            fence.state = "idle"
+            fence.owner_layer = None
         for ls in self.layers:
+            ls.pop("prefetch_event", None)
             ls["hot_pool"].clear()
             ls["window_cache"].clear()
             ls["window_grads"].clear()

@@ -449,7 +449,7 @@ def resolve_kernel_backend(
     requested: str | None = None, strict: bool = False,
 ) -> ZipSRKernelBackend | None:  # fmt: skip
     dev = torch.device(device)
-    cap = torch.cuda.get_device_capability(dev) if (dev.type == "cuda" and torch.cuda.is_available()) else None  # fmt: skip
+    cap = torch.cuda.get_device_capability(dev) if (dev.type == "cuda" and getattr(torch.version, "hip", None) is None and torch.cuda.is_available()) else None  # fmt: skip
     cc: tuple[int, int] | None = (int(cap[0]), int(cap[1])) if cap is not None else None
     sel = (os.environ.get(ENV_KERNEL_BACKEND, "auto") if requested is None else str(requested)).strip() or "auto"  # fmt: skip
     if sel.lower() == "none":

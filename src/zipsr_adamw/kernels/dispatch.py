@@ -169,7 +169,7 @@ def _resolve_plugin_for_call(
         return cache[ckey]
     inst = optimizer._plugin_explicit_instance
     if inst is not None:
-        cap = torch.cuda.get_device_capability(dev) if (dev.type == "cuda" and torch.cuda.is_available()) else None  # fmt: skip
+        cap = torch.cuda.get_device_capability(dev) if (dev.type == "cuda" and getattr(torch.version, "hip", None) is None and torch.cuda.is_available()) else None  # fmt: skip
         cc = (int(cap[0]), int(cap[1])) if cap is not None else None
         kw = dict(device=dev, cc=cc, weight_mode=int(eff_mode), epilogue=int(epilogue), param_dtype=p_dtype, grad_dtype=g_dtype, m_codebook=optimizer.m_codebook, use_cautious=bool(use_cautious), m_nf4_sr=bool(optimizer.m_nf4_sr))  # fmt: skip
         res = inst if _call_supports(inst, kw) else None

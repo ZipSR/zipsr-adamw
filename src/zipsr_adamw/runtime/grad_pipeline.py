@@ -342,7 +342,7 @@ def _resolve_sync_device(
         backend = str(dist.get_backend(process_group)).lower()
     except Exception:
         backend = ""
-    if "nccl" in backend and torch.cuda.is_available():
+    if any(tag in backend for tag in ("nccl", "rccl")) and torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     for g in grads:
         g_loc = unwrap_local(g)

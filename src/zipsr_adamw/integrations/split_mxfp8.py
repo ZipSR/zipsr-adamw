@@ -42,6 +42,8 @@ def probe_mxfp8_hardware_route(
     if sm_major is None:
         if not torch.cuda.is_available():
             raise RuntimeError("Native hardware MXFP8 VEC32 requires Blackwell GPU (sm_10x or sm_12x); no CUDA device.")
+        if getattr(torch.version, "hip", None) is not None:
+            raise RuntimeError("Native CUDA Blackwell MXFP8 VEC32 route is unsupported on AMD ROCm/HIP.")
         maj, minr = torch.cuda.get_device_capability()
     else:
         maj = int(sm_major)

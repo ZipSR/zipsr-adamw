@@ -19,14 +19,14 @@ class _PendingHostPool:
     """Keep pinned CPU buffers alive until their async H2D copy events finish."""
 
     def __init__(self) -> None:
-        self._pending: deque[tuple[Any, torch.Tensor]] = deque()
+        self._pending: deque[tuple[Any, torch.Tensor, Any]] = deque()
 
-    def keep(self, ev: Any, buf: torch.Tensor) -> None:
-        self._pending.append((ev, buf))
+    def keep(self, ev: Any, buf: torch.Tensor, stream: Any = None) -> None:
+        self._pending.append((ev, buf, stream))
 
     def reap(self) -> None:
         while self._pending:
-            ev, _buf = self._pending[0]
+            ev, _buf, _stream = self._pending[0]
             try:
                 done = bool(ev.query())
             except Exception:
@@ -37,7 +37,7 @@ class _PendingHostPool:
 
     def drain(self) -> None:
         while self._pending:
-            ev, _buf = self._pending.popleft()
+            ev, _buf, _stream = self._pending.popleft()
             try:
                 ev.synchronize()
             except Exception:

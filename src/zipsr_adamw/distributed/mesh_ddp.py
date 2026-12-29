@@ -478,7 +478,7 @@ def _ls_zdr2_pg_info(pg: Any) -> tuple[int, bool, torch.device]:
     if not (dist.is_available() and dist.is_initialized()):
         return 1, False, torch.device("cpu")
     ws = int(dist.get_world_size(group=pg))
-    is_nccl = str(dist.get_backend(group=pg)).lower() == "nccl"
+    is_nccl = str(dist.get_backend(group=pg)).lower() in ("nccl", "rccl")
     dev = torch.device("cuda", torch.cuda.current_device()) if (is_nccl and torch.cuda.is_available()) else torch.device("cpu")
     return ws, ws > 1, dev
 def _ls_zdr2_sr_u16(w_sync_u16: torch.Tensor, delta_f32: torch.Tensor, name: str, sync_seed: int, outer_step: int) -> torch.Tensor:

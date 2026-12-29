@@ -342,7 +342,7 @@ def _unpack_activation(packed: Any, streams: dict[tuple[str, int], Any], host_po
         ev_h2d.record(copy_s)
     cur_s.wait_event(ev_h2d)
     if use_async and host_pool is not None:
-        host_pool.keep(ev_h2d, host_buf)
+        host_pool.keep(ev_h2d, host_buf, stream=copy_s)
     return dev_buf
 @contextlib.contextmanager
 def _offload_hooks_ctx(threshold: int, want_pin: bool, param_ptrs: set[int]) -> Any:
