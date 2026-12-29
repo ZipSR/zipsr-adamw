@@ -44,8 +44,10 @@ from .delta_math import (
     assert_vllm_static_buffer_pool_safe,
     bf16_to_mono_u16,
     check_sparse_plannable,
+    detect_shared_storage_aliases,
     mono_u16_to_bf16_u16,
     validate_sparse_delta_layout,
+    validate_stacked_shard_completeness,
 )
 
 
@@ -130,17 +132,33 @@ def build_vllm_sparse_patch_payload(
     layout: str = CHECKPOINT_LAYOUT,
     use_load_plan: bool = True,
     model: Any | None = None,
+    engine: Any | None = None,
+    stacked_shard_groups: Mapping[str, Iterable[str]] | None = None,
+    loaded_shard_counts: Mapping[str, int] | None = None,
+    expected_shard_counts: Mapping[str, int] | None = None,
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Build vLLM `SparseNCCLWeightTransferEngine` payload: `{name: (idx_i32, values_bf16)}`."""
-    ok, reason = check_sparse_plannable(moe_backend, is_moe=is_moe, layout=layout, use_load_plan=use_load_plan, model=model)
+    ok, reason = check_sparse_plannable(
+        moe_backend, is_moe=is_moe, layout=layout, use_load_plan=use_load_plan, model=model, engine=engine
+    )
     if not ok:
         raise AnchorFullSyncRequired(reason)
+    if use_load_plan and base_weights is not None:
+        alias_bad, alias_detail = detect_shared_storage_aliases(base_weights)
+        if alias_bad:
+            raise AnchorFullSyncRequired(alias_detail)
     grouped: dict[str, list[SparseTensorDelta]] = {}
     for patch in patches:
         if patch.delta_mode not in _VALID_DELTA_MODES:
             raise ValueError(f"Unsupported delta_mode={patch.delta_mode} for {patch.name!r}")
         _validate_sparse_pair(patch.indices_i32, patch.values_u16, name=patch.name, expected_val_dtype=torch.uint16)
         grouped.setdefault(patch.name, []).append(patch)
+    validate_stacked_shard_completeness(
+        grouped.keys(),
+        stacked_shard_groups=stacked_shard_groups,
+        loaded_shard_counts=loaded_shard_counts,
+        expected_shard_counts=expected_shard_counts,
+    )
     return {name: _coalesce_name_patches(name, grp, base_weights=base_weights) for name, grp in grouped.items()}
 def build_vllm_sparse_weight_patches(
     patches: Iterable[SparseTensorDelta],

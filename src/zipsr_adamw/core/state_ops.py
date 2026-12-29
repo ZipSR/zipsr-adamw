@@ -237,10 +237,17 @@ def _op_slice(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, An
     row_stride = math.prod(x._shape[1:]) if len(x._shape) > 1 else 1
     bs = x.block_size
     if (start * row_stride) % bs != 0 or (end * row_stride) % bs != 0:
-        raise ValueError(
-            f"ZipSRState4Bit slice [{start}:{end}] with row_stride={row_stride} is not aligned "
-            f"to block_size={bs}"
-        )
+        if not _ss()._ALLOW_UNALIGNED_DIM0_RESHARD.get():
+            raise ValueError(
+                f"ZipSRState4Bit slice [{start}:{end}] with row_stride={row_stride} is not aligned "
+                f"to block_size={bs}"
+            )
+        sliced = x.dequantize()[start:end].contiguous()
+        if sliced.numel() % bs == 0:
+            return _ss().ZipSRState4Bit.from_float(
+                sliced, kind=x.kind, block_size=bs, dtype=x.dtype
+            )
+        return sliced
     c_start = (start * row_stride) // 2
     c_end = (end * row_stride) // 2
     s_start = (start * row_stride) // bs
