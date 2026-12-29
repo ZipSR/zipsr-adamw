@@ -10,6 +10,7 @@ import torch
 
 from ..core.primitives import to_signed_i64
 from ..kernels.backend import triton, triton_launch_kwargs
+from ..kernels.shell_helpers import _wrap_launch
 
 
 def cast_muon_groups_bf16(groups: list[dict[str, Any]]) -> None:
@@ -90,7 +91,7 @@ def launch_prepare_triton_kernel(
     rows, cols = int(g.shape[0]), int(g.shape[1])
     n_blk = (cols + block_c - 1) // block_c
     lk = triton_launch_kwargs(g.device, kernel_fn=kernel_fn)
-    kernel_fn[(rows, n_blk)](
+    _wrap_launch(kernel_fn)[(rows, n_blk)](
         g, m_q, m_scale, out_bf16, rows, cols, n_blk,
         float(beta), 1.0 - float(beta),
         IS_FIRST=bool(is_first), NESTEROV=bool(nesterov),
@@ -113,7 +114,7 @@ def launch_wb_triton_kernel(
     """Graph-safe Triton launch helper for standard Philox-7 BF16 SR writeback."""
     numel = int(p.numel())
     n_blocks = triton.cdiv(numel, 256)
-    kernel_fn[(n_blocks,)](
+    _wrap_launch(kernel_fn)[(n_blocks,)](
         p, ortho, numel, float(eff_decay), float(eff_lr),
         to_signed_i64(int(base_seed)), int(step_lo), int(step_hi),
         N_ROUNDS=int(philox_rounds), BLOCK=256, EPILOGUE=0, DELTA_MODE=0,

@@ -267,10 +267,38 @@ def _muon_wb_triton_op_impl(
     )
 
 
+def _muon_prepare_fake(
+    g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor, out_bf16: torch.Tensor,
+    beta: float, nesterov: bool, is_first: bool, is_e8m0: bool,
+) -> None:
+    del g, m_q, m_scale, out_bf16, beta, nesterov, is_first, is_e8m0
+
+
+def _muon_wb_fake(
+    p: torch.Tensor, ortho: torch.Tensor, eff_decay: float, eff_lr: float,
+    base_seed: int, step_lo: int, step_hi: int, philox_rounds: int, use_cwd: bool,
+) -> None:
+    del p, ortho, eff_decay, eff_lr, base_seed, step_lo, step_hi, philox_rounds, use_cwd
+
+
+def _ensure_muon_fake_impls(op_mode: str) -> None:
+    if op_mode != "triton_op" or not hasattr(torch.library, "register_fake"):
+        return
+    for name, fake_fn in (
+        ("zipsr_adamw::muon_int8_prepare", _muon_prepare_fake),
+        ("zipsr_adamw::muon_bf16_sr_writeback", _muon_wb_fake),
+    ):
+        try:
+            torch.library.register_fake(name, fake_fn)
+        except Exception:
+            pass
+
+
 _MUON_OP_MODE: str = _register_triton_or_custom_op([
-    ("zipsr_adamw::muon_int8_prepare", _muon_prepare_triton_op_impl, ("m_q", "m_scale", "out_bf16"), lambda g, m_q, m_scale, out_bf16, beta, nesterov, is_first, is_e8m0: None),
-    ("zipsr_adamw::muon_bf16_sr_writeback", _muon_wb_triton_op_impl, ("p",), lambda p, ortho, eff_decay, eff_lr, base_seed, step_lo, step_hi, philox_rounds, use_cwd: None),
+    ("zipsr_adamw::muon_int8_prepare", _muon_prepare_triton_op_impl, ("m_q", "m_scale", "out_bf16"), _muon_prepare_fake),
+    ("zipsr_adamw::muon_bf16_sr_writeback", _muon_wb_triton_op_impl, ("p",), _muon_wb_fake),
 ])
+_ensure_muon_fake_impls(_MUON_OP_MODE)
 
 
 def launch_muon_int8_prepare(g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor, out_bf16: torch.Tensor, *, beta: float, nesterov: bool = True, is_first: bool = False, scale_dtype: str = "fp32", use_triton: bool = True) -> torch.Tensor:

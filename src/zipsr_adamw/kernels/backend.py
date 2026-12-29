@@ -347,7 +347,7 @@ def advance_step_and_validate_lr(
         st_step.add_(ok_lr.to(dtype=st_step.dtype))
         return StepAdvance(True, True, 0.0 if isinstance(lr, torch.Tensor) else float(lr), lr_t, st_step, lrs_d, ok_lr, 0, False, 1.0, 1.0, 1.0)  # fmt: skip
     lr_f = float(lr)
-    prev = (int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st.get("step", 0))) if step_counter is None else (int(step_counter) - 1)  # fmt: skip
+    prev = (int(st_v.item()) if isinstance((st_v := st.get("step", 0)), torch.Tensor) else int(st_v)) if step_counter is None else (int(step_counter) - 1)  # fmt: skip
     step_next = prev + 1 if step_counter is None else int(step_counter)
     st["step"] = step_next
     bc1 = max(1.0 - (float(beta1) ** step_next), 1e-30)

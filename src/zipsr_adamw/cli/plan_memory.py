@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ..runtime.memory_planner import plan_memory
+from ..sync.checkpoint_io import _reject_symlink
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -34,7 +35,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    cfg_path = Path(args.config)
+    _reject_symlink(cfg_path, "config")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     plan = plan_memory(
         cfg,
         optimizer=args.optimizer,

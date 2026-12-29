@@ -102,8 +102,8 @@ if _HAS_TRITON:
         n,
         BLOCK: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         m = offs < n
         cur = tl.load(s_idx_ptr + offs, mask=m, other=-1)
         prev_offs = tl.maximum(offs - 1, 0)
@@ -126,10 +126,10 @@ if _HAS_TRITON:
         BLOCK: tl.constexpr,
     ):
         """Fused gather + fast-path direct store (singletons) + uint32 atomic_add (runs)."""
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         m = offs < n
-        sid = tl.load(seg_id_ptr + offs, mask=m, other=0)
+        sid = tl.load(seg_id_ptr + offs, mask=m, other=0).to(tl.int64)
         is_h = tl.load(head_ptr + offs, mask=m, other=0) != 0
         next_offs = tl.minimum(offs + 1, n - 1)
         next_is_h = (offs == (n - 1)) | (tl.load(head_ptr + next_offs, mask=m, other=1) != 0)
@@ -137,7 +137,7 @@ if _HAS_TRITON:
         is_multi = m & (~is_single)
         idx_val = tl.load(s_idx_ptr + offs, mask=m & is_h, other=0)
         tl.store(uniq_idx_ptr + sid, idx_val, mask=m & is_h)
-        p = tl.load(perm_ptr + offs, mask=m, other=0)
+        p = tl.load(perm_ptr + offs, mask=m, other=0).to(tl.int64)
         du = tl.load(all_du_ptr + p, mask=m, other=0).to(tl.uint32)
         p1 = (du == 1).to(tl.uint32)
         m1 = (du == 65535).to(tl.uint32)
@@ -162,8 +162,8 @@ if _HAS_TRITON:
         n_u,
         BLOCK: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         m = offs < n_u
         sdu = tl.load(sum_du_ptr + offs, mask=m, other=0)
         cp1 = tl.load(c_p1_ptr + offs, mask=m, other=0)
@@ -199,17 +199,17 @@ if _HAS_TRITON:
         BLOCK: tl.constexpr,
     ):
         """Hot-index safe variant: reduces per-block via uint32 to prevent atomic storms."""
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         m = offs < n
-        sid = tl.load(seg_id_ptr + offs, mask=m, other=0)
+        sid = tl.load(seg_id_ptr + offs, mask=m, other=0).to(tl.int64)
         is_h = tl.load(head_ptr + offs, mask=m, other=0) != 0
         next_offs = tl.minimum(offs + 1, n - 1)
         next_is_h = (offs == (n - 1)) | (tl.load(head_ptr + next_offs, mask=m, other=1) != 0)
         is_single = m & is_h & next_is_h
         idx_val = tl.load(s_idx_ptr + offs, mask=m & is_h, other=0)
         tl.store(uniq_idx_ptr + sid, idx_val, mask=m & is_h)
-        p = tl.load(perm_ptr + offs, mask=m, other=0)
+        p = tl.load(perm_ptr + offs, mask=m, other=0).to(tl.int64)
         du = tl.load(all_du_ptr + p, mask=m, other=0).to(tl.uint32)
         p1 = (du == 1).to(tl.uint32)
         m1 = (du == 65535).to(tl.uint32)
@@ -218,7 +218,7 @@ if _HAS_TRITON:
         tl.store(c_p1_ptr + sid, p1, mask=is_single)
         tl.store(c_m1_ptr + sid, m1, mask=is_single)
         tl.store(c_oth_ptr + sid, oth, mask=is_single)
-        sid_first = tl.load(seg_id_ptr + pid * BLOCK, mask=(pid * BLOCK) < n, other=0)
+        sid_first = tl.load(seg_id_ptr + pid * BLOCK, mask=(pid * BLOCK) < n, other=0).to(tl.int64)
         valid_cnt = tl.sum(m.to(tl.int32), axis=0)
         all_same = (tl.sum((m & (sid == sid_first)).to(tl.int32), axis=0) == valid_cnt) & (
             valid_cnt > 1

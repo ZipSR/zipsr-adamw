@@ -369,7 +369,7 @@ def test_capturable_mt_cudagraph_node_count_parity_and_replay_gpu(
     graph_mt = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     # Patch imported refs in optim / step_dispatch by capturing launch_zipsr_* calls.
-    import zipsr_adamw.optim as opt_mod
+    import zipsr_adamw.kernels.optim_step as opt_mod
     orig_opt_mt = opt_mod.launch_zipsr_multitensor_step
     orig_opt_s = opt_mod.launch_zipsr_single_step
     def _capture(g: torch.cuda.CUDAGraph, opt: ZipSRAdamW) -> None:

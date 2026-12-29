@@ -115,7 +115,7 @@ def _entry_opt_state_bytes(
         return base + nv_b, "muon_2d"
     if optimizer == "dion" and ent.role == "trunk_2d" and not _is_matrix_opt_excluded(ent):
         rows, cols = ent.shape[0], ent.shape[1]
-        r_eff = min(int(dion_rank), rows, cols) if dion_rank is not None else max(1, min(rows, cols, round(min(rows, cols) * float(dion_rank_fraction))))
+        r_eff = min(int(dion_rank), rows, cols) if dion_rank is not None else max(1, min(rows, cols, int(math.ceil(min(rows, cols) * float(dion_rank_fraction)))))
         e8_b = rows * _ceil_div(cols, ADAMW4BIT_BLOCK_SIZE)
         return 2 * rows * r_eff + 2 * cols * r_eff + rows * cols + e8_b, "dion_2d"
     return _entry_adamw_state_bytes(
@@ -376,7 +376,7 @@ def plan_memory(
     use_normuon: bool = False,
     normuon_dtype: str = "float32",
     dion_rank: int | None = None,
-    dion_rank_fraction: float = 0.25,
+    dion_rank_fraction: float = 0.125,
     max_ortho_bucket_bytes: int = _DEFAULT_MUON_ORTHO_BUCKET_BYTES,
     profile: str = "default",
     check_host_ram: bool = False,
