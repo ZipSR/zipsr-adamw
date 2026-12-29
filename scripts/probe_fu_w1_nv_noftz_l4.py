@@ -134,9 +134,25 @@ def _c2_wm3_fma_oracle(
     return {"p": w_new, "m_q": pack_uint4(q_m).reshape(-1), "m_scale": m_sc, "v_q": st_c["v_q"].detach().cpu().clone(), "v_scale": v_sc}
 
 
+def _resolve_wave_size(arch_tag: str, requested: int | None = None) -> int:
+    if requested is not None:
+        ws = int(requested)
+        if ws not in (32, 64):
+            raise ValueError(f"Unsupported wave_size={requested!r}; expected 32 or 64.")
+        return ws
+    low = str(arch_tag or "").lower()
+    if low.startswith(("gfx94", "gfx95", "gfx90")) or "wave64" in low:
+        return 64
+    return 32
+
+
 def _c4_emb_rowv_fma_oracle(
     w_c: torch.Tensor, g_c: torch.Tensor, *, lr: float, beta1: float, beta2: float, eps: float, wd: float,
+    reduction_width: int = 32,
 ) -> dict[str, torch.Tensor]:
+    if int(reduction_width) not in (32, 64):
+        raise ValueError(f"Unsupported reduction_width={reduction_width!r}; expected 32 or 64.")
+    rw = int(reduction_width)
     rows, cols = int(w_c.shape[0]), int(w_c.shape[1])
     block_c = 128
     n_blk = (cols + block_c - 1) // block_c
@@ -157,14 +173,24 @@ def _c4_emb_rowv_fma_oracle(
         for b in range(n_blk):
             gv = g2d[r, b * block_c : (b + 1) * block_c]
             acc = _fma_rn_f32(gv, gv, acc)
-        # 4-warp wave32 butterfly reduction: intra-warp shfl_xor(16,8,4,2,1), then (w0+w2)+(w1+w3).
-        ws: list[torch.Tensor] = []
-        for wi in range(4):
-            seg = acc[wi * 32 : (wi + 1) * 32].clone()
-            for off in (16, 8, 4, 2, 1):
-                seg = seg + seg[torch.arange(32) ^ off]
-            ws.append(seg[0])
-        sum_g2 = (ws[0] + ws[2]) + (ws[1] + ws[3])
+        if rw == 32:
+            # 4-warp wave32 butterfly reduction: intra-warp shfl_xor(16,8,4,2,1), then (w0+w2)+(w1+w3).
+            ws: list[torch.Tensor] = []
+            for wi in range(4):
+                seg = acc[wi * 32 : (wi + 1) * 32].clone()
+                for off in (16, 8, 4, 2, 1):
+                    seg = seg + seg[torch.arange(32) ^ off]
+                ws.append(seg[0])
+            sum_g2 = (ws[0] + ws[2]) + (ws[1] + ws[3])
+        else:
+            # 2-wavefront wave64 (CDNA3 gfx942) pairwise/DPP reduction: shfl_xor(32,16,8,4,2,1), then w0+w1.
+            ws64: list[torch.Tensor] = []
+            for wi in range(2):
+                seg = acc[wi * 64 : (wi + 1) * 64].clone()
+                for off in (32, 16, 8, 4, 2, 1):
+                    seg = seg + seg[torch.arange(64) ^ off]
+                ws64.append(seg[0])
+            sum_g2 = ws64[0] + ws64[1]
         v_new = omb2 * (sum_g2 * inv_cols)
         v_row[r] = v_new
         inv_den = _f32_s(1.0) / _fma_rn_f32(torch.sqrt(torch.clamp(v_new, min=0.0)), inv_sbc2_f, eps_f)
@@ -482,7 +508,7 @@ def _run_c1_subnormal_probe(dev: torch.device) -> dict[str, Any]:
     return res
 
 
-def _run_stage_b_and_c(dev: torch.device, asm_dir: Path, *, is_hip: bool = False) -> tuple[list[dict[str, Any]], int, int, int]:
+def _run_stage_b_and_c(dev: torch.device, asm_dir: Path, *, is_hip: bool = False, wave_size: int = 32) -> tuple[list[dict[str, Any]], int, int, int]:
     from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
     from zipsr_adamw.integrations.muon import _muon_int8_prepare_ref
     from zipsr_adamw.integrations.muon_int8_triton import (
@@ -677,7 +703,7 @@ def _run_stage_b_and_c(dev: torch.device, asm_dir: Path, *, is_hip: bool = False
     step_emb_rowv_int8_m_eager(
         w_emb_c, g_emb_c, st_emb_c, lr=lr, beta1=0.0, beta2=0.999, eps=eps, weight_decay=wd, capturable=False
     )
-    fma_c4 = _c4_emb_rowv_fma_oracle(w_emb_in_c, g_emb_c, lr=lr, beta1=0.0, beta2=0.999, eps=eps, wd=wd)
+    fma_c4 = _c4_emb_rowv_fma_oracle(w_emb_in_c, g_emb_c, lr=lr, beta1=0.0, beta2=0.999, eps=eps, wd=wd, reduction_width=wave_size)
     parity.append(
         _compare_tensors(
             "C4_emb_rowv_int8_m",
@@ -834,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tier", choices=("auto", "tier1", "tier2"), default="auto")
     ap.add_argument("--allow-any-cuda-sm", action="store_true")
     ap.add_argument("--allow-rocm-parity", action="store_true")
+    ap.add_argument("--wave-size", type=int, choices=(32, 64), default=None, help="Wavefront reduction width for C4 oracle (auto: 64 on gfx94x/CDNA, 32 otherwise).")
     args = ap.parse_args(argv)
 
     z3_bin = _resolve_z3_bin()
@@ -870,9 +897,10 @@ def main(argv: list[str] | None = None) -> int:
     from zipsr_adamw.kernels.backend import needs_nv_noftz_ptx
 
     active_tier, has_t1 = _configure_tier(args.tier, is_hip=is_hip)
+    wave_size = _resolve_wave_size(arch_tag, args.wave_size)
     dev = torch.device("cuda:0")
     asm_dir.mkdir(parents=True, exist_ok=True)
-    parity, ptx_count, asm_count, spills_total = _run_stage_b_and_c(dev, asm_dir, is_hip=is_hip)
+    parity, ptx_count, asm_count, spills_total = _run_stage_b_and_c(dev, asm_dir, is_hip=is_hip, wave_size=wave_size)
 
     formal_script = REPO_ROOT / "scripts" / "verify_triton_formal.py"
     formal_proc = subprocess.run(
@@ -911,6 +939,7 @@ def main(argv: list[str] | None = None) -> int:
         "git_head": _git_head(),
         "gpu_name": str(torch.cuda.get_device_name(0)),
         "sm_arch": arch_tag,
+        "wave_size": int(wave_size),
         "asm_backend": "rocm_hip" if is_hip else "cuda_ptx",
         "torch_version": str(torch.__version__),
         "triton_version": str(triton.__version__),
@@ -929,7 +958,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     args.json_out.parent.mkdir(parents=True, exist_ok=True)
     args.json_out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"overall_pass": overall_pass, "arch": arch_tag, "asm_files_count": asm_count, "ptx_files_count": ptx_count, "spills_total": spills_total, "formal_rc": formal_rc, "plant_fault_rcs": plant_fault_rcs, "elapsed_s": elapsed_s}))
+    print(json.dumps({"overall_pass": overall_pass, "arch": arch_tag, "wave_size": int(wave_size), "asm_files_count": asm_count, "ptx_files_count": ptx_count, "spills_total": spills_total, "formal_rc": formal_rc, "plant_fault_rcs": plant_fault_rcs, "elapsed_s": elapsed_s}))
     return 0 if overall_pass else 1
 
 
