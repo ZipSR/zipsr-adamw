@@ -136,7 +136,7 @@ def build_or_get_mt_bucket(
             dtype=torch.int64,
             device=dev,
         ),
-        "cta_starts": torch.tensor(cta_starts, dtype=torch.int32, device=dev),
+        "cta_starts": torch.tensor(cta_starts, dtype=torch.int64, device=dev),
         "n_blks": torch.tensor(n_blks, dtype=torch.int64, device=dev),
         "seeds": torch.tensor([int(it["seed_i64"]) for it in items], dtype=torch.int64, device=dev),
         "wds": torch.tensor([float(it["wd"]) for it in items], dtype=torch.float32, device=dev),

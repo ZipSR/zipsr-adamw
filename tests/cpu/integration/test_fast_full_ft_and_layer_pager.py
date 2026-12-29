@@ -500,7 +500,7 @@ def test_use_reentrant_false_checkpoint_detection_and_no_double_ckpt() -> None:
     )
     try:
         assert isinstance(b.optimizer, LayerPagedZipSR)
-        assert b.optimizer.auto_checkpoint is False
+        assert b.optimizer.auto_checkpoint is True
         assert len(m.ckpt_calls) == 1
     finally:
         b.detach()
@@ -518,3 +518,214 @@ def test_copy_hw_to_device_slot_orders_cur_to_copy_stream_event() -> None:
         i_wait = src.index("st_s.wait_event(ev_alloc)")
         i_copy = src.index(".copy_(", i_wait)
         assert i_rec < i_wait < i_copy, f"{fn.__name__}: missing WAR/WAW alloc event fence before H2D copy"
+
+
+def test_paged_fast_full_ft_pops_grad_accum_and_accumulates() -> None:
+    torch.manual_seed(11)
+    model = _TinyLM(vocab=64, d=64, n_layers=2)
+    with pytest.warns(UserWarning, match="grad_accum=4"):
+        bundle = enable_fast_full_ft(
+            model,
+            lr=1e-4,
+            mode="bf16_sr_noeco",
+            consumer_vram_gb=16.0,
+            step_in_backward=True,
+            grad_accum=4,
+            scale_grads_by_inv_ga=True,
+            use_transient_fp32_grad="auto",
+            transient_fp32_min_grad_accum=2,
+            check_host_ram=False,
+            pin_memory=False,
+            use_liger=False,
+            use_triton=False,
+        )
+    try:
+        assert isinstance(bundle.optimizer, LayerPagedZipSR)
+        assert bundle.optimizer.step_in_backward is False
+        idx = torch.randint(0, 64, (2, 8))
+        for _ in range(3):
+            (model(idx).float().pow(2).mean() / 4.0).backward()
+        assert len(bundle.optimizer._pending_grads) > 0
+        assert len(bundle.optimizer.host_state) == 0
+        bundle.optimizer.step()
+        assert len(bundle.optimizer.host_state) > 0
+    finally:
+        bundle.detach()
+
+    # grad_accum=1 is popped cleanly without disabling step_in_backward.
+    m1 = _TinyLM(vocab=64, d=64, n_layers=2)
+    b1 = enable_fast_full_ft(
+        m1,
+        lr=1e-4,
+        mode="bf16_sr_noeco",
+        consumer_vram_gb=16.0,
+        step_in_backward=True,
+        grad_accum=1,
+        check_host_ram=False,
+        pin_memory=False,
+        use_liger=False,
+        use_triton=False,
+    )
+    try:
+        assert isinstance(b1.optimizer, LayerPagedZipSR)
+        assert b1.optimizer.step_in_backward is True
+    finally:
+        b1.detach()
+
+    with pytest.raises(ValueError, match="grad_accum"):
+        enable_fast_full_ft(
+            _TinyLM(vocab=64, d=64, n_layers=2),
+            consumer_vram_gb=16.0,
+            grad_accum=0,
+            check_host_ram=False,
+            pin_memory=False,
+            use_liger=False,
+            use_triton=False,
+        )
+
+
+def test_enable_grad_checkpointing_switches_eval_to_train_and_disables_use_cache() -> None:
+    from zipsr_adamw.runtime.presets import _enable_grad_checkpointing
+
+    class _ModelConfig:
+        def __init__(self) -> None:
+            self.use_cache = True
+
+    m = _TinyLM(vocab=64, d=64, n_layers=2)
+    m.config = _ModelConfig()  # type: ignore[attr-defined]
+    m.eval()
+    assert m.training is False
+    with pytest.warns(UserWarning, match="switching model from eval\\(\\) to train\\(\\)"):
+        _enable_grad_checkpointing(m)
+    assert m.training is True
+    assert m.config.use_cache is False
+    assert len(m.ckpt_calls) == 1
+
+
+def test_activation_offload_guards_and_pending_host_pool() -> None:
+    from zipsr_adamw.distributed.layer_pager_hooks import _MATERIALIZED_PAGED_WEIGHTS
+    from zipsr_adamw.runtime.activation_offload import (
+        _PendingHostPool,
+        _allow_async_h2d,
+        _should_skip_offload,
+    )
+
+    base = torch.randn(4, 8, 16, 8)
+    # Non-contiguous transposed SDPA Q/K/V view must be skipped.
+    assert _should_skip_offload(base.transpose(1, 2), 0, set()) is True
+    # Non-zero storage_offset view must be skipped.
+    flat = torch.randn(512)
+    assert _should_skip_offload(flat[16:256], 0, set()) is True
+    # Non-floating integer tensor (e.g. token ids / RNG indices) must be skipped.
+    assert _should_skip_offload(torch.randint(0, 10, (128,), dtype=torch.int64), 0, set()) is True
+    # 0-numel paged stub must be skipped.
+    assert _should_skip_offload(torch.empty((0,), dtype=torch.float32), 0, set()) is True
+    # Materialized paged weight must be skipped even though not in param_ptrs.
+    mat = torch.randn(128, dtype=torch.float32)
+    _MATERIALIZED_PAGED_WEIGHTS.add(mat)
+    assert _should_skip_offload(mat, 0, set()) is True
+    # Ordinary contiguous floating activation passes.
+    assert _should_skip_offload(torch.randn(128, dtype=torch.float32), 0, set()) is False
+    # CPU device permits async flag query cleanly without error.
+    assert _allow_async_h2d(torch.device("cpu")) is True
+
+    # Real event-like lifecycle object (no MagicMock): reap keeps busy head, drains on exit.
+    class _DoneEvent:
+        def __init__(self, ready: bool) -> None:
+            self.ready = ready
+            self.synced = False
+        def query(self) -> bool:
+            return self.ready
+        def synchronize(self) -> None:
+            self.synced = True
+            self.ready = True
+
+    pool = _PendingHostPool()
+    e1, e2 = _DoneEvent(ready=False), _DoneEvent(ready=True)
+    pool.keep(e1, torch.zeros(4))
+    pool.keep(e2, torch.zeros(4))
+    pool.reap()
+    assert len(pool._pending) == 2
+    e1.ready = True
+    pool.reap()
+    assert len(pool._pending) == 0
+    e3 = _DoneEvent(ready=False)
+    pool.keep(e3, torch.zeros(4))
+    pool.drain()
+    assert e3.synced is True and len(pool._pending) == 0
+
+
+def test_layer_pager_hf_gradient_checkpointing_layer_reentrant() -> None:
+    import functools
+    from torch.utils.checkpoint import checkpoint as _ckpt
+
+    class _HFGCBase(nn.Module):
+        def __call__(self, *args: Any, **kw: Any) -> Any:
+            if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
+                return self._gradient_checkpointing_func(super().__call__, *args, **kw)
+            return super().__call__(*args, **kw)
+
+    class _HFGCLayer(_HFGCBase):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.fc = nn.Linear(d, d, bias=False)
+            self.gradient_checkpointing = False
+            self._gradient_checkpointing_func = functools.partial(_ckpt, use_reentrant=False)
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.tanh(self.fc(x))
+
+    class _HFGCModel(nn.Module):
+        def __init__(self, d: int = 32, n_layers: int = 3) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(32, d)
+            self.layers = nn.ModuleList([_HFGCLayer(d) for _ in range(n_layers)])
+        def gradient_checkpointing_enable(self, **kwargs: Any) -> None:
+            fn = functools.partial(_ckpt, **(kwargs.get("gradient_checkpointing_kwargs") or {"use_reentrant": False}))
+            for lyr in self.layers:
+                lyr.gradient_checkpointing = True
+                lyr._gradient_checkpointing_func = fn
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.embed_tokens(x)
+            for lyr in self.layers:
+                h = lyr(h)
+            return h
+
+    torch.manual_seed(23)
+    ref = _HFGCModel()
+    paged = _HFGCModel()
+    paged.load_state_dict(ref.state_dict())
+    idx = torch.randint(0, 32, (2, 6))
+    ref(idx).pow(2).mean().backward()
+
+    # Pre-attach gradient_checkpointing_enable via enable_fast_full_ft with mixed resident/paged layers.
+    bundle = enable_fast_full_ft(
+        paged,
+        lr=1e-4,
+        mode="bf16_sr_noeco",
+        gradient_checkpointing=True,
+        consumer_vram_gb=16.0,
+        resident_layer_count=1,
+        min_numel=128,
+        demote_to_bf16=False,
+        check_host_ram=False,
+        pin_memory=False,
+        use_liger=False,
+        use_triton=False,
+    )
+    try:
+        assert isinstance(bundle.optimizer, LayerPagedZipSR)
+        # Resident layer 0 keeps HF checkpointing; paged layers 1..2 hand off to LayerPagedZipSR.
+        assert paged.layers[0].gradient_checkpointing is True
+        assert paged.layers[1].gradient_checkpointing is False
+        assert paged.layers[2].gradient_checkpointing is False
+        # Re-enabling HF GC *after* attach must still recompute safely via wrapped _gradient_checkpointing_func.
+        paged.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        bundle.optimizer.step_in_backward = False
+        loss = paged(idx).float().pow(2).mean()
+        loss.backward()
+        assert paged.layers[1].gradient_checkpointing is False
+        assert len(bundle.optimizer._pending_grads) > 0
+        bundle.optimizer.step()
+    finally:
+        bundle.detach()
+

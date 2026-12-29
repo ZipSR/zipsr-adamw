@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import inspect
 import sys
+import warnings
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -19,12 +20,19 @@ import torch.nn as nn
 
 from ..core.grouping_policy import normalize_emb_state_mode
 from ..core.primitives import get_device_module
-from ..core.runtime_hooks import get_host_weight, get_layer_pager
 from ..distributed.layer_pager import LayerPagedZipSR
 from ..runtime.ema import HostPolyakEMA
+from .activation_offload import (
+    _PendingHostPool,
+    _allow_async_h2d,
+    _collect_param_storage_ptrs,
+    _consume_paged_controller_kwargs,
+    _get_offload_stream,
+    _pack_activation,
+)
 from .builder import ZipSRBundle, build_zipsr_adamw
 from .epilogue_plugins import attach_target_encoder_ema_epilogue
-from .host_dma import create_device_event, create_device_stream, safe_pin_memory
+from .host_dma import create_device_event
 
 PackingBackend = Literal["flash_varlen", "flex_attention", "sdpa", "none"]
 LMHeadBackend = Literal["zipsr", "liger", "standard"]
@@ -311,83 +319,47 @@ def _probe_packing_backend(packing: str) -> PackingBackend:
     if hasattr(torch.nn.functional, "scaled_dot_product_attention"):
         return "sdpa"
     return "none"
-def _collect_param_storage_ptrs(model: nn.Module | None) -> set[int]:
-    if model is None:
-        return set()
-    ptrs: set[int] = set()
-    for t in model.parameters():
-        if t.numel() > 0:
-            ptrs.add(int(t.untyped_storage().data_ptr()))
-    for b in model.buffers():
-        if b.numel() > 0:
-            ptrs.add(int(b.untyped_storage().data_ptr()))
-    return ptrs
-def _get_offload_stream(streams: dict[tuple[str, int], Any], dev: torch.device) -> Any:
-    mod = get_device_module(dev)
-    key = (dev.type, int(dev.index if dev.index is not None else mod.current_device()))
-    if key not in streams:
-        streams[key] = create_device_stream(dev)
-    return streams[key]
-def _should_skip_offload(tensor: Any, threshold: int, param_ptrs: set[int]) -> bool:
-    if not isinstance(tensor, torch.Tensor) or isinstance(tensor, nn.Parameter) or bool(getattr(tensor, "_is_param", False)):
-        return True
-    if tensor.is_sparse or tensor.is_meta or get_layer_pager(tensor) is not None or get_host_weight(tensor) is not None:
-        return True
-    nbytes = int(tensor.numel() * tensor.element_size())
-    if nbytes == 0 or nbytes < threshold:
-        return True
-    try:
-        storage = tensor.untyped_storage()
-    except (RuntimeError, NotImplementedError):
-        return True
-    return int(storage.nbytes()) < nbytes or bool(param_ptrs and int(storage.data_ptr()) in param_ptrs)
-def _pack_activation(tensor: torch.Tensor, threshold: int, want_pin: bool, param_ptrs: set[int], streams: dict[tuple[str, int], Any]) -> Any:
-    if _should_skip_offload(tensor, threshold, param_ptrs):
-        return tensor
-    orig_dev, orig_dt, detached = tensor.device, tensor.dtype, tensor.detach()
-    host_buf = torch.empty(tensor.shape, dtype=orig_dt, device="cpu")
-    if orig_dev.type not in ("cuda", "xpu"):
-        host_buf.copy_(detached)
-        return ("__zipsr_offload__", host_buf, orig_dev, orig_dt, None)
-    mod, copy_s = get_device_module(orig_dev), _get_offload_stream(streams, orig_dev)
-    host_buf = safe_pin_memory(host_buf, device=orig_dev) if want_pin else host_buf
-    ev_ready, ev_d2h = create_device_event(orig_dev), create_device_event(orig_dev)
-    ev_ready.record(mod.current_stream(device=orig_dev))
-    detached.record_stream(copy_s)
-    with mod.stream(copy_s):
-        copy_s.wait_event(ev_ready)
-        host_buf.copy_(detached, non_blocking=bool(host_buf.is_pinned()))
-        ev_d2h.record(copy_s)
-    return ("__zipsr_offload__", host_buf, orig_dev, orig_dt, ev_d2h)
-def _unpack_activation(packed: Any, streams: dict[tuple[str, int], Any]) -> torch.Tensor:
+def _unpack_activation(packed: Any, streams: dict[tuple[str, int], Any], host_pool: _PendingHostPool | None = None) -> torch.Tensor:
     if not (isinstance(packed, tuple) and len(packed) == 5 and packed[0] == "__zipsr_offload__"):
         return packed
     _, host_buf, orig_dev, orig_dt, ev_d2h = packed
     if orig_dev.type not in ("cuda", "xpu"):
         return host_buf.to(device=orig_dev, dtype=orig_dt)
+    if host_pool is not None:
+        host_pool.reap()
     mod, copy_s = get_device_module(orig_dev), _get_offload_stream(streams, orig_dev)
     cur_s = mod.current_stream(device=orig_dev)
     ev_alloc, ev_h2d = create_device_event(orig_dev), create_device_event(orig_dev)
     dev_buf = torch.empty(host_buf.shape, dtype=orig_dt, device=orig_dev)
     ev_alloc.record(cur_s)
     dev_buf.record_stream(copy_s)
+    use_async = bool(host_buf.is_pinned()) and _allow_async_h2d(orig_dev)
     with mod.stream(copy_s):
         copy_s.wait_event(ev_alloc)
         if ev_d2h is not None:
             copy_s.wait_event(ev_d2h)
-        dev_buf.copy_(host_buf, non_blocking=bool(host_buf.is_pinned()))
+        dev_buf.copy_(host_buf, non_blocking=use_async)
         ev_h2d.record(copy_s)
     cur_s.wait_event(ev_h2d)
+    if use_async and host_pool is not None:
+        host_pool.keep(ev_h2d, host_buf)
     return dev_buf
+@contextlib.contextmanager
+def _offload_hooks_ctx(threshold: int, want_pin: bool, param_ptrs: set[int]) -> Any:
+    streams: dict[tuple[str, int], Any] = {}
+    host_pool = _PendingHostPool()
+    try:
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: _pack_activation(t, threshold, want_pin, param_ptrs, streams), lambda p: _unpack_activation(p, streams, host_pool)):
+            yield
+    finally:
+        host_pool.drain()
 def activation_offload_context(enabled: bool = True, pin_memory: bool = True, min_bytes: int = 65536, *, model: nn.Module | None = None) -> AbstractContextManager[None]:
     """Context manager offloading saved autograd activation tensors to CPU RAM."""
     if int(min_bytes) < 0:
         raise ValueError(f"min_bytes must be >= 0, got {min_bytes}")
     if not enabled:
         return contextlib.nullcontext()
-    threshold, want_pin, param_ptrs = int(min_bytes), bool(pin_memory), _collect_param_storage_ptrs(model)
-    streams: dict[tuple[str, int], Any] = {}
-    return torch.autograd.graph.saved_tensors_hooks(lambda t: _pack_activation(t, threshold, want_pin, param_ptrs, streams), lambda p: _unpack_activation(p, streams))
+    return _offload_hooks_ctx(int(min_bytes), bool(pin_memory), _collect_param_storage_ptrs(model))
 def _filter_callable_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
     try:
         sig = inspect.signature(fn)
@@ -438,6 +410,15 @@ def _enable_grad_checkpointing(model: nn.Module) -> None:
     fn = getattr(model, "gradient_checkpointing_enable", None)
     if not callable(fn):
         return
+    if not model.training:
+        warnings.warn("Gradient checkpointing requires training mode; switching model from eval() to train().", UserWarning, stacklevel=3)
+        model.train()
+    cfg = getattr(model, "config", None)
+    if cfg is not None and getattr(cfg, "use_cache", False) is not False:
+        try:
+            cfg.use_cache = False
+        except (AttributeError, TypeError):
+            pass
     try:
         fn(gradient_checkpointing_kwargs={"use_reentrant": False})
     except TypeError:
@@ -503,12 +484,13 @@ def _setup_paged_fast_ft(model: nn.Module, pcfg: dict[str, Any], consumer_vram_g
         "mode": pcfg.get("mode", "bf16_int8_kahan"),
         "emb_state_mode": pcfg.get("emb_state_mode", "row_v_int8_m"),
         "weight_decay": pcfg.get("weight_decay", 0.0),
-        **({"enable_hf_checkpointing": False, "auto_checkpoint": False} if gradient_checkpointing else {}),
+        **({"enable_hf_checkpointing": False, "auto_checkpoint": True} if gradient_checkpointing else {}),
         **kwargs,
     }
+    eff_sib = _consume_paged_controller_kwargs(pkw, step_in_backward)
     if normalize_emb_state_mode(pkw.get("emb_state_mode"))[0] == "row_v_int8_m":
         importlib.import_module("..kernels.emb_rowv", __package__)
-    opt = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=float(consumer_vram_gb), lr=lr, pin_memory=pin_memory, step_in_backward=step_in_backward, resident_layer_count=resident_layer_count, **pkw)
+    opt = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=float(consumer_vram_gb), lr=lr, pin_memory=pin_memory, step_in_backward=eff_sib, resident_layer_count=pkw.pop("resident_layer_count", resident_layer_count), **pkw)
     anc_obj = ema_obj = None
     if want_anc:
         from ..anchor import HostAnchorW0
