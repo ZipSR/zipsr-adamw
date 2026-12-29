@@ -511,6 +511,17 @@ class FSDP2StepInBackwardController:
         if stepped_count > 0:
             from ..core.runtime_hooks import finish_opt_monitor
             finish_opt_monitor(base_opt, fallback_monitor=getattr(self.optimizer, "monitor", None))
+    def _sync_asm_after_step(self, stepped: int, pending_evs: list[Any]) -> None:
+        base_opt_asm = getattr(self.optimizer, "base_optimizer", self.optimizer)
+        sync_asm = getattr(base_opt_asm, "_sync_asm_w_sq_all_reduce", None)
+        if stepped <= 0 or not callable(sync_asm):
+            return
+        dev_asm = self._all_params[0].device if self._all_params else torch.device("cpu")
+        if dev_asm.type in ("cuda", "xpu") and pending_evs:
+            cur_s = get_device_module(dev_asm).current_stream(device=dev_asm)
+            for ev in pending_evs:
+                cur_s.wait_event(ev)
+        sync_asm()
     def finish_step(self) -> dict[str, Any]:
         """Flush deferred tied params, register post-optim event, dispatch `on_step_post`, and check health."""
         flushed = 0
@@ -523,6 +534,7 @@ class FSDP2StepInBackwardController:
             stepped = len(self._stepped_this_iter)
             self._stepped_this_iter.clear()
             self._step_enabled = False
+            self._sync_asm_after_step(stepped, pending_evs)
             self._bump_step_and_monitor(stepped)
             self._dispatch_post_optim_plugins(stepped, global_nf, pending_evs)
             lingering = [p for p in self._all_params if p.grad is not None]

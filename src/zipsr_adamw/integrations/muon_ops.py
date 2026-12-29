@@ -48,6 +48,7 @@ _VALID_MUON_MOMENTUM_MODES: tuple[str, ...] = ("fp32", "int8_block128")
 _VALID_MUON_WEIGHT_MODES: tuple[str, ...] = ("fp32", "bf16_sr")
 _VALID_MUON_SCALE_DTYPES: tuple[str, ...] = ("fp32", "e8m0")
 _VALID_MUON_ADJUST_LR_MODES: tuple[str, ...] = ("match_shape", "moonlight", "none", "rms_matched")
+_ASM_ADJUST_LR_MODES: tuple[str, ...] = ("asm_const", "asm_decay")
 _VALID_MUON_ORTHO_PRECONDS: tuple[str, ...] = ("none", "aurora_diag")
 # Bounded RMS-matched LR anchored to Moonlight (Liu et al., arXiv:2502.16982v1, Section 2.2):
 # full-rank semi-orthogonal outputs satisfy 0.2 / rms(O) == 0.2 * sqrt(max(M, N)).
@@ -527,6 +528,8 @@ def _validate_muon_init_modes(
     if muon_scale_dtype not in _VALID_MUON_SCALE_DTYPES:
         raise ValueError(f"Unsupported muon_scale_dtype={muon_scale_dtype!r}; expected one of {_VALID_MUON_SCALE_DTYPES}")
     eff_adj = ("match_shape" if adjust_lr else "none") if muon_adjust_lr_mode is None else str(muon_adjust_lr_mode)
+    if eff_adj in _ASM_ADJUST_LR_MODES:
+        raise ValueError("Use opt.configure_asm(...) to enable ASM modes with explicit asm_theta_peak and asm_lr_peak.")
     if eff_adj not in _VALID_MUON_ADJUST_LR_MODES:
         raise ValueError(f"Unsupported muon_adjust_lr_mode={eff_adj!r}; expected one of {_VALID_MUON_ADJUST_LR_MODES}")
     return validate_ortho_dtype(ortho_work_dtype), eff_adj
@@ -541,6 +544,8 @@ def _init_muon_moe3d_lazy_entry(p_loc: torch.Tensor, scale_dtype: str, beta: flo
         "tracker": LazySlotTracker(e_cnt, device=p_loc.device),
         "m_q": torch.zeros((e_cnt, rows, cols), dtype=torch.int8, device=p_loc.device),
         "m_scale": torch.full((e_cnt, rows, n_blk), s_fill, dtype=s_dt, device=p_loc.device),
+        "w_sq_sum": torch.zeros((e_cnt,), dtype=torch.float32, device=p_loc.device),
+        "w_sq_valid": [False] * e_cnt,
         "beta": float(beta), "mode": validate_muon_lazy_mode(mode),
     }
 
@@ -568,6 +573,10 @@ def _step_one_muon_moe3d_expert(
     entry["m_q"][e_id].copy_(mq_n)
     entry["m_scale"][e_id].copy_(ms_n)
     ortho = newton_schulz_5(upd, steps=cfg["ns_steps"], compute_dtype=torch.float32)
+    if cfg.get("asm_cfg") is not None:
+        from .muon_asm import step_lazy_moe3d_asm_expert
+        step_lazy_moe3d_asm_expert(p_e, ortho, entry, e_id, fac, cfg)
+        return
     p_e.copy_((p_e.float() * (1.0 - cfg["lr"] * cfg["wd"]) - cfg["lr"] * ortho).to(dtype=p_e.dtype))
 
 
@@ -606,6 +615,8 @@ def flush_muon_moe3d_lazy_entry(param: torch.Tensor, entry: dict[str, Any]) -> i
         fac = sched.factor(s_prev, cur_step)
         if fac != 1.0:
             apply_lazy_wd_to_row(p_loc[e_id], fac)
+            if "w_sq_sum" in entry and entry["w_sq_valid"][e_id]:
+                entry["w_sq_sum"][e_id].mul_(float(fac) * float(fac))
         if s_prev > 0:
             scale_int8_e8m0_decay(entry["m_q"][e_id], entry["m_scale"][e_id], cur_step - s_prev, entry["beta"])
     tracker.mark_all_synced(cur_step)

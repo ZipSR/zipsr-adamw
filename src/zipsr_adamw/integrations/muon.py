@@ -76,6 +76,7 @@ from .muon_ops import (
 from .muon_ops import (
     split_muon_and_zipsr_param_groups as split_muon_and_zipsr_param_groups,
 )
+from .muon_asm import AsmNormState, build_asm_meta, validate_asm_meta
 from .muon_ortho import (
     DEFAULT_MAX_BUCKET_BATCH,
     DEFAULT_MAX_BUCKET_BYTES,
@@ -167,6 +168,7 @@ class MuonWithZipSRAux(Optimizer):
         self.lazy_muon_mode = "inactive_wd_only"
         self._lazy_moe3d_entries: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
         self._delta_attachments: dict[int, tuple[DeltaBuffers, int]] = {}
+        self._asm = AsmNormState()
         self._global_seed, self._philox_rounds = int(global_seed), int(philox_rounds)
         self._aux_lr = float(aux_lr)
         self._aux_wd = float(weight_decay if aux_weight_decay is None else aux_weight_decay)
@@ -254,6 +256,8 @@ class MuonWithZipSRAux(Optimizer):
             else:
                 self.aux_optimizer.add_param_group(pg)
         self._sync_param_groups()
+        if self._asm.cfg is not None:
+            self._asm.reset_buffers()
     def _zero_builtin_muon_grads(self, set_to_none: bool) -> None:
         for g in self._muon_groups:
             for p in g["params"]:
@@ -305,6 +309,13 @@ class MuonWithZipSRAux(Optimizer):
                     f"use default ZDR2 (mode {DELTA_MODE_SIGNED_ULP_MOD16})."
                 )
             self._delta_attachments[id(p)] = (bufs, dm)
+    def configure_asm(self, mode: str = "asm_const", *, theta_peak: Any = None, decay_power: float = 0.0, t_pivot: int = 1, sub_ulp_stride: int = 0, lr_peak: Any = None) -> None:
+        """Enable/disable Track D fused-norm ASM (0-Diff PUBLIC_ABI.json patch track)."""
+        self._asm.configure(self, mode, theta_peak=theta_peak, decay_power=decay_power, t_pivot=t_pivot, sub_ulp_stride=sub_ulp_stride, lr_peak=lr_peak)
+    def invalidate_asm_norm_cache(self, params: Sequence[torch.Tensor] | None = None) -> None:
+        self._asm.invalidate(params)
+    def _sync_asm_w_sq_all_reduce(self) -> None:
+        self._asm.sync_all_reduce()
     def _build_muon_meta(self) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "muon_momentum_mode": self.muon_momentum_mode,
@@ -319,6 +330,7 @@ class MuonWithZipSRAux(Optimizer):
             meta["cwd_2d_only"] = self.cwd_2d_only
         if self.ortho_precond != "none":
             meta["ortho_precond"] = self.ortho_precond
+        meta.update(build_asm_meta(self._asm.cfg))
         return meta
     def _validate_muon_meta(self, meta: Any) -> None:
         if not isinstance(meta, dict):
@@ -347,13 +359,16 @@ class MuonWithZipSRAux(Optimizer):
                     f"Checkpoint zipsr_muon_meta mismatch on {k!r}: "
                     f"checkpoint={filled.get(k)!r} vs optimizer={exp_v!r}"
                 )
+        validate_asm_meta(self._asm.cfg, meta)
     def _ortho_and_normuon(self, entries: list[Any]) -> list[Any]:
         """Run 3D batched Polar Express (global-shape buckets) or NS-5, then post-ortho NorMuon."""
         if not entries:
             return []
         rms_out: dict[int, float] | None = {} if self.muon_adjust_lr_mode == "rms_matched" else None
         pe_map = ortho_batch_polar_express([(e[2], e[4]) for e in entries], variant=self.polar_express_variant, steps=int(entries[0][0].get("ns_steps", 5)), work_dtype=self.ortho_work_dtype, use_normuon=self.use_normuon, max_bucket_bytes=self.max_ortho_bucket_bytes, max_batch=self.max_ortho_batch, ortho_precond=self.ortho_precond, rms_out=rms_out) if self.ortho_method == "polar_express" else None  # fmt: skip
-        return [self._finish_ortho_entry(e, pe_map, rms_out) for e in entries]
+        out = [self._finish_ortho_entry(e, pe_map, rms_out) for e in entries]
+        self._asm.update_eff_lr(out)
+        return out
     def _finish_ortho_entry(self, entry: Any, pe_map: dict[int, Any] | None, rms_out: dict[int, float] | None = None) -> Any:
         p = entry[2]
         o_t, vm = pe_map[id(p)] if pe_map is not None else (_all_gather_and_ortho(entry[4], p, int(entry[0].get("ns_steps", 5)), ortho_precond=self.ortho_precond, rms_out=rms_out), None)  # fmt: skip
@@ -379,43 +394,27 @@ class MuonWithZipSRAux(Optimizer):
         wd: float,
         eff_lr: float,
     ) -> None:
+        if self._asm.cfg is not None and lr == 0.0 and id(p) in self._asm.slot_map:
+            return
         if self.muon_weight_mode == "bf16_sr":
             names = g.get("param_names")
-            p_name = (
-                str(names[idx])
-                if isinstance(names, list) and idx < len(names)
-                else (get_param_name(p, g) or f"muon_{idx}")
-            )
+            p_name = str(names[idx]) if isinstance(names, list) and idx < len(names) else (get_param_name(p, g) or f"muon_{idx}")
             base_seed, sc_arg = self._resolve_sr_seed_and_step(p, p_loc, p_name, step_num)
             att = self._delta_attachments.get(id(p))
             launch_muon_bf16_sr_writeback(
-                p_loc,
-                ortho,
-                lr=lr,
-                eff_lr=eff_lr,
-                weight_decay=wd,
-                base_seed=base_seed,
-                step_counter=sc_arg,
-                philox_rounds=self._philox_rounds,
-                use_triton=self._use_triton,
-                epilogue=4 if att is not None else 0,
-                delta_mode=att[1] if att is not None else 0,
-                delta_buffers=att[0] if att is not None else None,
-                use_cwd=self.cwd_2d_only,
+                p_loc, ortho, lr=lr, eff_lr=eff_lr, weight_decay=wd, base_seed=base_seed,
+                step_counter=sc_arg, philox_rounds=self._philox_rounds, use_triton=self._use_triton,
+                epilogue=4 if att is not None else 0, delta_mode=att[1] if att is not None else 0,
+                delta_buffers=att[0] if att is not None else None, use_cwd=self.cwd_2d_only,
+                **self._asm.wb_kwargs(p),
             )
-        else:
+        elif not self._asm.write_fp32(p, p_loc, ortho, lr, wd, self.cwd_2d_only):
             if wd != 0.0:
-                if self.cwd_2d_only:
-                    eff_d = torch.where(
-                        (p_loc.to(torch.float32) * ortho.to(torch.float32)) > 0.0,
-                        1.0 - lr * wd,
-                        1.0,
-                    )
-                    p_loc.copy_((p_loc.to(torch.float32) * eff_d).to(dtype=p_loc.dtype))
-                else:
-                    p_loc.mul_(1.0 - lr * wd)
+                eff_d = torch.where((p_loc.to(torch.float32) * ortho.to(torch.float32)) > 0.0, 1.0 - lr * wd, 1.0) if self.cwd_2d_only else (1.0 - lr * wd)
+                p_loc.copy_((p_loc.to(torch.float32) * eff_d).to(dtype=p_loc.dtype)) if self.cwd_2d_only else p_loc.mul_(1.0 - lr * wd)
             if eff_lr != 0.0:
                 p_loc.add_(ortho.to(dtype=p_loc.dtype), alpha=-eff_lr)
+        self._asm.record_version(p, p_loc)
     def _alloc_int8_state(self, p: torch.Tensor, g_loc: torch.Tensor) -> dict[str, Any]:
         rows, cols = g_loc.shape
         n_blk = (cols + MUON_INT8_BLOCK_SIZE - 1) // MUON_INT8_BLOCK_SIZE
@@ -472,8 +471,12 @@ class MuonWithZipSRAux(Optimizer):
                     else self._prepare_fp32_momentum(p, g_loc, mom, nesterov)
                 )
                 prepared.append((g, idx, p, p_loc, upd_in, step_num, lr, wd, eff_lr))
-        for item in self._ortho_and_normuon(prepared):
+        self._asm.begin_step(self._muon_groups, prepared)
+        prepared = self._ortho_and_normuon(prepared)
+        self._asm.zero_written_slots(prepared)
+        for item in prepared:
             self._writeback_entry(*item)
+        self._asm.sync_all_reduce()
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         loss = None
         if closure is not None:
@@ -536,7 +539,7 @@ class MuonWithZipSRAux(Optimizer):
         """Step a 3D MoE expert param under `inactive_wd_only` semantics (NOT dense Muon)."""
         pair = self._lazy_moe3d_entries.get(id(param))
         entry = pair[1] if pair is not None else self._lazy_moe3d_entries.setdefault(id(param), (param, _init_muon_moe3d_lazy_entry(_unwrap_local(param), self.muon_scale_dtype, float(self.defaults["momentum"] if momentum is None else momentum), self.lazy_muon_mode)))[1]
-        cfg = {"lr": float(self.defaults["lr"] if lr is None else lr), "wd": float(self.defaults["weight_decay"] if weight_decay is None else weight_decay), "nesterov": bool(nesterov), "ns_steps": int(ns_steps)}
+        cfg = {"lr": float(self.defaults["lr"] if lr is None else lr), "wd": float(self.defaults["weight_decay"] if weight_decay is None else weight_decay), "nesterov": bool(nesterov), "ns_steps": int(ns_steps), "asm_cfg": self._asm.cfg}
         return step_muon_moe3d_lazy_inactive_wd(param, grad, entry, cfg, active_mask=active_mask)
     def flush_lazy_experts(self) -> int:
         """Flush 3D MoE Muon `inactive_wd_only` slots (no ortho) and delegate to `aux_optimizer`."""
@@ -574,6 +577,7 @@ class MuonWithZipSRAux(Optimizer):
         if self.aux_optimizer is not None:
             self.aux_optimizer.load_state_dict({"state": aux_saved_st, "param_groups": saved_groups[len(self._muon_groups) :]}, load_hparams=load_hparams, strict_meta=strict_meta)
         self._sync_param_groups()
+        self.invalidate_asm_norm_cache()
     def _load_external_muon_sd(self, muon_sd: dict[str, Any], load_hparams: bool) -> None:
         assert self.external_muon is not None
         ext_pgs = getattr(self.external_muon, "param_groups", [])
@@ -606,4 +610,5 @@ class MuonWithZipSRAux(Optimizer):
         if self.aux_optimizer is not None:
             self.aux_optimizer.load_state_dict(state_dict["aux"], load_hparams=load_hparams, strict_meta=strict_meta)
         self._sync_param_groups()
+        self.invalidate_asm_norm_cache()
 ZipSRMuon = MuonWithZipSRAux

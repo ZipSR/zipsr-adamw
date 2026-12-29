@@ -86,3 +86,36 @@ def test_verify_tla_trace_refinement_readonly_bridge() -> None:
         assert ch["positive_ok"] is True
         assert ch["planted_fault_ok"] is True
         assert ch["repo_clean_after"] is True
+
+
+def test_verify_triton_formal_amd_e32_e64_detection(tmp_path: Path) -> None:
+    env = _solver_env()
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "k_clean.amdgcn").write_text("v_fma_f32 v0, v1, v2, v3\n", encoding="utf-8")
+    ok_res = subprocess.run(
+        [sys.executable, str(TRITON_FORMAL_SCRIPT), "--all", "--asm-dir", str(clean_dir), "--require-asm"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert ok_res.returncode == 0, ok_res.stdout + "\n" + ok_res.stderr
+    assert json.loads(ok_res.stdout)["verdict"] == "PASS"
+
+    bad_dir = tmp_path / "bad_e32_e64"
+    bad_dir.mkdir()
+    bad_lines = (
+        "v_rsq_f32_e32 v1, v0\n"
+        "v_rcp_f32_e32 v2, v0\n"
+        "v_rsq_f32_e64 v3, v0\n"
+        "v_rcp_f32_e64 v4, v0\n"
+    )
+    (bad_dir / "k_bad.amdgcn").write_text(bad_lines, encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, str(TRITON_FORMAL_SCRIPT), "--all", "--asm-dir", str(bad_dir), "--require-asm"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert res.returncode == 10, f"expected rc=10 got {res.returncode}: {res.stdout}"
+    data = json.loads(res.stdout)
+    assert data["verdict"] == "FAIL"
+    ptx_chk = next(c for c in data["results"] if c["check"] == "audit_ptx_and_numerics")
+    for tag in ("v_rsq_f32_e32", "v_rcp_f32_e32", "v_rsq_f32_e64", "v_rcp_f32_e64"):
+        assert any(tag in v for v in ptx_chk["violations"]), f"Missing {tag} in {ptx_chk['violations']}"

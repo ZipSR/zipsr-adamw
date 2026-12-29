@@ -7,7 +7,7 @@ through `zipsr_adamw.runtime.host_dma` (`BG-V0210-01`).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -215,7 +215,11 @@ class MoeExpertPager:
         self._window_active = False
         self._window_remaining = 0
         self._closed = False
+        self._asm_invalidate_cb: Callable[[str, int], None] | None = None
         set_expert_pager(model, self)
+
+    def set_asm_invalidate_callback(self, cb: Callable[[str, int], None] | None) -> None:
+        self._asm_invalidate_cb = cb
 
     def layer_out_dim(self, layer_idx: int) -> int:
         return int(self.layers[layer_idx]["out_dim"])
@@ -347,10 +351,13 @@ class MoeExpertPager:
 
     def _writeback_dirty_layer(self, ls: dict[str, Any], *, clear_grads: bool = False) -> int:
         cnt = 0
+        cb = getattr(self, "_asm_invalidate_cb", None)
         for e_id in sorted(ls["window_grads"]):
             src = ls["hot_pool"].get(e_id, ls["window_cache"].get(e_id))
             if src is not None:
                 ls["store"].write_expert(e_id, src)
+                if cb is not None:
+                    cb(ls["name"], e_id)
                 self._telemetry["bytes_d2h"] += int(ls["store"].expert_nbytes)
                 cnt += 1
         if clear_grads:
@@ -381,10 +388,13 @@ class MoeExpertPager:
     def _sync_layer_after_step(self, ls: dict[str, Any], cfg: tuple[bool, bool, bool]) -> int:
         sync_hot, writeback, clear_grads = cfg
         active_ids = sorted(ls["window_grads"])
+        cb = getattr(self, "_asm_invalidate_cb", None)
         for e_id in active_ids:
             upd = ls["param"].data[e_id]
             if writeback:
                 ls["store"].write_expert(e_id, upd)
+                if cb is not None:
+                    cb(ls["name"], e_id)
                 self._telemetry["bytes_d2h"] += int(ls["store"].expert_nbytes)
             if sync_hot and e_id in ls["hot_pool"]:
                 ls["hot_pool"][e_id].copy_(upd.to(device=self.device, dtype=ls["hot_pool"][e_id].dtype))
@@ -433,6 +443,12 @@ class MoeExpertPager:
     def has_pending_lazy_experts(self) -> bool:
         return any(bool(ls["tracker"].pending_indices(ls["schedule"].step)) for ls in self.layers)
 
+    def _flush_one_lazy_expert(self, ls: dict[str, Any], e_id: int, fac: float) -> None:
+        if fac != 1.0:
+            apply_lazy_wd_to_row(ls["store"].read_expert(e_id), fac)
+            if self._asm_invalidate_cb is not None:
+                self._asm_invalidate_cb(ls["name"], e_id)
+
     def flush_lazy_experts(self) -> int:
         """Apply lazy WD catch-up in-place on pinned host slab (zero GPU round-trip, 0-bit idempotent)."""
         total = 0
@@ -443,9 +459,7 @@ class MoeExpertPager:
                 continue
             ls_cpu = ls["tracker"].i32_view(cur).detach().cpu().tolist()
             for e_id in pending:
-                fac = ls["schedule"].factor(int(ls_cpu[e_id]), cur)
-                if fac != 1.0:
-                    apply_lazy_wd_to_row(ls["store"].read_expert(e_id), fac)
+                self._flush_one_lazy_expert(ls, e_id, ls["schedule"].factor(int(ls_cpu[e_id]), cur))
             ls["tracker"].mark_all_synced(cur)
             ls["slot_version"] += 1
             total += len(pending)

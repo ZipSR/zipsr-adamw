@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import Any
 
 import torch
 
@@ -245,11 +246,17 @@ def _muon_bf16_sr_writeback_kernel(
     delta_max_entries=0,
     delta_cnt_b_ptr=None,
     delta_e_base=120,
+    w_sq_sum_ptr=None,
+    w_sq_sum_slot=0,
+    eff_lr_ptr=None,
     N_ROUNDS: tl.constexpr = 7,
     BLOCK: tl.constexpr = 256,
     EPILOGUE: tl.constexpr = 0,
     DELTA_MODE: tl.constexpr = 0,
     USE_CWD: tl.constexpr = False,
+    HAS_W_SQ_SUM: tl.constexpr = False,
+    DETERMINISTIC_NORM: tl.constexpr = False,
+    HAS_EFF_LR_PTR: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     tile_base = pid * BLOCK
@@ -260,7 +267,7 @@ def _muon_bf16_sr_writeback_kernel(
     p_f32 = p_raw.to(tl.float32)
     o_f32 = tl.load(o_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     dec_f = tl.full((), decay, dtype=tl.float32)
-    lr_f = tl.full((), eff_lr, dtype=tl.float32)
+    lr_f = tl.load(eff_lr_ptr + w_sq_sum_slot).to(tl.float32) if HAS_EFF_LR_PTR else tl.full((), eff_lr, dtype=tl.float32)
     # IEEE-754 SG-1: strict > 0.0 (no fast-math sign folding; +0.0/-0.0 do not decay).
     eff_decay = (
         tl.where((p_f32 * o_f32) > 0.0, dec_f, tl.full((), 1.0, dtype=tl.float32))
@@ -286,6 +293,13 @@ def _muon_bf16_sr_writeback_kernel(
     r16 = ctr0 & 0xFFFF
     w_bf16 = _fp32_to_bf16_sr_u16_triton(w_ideal, r16)
     tl.store(p_ptr + offs, w_bf16, mask=mask)
+    if HAS_W_SQ_SUM:
+        w_new_f32 = tl.where(mask, w_bf16.to(tl.float32), 0.0)
+        blk_sq = tl.sum(w_new_f32 * w_new_f32, axis=0)
+        if DETERMINISTIC_NORM:
+            tl.store(w_sq_sum_ptr + pid, blk_sq)
+        else:
+            tl.atomic_add(w_sq_sum_ptr + w_sq_sum_slot, blk_sq)
     if EPILOGUE == 4:
         _w_old_bits = p_raw.to(tl.uint16, bitcast=True)
         _w_new_bits = w_bf16.to(tl.uint16, bitcast=True)
@@ -364,6 +378,56 @@ def launch_muon_int8_prepare(g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.
     if _MUON_PREPARE_REF_FN is None:
         raise RuntimeError("Muon CPU ref not registered; import zipsr_adamw.integrations.muon first.")
     return _MUON_PREPARE_REF_FN(g, m_q, m_scale, out_bf16, beta=beta, nesterov=nesterov, is_first=is_first, scale_dtype=scale_dtype)
+def _resolve_w_sq_target(
+    n_blocks: int, dev: torch.device, w_sq_sum_buf: torch.Tensor | None,
+    deterministic_norm: bool | None, w_sq_scratch: torch.Tensor | None,
+) -> tuple[bool, bool, torch.Tensor | None, torch.Tensor | None]:
+    has_wsq = w_sq_sum_buf is not None
+    det_norm = bool(torch.are_deterministic_algorithms_enabled() if deterministic_norm is None else deterministic_norm) if has_wsq else False
+    scratch = (w_sq_scratch[:n_blocks] if (w_sq_scratch is not None and w_sq_scratch.numel() >= n_blocks) else torch.empty((n_blocks,), dtype=torch.float32, device=dev)) if det_norm else None
+    return has_wsq, det_norm, scratch, (scratch if det_norm else w_sq_sum_buf)
+
+
+def _build_wb_delta_kwargs(ep: int, db: DeltaBuffers | None) -> dict[str, Any]:
+    if ep != 4 or db is None:
+        return {}
+    return {
+        "delta_idx_ptr": db.idx_i32, "delta_val_ptr": db.val_u16,
+        "delta_cursor_ptr": db.cursor_i32, "delta_ovf_ptr": db.overflow_i32,
+        "delta_max_entries": int(db.max_entries), "delta_cnt_b_ptr": db.cnt_b_u8,
+        "delta_e_base": int(db.e_base),
+    }
+
+
+def _launch_muon_wb_triton(
+    p: torch.Tensor, ortho: torch.Tensor, eff_decay: float, eff_lr: float,
+    base_seed: int, step_counter: int | torch.Tensor, philox_rounds: int,
+    ep: int, dm: int, delta_buffers: DeltaBuffers | None, use_cwd: bool,
+    w_sq_sum_buf: torch.Tensor | None, w_sq_sum_slot: int,
+    eff_lr_buf: torch.Tensor | None, deterministic_norm: bool | None,
+    w_sq_scratch: torch.Tensor | None,
+) -> torch.Tensor:
+    numel = p.numel()
+    if numel == 0:
+        return p
+    block = MUON_INT8_BLOCK_SIZE if (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP) else 256
+    n_blocks = triton.cdiv(numel, block)
+    st_u64 = int(step_counter) & 0xFFFFFFFFFFFFFFFF
+    has_wsq, det_norm, scratch, wsq_ptr = _resolve_w_sq_target(n_blocks, p.device, w_sq_sum_buf, deterministic_norm, w_sq_scratch)
+    _muon_bf16_sr_writeback_kernel[(n_blocks,)](
+        p, ortho, numel, eff_decay, float(eff_lr), to_signed_i64(int(base_seed)),
+        st_u64 & 0xFFFFFFFF, (st_u64 >> 32) & 0xFFFFFFFF, **_build_wb_delta_kwargs(ep, delta_buffers),
+        w_sq_sum_ptr=wsq_ptr, w_sq_sum_slot=int(w_sq_sum_slot), eff_lr_ptr=eff_lr_buf,
+        N_ROUNDS=int(philox_rounds), BLOCK=block, EPILOGUE=ep, DELTA_MODE=dm,
+        USE_CWD=bool(use_cwd), HAS_W_SQ_SUM=has_wsq, DETERMINISTIC_NORM=det_norm,
+        HAS_EFF_LR_PTR=(eff_lr_buf is not None),
+        **triton_launch_kwargs(p.device, kernel_fn=_muon_bf16_sr_writeback_kernel),
+    )  # fmt: skip
+    if det_norm and scratch is not None and w_sq_sum_buf is not None:
+        w_sq_sum_buf[int(w_sq_sum_slot)] = scratch.sum(dtype=torch.float32)
+    return p
+
+
 def launch_muon_bf16_sr_writeback(
     p: torch.Tensor,
     ortho: torch.Tensor,
@@ -380,32 +444,30 @@ def launch_muon_bf16_sr_writeback(
     delta_buffers: DeltaBuffers | None = None,
     use_cwd: bool = False,
     decay_override: float | None = None,
+    w_sq_sum_buf: torch.Tensor | None = None,
+    w_sq_sum_slot: int = 0,
+    eff_lr_buf: torch.Tensor | None = None,
+    deterministic_norm: bool | None = None,
+    w_sq_scratch: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch fused Triton Philox-7 BF16 SR writeback on GPU, or registered CPU fallback."""
     ep, dm = _validate_muon_epilogue(epilogue, delta_mode, delta_buffers, p, ortho)
     eff_decay = (1.0 - float(lr) * float(weight_decay)) if decay_override is None else float(decay_override)  # fmt: skip
-    if float(eff_lr) == 0.0 and eff_decay == 1.0 and not (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP):  # fmt: skip
+    if eff_lr_buf is None and float(eff_lr) == 0.0 and eff_decay == 1.0 and not (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP):  # fmt: skip
         return p
     if use_triton and TRITON_ZIPSR_AVAILABLE and p.device.type in ("cuda", "xpu") and p.dtype == torch.bfloat16 and p.is_contiguous() and ortho.is_contiguous():  # fmt: skip
-        numel = p.numel()
-        if numel == 0:
-            return p
-        block = MUON_INT8_BLOCK_SIZE if (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP) else 256
-        st_u64 = int(step_counter) & 0xFFFFFFFFFFFFFFFF
-        extra = (delta_buffers.idx_i32, delta_buffers.val_u16, delta_buffers.cursor_i32, delta_buffers.overflow_i32, int(delta_buffers.max_entries), delta_buffers.cnt_b_u8, int(delta_buffers.e_base)) if (ep == 4 and delta_buffers is not None) else ()  # fmt: skip
-        _muon_bf16_sr_writeback_kernel[(triton.cdiv(numel, block),)](
-            p, ortho, numel, eff_decay, float(eff_lr), to_signed_i64(int(base_seed)),
-            st_u64 & 0xFFFFFFFF, (st_u64 >> 32) & 0xFFFFFFFF, *extra,
-            N_ROUNDS=int(philox_rounds), BLOCK=block, EPILOGUE=ep, DELTA_MODE=dm,
-            USE_CWD=bool(use_cwd), **triton_launch_kwargs(p.device, kernel_fn=_muon_bf16_sr_writeback_kernel),
-        )  # fmt: skip
-        return p
+        return _launch_muon_wb_triton(
+            p, ortho, eff_decay, eff_lr, base_seed, step_counter, philox_rounds,
+            ep, dm, delta_buffers, use_cwd, w_sq_sum_buf, w_sq_sum_slot,
+            eff_lr_buf, deterministic_norm, w_sq_scratch,
+        )
     if _MUON_WRITEBACK_REF_FN is None:
         raise RuntimeError("Muon CPU ref not registered; import zipsr_adamw.integrations.muon first.")  # fmt: skip
     return _MUON_WRITEBACK_REF_FN(
         p, ortho, lr=lr, eff_lr=eff_lr, weight_decay=weight_decay, base_seed=base_seed,
         step_counter=step_counter, philox_rounds=philox_rounds, epilogue=ep, delta_mode=dm,
         delta_buffers=delta_buffers, use_cwd=bool(use_cwd), decay_override=decay_override,
+        w_sq_sum_buf=w_sq_sum_buf, w_sq_sum_slot=int(w_sq_sum_slot), eff_lr_buf=eff_lr_buf,
     )  # fmt: skip
 def compute_muon_trunk_bytes_per_param(
     rows: int,
@@ -529,12 +591,12 @@ def _apply_bf16_sr_writeback(p: torch.Tensor, w_ideal: torch.Tensor, old_u16: to
     if ep == 4 and old_u16 is not None:
         assert db is not None
         _emit_muon_delta_ref(old_u16, w_out.detach().reshape(-1).view(torch.uint16), db, delta_mode=dm, block_size=block_size)
-def _muon_bf16_sr_writeback_ref(p: torch.Tensor, ortho: torch.Tensor, *, lr: float, eff_lr: float, weight_decay: float, base_seed: int, step_counter: int | torch.Tensor, philox_rounds: int = DEFAULT_PHILOX_ROUNDS, epilogue: int = 0, delta_mode: int = DELTA_MODE_OVERWRITE_U16, delta_buffers: DeltaBuffers | None = None, block_size: int = MUON_INT8_BLOCK_SIZE, use_cwd: bool = False, decay_override: float | None = None) -> torch.Tensor:
+def _muon_bf16_sr_writeback_ref(p: torch.Tensor, ortho: torch.Tensor, *, lr: float, eff_lr: float, weight_decay: float, base_seed: int, step_counter: int | torch.Tensor, philox_rounds: int = DEFAULT_PHILOX_ROUNDS, epilogue: int = 0, delta_mode: int = DELTA_MODE_OVERWRITE_U16, delta_buffers: DeltaBuffers | None = None, block_size: int = MUON_INT8_BLOCK_SIZE, use_cwd: bool = False, decay_override: float | None = None, w_sq_sum_buf: torch.Tensor | None = None, w_sq_sum_slot: int = 0, eff_lr_buf: torch.Tensor | None = None) -> torch.Tensor:
     """Pure-PyTorch reference for decoupled WD / SG-1 CWD + Philox-4x32-7 BF16 SR writeback."""
     ep, dm = _validate_muon_epilogue(epilogue, delta_mode, delta_buffers, p, ortho, block_size=block_size)
     old_u16 = p.detach().reshape(-1).view(torch.uint16).clone() if (ep == 4 and p.dtype == torch.bfloat16) else None
     raw_dec = (1.0 - float(lr) * float(weight_decay)) if decay_override is None else float(decay_override)
-    if float(eff_lr) == 0.0 and raw_dec == 1.0:
+    if eff_lr_buf is None and float(eff_lr) == 0.0 and raw_dec == 1.0:
         if ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP and old_u16 is not None:
             assert delta_buffers is not None
             _emit_muon_delta_ref(old_u16, old_u16, delta_buffers, delta_mode=dm, block_size=block_size)
@@ -543,10 +605,16 @@ def _muon_bf16_sr_writeback_ref(p: torch.Tensor, ortho: torch.Tensor, *, lr: flo
     dec_t = torch.tensor(raw_dec, dtype=torch.float32, device=p.device)
     if use_cwd:
         dec_t = torch.where((p_f32 * o_f32) > 0.0, dec_t, torch.ones_like(p_f32))
-    w_ideal = p_f32 * dec_t - (torch.zeros_like(o_f32) if float(eff_lr) == 0.0 else float(eff_lr) * o_f32)
+    if eff_lr_buf is not None:
+        lr_t = eff_lr_buf[int(w_sq_sum_slot)].to(device=p.device, dtype=torch.float32)
+        w_ideal = p_f32 * dec_t - torch.where(lr_t == 0.0, torch.zeros_like(o_f32), lr_t * o_f32)
+    else:
+        w_ideal = p_f32 * dec_t - (torch.zeros_like(o_f32) if float(eff_lr) == 0.0 else float(eff_lr) * o_f32)
     if p.dtype == torch.bfloat16:
         _apply_bf16_sr_writeback(p, w_ideal, old_u16, base_seed, step_counter, philox_rounds, ep, dm, delta_buffers, block_size)
     else:
         p.copy_(w_ideal.to(dtype=p.dtype))
+    if w_sq_sum_buf is not None:
+        w_sq_sum_buf[int(w_sq_sum_slot)] = p.detach().to(torch.float32).square().sum()
     return p
 register_muon_cpu_refs(_muon_int8_prepare_ref, _muon_bf16_sr_writeback_ref)

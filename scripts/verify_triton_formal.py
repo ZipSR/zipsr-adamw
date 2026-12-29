@@ -264,7 +264,7 @@ def _audit_ptx_and_numerics(
     if require_asm and not asm_files and plant_fault != "ptx_approx_ftz":
         return {"check": "audit_ptx_and_numerics", "verdict": "INCONCLUSIVE", "violations": ["no asm files found for --require-asm"]}
     ptx_rx = re.compile(r"\.(approx|ftz)\b")
-    amd_rx = re.compile(r"(denormal-fp-math[^\n]*preserve-sign|\bv_rcp_f32\b|\bv_rsq_f32\b)")
+    amd_rx = re.compile(r"(denormal-fp-math[^\n]*preserve-sign|\bv_rcp_f32(?:_e32|_e64)?\b|\bv_rsq_f32(?:_e32|_e64)?\b)")
     for af in asm_files:
         txt = af.read_text(encoding="utf-8", errors="replace")
         for lineno, ln in enumerate(txt.splitlines(), start=1):
