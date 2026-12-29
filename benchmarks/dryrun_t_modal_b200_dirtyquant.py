@@ -1,4 +1,4 @@
-# Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Local USD 0.00 dry-run gate driver (DR-1..DR-6, REG-1..REG-6) for T-MODAL DirtyQuant-RL.
 
 Usage:

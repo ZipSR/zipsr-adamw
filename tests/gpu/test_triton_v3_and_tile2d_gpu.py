@@ -31,7 +31,7 @@ from zipsr_adamw.kernels.backend import (
     scan_kernel_spills, tl,
 )
 from zipsr_adamw.kernels.shells import zipsr_single_shell_kernel
-from zipsr_adamw.kernels.triton_v3 import (
+from zipsr_adamw.kernels.triton_adamw.quant_helpers import (
     _dequant_dynsigned_reg, _quant_dynsigned_rtn_reg_mul, _quant_dynsigned_sr_l1_mul, _quant_dynsigned_sr_reg_mul,
 )
 pytestmark = [

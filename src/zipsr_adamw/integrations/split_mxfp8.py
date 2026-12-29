@@ -81,7 +81,7 @@ def _unpack_signed_i4(packed: torch.Tensor, numel: int) -> torch.Tensor:
 
 def _compute_tile_ue8m0(tiled: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     amax = tiled.abs().amax(dim=(-2, -1))
-    exp_u8, _rcp = f32_to_e8m0_rceil_ref(amax)
+    exp_u8, _rcp = f32_to_e8m0_rceil_ref(amax, max_finite=MXFP8_E4M3_SAFE_MAX)
     eff = torch.ldexp(torch.ones_like(amax, dtype=torch.float32), exp_u8.to(dtype=torch.int32) - 127)
     return exp_u8, eff
 

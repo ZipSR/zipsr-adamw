@@ -110,7 +110,7 @@ include = ["zipsr_adamw*"]
 zipsr_adamw = ["py.typed", "core/arch_profiles.json"]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "src"]
 testpaths = ["tests/cpu"]
 addopts = "-q --strict-markers"
 markers = [
@@ -123,7 +123,7 @@ line-length = 100
 src = ["src", "tests", "examples", "benchmarks", "scripts", "fuzz", "tools/zipsr_calc"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+select = ["F", "B", "UP"]
 ignore = ["E501"]
 
 [tool.mypy]

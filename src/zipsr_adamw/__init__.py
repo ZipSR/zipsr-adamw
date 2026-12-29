@@ -172,7 +172,7 @@ def __getattr__(name: str) -> Any:
     mod_name, attr_name = spec
     if name in _COMPAT_EXPORTS:
         warnings.warn(
-            f"`zipsr_adamw.{name}` is deprecated and will be removed in v0.3.0; "
+            f"`zipsr_adamw.{name}` is deprecated and will be removed in v0.4.0; "
             f"import `{attr_name}` from `zipsr_adamw{mod_name}` instead.",
             FutureWarning,
             stacklevel=2,

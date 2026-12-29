@@ -41,13 +41,12 @@ This document holds the detailed design summary, optional feature snippets, and 
 - `AsyncZipSRCheckpointAdapter(..., storage_backend="posix" | "iouring_fdp", fdp_kwargs=...)`: double-buffered 4KB/64KB-aligned host slabs, isolated `gloo` `_ckpt_pg`, H2 step fence, strict pure-JSON `.metadata` (`schema="zipsr.fdp.dcp.v1"`, zero `pickle`), and strict 4-key Reader filtering.
 - Linux `aarch64` `io_uring`/FDP 3-tier safety: `O_DIRECT` fallback (`x86_64: 0x4000`, `aarch64: 0x10000`), `max(4096, SC_PAGESIZE)` buffer alignment (4096 B `O_DIRECT` file offset/length alignment), Tier 1 `liburing-ffi.so.2` (`LIBURING_2.4+`) → Tier 2 `libatomic.so.1` acquire/release → Tier 3 fail-closed `pwrite_odirect` → `pwrite_buffered`.
 
-## Optional Wrappers (`CPUOffloadZipSR`, `MuonWithZipSRAux`)
+## Optional Wrappers (`LayerPagedZipSR`, `MuonWithZipSRAux`)
 
 ```python
-from zipsr_adamw import CPUOffloadZipSR, MuonWithZipSRAux, build_zipsr_adamw
+from zipsr_adamw import LayerPagedZipSR, MuonWithZipSRAux
 
-bundle = build_zipsr_adamw(model, mode="bf16_sr_noeco", lr=1e-3)
-off_opt = CPUOffloadZipSR(bundle.optimizer, pin_memory=True, double_buffer=True)
+paged_opt = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=24.0, lr=1e-4, pin_memory=True)
 
 muon_opt = MuonWithZipSRAux(model, muon_lr=0.02, aux_lr=3e-4, weight_decay=0.1)
 ```

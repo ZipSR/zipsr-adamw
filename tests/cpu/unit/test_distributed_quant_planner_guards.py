@@ -105,8 +105,21 @@ def test_split_mxfp8_finite_guards_and_ue8m0_parity() -> None:
 
     bounds = torch.tensor([0.0, 1e-40, 2.0**-126, 448.0, 449.0, 1e10], dtype=torch.float32)
     got_u8, _ = _compute_tile_ue8m0(bounds.view(-1, 1, 1).expand(-1, 32, 32).contiguous())
-    ref_u8, _ = f32_to_e8m0_rceil_ref(bounds)
+    ref_u8, _ = f32_to_e8m0_rceil_ref(bounds, max_finite=440.0)
     assert torch.equal(got_u8, ref_u8)
+    def_u8, def_rcp = f32_to_e8m0_rceil_ref(bounds)
+    exp_u8, exp_rcp = f32_to_e8m0_rceil_ref(bounds, max_finite=448.0)
+    assert torch.equal(def_u8, exp_u8) and torch.equal(def_rcp, exp_rcp)
+
+    # RT1-P1-02-REG: Split-MXFP8 uses safe cap 440.0 (zero -1.45%..-1.79% truncation).
+    reg_vals = [0.2185, 447.0, *(446.5 * (2.0**k) for k in (-14, -11, -5, 0, 3))]
+    for v in reg_vals:
+        w = torch.full((32, 32), float(v), dtype=torch.float32)
+        q_reg = quantize_split_mxfp8(w, base_seed=7, step_counter=1)
+        assert float(q_reg.e4m3_data.to(torch.float32).abs().max().item()) <= 416.0
+        recon = dequantize_split_mxfp8(q_reg)
+        rel_err = float(((recon - w).abs().max() / abs(v)).item())
+        assert rel_err < 0.005, f"v={v} rel_err={rel_err:.6f}"
 
 
 def test_moe_pager_hot_pool_flush_and_compute_stream_binding() -> None:

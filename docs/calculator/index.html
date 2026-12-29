@@ -2553,10 +2553,10 @@
           ].join("\n");
         } else if (isOff) {
           py = [
-            "from zipsr_adamw import CPUOffloadZipSR, ZipsrEmb32StepController",
+            "from zipsr_adamw import LayerPagedZipSR, ZipsrEmb32StepController",
             "",
-            "opt = CPUOffloadZipSR(",
-            "    model, lr=1e-4, use_cautious=True,",
+            "opt = LayerPagedZipSR.for_consumer_gpu(",
+            "    model, vram_gb=24.0, lr=1e-4, use_cautious=True,",
             ")  # ~" + Math.max(spec.states_only_host_gb, Math.round((spec.params_b * 1.1 + 0.5) * 10) / 10).toFixed(1) + " GB host RAM paged state, seq_len=" + seqLen + ", bs=" + bs,
             "ctl = ZipsrEmb32StepController(model, opt, step_in_backward=True)"
           ].join("\n");
@@ -2653,7 +2653,7 @@
         if (isDual || isStates) {
           verlLines.push("        # Note: attach ExpertPagedZipSR(..., page_mode='" + pageMode + "', cold_weight_dtype='bf16') outside FSDPOptimizerConfig.");
         } else if (isOff) {
-          verlLines.push("        # Note: wrap with CPUOffloadZipSR + ZipsrEmb32StepController(step_in_backward=True) outside FSDPOptimizerConfig.");
+          verlLines.push("        # Note: wrap with LayerPagedZipSR + ZipsrEmb32StepController(step_in_backward=True) outside FSDPOptimizerConfig.");
         }
         return { python: py, trl: trl, axolotl: axolotl, verl: verlLines.join("\n") };
       }

@@ -170,7 +170,7 @@ See [`RELEASE_NOTES_v0.2.8.4.md`](https://github.com/a2o-labs/zipsr-adamw/blob/m
 - **Architecture & Kernels**: [`docs/architecture.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/docs/architecture.md) (quantization modes, Triton v3, `chunked_linear_cross_entropy`, `ZipSRState4Bit`, known limitations)
 - **Related Work (`ReAdam`, `SparseRL-Sync`, WSD)**: [`docs/related_work.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/docs/related_work.md)
 - **Interactive Calculator & CLIs**: [VRAM & RL Fleet Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) (`zipsr-calc rl-fleet`, `zipsr-convert`, `zipsr-export-delta`)
-- **Framework Recipes**: [`examples/`](https://github.com/a2o-labs/zipsr-adamw/tree/main/examples) (`TRL`, `verl`, `Axolotl`, `LLaMA-Factory`, `CPUOffloadZipSR`, `MuonWithZipSRAux`) and [`docs/upstream_prs/verl_v1_pr.md`](https://github.com/a2o-labs/zipsr-adamw/blob/main/docs/upstream_prs/verl_v1_pr.md)
+- **Framework Recipes**: [`examples/`](https://github.com/a2o-labs/zipsr-adamw/tree/main/examples) (`TRL`, `verl`, `Axolotl`, `LLaMA-Factory`, `LayerPagedZipSR`, `MuonWithZipSRAux`)
 - **Machine-Readable Summary**: [`llms.txt`](https://github.com/a2o-labs/zipsr-adamw/blob/main/llms.txt) · **HF Benchmarks**: [lngel/zipsr-adamw-benchmarks](https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks)
 
 ## Verification

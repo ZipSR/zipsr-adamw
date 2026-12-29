@@ -1,4 +1,4 @@
-# Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Modal Blackwell (1x B200) A/B benchmark for dirty-block MXFP8/NVFP4 requantization.
 
 Uses top-level static Modal images with explicit `.entrypoint([])` and `.add_local_dir(...)`

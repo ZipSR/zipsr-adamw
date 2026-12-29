@@ -1,3 +1,4 @@
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU-only M2.1-M2.6 and Scope B parity, continuity, and zero-spill tests."""
 
 from __future__ import annotations

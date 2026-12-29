@@ -27,9 +27,8 @@ from typing import Any
 import pytest
 import torch
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
-from zipsr_adamw.kernels.epilogue_delta_ema import (
-    step_target_ema_eager, zipsr_adamw_4bit_target_ema_v3_kernel,
-)
+from zipsr_adamw.kernels.epilogues.target_ema import zipsr_adamw_4bit_target_ema_v3_kernel
+from zipsr_adamw.runtime.epilogue_plugins import step_target_ema_eager
 import shutil
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN, iter_triton_compiled_kernels, scan_kernel_spills
 from zipsr_adamw.kernels.epilogue_delta_ema import (

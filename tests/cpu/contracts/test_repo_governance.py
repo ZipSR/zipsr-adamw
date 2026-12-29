@@ -67,7 +67,7 @@ assert val is not None
 fw = [w for w in caught if issubclass(w.category, FutureWarning)]
 assert fw, f"Expected FutureWarning for {mod_name}.{attr_name}, got {[w.category for w in caught]}"
 msg = str(fw[0].message)
-assert "v0.3.0" in msg and target_hint in msg, f"Unexpected warning msg: {msg!r}"
+assert "v0.4.0" in msg and target_hint in msg, f"Unexpected warning msg: {msg!r}"
 assert attr_name not in dir(mod), f"{attr_name} leaked into dir() after access"
 print("SHIM_OK")
 """

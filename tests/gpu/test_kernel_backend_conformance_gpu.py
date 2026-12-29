@@ -1,3 +1,4 @@
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU conformance tests for `ZipSRKernelBackend` built-in Triton backend (`v0.2.8 Task B3`)."""
 
 from __future__ import annotations

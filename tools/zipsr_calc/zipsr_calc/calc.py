@@ -465,10 +465,10 @@ def _build_snippets(
     elif is_offload:
         est_host_gb = max(spec.states_only_host_gb, round((spec.params_b * 1.1) + 0.5, 1))
         py_opt = (
-            "from zipsr_adamw import CPUOffloadZipSR, ZipsrEmb32StepController\n"
+            "from zipsr_adamw import LayerPagedZipSR, ZipsrEmb32StepController\n"
             "\n"
-            "opt = CPUOffloadZipSR(\n"
-            "    model, lr=1e-4, use_cautious=True,\n"
+            "opt = LayerPagedZipSR.for_consumer_gpu(\n"
+            "    model, vram_gb=24.0, lr=1e-4, use_cautious=True,\n"
             f")  # ~{est_host_gb:.1f} GB host RAM paged state, seq_len={seq_len}, bs={bs}\n"
             "ctl = ZipsrEmb32StepController(model, opt, step_in_backward=True)"
         )
@@ -554,7 +554,7 @@ def _build_snippets(
         )
     elif is_offload:
         override_lines.append(
-            "        # Note: wrap with CPUOffloadZipSR + ZipsrEmb32StepController(step_in_backward=True) outside FSDPOptimizerConfig."
+            "        # Note: wrap with LayerPagedZipSR + ZipsrEmb32StepController(step_in_backward=True) outside FSDPOptimizerConfig."
         )
 
     verl_snippet = "\n".join(

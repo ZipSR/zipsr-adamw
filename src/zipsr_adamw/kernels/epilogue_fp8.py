@@ -71,12 +71,14 @@ def _e8m0_u8_to_rcp_fp32_ref(e8m0_u8: torch.Tensor) -> torch.Tensor:
         (E8M0_MAX_BIASED_EXP - e_i32) << 23,
     )
     return rcp_bits.view(torch.float32)
-def f32_to_e8m0_rceil_ref(amax: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def f32_to_e8m0_rceil_ref(
+    amax: torch.Tensor, *, max_finite: float = FP8_E4M3FN_MAX
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Convert non-negative FP32 `amax` to round-up UE8M0 `(e8m0_u8, rcp_fp32)`."""
     a = amax.to(dtype=torch.float32)
     is_special_zero = torch.isnan(a) | (a <= 0.0)
     is_pos_inf = torch.isposinf(a)
-    ratio = torch.where(is_special_zero | is_pos_inf, torch.ones_like(a), a / FP8_E4M3FN_MAX)
+    ratio = torch.where(is_special_zero | is_pos_inf, torch.ones_like(a), a / float(max_finite))
     u = ratio.view(torch.int32)
     exp_bits = (u >> 23) & 0xFF
     mant = u & 0x7FFFFF
