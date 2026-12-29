@@ -19,6 +19,7 @@ from __future__ import annotations
 from tests.conftest import REPO_ROOT
 from tests._helpers.sync_guard import forbid_tensor_item
 
+import os
 import subprocess
 import sys
 from typing import Any
@@ -142,7 +143,10 @@ def test_bare_import_triggers_zero_entry_points_calls() -> None:
         "assert calls == 0, f'entry_points called {calls}x on import zipsr_adamw'\n"
         "print('ZERO_EP_ON_IMPORT=OK')\n"
     )
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    sub_env = dict(os.environ)
+    src_dir = str(REPO_ROOT / "src")
+    sub_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else src_dir
+    res = subprocess.run([sys.executable, "-c", code], env=sub_env, capture_output=True, text=True, check=True)
     assert "ZERO_EP_ON_IMPORT=OK" in res.stdout
 
 def test_priority_env_gating_fault_isolation_and_discovery(monkeypatch: pytest.MonkeyPatch) -> None:

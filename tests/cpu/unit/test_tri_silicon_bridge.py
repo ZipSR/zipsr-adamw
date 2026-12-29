@@ -243,3 +243,26 @@ def test_bridge_security_negatives_and_disk_check(tmp_path: Path) -> None:
 
     with pytest.raises(OSError, match="Insufficient disk space"):
         _check_disk_space(tmp_path / "low_out", 10**18)
+
+
+def test_canonical_tensor_bytes_zero_numpy_and_empty_tensor() -> None:
+    import os
+    import subprocess
+    import sys
+
+    from tests.conftest import REPO_ROOT
+
+    probe = (
+        "import sys, torch\n"
+        "sys.modules['numpy'] = None\n"
+        "from zipsr_adamw.cli.tri_silicon import _canonical_tensor_bytes\n"
+        "dt, sh, raw = _canonical_tensor_bytes(torch.tensor([1.0, 2.0], dtype=torch.float32))\n"
+        "assert dt == 'F32' and sh == (2,) and len(raw) == 8\n"
+        "dt0, sh0, raw0 = _canonical_tensor_bytes(torch.empty((0, 4), dtype=torch.bfloat16))\n"
+        "assert dt0 == 'BF16' and sh0 == (0, 4) and raw0 == b''\n"
+        "print('ZERO_NUMPY_OK')\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+    assert "ZERO_NUMPY_OK" in proc.stdout

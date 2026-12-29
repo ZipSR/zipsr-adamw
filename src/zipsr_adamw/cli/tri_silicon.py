@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -52,7 +53,11 @@ def _canonical_tensor_bytes(t: torch.Tensor) -> tuple[str, tuple[int, ...], byte
     st_dt = _DTYPE_TO_ST.get(cpu_t.dtype)
     if st_dt is None:
         raise ValueError(f"Unsupported tensor dtype for SafeTensors bridge: {cpu_t.dtype}")
-    raw = cpu_t.view(torch.uint8).numpy().tobytes()
+    raw = (
+        b""
+        if cpu_t.numel() == 0
+        else ctypes.string_at(cpu_t.data_ptr(), cpu_t.numel() * cpu_t.element_size())
+    )
     return st_dt, tuple(int(d) for d in cpu_t.shape), raw
 
 
@@ -94,14 +99,19 @@ def _read_safetensors_stdlib(path: Path) -> dict[str, torch.Tensor]:
         }
 
 
+def _as_shape_pair(raw_shape: Any, label: str) -> tuple[int, int]:
+    seq = raw_shape.tolist() if isinstance(raw_shape, torch.Tensor) else list(raw_shape)
+    if len(seq) != 2:
+        raise ValueError(f"Expected 2D {label} for Split-MXFP8 entry, got {seq!r}")
+    return (int(seq[0]), int(seq[1]))
+
+
 def _decode_split_group(base: str, parts: dict[str, Any]) -> torch.Tensor:
     if not {"e4m3_data", "shared_ue8m0", "s4_residual"} <= set(parts):
         raise ValueError(f"Incomplete Split-MXFP8 entry for {base!r}: {sorted(parts)}")
     e4 = parts["e4m3_data"]
-    orig_raw = parts.get("orig_shape", e4.shape)
-    pad_raw = parts.get("padded_shape", e4.shape)
-    orig = tuple(int(d) for d in (orig_raw.tolist() if isinstance(orig_raw, torch.Tensor) else orig_raw))
-    padded = tuple(int(d) for d in (pad_raw.tolist() if isinstance(pad_raw, torch.Tensor) else pad_raw))
+    orig = _as_shape_pair(parts.get("orig_shape", e4.shape), "orig_shape")
+    padded = _as_shape_pair(parts.get("padded_shape", e4.shape), "padded_shape")
     ten = SplitMXFP8Tensor(e4, parts["shared_ue8m0"], parts["s4_residual"], orig, padded)
     return dequantize_split_mxfp8(ten, dtype=torch.float32)
 

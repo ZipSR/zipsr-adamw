@@ -19,6 +19,7 @@ from tests.conftest import REPO_ROOT
 
 import ast
 import json
+import os
 import subprocess
 import sys
 import pytest
@@ -567,6 +568,9 @@ def test_triton_kernel_module_and_modal_script_contract() -> None:
         subprocess.run([sys.executable, str(script), "--local-cpu-smoke"], capture_output=True, check=False).returncode
         != 0
     )
+    sub_env = dict(os.environ)
+    src_dir = str(REPO_ROOT / "src")
+    sub_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else src_dir
     proc = subprocess.run(
         [
             sys.executable,
@@ -581,6 +585,7 @@ def test_triton_kernel_module_and_modal_script_contract() -> None:
             "--steps",
             "2",
         ],
+        env=sub_env,
         capture_output=True,
         text=True,
         check=True,

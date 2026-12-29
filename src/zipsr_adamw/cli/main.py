@@ -4,30 +4,30 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 
-def _load_entrypoint(subcommand: str) -> Callable[[Sequence[str] | None], int]:
+def _dispatch(subcommand: str, args: list[str]) -> int:
     if subcommand == "doctor":
-        from .doctor import main as entry
+        from .doctor import main as doctor_main
 
-        return entry
+        return int(doctor_main(args))
     if subcommand == "bench":
-        from .bench import main as entry
+        from .bench import main as bench_main
 
-        return entry
+        return int(bench_main(args))
     if subcommand == "convert":
-        from .convert import main as entry
+        from .convert import main as convert_main
 
-        return entry
+        return int(convert_main(args))
     if subcommand == "plan-memory":
-        from .plan_memory import main as entry
+        from .plan_memory import main as plan_main
 
-        return entry
+        return int(plan_main(args))
     if subcommand == "export-delta":
-        from .export_delta import main as entry
+        from .export_delta import main as export_main
 
-        return entry
+        return int(export_main(args))
     raise ValueError(f"Unsupported zipsr subcommand: {subcommand!r}")
 
 
@@ -65,8 +65,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     forwarded = list(ns.args)
     if forwarded and forwarded[0] == "--":
         forwarded = forwarded[1:]
-    entry = _load_entrypoint(ns.subcommand)
-    return int(entry(forwarded))
+    return _dispatch(ns.subcommand, forwarded)
 
 
 if __name__ == "__main__":
