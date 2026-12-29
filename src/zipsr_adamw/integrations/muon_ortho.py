@@ -293,6 +293,19 @@ def _full_to_local(full_o: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
         .to_local()
         .contiguous()
     )  # fmt: skip
+def _record_rms(
+    param: torch.Tensor,
+    mat: torch.Tensor,
+    rms_out: dict[int, float] | None,
+    rms_tensor_out: dict[int, torch.Tensor] | None,
+) -> None:
+    if rms_tensor_out is None and rms_out is None:
+        return
+    rms_t = mat.to(torch.float32).square().mean().sqrt()
+    if rms_tensor_out is not None:
+        rms_tensor_out[id(param)] = rms_t
+    if rms_out is not None:
+        rms_out[id(param)] = float(rms_t.item())
 def _run_sharded_pe_chunk(
     chunk: list[OrthoBucketItem],
     *,
@@ -302,6 +315,7 @@ def _run_sharded_pe_chunk(
     use_normuon: bool,
     ortho_precond: str = "none",
     rms_out: dict[int, float] | None = None,
+    rms_tensor_out: dict[int, torch.Tensor] | None = None,
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
     fulls = [_dt_to_full(it.upd_local, it.param) for it in chunk]
     batched = batched_polar_express_3d(
@@ -311,8 +325,7 @@ def _run_sharded_pe_chunk(
     out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
     for it, full_o in zip(chunk, batched.unbind(0), strict=True):
         param_dt: Any = it.param
-        if rms_out is not None:
-            rms_out[id(it.param)] = float(full_o.to(torch.float32).square().mean().sqrt().item())
+        _record_rms(it.param, full_o, rms_out, rms_tensor_out)
         is_s1 = any(type(pl).__name__ == "Shard" and int(pl.dim) == 1 for pl in param_dt.placements)
         vm = full_o.to(torch.float32).square().mean(dim=-1, keepdim=True) if (use_normuon and is_s1) else None  # fmt: skip
         out[id(it.param)] = (_full_to_local(full_o, it.param), vm)
@@ -328,6 +341,7 @@ def ortho_batch_polar_express(
     max_batch: int,
     ortho_precond: str = "none",
     rms_out: dict[int, float] | None = None,
+    rms_tensor_out: dict[int, torch.Tensor] | None = None,
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
     """Run global-shape bucketed 3D Polar Express across plain and sharded DTensor params."""
     out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
@@ -341,7 +355,7 @@ def ortho_batch_polar_express(
             for it in chunk
         )  # fmt: skip
         if sharded:
-            out.update(_run_sharded_pe_chunk(chunk, steps=steps, variant=variant, work_dtype=work_dtype, use_normuon=use_normuon, ortho_precond=ortho_precond, rms_out=rms_out))  # fmt: skip
+            out.update(_run_sharded_pe_chunk(chunk, steps=steps, variant=variant, work_dtype=work_dtype, use_normuon=use_normuon, ortho_precond=ortho_precond, rms_out=rms_out, rms_tensor_out=rms_tensor_out))  # fmt: skip
             continue
         batched = batched_polar_express_3d(
             torch.stack([it.upd_local.contiguous() for it in chunk], dim=0),
@@ -349,16 +363,22 @@ def ortho_batch_polar_express(
             work_dtype=work_dtype, ortho_precond=ortho_precond,
         )  # fmt: skip
         for it, o_mat in zip(chunk, batched.unbind(0), strict=True):
-            if rms_out is not None:
-                rms_out[id(it.param)] = float(o_mat.to(torch.float32).square().mean().sqrt().item())
+            _record_rms(it.param, o_mat, rms_out, rms_tensor_out)
             out[id(it.param)] = (o_mat.contiguous(), None)
     return out
+def global_grad_present_mask_tensor(local_has_grad: bool, p: torch.Tensor) -> torch.Tensor:
+    """Device-resident `grad_present` collective flag (`int32`, zero `.item()` host sync)."""
+    flag = torch.tensor(1 if local_has_grad else 0, dtype=torch.int32, device=p.device)
+    if not (hasattr(p, "device_mesh") and hasattr(p, "placements") and dist.is_initialized()):
+        return flag
+    if not any(type(pl).__name__ == "Shard" for pl in p.placements):
+        return flag
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=p.device_mesh.get_group())
+    return flag
 def global_grad_present_mask(local_has_grad: bool, p: torch.Tensor) -> bool:
     """Synchronize `grad_present` across FSDP2 shard ranks so collective sequences never diverge."""
     if not (hasattr(p, "device_mesh") and hasattr(p, "placements") and dist.is_initialized()):
         return bool(local_has_grad)
     if not any(type(pl).__name__ == "Shard" for pl in p.placements):
         return bool(local_has_grad)
-    flag = torch.tensor(1 if local_has_grad else 0, dtype=torch.int32, device=p.device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=p.device_mesh.get_group())
-    return bool(flag.item() > 0)
+    return bool(global_grad_present_mask_tensor(local_has_grad, p).item() > 0)
