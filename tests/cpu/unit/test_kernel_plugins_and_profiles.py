@@ -609,17 +609,196 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         }
     ]
 
-    # Ensure zero inline PTX / gdc_wait in kernels/.
+    # Ensure zero unauthorized inline PTX / gdc_wait / getattr reflection across kernels/, integrations/, sync/.
     import ast
 
-    kern_dir = REPO_ROOT / "src" / "zipsr_adamw" / "kernels"
-    for kf in sorted(kern_dir.glob("*.py")):
-        tree = ast.parse(kf.read_text(encoding="utf-8"), filename=kf.name)
+    pkg_root = REPO_ROOT / "src" / "zipsr_adamw"
+    zero_tol_dirs = (pkg_root / "kernels", pkg_root / "integrations", pkg_root / "sync")
+    for zdir in zero_tol_dirs:
+        for kf in sorted(p for p in zdir.rglob("*.py") if "__pycache__" not in p.parts):
+            src = kf.read_text(encoding="utf-8")
+            if zdir.name == "kernels" and kf.name == "nv_noftz_math.py":
+                _audit_nv_noftz_math_ast(src)
+                continue
+            tree = ast.parse(src, filename=str(kf.relative_to(REPO_ROOT)))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute):
+                    assert node.attr not in ("inline_asm_elementwise", "gdc_wait"), kf.name
+                if isinstance(node, ast.Name):
+                    assert node.id not in ("inline_asm_elementwise", "gdc_wait"), kf.name
+    for pyf in sorted(pkg_root.rglob("*.py")):
+        tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=str(pyf.relative_to(REPO_ROOT)))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute):
-                assert node.attr != "inline_asm_elementwise", kf.name
-            if isinstance(node, ast.Name):
-                assert node.id not in ("inline_asm_elementwise", "gdc_wait"), kf.name
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    assert node.args[1].value not in ("inline_asm_elementwise", "gdc_wait"), pyf.name
+
+
+_ALLOWED_NV_NOFTZ_PTX: dict[str, str] = {
+    "div.rn.f32 $0, $1, $2;": "=f,f,f",
+    "sqrt.rn.f32 $0, $1;": "=f,f",
+    "cvt.rmi.f32.f32 $0, $1;": "=f,f",
+    "cvt.rpi.f32.f32 $0, $1;": "=f,f",
+}
+
+
+def _audit_nv_noftz_math_ast(source: str) -> None:
+    import ast
+    import re
+
+    assert len(source.splitlines()) <= 60, f"nv_noftz_math.py exceeded 60 LOC: {len(source.splitlines())}"
+    tree = ast.parse(source, filename="nv_noftz_math.py")
+    bad_approx_ftz = re.compile(r"\.(approx|ftz)\b")
+    bad_ops = re.compile(
+        r"\b(bar|membar|fence|ld\.|st\.|atom|red\.|shfl|vote|griddepcontrol|mma|wgmma|cp\.async)\b"
+    )
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    asm_calls: list[ast.Call] = []
+    seen_templates: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            assert node.attr != "gdc_wait", "gdc_wait forbidden in nv_noftz_math.py"
+        if isinstance(node, ast.Name):
+            assert node.id != "gdc_wait", "gdc_wait forbidden in nv_noftz_math.py"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                assert node.args[1].value not in ("inline_asm_elementwise", "gdc_wait")
+        if isinstance(node, ast.Call):
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            if fn_name == "inline_asm_elementwise":
+                asm_calls.append(node)
+    assert len(asm_calls) == 4, f"Expected exactly 4 inline_asm_elementwise calls, got {len(asm_calls)}"
+    for call in asm_calls:
+        kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+        asm_node = call.args[0] if len(call.args) >= 1 else kw.get("asm")
+        assert isinstance(asm_node, ast.Constant) and isinstance(asm_node.value, str), "asm must be literal str"
+        tmpl = asm_node.value
+        assert bad_approx_ftz.search(tmpl) is None, f"Forbidden .approx/.ftz in {tmpl!r}"
+        assert bad_ops.search(tmpl) is None, f"Forbidden side-effect op in {tmpl!r}"
+        assert tmpl in _ALLOWED_NV_NOFTZ_PTX, f"Unauthorized PTX template: {tmpl!r}"
+        seen_templates.add(tmpl)
+        cst_node = call.args[1] if len(call.args) >= 2 else kw.get("constraints")
+        assert isinstance(cst_node, ast.Constant) and isinstance(cst_node.value, str), "constraints must be literal str"
+        assert cst_node.value == _ALLOWED_NV_NOFTZ_PTX[tmpl], f"Constraint mismatch for {tmpl!r}: {cst_node.value!r}"
+        pure_node = kw.get("is_pure")
+        pack_node = kw.get("pack")
+        assert isinstance(pure_node, ast.Constant) and pure_node.value is True, "is_pure=True required"
+        assert isinstance(pack_node, ast.Constant) and pack_node.value == 1 and not isinstance(pack_node.value, bool), "pack=1 required"
+        in_gate = False
+        in_default_false_fn = False
+        cur: ast.AST = call
+        while cur in parents:
+            par = parents[cur]
+            if isinstance(par, ast.If) and isinstance(par.test, ast.Name) and par.test.id == "NV_NOFTZ_PTX":
+                if any(cur is stmt or cur in ast.walk(stmt) for stmt in par.body):
+                    in_gate = True
+            if isinstance(par, ast.FunctionDef):
+                all_args = list(par.args.args) + list(par.args.kwonlyargs)
+                defaults = [None] * (len(par.args.args) - len(par.args.defaults)) + list(par.args.defaults)
+                kw_defaults = list(par.args.kw_defaults)
+                for a, d in zip(all_args, defaults + kw_defaults, strict=True):
+                    if a.arg == "NV_NOFTZ_PTX" and isinstance(d, ast.Constant) and d.value is False:
+                        in_default_false_fn = True
+            cur = par
+        assert in_gate, f"inline_asm_elementwise({tmpl!r}) missing `if NV_NOFTZ_PTX:` gate"
+        assert in_default_false_fn, f"inline_asm_elementwise({tmpl!r}) missing NV_NOFTZ_PTX default False param"
+    assert seen_templates == set(_ALLOWED_NV_NOFTZ_PTX), f"Template coverage mismatch: {seen_templates}"
+
+
+def test_nv_noftz_math_ast_guard_rejects_violations() -> None:
+    base = (REPO_ROOT / "src" / "zipsr_adamw" / "kernels" / "nv_noftz_math.py").read_text(encoding="utf-8")
+    _audit_nv_noftz_math_ast(base)
+    bad_cases = [
+        ("ftz", base.replace("div.rn.f32 $0, $1, $2;", "div.rn.ftz.f32 $0, $1, $2;")),
+        ("approx", base.replace("sqrt.rn.f32 $0, $1;", "sqrt.approx.f32 $0, $1;")),
+        ("bar_sync", base.replace("cvt.rpi.f32.f32 $0, $1;", "bar.sync 0;")),
+        ("fstring", base.replace('"div.rn.f32 $0, $1, $2;"', 'f"div.rn.f32 $0, $1, $2;"')),
+        ("impure", base.replace("is_pure=True", "is_pure=False", 1)),
+        ("no_gate", base.replace("    if NV_NOFTZ_PTX:\n        a_b, b_b =", "    if True:\n        a_b, b_b =")),
+    ]
+    rejected = 0
+    for label, mutant in bad_cases:
+        with pytest.raises(AssertionError):
+            _audit_nv_noftz_math_ast(mutant)
+        rejected += 1
+        assert label != ""
+    assert rejected == 6
+
+
+def test_nv_noftz_dual_tier_routing_and_hip_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from zipsr_adamw.kernels import backend
+
+    class _NoReflectOpts:
+        pass
+
+    class _WithReflectOpts:
+        enable_reflect_ftz: bool = True
+
+    fake_mod = types.ModuleType("triton.backends.nvidia.compiler")
+    saved_hip = getattr(torch.version, "hip", None)
+    saved_mod = sys.modules.get("triton.backends.nvidia.compiler")
+    saved_cache = dict(backend._BACKEND_PROFILE_CACHE)
+    try:
+        # Tier 1: non-HIP CUDA with Triton >= 3.8 exposing enable_reflect_ftz
+        monkeypatch.delenv("ZIPSR_NV_NOFTZ_PTX", raising=False)
+        torch.version.hip = None
+        fake_mod.CUDAOptions = _WithReflectOpts  # type: ignore[attr-defined]
+        sys.modules["triton.backends.nvidia.compiler"] = fake_mod
+        assert backend.supports_cuda_reflect_ftz(available=True) is True
+        assert backend.should_disable_reflect_ftz("cuda", available=True) is True
+        assert backend.needs_nv_noftz_ptx("cuda", available=True) is False
+        assert backend.cuda_noftz_launch_kw("cuda", available=True) == {"enable_reflect_ftz": False}
+        assert backend.triton_launch_kwargs("cuda", available=True)["enable_reflect_ftz"] is False
+        monkeypatch.setenv("ZIPSR_NV_NOFTZ_PTX", "1")
+        assert backend.needs_nv_noftz_ptx("cuda", available=True) is True
+        monkeypatch.setenv("ZIPSR_NV_NOFTZ_PTX", "0")
+        assert backend.needs_nv_noftz_ptx("cuda", available=True) is False
+
+        # Tier 2: non-HIP CUDA with Triton < 3.8 lacking enable_reflect_ftz
+        monkeypatch.delenv("ZIPSR_NV_NOFTZ_PTX", raising=False)
+        fake_mod.CUDAOptions = _NoReflectOpts  # type: ignore[attr-defined]
+        assert backend.supports_cuda_reflect_ftz(available=True) is False
+        assert backend.should_disable_reflect_ftz("cuda", available=True) is False
+        assert backend.needs_nv_noftz_ptx("cuda", available=True) is True
+        assert backend.cuda_noftz_launch_kw("cuda", available=True) == {}
+        assert "enable_reflect_ftz" not in backend.triton_launch_kwargs("cuda", available=True)
+        monkeypatch.setenv("ZIPSR_NV_NOFTZ_PTX", "0")
+        assert backend.needs_nv_noftz_ptx("cuda", available=True) is False
+
+        # ROCm/HIP hard isolation: ALWAYS False even when ZIPSR_NV_NOFTZ_PTX=1
+        torch.version.hip = "6.4.43484"
+        fake_mod.CUDAOptions = _WithReflectOpts  # type: ignore[attr-defined]
+        monkeypatch.setenv("ZIPSR_NV_NOFTZ_PTX", "1")
+        assert backend.supports_cuda_reflect_ftz(available=True) is False
+        assert backend.should_disable_reflect_ftz("cuda", available=True) is False
+        assert backend.needs_nv_noftz_ptx("cuda", available=True) is False
+        assert backend.cuda_noftz_launch_kw("cuda", available=True) == {}
+        assert "enable_reflect_ftz" not in backend.triton_launch_kwargs("cuda", available=True)
+
+        # CPU backend hard isolation
+        torch.version.hip = None
+        assert backend.should_disable_reflect_ftz("cpu", available=True) is False
+        assert backend.needs_nv_noftz_ptx("cpu", available=True) is False
+        assert backend.cuda_noftz_launch_kw("cpu", available=True) == {}
+        assert "enable_reflect_ftz" not in backend.triton_launch_kwargs("cpu", available=True)
+    finally:
+        torch.version.hip = saved_hip
+        if saved_mod is None:
+            sys.modules.pop("triton.backends.nvidia.compiler", None)
+        else:
+            sys.modules["triton.backends.nvidia.compiler"] = saved_mod
+        backend._BACKEND_PROFILE_CACHE.clear()
+        backend._BACKEND_PROFILE_CACHE.update(saved_cache)
 
 @pytest.mark.parametrize(
     ("arch", "family", "num_warps", "bpp", "bpp_mt"),

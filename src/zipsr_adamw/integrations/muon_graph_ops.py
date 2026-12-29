@@ -84,6 +84,7 @@ def launch_prepare_triton_kernel(
     is_first: bool,
     is_e8m0: bool,
     block_c: int,
+    nv_noftz_ptx: bool = False,
 ) -> None:
     """Graph-safe Triton launch helper for INT8 Muon momentum prepare (zero `.item()`)."""
     rows, cols = int(g.shape[0]), int(g.shape[1])
@@ -93,7 +94,7 @@ def launch_prepare_triton_kernel(
         g, m_q, m_scale, out_bf16, rows, cols, n_blk,
         float(beta), 1.0 - float(beta),
         IS_FIRST=bool(is_first), NESTEROV=bool(nesterov),
-        IS_E8M0=bool(is_e8m0), BLOCK_C=block_c, **lk,
+        IS_E8M0=bool(is_e8m0), BLOCK_C=block_c, NV_NOFTZ_PTX=bool(nv_noftz_ptx), **lk,
     )
 
 

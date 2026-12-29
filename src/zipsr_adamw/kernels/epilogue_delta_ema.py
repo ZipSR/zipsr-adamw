@@ -26,7 +26,9 @@ from .backend import (
     WEIGHT_MODE_BF16_SR_NOECO,
     advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
+    cuda_noftz_launch_kw,
     extract_and_validate_4bit_state,
+    needs_nv_noftz_ptx,
     normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
@@ -393,7 +395,7 @@ def launch_zipsr_delta_epilogue_step(
             IN_PLACE_DONATED=bool(in_place_donated),
             SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
             HAS_DIRTY_BITMAP=(dirty_bitmap is not None),
-            dirty_bitmap_ptr=delta_desc, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkw,
+            dirty_bitmap_ptr=delta_desc, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lkw,
         )  # fmt: skip
     return "triton"
 def launch_zipsr_multitensor_delta_epilogue_step(
@@ -467,7 +469,7 @@ def launch_zipsr_multitensor_delta_epilogue_step(
             bucket["step_ptrs"], n_t, lr_dev, lr_val, float(beta1), float(beta2), cap_sc_ptr,
             LR_FROM_PTR=lr_is_t, BLOCK=128,
             delta_counters_ptr=delta_buffers.counters_i32 if fuse_reset else None,
-            RESET_DELTA_COUNTERS=fuse_reset,
+            RESET_DELTA_COUNTERS=fuse_reset, NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev), **cuda_noftz_launch_kw(dev),
         )  # fmt: skip
         inv_bc1, bc1, inv_sbc2, eff_lr_f = 1.0, 1.0, 1.0, 0.0
     else:
@@ -494,7 +496,7 @@ def launch_zipsr_multitensor_delta_epilogue_step(
             delta_cursors_ptr=delta_buffers.cursors_i32, delta_ovfs_ptr=delta_buffers.overflows_i32,
             delta_slab_offs_ptr=delta_buffers.slab_offsets_i64, delta_caps_ptr=delta_buffers.caps_i64,
             DELTA_MODE=int(delta_mode), CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-            HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkw,
+            HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lkw,
         )  # fmt: skip
     return "triton"
 register_delta_epilogue_launcher(launch_zipsr_delta_epilogue_step)

@@ -11,6 +11,7 @@ Every addressing shell (`Single`, `MultiTensor`, `MoE3D`, and `MXFP8Dual`) invok
 from __future__ import annotations
 
 from ..backend import _triton_jit, tl
+from ..nv_noftz_math import nv_div_rn, nv_floor
 
 
 @_triton_jit
@@ -77,12 +78,12 @@ def _fp32_to_bf16_sr_u16_triton(x_f32, r16_u32):
     u_sel = tl.where(is_nan, tl.full((), 0x7FC00000, dtype=tl.uint32), tl.where(is_special, u, u_added))  # fmt: skip
     return (u_sel >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
 @_triton_jit
-def _pack_kahan_i8_rtn_triton(res_f32, half_ulp):
+def _pack_kahan_i8_rtn_triton(res_f32, half_ulp, NV_NOFTZ_PTX: tl.constexpr = False):
     valid = half_ulp > 0.0
     safe_hu = tl.where(valid, half_ulp, 1.0)
-    q_raw = tl.where(valid, tl.div_rn(res_f32, safe_hu) * 127.0, 0.0)
+    q_raw = tl.where(valid, nv_div_rn(res_f32, safe_hu, NV_NOFTZ_PTX) * 127.0, 0.0)
     q_raw = tl.minimum(tl.maximum(q_raw, -127.0), 127.0)
-    q_int = tl.minimum(tl.maximum(tl.floor(q_raw + 0.5), -127.0), 127.0)
+    q_int = tl.minimum(tl.maximum(nv_floor(q_raw + 0.5, NV_NOFTZ_PTX), -127.0), 127.0)
     return q_int.to(tl.int8)
 @_triton_jit
 def _dequant_lut16_reg(
@@ -169,20 +170,20 @@ def _quant_dynsigned_rtn_reg_mul(val, inv_s):
         0.019, 0.055, 0.145, 0.325, 0.55, 0.775, 0.94375, STRICT_GT=False,
     ).to(tl.uint8)  # fmt: skip
 @_triton_jit
-def _quant_sr_finish(y, lo, lo_val, hi_val, u_rand):
+def _quant_sr_finish(y, lo, lo_val, hi_val, u_rand, NV_NOFTZ_PTX: tl.constexpr = False):
     span = tl.maximum(hi_val - lo_val, 1e-30)
-    prob_hi = tl.minimum(tl.maximum(tl.div_rn(y - lo_val, span), 0.0), 1.0)
+    prob_hi = tl.minimum(tl.maximum(nv_div_rn(y - lo_val, span, NV_NOFTZ_PTX), 0.0), 1.0)
     return tl.where(u_rand < prob_hi, lo + 1, lo).to(tl.uint8) & 0x0F
 @_triton_jit
-def _quant_nf4_sr_reg_mul(val, inv_s, u_rand):
+def _quant_nf4_sr_reg_mul(val, inv_s, u_rand, NV_NOFTZ_PTX: tl.constexpr = False):
     y = tl.minimum(tl.maximum(val * inv_s, -1.0), 1.0)
     lo = _bucket15_tree(
         y, -0.6961928, -0.5250731, -0.3949175, -0.2844414, -0.1847734, -0.09105, 0.0, 0.0795803,
         0.1609302, 0.2461123, 0.3379152, 0.4407098, 0.562617, 0.7229568, 1.0, STRICT_GT=True,
     )  # fmt: skip
-    return _quant_sr_finish(y, lo, _dequant_nf4_reg(lo), _dequant_nf4_reg(lo + 1), u_rand)
+    return _quant_sr_finish(y, lo, _dequant_nf4_reg(lo), _dequant_nf4_reg(lo + 1), u_rand, NV_NOFTZ_PTX)
 @_triton_jit
-def _quant_nf4_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD: tl.constexpr):
+def _quant_nf4_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD: tl.constexpr, NV_NOFTZ_PTX: tl.constexpr = False):
     y = tl.minimum(tl.maximum(val * inv_s, -1.0), 1.0)
     lo = _bucket15_tree(
         y, -0.6961928, -0.5250731, -0.3949175, -0.2844414, -0.1847734, -0.09105, 0.0, 0.0795803,
@@ -193,19 +194,20 @@ def _quant_nf4_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD: tl.c
         tl.load(packed_tbl_ptr + lo, cache_modifier=LUT_CACHE_MOD),
         tl.load(packed_tbl_ptr + lo + 1, cache_modifier=LUT_CACHE_MOD),
         u_rand,
+        NV_NOFTZ_PTX,
     )  # fmt: skip
 @_triton_jit
-def _quant_dynsigned_sr_reg_mul(val, inv_s, u_rand):
+def _quant_dynsigned_sr_reg_mul(val, inv_s, u_rand, NV_NOFTZ_PTX: tl.constexpr = False):
     y = tl.minimum(tl.maximum(val * inv_s, -1.0), 1.0)
     lo = _bucket15_tree(
         y, -0.6625, -0.4375, -0.2125, -0.0775, -0.0325, -0.0055, 0.0, 0.0055,
         0.0325, 0.0775, 0.2125, 0.4375, 0.6625, 0.8875, 1.0, STRICT_GT=True,
     )  # fmt: skip
     return _quant_sr_finish(
-        y, lo, _dequant_dynsigned_reg(lo), _dequant_dynsigned_reg(lo + 1), u_rand
+        y, lo, _dequant_dynsigned_reg(lo), _dequant_dynsigned_reg(lo + 1), u_rand, NV_NOFTZ_PTX
     )
 @_triton_jit
-def _quant_dynsigned_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD: tl.constexpr):
+def _quant_dynsigned_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD: tl.constexpr, NV_NOFTZ_PTX: tl.constexpr = False):
     y = tl.minimum(tl.maximum(val * inv_s, -1.0), 1.0)
     lo = _bucket15_tree(
         y, -0.6625, -0.4375, -0.2125, -0.0775, -0.0325, -0.0055, 0.0, 0.0055,
@@ -216,6 +218,7 @@ def _quant_dynsigned_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD
         tl.load(packed_tbl_ptr + lo, cache_modifier=LUT_CACHE_MOD),
         tl.load(packed_tbl_ptr + lo + 1, cache_modifier=LUT_CACHE_MOD),
         u_rand,
+        NV_NOFTZ_PTX,
     )  # fmt: skip
 @_triton_jit
 def _dyn4_finish(
@@ -279,11 +282,11 @@ FP8_SUBMODE_FP8_ROWWISE: int = 1
 FP8_SUBMODE_FP8_TENSORWISE: int = 2
 FP8_SUBMODE_MXFP8_DUAL_ROW: int = 3
 @_triton_jit
-def _f32_to_e8m0_rceil_triton(amax):
+def _f32_to_e8m0_rceil_triton(amax, NV_NOFTZ_PTX: tl.constexpr = False):
     """Exact bit-level round-up UE8M0 conversion matching `f32_to_e8m0_rceil_ref`."""
     is_special_zero = (amax != amax) | (amax <= 0.0)
     is_pos_inf = amax == float("inf")
-    ratio = tl.where(is_special_zero | is_pos_inf, 1.0, tl.div_rn(amax, 448.0))
+    ratio = tl.where(is_special_zero | is_pos_inf, 1.0, nv_div_rn(amax, 448.0, NV_NOFTZ_PTX))
     u = ratio.to(tl.uint32, bitcast=True)
     exp_bits = (u >> 23) & 0xFF
     mant = u & 0x7FFFFF
@@ -302,14 +305,14 @@ def _swizzle_32_4_4_idx(row, col, ncb):
     r128 = r64 % 128
     return (((r64 // 128) * n64 + (c64 // 4)) * 32 + (r128 % 32)) * 16 + ((r128 // 32) * 4 + (c64 % 4))  # fmt: skip
 @_triton_jit
-def _pack_kahan_i8_sr_triton(res_f32, half_ulp, r16_u32):
+def _pack_kahan_i8_sr_triton(res_f32, half_ulp, r16_u32, NV_NOFTZ_PTX: tl.constexpr = False):
     """Unbiased stochastic rounding of sub-ULP residual into signed INT8 `[-127, 127]`."""
     valid = half_ulp > 0.0
     safe_hu = tl.where(valid, half_ulp, 1.0)
-    q_raw = tl.where(valid, tl.div_rn(res_f32, safe_hu) * 127.0, 0.0)
+    q_raw = tl.where(valid, nv_div_rn(res_f32, safe_hu, NV_NOFTZ_PTX) * 127.0, 0.0)
     q_raw = tl.minimum(tl.maximum(q_raw, -127.0), 127.0)
     u_f = r16_u32.to(tl.float32) * 1.52587890625e-05
-    q_fl = tl.floor(q_raw)
+    q_fl = nv_floor(q_raw, NV_NOFTZ_PTX)
     q_sr = tl.where(u_f < (q_raw - q_fl), q_fl + 1.0, q_fl)
     return tl.minimum(tl.maximum(q_sr, -127.0), 127.0).to(tl.int8)
 @_triton_jit
@@ -322,6 +325,7 @@ def _emit_target_ema_block(
     tau_f,
     one_m_tau_f,
     TARGET_MODE: tl.constexpr,
+    NV_NOFTZ_PTX: tl.constexpr = False,
 ):
     t_prev = tl.load(tgt_blk + offs_128).to(tl.float32)
     if TARGET_MODE == 1:
@@ -331,7 +335,7 @@ def _emit_target_ema_block(
         t_new = t_ideal.to(tl.bfloat16)
         t_new_f32 = t_new.to(tl.float32)
         tk_new = _pack_kahan_i8_sr_triton(
-            t_ideal - t_new_f32, _bf16_half_ulp_f32(t_new_f32), r16_tgt
+            t_ideal - t_new_f32, _bf16_half_ulp_f32(t_new_f32), r16_tgt, NV_NOFTZ_PTX
         )
         tl.store(tgt_blk + offs_128, t_new.to(tgt_blk.dtype.element_ty))
         tl.store(tk_blk + offs_128, tk_new)

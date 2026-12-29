@@ -19,7 +19,8 @@ from ..core.primitives import (
     is_xla_device,
     to_signed_i64,
 )
-from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton, triton_launch_kwargs
+from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, needs_nv_noftz_ptx, tl, triton, triton_launch_kwargs
+from ..kernels.nv_noftz_math import nv_div_rn, nv_floor
 from ..kernels.shells import _register_triton_or_custom_op
 from .muon_graph_ops import (
     build_wb_delta_kwargs as _build_wb_delta_kwargs,
@@ -159,6 +160,7 @@ def _muon_int8_momentum_prepare_kernel(
     NESTEROV: tl.constexpr,
     IS_E8M0: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    NV_NOFTZ_PTX: tl.constexpr = False,
 ):
     r = tl.program_id(0).to(tl.int64)
     bc = tl.program_id(1).to(tl.int64)
@@ -200,7 +202,7 @@ def _muon_int8_momentum_prepare_kernel(
     is_zero = amax == 0.0
     if IS_E8M0:
         is_ftz_zero = amax <= (127.0 * 5.877471754111438e-39)
-        raw_s = tl.div_rn(amax, 127.0)
+        raw_s = nv_div_rn(amax, 127.0, NV_NOFTZ_PTX)
         safe_s = tl.where(is_zero | is_ftz_zero, 1.0, raw_s)
         u_s = safe_s.to(tl.uint32, bitcast=True)
         exp_bits = (u_s >> 23) & 0xFF
@@ -220,14 +222,14 @@ def _muon_int8_momentum_prepare_kernel(
         )
         tl.store(ms_ptr + s_idx, exp_i.to(tl.uint8), mask=(r < rows_64) & (bc < n_blk_64))
         # Avoid dividing by subnormal 2^-127 under FTZ: multiply by normal 2^127 (0x7f000000).
-        raw_scaled = tl.where(exp_i == 0, m_new * 1.7014118346046923e38, tl.div_rn(m_new, s_safe))
+        raw_scaled = tl.where(exp_i == 0, m_new * 1.7014118346046923e38, nv_div_rn(m_new, s_safe, NV_NOFTZ_PTX))
     else:
-        s_eff = tl.where(is_zero, 1.0, tl.maximum(tl.div_rn(amax, 127.0), 1e-30))
+        s_eff = tl.where(is_zero, 1.0, tl.maximum(nv_div_rn(amax, 127.0, NV_NOFTZ_PTX), 1e-30))
         tl.store(ms_ptr + s_idx, s_eff.to(tl.float32), mask=(r < rows_64) & (bc < n_blk_64))
-        raw_scaled = tl.div_rn(m_new, s_eff)
+        raw_scaled = nv_div_rn(m_new, s_eff, NV_NOFTZ_PTX)
     scaled = tl.minimum(tl.maximum(raw_scaled, -127.0), 127.0)
     # Cross-backend pure-Triton IEEE-754 ties-to-even rint (avoids absent tl.math.rint & CUDA-only libdevice.rint).
-    f_val = tl.floor(scaled)
+    f_val = nv_floor(scaled, NV_NOFTZ_PTX)
     diff = scaled - f_val
     is_odd = (f_val.to(tl.int32) & 1) != 0
     r_val = tl.where((diff > 0.5) | ((diff == 0.5) & is_odd), f_val + 1.0, f_val)
@@ -370,6 +372,7 @@ def _muon_prepare_triton_op_impl(
     launch_prepare_triton_kernel(
         _muon_int8_momentum_prepare_kernel, g, m_q, m_scale, out_bf16,
         beta, nesterov, is_first, is_e8m0, MUON_INT8_BLOCK_SIZE,
+        nv_noftz_ptx=needs_nv_noftz_ptx(g.device),
     )
 
 

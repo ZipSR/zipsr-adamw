@@ -5,6 +5,7 @@ Bit-exact with `step_device._zipsr_adamw_block_step_device` for `EPILOGUE in {0,
 from __future__ import annotations
 
 from ..backend import _triton_jit, tl
+from ..nv_noftz_math import nv_div_rn, nv_sqrt_rn
 from .quant_helpers import (
     _bf16_half_ulp_f32,
     _dequant_dyn4_reg,
@@ -52,6 +53,7 @@ def _write_weight_2d(
     p_ptr, kahan_ptr, w, g, m_new, upd, den, u0, e_o, m128,
     eff_lr_f, decay_f, bc1_f, inv_lr_f, eco_gain_f, eco_cap_f, nonzero_lr,
     WEIGHT_MODE: tl.constexpr, TILE_ROWS: tl.constexpr,
+    NV_NOFTZ_PTX: tl.constexpr = False,
 ):
     m_store = m_new
     if WEIGHT_MODE == 0:
@@ -73,7 +75,7 @@ def _write_weight_2d(
         wi = tl.fma(tl.where(nonzero_lr, -eff_lr_f, 0.0), upd, wd)
         wn = wi.to(tl.bfloat16)
         wn_f = wn.to(tl.float32)
-        kn = _pack_kahan_i8_rtn_triton(wi - wn_f, _bf16_half_ulp_f32(wn_f))
+        kn = _pack_kahan_i8_rtn_triton(wi - wn_f, _bf16_half_ulp_f32(wn_f), NV_NOFTZ_PTX)
         sk = (eff_lr_f == 0.0) & (decay_f == 1.0)
         ws = tl.where(sk, w.to(tl.bfloat16), wn)
         ks = tl.where(sk, kp, kn)
@@ -102,6 +104,7 @@ def _zipsr_adamw_tile2d_step_device(
     LUT_CACHE_MOD: tl.constexpr, EPILOGUE: tl.constexpr = 0,
     IS_FIRST_STATIC: tl.constexpr = False, CAPTURED_TENSORS: tl.constexpr = False,
     M_CODEBOOK: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
+    NV_NOFTZ_PTX: tl.constexpr = False,
 ):
     """Process `TILE_ROWS` independent 128-elem blocks in parallel (1 warp per block)."""
     tl.static_assert(EPILOGUE == 0 or EPILOGUE == 3, "tile2d supports EPILOGUE in {0, 3}")
@@ -140,13 +143,13 @@ def _zipsr_adamw_tile2d_step_device(
         vp = tl.where(is_first_rt, zr, vd) if CAPTURED_TENSORS else vd
     m_new = b1_f * mp + one_m_b1 * g
     v_pos = tl.maximum(b2_f * vp + one_m_b2 * (g * g), 0.0)
-    sqrt_v = tl.sqrt_rn(v_pos) * inv_sbc2_f
+    sqrt_v = nv_sqrt_rn(v_pos, NV_NOFTZ_PTX) * inv_sbc2_f
     den = sqrt_v + eps_f
-    inv_den = tl.div_rn(1.0, den)
+    inv_den = nv_div_rn(1.0, den, NV_NOFTZ_PTX)
     upd = (m_new * inv_bc1_f) * inv_den
     if USE_CAUTIOUS:
         cm = tl.where((m_new * g) > 0.0, 1.0, 0.0)
-        cs = tl.div_rn(128.0, tl.maximum(tl.sum(cm, axis=1, keep_dims=True), 1.0))
+        cs = nv_div_rn(128.0, tl.maximum(tl.sum(cm, axis=1, keep_dims=True), 1.0), NV_NOFTZ_PTX)
         if CAUTIOUS_MAX_SCALE > 0.0:
             cs = tl.minimum(cs, CAUTIOUS_MAX_SCALE)
         upd = upd * cm * cs
@@ -160,16 +163,16 @@ def _zipsr_adamw_tile2d_step_device(
     w_post, m_store = _write_weight_2d(
         p_ptr, kahan_ptr, w, g, m_new, upd, den, u0, e_o, m128,
         eff_lr_f, decay_f, bc1_f, inv_lr_f, eco_gain_f, eco_cap_f, nonzero_lr,
-        WEIGHT_MODE, TILE_ROWS,
+        WEIGHT_MODE, TILE_ROWS, NV_NOFTZ_PTX,
     )
     m_abs_max = tl.max(tl.abs(m_store), axis=1, keep_dims=True)
     v_abs_max = tl.max(v_pos, axis=1, keep_dims=True)
     m_sc = tl.minimum(tl.maximum(m_abs_max, 1e-12), 3.4028234663852886e38)
     v_sc = tl.minimum(tl.maximum(v_abs_max, 1e-12), 3.4028234663852886e38)
-    inv_ms = tl.div_rn(1.0, m_sc)
-    inv_vs = tl.div_rn(1.0, v_sc)
-    ss = tl.sqrt_rn(v_sc) * inv_sbc2_f
-    inv_ss = tl.div_rn(1.0, tl.maximum(ss, 1e-30))
+    inv_ms = nv_div_rn(1.0, m_sc, NV_NOFTZ_PTX)
+    inv_vs = nv_div_rn(1.0, v_sc, NV_NOFTZ_PTX)
+    ss = nv_sqrt_rn(v_sc, NV_NOFTZ_PTX) * inv_sbc2_f
+    inv_ss = nv_div_rn(1.0, tl.maximum(ss, 1e-30), NV_NOFTZ_PTX)
     if M_STOCHASTIC:
         u3 = r3.to(tl.uint32, bitcast=True)
         sc_u = 1.52587890625e-05
@@ -178,15 +181,15 @@ def _zipsr_adamw_tile2d_step_device(
         um = tl.reshape(tl.join(um_lo, um_hi), (TILE_ROWS, 128))
         if M_CODEBOOK == 1:
             q_m = (
-                _quant_dynsigned_sr_l1_mul(m_store, inv_ms, um, packed_tbl_ptr, LUT_CACHE_MOD)
+                _quant_dynsigned_sr_l1_mul(m_store, inv_ms, um, packed_tbl_ptr, LUT_CACHE_MOD, NV_NOFTZ_PTX)
                 if USE_L1_LUT
-                else _quant_dynsigned_sr_reg_mul(m_store, inv_ms, um)
+                else _quant_dynsigned_sr_reg_mul(m_store, inv_ms, um, NV_NOFTZ_PTX)
             )
         else:
             q_m = (
-                _quant_nf4_sr_l1_mul(m_store, inv_ms, um, packed_tbl_ptr, LUT_CACHE_MOD)
+                _quant_nf4_sr_l1_mul(m_store, inv_ms, um, packed_tbl_ptr, LUT_CACHE_MOD, NV_NOFTZ_PTX)
                 if USE_L1_LUT
-                else _quant_nf4_sr_reg_mul(m_store, inv_ms, um)
+                else _quant_nf4_sr_reg_mul(m_store, inv_ms, um, NV_NOFTZ_PTX)
             )
     else:
         q_m = (
@@ -233,7 +236,7 @@ def _zipsr_adamw_tile2d_step_device(
         )
         rf = row_mask.to(tl.float32)
         m_sub = tl.sum(tl.sum((adw < hu).to(tl.float32), axis=1) * rf, axis=0)
-        rho_r = tl.where(hu > 0.0, tl.minimum(adw / sulp, 1.0e6), 0.0)
+        rho_r = tl.where(hu > 0.0, tl.minimum(nv_div_rn(adw, sulp, NV_NOFTZ_PTX), 1.0e6), 0.0)
         m_rho = tl.sum(tl.sum(rho_r, axis=1) * rf, axis=0)
         caut_r = tl.sum(cm, axis=1) if USE_CAUTIOUS else tl.full([TILE_ROWS], 128.0, dtype=tl.float32)
         m_caut = tl.sum(caut_r * rf, axis=0)

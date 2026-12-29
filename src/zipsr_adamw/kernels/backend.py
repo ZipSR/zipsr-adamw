@@ -352,15 +352,25 @@ def triton_launch_kwargs(
                     UserWarning,
                     stacklevel=2,
                 )
-    if (
-        launch_pdl
-        and not is_hip
-        and dev.type == "cuda"
-        and is_triton_pdl_safe(dev, num_stages=eff_stages, has_gdc_pair=has_gdc_pair)
-        and _supports_cuda_launch_kwarg("launch_pdl", available=available)
-    ):
+    if launch_pdl and not is_hip and dev.type == "cuda" and is_triton_pdl_safe(dev, num_stages=eff_stages, has_gdc_pair=has_gdc_pair) and _supports_cuda_launch_kwarg("launch_pdl", available=available):  # fmt: skip
         kwargs["launch_pdl"] = True
+    if should_disable_reflect_ftz(dev, available=available):
+        kwargs["enable_reflect_ftz"] = False
     return kwargs
+def supports_cuda_reflect_ftz(*, available: bool | None = None) -> bool:
+    """True iff CUDA Triton exposes `CUDAOptions.enable_reflect_ftz` (Triton >= 3.8)."""
+    return _supports_cuda_launch_kwarg("enable_reflect_ftz", available=available)
+def should_disable_reflect_ftz(device: torch.device | str, *, available: bool | None = None) -> bool:
+    """Tier-1 gate: `enable_reflect_ftz=False` strictly on non-HIP CUDA with Triton >= 3.8."""
+    return torch.device(device).type == "cuda" and getattr(torch.version, "hip", None) is None and supports_cuda_reflect_ftz(available=available)  # fmt: skip
+def cuda_noftz_launch_kw(device: torch.device | str, *, available: bool | None = None) -> dict[str, Any]:
+    """Minimal compiler-option dict for bare launchers."""
+    return {"enable_reflect_ftz": False} if should_disable_reflect_ftz(device, available=available) else {}
+def needs_nv_noftz_ptx(device: torch.device | str, *, available: bool | None = None) -> bool:
+    """Tier-2 gate: non-HIP CUDA without `enable_reflect_ftz`; HIP/non-CUDA hard-locked False."""
+    eff = TRITON_ZIPSR_AVAILABLE if available is None else bool(available)
+    raw = os.environ.get("ZIPSR_NV_NOFTZ_PTX", "").strip()
+    return (torch.device(device).type == "cuda" and getattr(torch.version, "hip", None) is None and eff) and ((raw == "1") if raw in ("0", "1") else (not supports_cuda_reflect_ftz(available=available)))  # fmt: skip
 def _supports_cuda_launch_kwarg(name: str, *, available: bool | None = None) -> bool:
     eff_avail = TRITON_ZIPSR_AVAILABLE if available is None else bool(available)
     if getattr(torch.version, "hip", None) is not None or not eff_avail:

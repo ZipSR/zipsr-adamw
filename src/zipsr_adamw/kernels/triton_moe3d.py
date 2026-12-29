@@ -42,6 +42,8 @@ from .backend import (
     WEIGHT_MODE_BF16_SR_NOECO,
     _triton_jit,
     build_zipsr_v3_l1_tables,
+    cuda_noftz_launch_kw,
+    needs_nv_noftz_ptx,
     normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
@@ -64,6 +66,7 @@ def _apply_lazy_wd_catchup_kernel(
     expert_numel,
     HAS_KAHAN: tl.constexpr,
     BLOCK: tl.constexpr = 256,
+    NV_NOFTZ_PTX: tl.constexpr = False,
 ):
     """Apply closed-form cold-expert weight decay catch-up only on active lagging experts."""
     e_id = tl.program_id(axis=0).to(tl.int64)
@@ -82,7 +85,7 @@ def _apply_lazy_wd_catchup_kernel(
         w_eff = (w + (k * 0.007874015718698502) * _bf16_half_ulp_f32(w)) * c
         w_bf = w_eff.to(tl.bfloat16)
         w_bf_f = w_bf.to(tl.float32)
-        k_new = _pack_kahan_i8_rtn_triton(w_eff - w_bf_f, _bf16_half_ulp_f32(w_bf_f))
+        k_new = _pack_kahan_i8_rtn_triton(w_eff - w_bf_f, _bf16_half_ulp_f32(w_bf_f), NV_NOFTZ_PTX)
         tl.store(p_ptr + base, w_bf.to(p_ptr.dtype.element_ty), mask=m)
         tl.store(kahan_ptr + base, k_new, mask=m)
     else:
@@ -93,7 +96,10 @@ def _apply_lazy_wd_catchup_impl(
 ) -> None:  # fmt: skip
     n_slots = int(p_2d.shape[0])
     _wrap_launch(_apply_lazy_wd_catchup_kernel)[(n_slots, triton.cdiv(expert_numel, 256))](
-        p_2d, kahan_arg, eff_mask, catchup_t, expert_numel, HAS_KAHAN=has_kahan, BLOCK=256
+        p_2d, kahan_arg, eff_mask, catchup_t, expert_numel,
+        HAS_KAHAN=has_kahan, BLOCK=256,
+        NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_2d.device),
+        **cuda_noftz_launch_kw(p_2d.device),
     )
 _LAZY_WD_OP_MODE: str = _register_triton_or_custom_op(
     [
@@ -418,6 +424,8 @@ def launch_zipsr_moe3d_step(
         PHILOX_ROUNDS=int(philox_rounds), LUT_CACHE_MOD=lut_mod,
         CAPTURED_TENSORS=False, EPILOGUE=ep_id, M_CODEBOOK=m_cb_id,
         CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+        NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev),
+        one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
         **lkwargs,
     )  # fmt: skip
     state["step"] = int(state.get("step", 0)) + 1

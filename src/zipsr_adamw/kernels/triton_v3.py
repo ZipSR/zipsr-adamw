@@ -30,6 +30,8 @@ from .backend import (
     _is_compiling,
     _triton_jit,
     build_zipsr_v3_l1_tables,
+    cuda_noftz_launch_kw,
+    needs_nv_noftz_ptx,
     normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
@@ -290,7 +292,7 @@ def launch_zipsr_single_step(
                 SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
                 HAS_DIRTY_BITMAP=(dirty_bitmap is not None), dirty_bitmap_ptr=bm_arg,
                 HAS_GLOBAL_BLOCK_OFFSET=(g_blk_off != 0), global_block_offset=g_blk_off,
-                HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkwargs,
+                HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_plain.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lkwargs,
             )  # fmt: skip
         return
     run_fn = (
@@ -399,7 +401,7 @@ def launch_zipsr_multitensor_step(
             lr_is_t, lr_dev, lr_val = True, lr.to(device=device, dtype=torch.float32).reshape(()), 0.0  # fmt: skip
         else:
             lr_is_t, lr_dev, lr_val = False, cap_sc_ptr, float(lr)
-        _zipsr_mt_cap_prep_kernel[(1,)](bucket["step_ptrs"], n_tensors, lr_dev, lr_val, float(beta1), float(beta2), cap_sc_ptr, LR_FROM_PTR=lr_is_t, BLOCK=128)  # fmt: skip
+        _zipsr_mt_cap_prep_kernel[(1,)](bucket["step_ptrs"], n_tensors, lr_dev, lr_val, float(beta1), float(beta2), cap_sc_ptr, LR_FROM_PTR=lr_is_t, BLOCK=128, NV_NOFTZ_PTX=needs_nv_noftz_ptx(device), **cuda_noftz_launch_kw(device))  # fmt: skip
         lr_s, step_s, ib1_s, bc1_s, ib2_s, eff_first = 0.0, 0, 1.0, 1.0, 1.0, False
     else:
         lr_s, step_s, ib1_s, bc1_s, ib2_s, eff_first = float(lr), int(step_counter), float(inv_bc1), float(bc1), float(inv_sqrt_bc2), bool(is_first_step)  # fmt: skip
@@ -421,5 +423,5 @@ def launch_zipsr_multitensor_step(
             LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
             CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
             CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-            TILE_ROWS=eff_tr, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkwargs,
+            TILE_ROWS=eff_tr, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lkwargs,
         )  # fmt: skip

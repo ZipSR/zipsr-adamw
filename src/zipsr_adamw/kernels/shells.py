@@ -10,7 +10,8 @@ from typing import Any
 import torch
 
 from ..quant import ADAMW4BIT_BLOCK_SIZE
-from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
+from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, needs_nv_noftz_ptx, should_disable_reflect_ftz, tl, triton  # fmt: skip
+from .nv_noftz_math import nv_div_rn
 from .rocm_launch import iter_rocm_cta_chunks
 from .shell_helpers import (
     _HAS_CUSTOM_OP,
@@ -18,6 +19,7 @@ from .shell_helpers import (
     _build_extra_launch_kw,
     _compute_bias_correction_rt,
     _flush_monitor_epilogue,
+    _resolve_one_m_betas,
     _validate_lr_and_scale,
     _wrap_launch,
     check_epilogue_supported,
@@ -56,7 +58,7 @@ def zipsr_single_shell_kernel(
     IN_PLACE_DONATED: tl.constexpr = True, SKIP_ZERO_DIRTY_STORE: tl.constexpr = False,
     HAS_DIRTY_BITMAP: tl.constexpr = False, dirty_bitmap_ptr=None,
     HAS_GLOBAL_BLOCK_OFFSET: tl.constexpr = False, global_block_offset=0,
-    HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0,
+    HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
 ):  # fmt: skip
     """1D/2D contiguous addressing shell supporting `EPILOGUE` in `{0..4}` and `TILE_ROWS` in `{1, 4, 8}`."""
     tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
@@ -65,11 +67,11 @@ def zipsr_single_shell_kernel(
     if not do_step:
         return
     b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
-    one_m_b1, one_m_b2 = 1.0 - b1_f, 1.0 - b2_f
+    one_m_b1, one_m_b2 = _resolve_one_m_betas(b1_f, b2_f, one_m_beta1, one_m_beta2)
     use_cap_step = CAPTURED_TENSORS or CAPTURED_STEP
     if use_cap_step:
         step_f = tl.load(step_ptr).to(tl.float32)
-        bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f)
+        bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f, NV_NOFTZ_PTX)
         is_first_rt, step_u64 = step_f <= 1.5, step_f.to(tl.uint64)
     else:
         inv_bc1_f, bc1_f, inv_sbc2_f, is_first_rt = inv_bc1.to(tl.float32), bc1.to(tl.float32), inv_sqrt_bc2.to(tl.float32), IS_FIRST_STEP  # fmt: skip
@@ -80,7 +82,7 @@ def zipsr_single_shell_kernel(
     else:
         tau_f, valid_tau, one_m_tau_f = tl.full((), 0.0, dtype=tl.float32), False, tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
     nonzero_lr, eps_f, decay_f = eff_lr_f != 0.0, eps.to(tl.float32), 1.0 - eff_lr_f * weight_decay.to(tl.float32)  # fmt: skip
-    eco_gain_f, eco_cap_f, inv_lr_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32), tl.div_rn(1.0, tl.maximum(eff_lr_f, 1e-8))  # fmt: skip
+    eco_gain_f, eco_cap_f, inv_lr_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32), nv_div_rn(1.0, tl.maximum(eff_lr_f, 1e-8), NV_NOFTZ_PTX)  # fmt: skip
     pid_64 = tl.zeros((), dtype=tl.int64) + tl.program_id(axis=0)
     if HAS_CTA_OFFSET:
         pid_64 = pid_64 + cta_offset
@@ -96,7 +98,7 @@ def zipsr_single_shell_kernel(
     seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64)
     if EPILOGUE == 1 and FP8_SUBMODE == 2:
         t_sc = tl.load(fp8_row_scale_ptr).to(tl.float32)
-        t_mul = tl.div_rn(1.0, tl.maximum(t_sc, 1e-30)) if SCALE_IS_INV else t_sc
+        t_mul = nv_div_rn(1.0, tl.maximum(t_sc, 1e-30), NV_NOFTZ_PTX) if SCALE_IS_INV else t_sc
     else:
         t_mul = tl.full((), 1.0, dtype=tl.float32)
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
@@ -114,7 +116,7 @@ def zipsr_single_shell_kernel(
                 WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
                 EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=use_cap_step,
-                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
@@ -148,7 +150,7 @@ def zipsr_single_shell_kernel(
                     IN_PLACE_DONATED=IN_PLACE_DONATED,
                     SKIP_ZERO_DIRTY_STORE=SKIP_ZERO_DIRTY_STORE,
                     HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=dirty_bitmap_ptr,
-                    USE_DELTA_DESC=(EPILOGUE == 4), delta_desc_ptr=delta_desc_ptr,
+                    USE_DELTA_DESC=(EPILOGUE == 4), delta_desc_ptr=delta_desc_ptr, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
                 )  # fmt: skip
                 if EPILOGUE == 3:
                     mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
@@ -156,12 +158,12 @@ def zipsr_single_shell_kernel(
     if EPILOGUE == 1 and FP8_SUBMODE == 2 and HAS_AMAX_OUT:
         tl.atomic_max(amax_out_ptr, cta_amax.to(tl.int32, bitcast=True))
     if EPILOGUE == 3:
-        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
+        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum, NV_NOFTZ_PTX)  # fmt: skip
 @_triton_jit
 def _zipsr_mt_cap_prep_kernel(
     step_ptrs_ptr, n_tensors, lr_ptr, lr_val, beta1, beta2, cap_scalars_ptr,
     LR_FROM_PTR: tl.constexpr = True, BLOCK: tl.constexpr = 128,
-    delta_counters_ptr=None, RESET_DELTA_COUNTERS: tl.constexpr = False,
+    delta_counters_ptr=None, RESET_DELTA_COUNTERS: tl.constexpr = False, NV_NOFTZ_PTX: tl.constexpr = False,
 ):  # fmt: skip
     """1-CTA prep kernel: validate lr, compute bias-correction, reset counters, advance `step_ptrs`."""
     flt_max_f: tl.constexpr = 3.4028234663852886e38
@@ -169,7 +171,7 @@ def _zipsr_mt_cap_prep_kernel(
     valid = (lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)
     s0_i64 = tl.load(step_ptrs_ptr)
     s_next = tl.load(s0_i64.to(tl.pointer_type(tl.float32))).to(tl.float32) + 1.0
-    bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(s_next, beta1.to(tl.float32), beta2.to(tl.float32))  # fmt: skip
+    bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(s_next, beta1.to(tl.float32), beta2.to(tl.float32), NV_NOFTZ_PTX)  # fmt: skip
     tl.store(cap_scalars_ptr + 0, tl.where(valid, lr_f, -1.0))
     tl.store(cap_scalars_ptr + 1, s_next)
     tl.store(cap_scalars_ptr + 2, inv_bc1_f)
@@ -207,7 +209,7 @@ def zipsr_multitensor_shell_kernel(
     DELTA_MODE: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
     TILE_ROWS: tl.constexpr = 1, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
-    dirty_bitmap_ptrs_ptr=None, HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0,
+    dirty_bitmap_ptrs_ptr=None, HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4` and `TILE_ROWS`)."""
     tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
@@ -253,11 +255,11 @@ def zipsr_multitensor_shell_kernel(
     seed_u64 = tl.load(seeds_ptr + t_idx).to(tl.int64).to(tl.uint64)
     weight_decay = tl.load(wds_ptr + t_idx)
     b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
-    one_m_b1, one_m_b2 = 1.0 - b1_f, 1.0 - b2_f
+    one_m_b1, one_m_b2 = _resolve_one_m_betas(b1_f, b2_f, one_m_beta1, one_m_beta2)
     nonzero_lr, eps_f = lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
-    inv_lr_f = tl.div_rn(1.0, tl.maximum(lr_f, 1e-8))
+    inv_lr_f = nv_div_rn(1.0, tl.maximum(lr_f, 1e-8), NV_NOFTZ_PTX)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
@@ -274,7 +276,7 @@ def zipsr_multitensor_shell_kernel(
                 WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
                 EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=CAPTURED_SCALARS,
-                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
@@ -318,13 +320,13 @@ def zipsr_multitensor_shell_kernel(
                     delta_ovf_ptr=d_ovf_ptr, delta_max_entries=d_max_e, DELTA_MODE=DELTA_MODE,
                     CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, IN_PLACE_DONATED=IN_PLACE_DONATED,
                     SKIP_ZERO_DIRTY_STORE=SKIP_ZERO_DIRTY_STORE,
-                    HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=bm_ptr,
+                    HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=bm_ptr, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
                 )  # fmt: skip
                 if EPILOGUE == 3:
                     mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
                     mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
     if EPILOGUE == 3:
-        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
+        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum, NV_NOFTZ_PTX)  # fmt: skip
 @_triton_jit
 def zipsr_moe3d_shell_kernel(
     p_ptr, g_ptr, m_q_ptr, m_scale_ptr, v_q_ptr, v_scale_ptr, kahan_ptr,
@@ -337,7 +339,7 @@ def zipsr_moe3d_shell_kernel(
     SPARSE_PG_INDEXING: tl.constexpr, PHILOX_ROUNDS: tl.constexpr, LUT_CACHE_MOD: tl.constexpr,
     lr_ptr=None, monitor_row_ptr=None, monitor_cnt_ptr=None,
     CAPTURED_TENSORS: tl.constexpr = False, EPILOGUE: tl.constexpr = 0,
-    M_CODEBOOK: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
+    M_CODEBOOK: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
 ):  # fmt: skip
     """2D-grid `(E, cdiv(B_e, BPP))` grouped-expert MoE3D/4D shell with `Lazy-Step`."""
     tl.static_assert(EPILOGUE != 4, "EPILOGUE=4 unsupported in moe3d shell")
@@ -355,12 +357,12 @@ def zipsr_moe3d_shell_kernel(
     if t_e_i64 <= 0:
         return
     b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
-    one_m_b1, one_m_b2 = 1.0 - b1_f, 1.0 - b2_f
-    bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(t_e_i64.to(tl.float32), b1_f, b2_f)
+    one_m_b1, one_m_b2 = _resolve_one_m_betas(b1_f, b2_f, one_m_beta1, one_m_beta2)
+    bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(t_e_i64.to(tl.float32), b1_f, b2_f, NV_NOFTZ_PTX)
     nonzero_lr, eps_f = lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
-    inv_lr_f = tl.div_rn(1.0, tl.maximum(lr_f, 1e-8))
+    inv_lr_f = nv_div_rn(1.0, tl.maximum(lr_f, 1e-8), NV_NOFTZ_PTX)
     orig_e_id = tl.load(expert_id_map_ptr + e_id).to(tl.int64) if HAS_EXPERT_ID_MAP else e_id
     pg_e_id = orig_e_id if (SPARSE_PG_INDEXING and HAS_EXPERT_ID_MAP) else e_id
     expert_seed_u64 = base_seed_u64.to(tl.uint64) ^ (orig_e_id.to(tl.uint64) * 0x9E3779B97F4A7C15)
@@ -393,7 +395,7 @@ def zipsr_moe3d_shell_kernel(
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
                 HAS_MASK=True, EPILOGUE=EPILOGUE, IS_FIRST_STATIC=False,
                 CAPTURED_TENSORS=False, ALWAYS_RT_FIRST=True, M_CODEBOOK=M_CODEBOOK,
-                CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum += m_sub
@@ -402,7 +404,7 @@ def zipsr_moe3d_shell_kernel(
                 mon_valid_sum += m_val
                 mon_rho_sum += m_rho
     if EPILOGUE == 3:
-        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum)  # fmt: skip
+        _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum, NV_NOFTZ_PTX)  # fmt: skip
 @_triton_jit
 def zipsr_mxfp8_dual_shell_kernel(
     p_ptr, g_ptr, m_q_ptr, m_scale_ptr, v_q_ptr, v_scale_ptr, kahan_ptr,
@@ -413,7 +415,7 @@ def zipsr_mxfp8_dual_shell_kernel(
     M_STOCHASTIC: tl.constexpr, USE_L1_LUT: tl.constexpr, PHILOX_ROUNDS: tl.constexpr,
     LUT_CACHE_MOD: tl.constexpr, lr_scale_ptr=None, HAS_LR_SCALE: tl.constexpr = False,
     step_ptr=None, CAPTURED_STEP: tl.constexpr = False, COL_TRANSPOSED: tl.constexpr = True,
-    SWIZZLE_32_4_4: tl.constexpr = False, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
+    SWIZZLE_32_4_4: tl.constexpr = False, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
 ):  # fmt: skip
     """2D `[32, 128]` dual rowwise & colwise (transposed or non-transposed) MXFP8 shell over the single device core."""
     do_step, lr_f = _validate_lr_and_scale(lr, lr_scale_ptr, lr_scale_ptr, False, HAS_LR_SCALE)
@@ -424,10 +426,10 @@ def zipsr_mxfp8_dual_shell_kernel(
     n_rows_64, n_cols_64 = tl.zeros((), dtype=tl.int64) + n_rows, tl.zeros((), dtype=tl.int64) + n_cols  # fmt: skip
     n_blk_per_row = n_cols_64 // 128
     b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
-    one_m_b1, one_m_b2 = 1.0 - b1_f, 1.0 - b2_f
+    one_m_b1, one_m_b2 = _resolve_one_m_betas(b1_f, b2_f, one_m_beta1, one_m_beta2)
     if CAPTURED_STEP:
         step_f = tl.load(step_ptr).to(tl.float32)
-        bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f)
+        bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f, NV_NOFTZ_PTX)
         step_u64, is_first_rt = step_f.to(tl.uint64), step_f <= 1.5
     else:
         inv_bc1_f, bc1_f, inv_sbc2_f = inv_bc1.to(tl.float32), bc1.to(tl.float32), inv_sqrt_bc2.to(tl.float32)  # fmt: skip
@@ -435,7 +437,7 @@ def zipsr_mxfp8_dual_shell_kernel(
     nonzero_lr, eps_f = lr_f != 0.0, eps.to(tl.float32)
     decay_f = 1.0 - lr_f * weight_decay.to(tl.float32)
     eco_gain_f, eco_cap_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32)
-    inv_lr_f = tl.div_rn(1.0, tl.maximum(lr_f, 1e-8))
+    inv_lr_f = nv_div_rn(1.0, tl.maximum(lr_f, 1e-8), NV_NOFTZ_PTX)
     offs_32, offs_128, offs_64 = tl.arange(0, 32), tl.arange(0, 128), tl.arange(0, 64)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64)
@@ -458,12 +460,12 @@ def zipsr_mxfp8_dual_shell_kernel(
             USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
             HAS_MASK=False, EPILOGUE=1, FP8_SUBMODE=3, IS_FIRST_STATIC=IS_FIRST_STEP,
             CAPTURED_TENSORS=CAPTURED_STEP, ALWAYS_RT_FIRST=False, SWIZZLE_32_4_4=SWIZZLE_32_4_4,
-            CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+            CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
         )  # fmt: skip
     tl.debug_barrier()
     tile_r, tile_c = r0 + offs_32, c0 + offs_128
     w_t = tl.trans(tl.load(p_ptr + tile_r[:, None] * n_cols_64 + tile_c[None, :]).to(tl.float32))
-    e8m0_c, rcp_c = _f32_to_e8m0_rceil_triton(tl.max(tl.abs(w_t), axis=1))
+    e8m0_c, rcp_c = _f32_to_e8m0_rceil_triton(tl.max(tl.abs(w_t), axis=1), NV_NOFTZ_PTX)
     q_c = tl.minimum(tl.maximum(w_t * rcp_c[:, None], -448.0), 448.0).to(tl.float8e4nv)
     if COL_TRANSPOSED:
         tl.store(col_data_ptr + tile_c[:, None] * n_rows_64 + tile_r[None, :], q_c)
@@ -488,7 +490,7 @@ def _step_single_impl(
     cautious_max_scale: float = 0.0, tile_rows: int = 1,
 ) -> None:  # fmt: skip
     n_elements = p.numel()
-    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu)
+    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p.device) else None))
     for c_off, c_ctas in iter_rocm_cta_chunks(p.device, triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program), num_warps):  # fmt: skip
         _wrap_launch(zipsr_single_shell_kernel)[(c_ctas,)](
             p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, lr, p, p,
@@ -500,7 +502,7 @@ def _step_single_impl(
             M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
             CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale, LUT_CACHE_MOD=lut_cache_mod,
             EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook, CAUTIOUS_MAX_SCALE=cautious_max_scale,
-            TILE_ROWS=tile_rows, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **extra_kw,
+            TILE_ROWS=tile_rows, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **extra_kw,
         )  # fmt: skip
 def _step_single_captured_impl(
     p: torch.Tensor, g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
@@ -515,7 +517,7 @@ def _step_single_captured_impl(
 ) -> None:  # fmt: skip
     """Device-resident capturable op reading `lr_t`, `step_t`, and optional `lr_scale_t` on-device."""
     n_elements = p.numel()
-    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu)
+    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p.device) else None))
     for c_off, c_ctas in iter_rocm_cta_chunks(p.device, triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program), num_warps):  # fmt: skip
         _wrap_launch(zipsr_single_shell_kernel)[(c_ctas,)](
             p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, 0.0, lr_t,
@@ -528,7 +530,7 @@ def _step_single_captured_impl(
             CAPTURED_TENSORS=True, HAS_LR_PTR=True, HAS_LR_SCALE=has_lr_scale,
             LUT_CACHE_MOD=lut_cache_mod, EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook,
             CAUTIOUS_MAX_SCALE=cautious_max_scale, TILE_ROWS=tile_rows,
-            HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **extra_kw,
+            HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **extra_kw,
         )  # fmt: skip
 def _step_moe3d_captured_impl(
     p_2d: torch.Tensor, g_2d: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
@@ -556,8 +558,8 @@ def _step_moe3d_captured_impl(
         PHILOX_ROUNDS=philox_rounds, LUT_CACHE_MOD=lut_cache_mod, lr_ptr=lr_t,
         monitor_row_ptr=monitor_row, monitor_cnt_ptr=monitor_cnt, CAPTURED_TENSORS=True,
         EPILOGUE=(EPILOGUE_MONITOR if has_monitor else EPILOGUE_NONE), M_CODEBOOK=m_codebook,
-        CAUTIOUS_MAX_SCALE=cautious_max_scale,
-        **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
+        CAUTIOUS_MAX_SCALE=cautious_max_scale, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_2d.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
+        **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p_2d.device) else None)),
     )  # fmt: skip
 def _register_triton_or_custom_op(specs: list[tuple[str, Any, tuple[str, ...], Any]]) -> str:
     ns = getattr(torch.ops, "zipsr_adamw", None)

@@ -20,6 +20,7 @@ from ..backend import (
     advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
     extract_and_validate_4bit_state,
+    needs_nv_noftz_ptx,
     normalize_cautious_max_scale,
     prepare_triton_launch_env,
     resolve_backend_profile,
@@ -197,7 +198,9 @@ def launch_zipsr_target_ema_step(
         HAS_LR_PTR=has_lr_ptr, HAS_LR_SCALE=has_lr_scale, CAPTURED_STEP=use_captured,
         LUT_CACHE_MOD=prof.lut_cache_mod, EPILOGUE=EPILOGUE_TARGET_EMA,
         TARGET_MODE=t_mode_int,
-        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lk,
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+        NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev),
+        one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lk,
     )  # fmt: skip
     return "triton_target_ema", tgt_kahan
 def _dispatch_target_ema_epilogue(*args: Any, **kwargs: Any) -> tuple[str, torch.Tensor | None]:

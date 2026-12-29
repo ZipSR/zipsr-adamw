@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..backend import _triton_jit, tl
+from ..nv_noftz_math import nv_div_rn, nv_sqrt_rn
 from .quant_helpers import (
     _bf16_half_ulp_f32,
     _dequant_dyn4_reg,
@@ -43,6 +44,7 @@ def _zipsr_adamw_block_step_device(
     CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
     dirty_bitmap_ptr=None, USE_DELTA_DESC: tl.constexpr = False, delta_desc_ptr=None,
+    NV_NOFTZ_PTX: tl.constexpr = False,
 ):  # fmt: skip
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
     Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_flip_add, mon_valid_add, mon_rho_add)`.
@@ -125,20 +127,20 @@ def _zipsr_adamw_block_step_device(
         m_new = b1_f * m_prev + one_m_b1 * g
         v_new = b2_f * v_prev + one_m_b2 * (g * g)
         v_pos = tl.maximum(v_new, 0.0)
-    sqrt_v_bc2 = tl.sqrt_rn(v_pos) * inv_sbc2_f
+    sqrt_v_bc2 = nv_sqrt_rn(v_pos, NV_NOFTZ_PTX) * inv_sbc2_f
     den = sqrt_v_bc2 + eps_f
-    inv_den = tl.div_rn(1.0, den)
+    inv_den = nv_div_rn(1.0, den, NV_NOFTZ_PTX)
     upd = (m_new * inv_bc1_f) * inv_den
     if USE_CAUTIOUS:
         if HAS_MASK:
             cm = ((m_new * g) > 0.0).to(tl.float32) * valid_f
             act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
             valid_cnt = tl.maximum(tl.sum(valid_f, axis=0), 1.0)
-            c_scale = tl.div_rn(valid_cnt, act_c)
+            c_scale = nv_div_rn(valid_cnt, act_c, NV_NOFTZ_PTX)
         else:
             cm = tl.where((m_new * g) > 0.0, 1.0, 0.0)
             act_c = tl.maximum(tl.sum(cm, axis=0), 1.0)
-            c_scale = tl.div_rn(128.0, act_c)
+            c_scale = nv_div_rn(128.0, act_c, NV_NOFTZ_PTX)
         if CAUTIOUS_MAX_SCALE > 0.0:
             c_scale = tl.minimum(c_scale, CAUTIOUS_MAX_SCALE)
         upd = upd * cm * c_scale
@@ -153,7 +155,7 @@ def _zipsr_adamw_block_step_device(
         if HAS_MASK:
             _mon_sub = ((_abs_dw < _mon_hu).to(tl.float32)) * valid_f
             mon_sub_add = tl.sum(_mon_sub, axis=0)
-            _rho_v = tl.where((_mon_hu > 0.0) & mask_128, tl.minimum(tl.div_rn(_abs_dw, _safe_ulp), 1.0e6), 0.0)  # fmt: skip
+            _rho_v = tl.where((_mon_hu > 0.0) & mask_128, tl.minimum(nv_div_rn(_abs_dw, _safe_ulp, NV_NOFTZ_PTX), 1.0e6), 0.0)  # fmt: skip
             mon_rho_add = tl.sum(_rho_v, axis=0)
             if USE_CAUTIOUS:
                 mon_caut_add = tl.sum(cm, axis=0)
@@ -163,7 +165,7 @@ def _zipsr_adamw_block_step_device(
         else:
             _mon_sub = (_abs_dw < _mon_hu).to(tl.float32)
             mon_sub_add = tl.sum(_mon_sub, axis=0)
-            _rho_v = tl.where(_mon_hu > 0.0, tl.minimum(tl.div_rn(_abs_dw, _safe_ulp), 1.0e6), 0.0)
+            _rho_v = tl.where(_mon_hu > 0.0, tl.minimum(nv_div_rn(_abs_dw, _safe_ulp, NV_NOFTZ_PTX), 1.0e6), 0.0)
             mon_rho_add = tl.sum(_rho_v, axis=0)
             if USE_CAUTIOUS:
                 mon_caut_add = tl.sum(cm, axis=0)
@@ -204,7 +206,7 @@ def _zipsr_adamw_block_step_device(
         w_ideal = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         w_new = w_ideal.to(tl.bfloat16)
         w_new_f32 = w_new.to(tl.float32)
-        k_new = _pack_kahan_i8_rtn_triton(w_ideal - w_new_f32, _bf16_half_ulp_f32(w_new_f32))
+        k_new = _pack_kahan_i8_rtn_triton(w_ideal - w_new_f32, _bf16_half_ulp_f32(w_new_f32), NV_NOFTZ_PTX)
         skip_kahan = (eff_lr_f == 0.0) & (decay_f == 1.0)
         w_store = tl.where(skip_kahan, w.to(tl.bfloat16), w_new)
         k_store = tl.where(skip_kahan, k_prev_i8, k_new)
@@ -286,7 +288,7 @@ def _zipsr_adamw_block_step_device(
             offs_4 = tl.arange(0, 4)
             w_4x32 = tl.reshape(w_post_f32, (4, 32))
             amax_4 = tl.max(tl.abs(w_4x32), axis=1)
-            e8m0_4, rcp_4 = _f32_to_e8m0_rceil_triton(amax_4)
+            e8m0_4, rcp_4 = _f32_to_e8m0_rceil_triton(amax_4, NV_NOFTZ_PTX)
             q_4x32 = tl.minimum(tl.maximum(w_4x32 * rcp_4[:, None], -448.0), 448.0).to(
                 tl.float8e4nv
             )
@@ -304,7 +306,7 @@ def _zipsr_adamw_block_step_device(
         elif FP8_SUBMODE == 1:
             row_id = elem_base // n_cols_64
             r_sc = tl.load(fp8_row_scale_ptr + row_id).to(tl.float32)
-            r_mul = tl.div_rn(1.0, tl.maximum(r_sc, 1e-30)) if SCALE_IS_INV else r_sc
+            r_mul = nv_div_rn(1.0, tl.maximum(r_sc, 1e-30), NV_NOFTZ_PTX) if SCALE_IS_INV else r_sc
             q_128 = tl.minimum(tl.maximum(w_post_f32 * r_mul, -448.0), 448.0).to(tl.float8e4nv)
             tl.store(fp8_row_data_ptr + elem_base + offs_128, q_128)
             if HAS_AMAX_OUT:
@@ -328,13 +330,14 @@ def _zipsr_adamw_block_step_device(
                 tau_f,
                 one_m_tau_f,
                 TARGET_MODE=TARGET_MODE,
+                NV_NOFTZ_PTX=NV_NOFTZ_PTX,
             )
     m_sc_new = tl.minimum(tl.maximum(tl.max(tl.abs(m_store), axis=0), 1e-12), flt_max_f)
     v_sc_new = tl.minimum(tl.maximum(tl.max(v_pos, axis=0), 1e-12), flt_max_f)
-    inv_m_sc = tl.div_rn(1.0, m_sc_new)
-    inv_v_sc = tl.div_rn(1.0, v_sc_new)
-    scale_sqrt_bc2 = tl.sqrt_rn(v_sc_new) * inv_sbc2_f
-    inv_scale_sqrt_bc2 = tl.div_rn(1.0, tl.maximum(scale_sqrt_bc2, 1e-30))
+    inv_m_sc = nv_div_rn(1.0, m_sc_new, NV_NOFTZ_PTX)
+    inv_v_sc = nv_div_rn(1.0, v_sc_new, NV_NOFTZ_PTX)
+    scale_sqrt_bc2 = nv_sqrt_rn(v_sc_new, NV_NOFTZ_PTX) * inv_sbc2_f
+    inv_scale_sqrt_bc2 = nv_div_rn(1.0, tl.maximum(scale_sqrt_bc2, 1e-30), NV_NOFTZ_PTX)
     if M_STOCHASTIC:
         u3 = r3.to(tl.uint32, bitcast=True)
         um_128 = tl.reshape(
@@ -347,16 +350,16 @@ def _zipsr_adamw_block_step_device(
         if M_CODEBOOK == 1:
             if USE_L1_LUT:
                 q_m = _quant_dynsigned_sr_l1_mul(
-                    m_store, inv_m_sc, um_128, packed_tbl_ptr, LUT_CACHE_MOD=LUT_CACHE_MOD
+                    m_store, inv_m_sc, um_128, packed_tbl_ptr, LUT_CACHE_MOD=LUT_CACHE_MOD, NV_NOFTZ_PTX=NV_NOFTZ_PTX
                 )
             else:
-                q_m = _quant_dynsigned_sr_reg_mul(m_store, inv_m_sc, um_128)
+                q_m = _quant_dynsigned_sr_reg_mul(m_store, inv_m_sc, um_128, NV_NOFTZ_PTX)
         elif USE_L1_LUT:
             q_m = _quant_nf4_sr_l1_mul(
-                m_store, inv_m_sc, um_128, packed_tbl_ptr, LUT_CACHE_MOD=LUT_CACHE_MOD
+                m_store, inv_m_sc, um_128, packed_tbl_ptr, LUT_CACHE_MOD=LUT_CACHE_MOD, NV_NOFTZ_PTX=NV_NOFTZ_PTX
             )
         else:
-            q_m = _quant_nf4_sr_reg_mul(m_store, inv_m_sc, um_128)
+            q_m = _quant_nf4_sr_reg_mul(m_store, inv_m_sc, um_128, NV_NOFTZ_PTX)
     else:
         if M_CODEBOOK == 1:
             q_m = _quant_dynsigned_rtn_reg_mul(m_store, inv_m_sc)
@@ -402,6 +405,7 @@ def _zipsr_adamw_block_step_device(
                 tau_f,
                 one_m_tau_f,
                 TARGET_MODE=TARGET_MODE,
+                NV_NOFTZ_PTX=NV_NOFTZ_PTX,
             )
     return cta_amax_out, mon_sub_add, mon_caut_add, mon_flip_add, mon_valid_add, mon_rho_add
 __all__ = ["_zipsr_adamw_block_step_device"]

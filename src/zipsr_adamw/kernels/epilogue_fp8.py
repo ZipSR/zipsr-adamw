@@ -15,6 +15,7 @@ from .backend import (
     TRITON_ZIPSR_AVAILABLE,
     advance_step_and_validate_lr,
     build_zipsr_v3_l1_tables,
+    needs_nv_noftz_ptx,
     extract_and_validate_4bit_state,
     normalize_cautious_max_scale,
     prepare_triton_launch_env,
@@ -474,6 +475,8 @@ def launch_zipsr_fp8_epilogue_step(
             HAS_LR_SCALE=has_lr_scale, step_ptr=step_ptr, CAPTURED_STEP=captured_step,
             COL_TRANSPOSED=bool(col_transposed), SWIZZLE_32_4_4=bool(swizzle_32_4_4),
             CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+            NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev),
+            one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
             **lk,
         )  # fmt: skip
         return "triton_fp8_epilogue"
@@ -504,7 +507,9 @@ def launch_zipsr_fp8_epilogue_step(
         LUT_CACHE_MOD=prof.lut_cache_mod, EPILOGUE=EPILOGUE_FP8_MXFP8,
         FP8_SUBMODE=_MODE_TO_EPILOGUE_INT[mode], SCALE_IS_INV=bool(scale_is_inv),
         HAS_AMAX_OUT=bool(has_amax), SWIZZLE_32_4_4=bool(swizzle_32_4_4),
-        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lk,
+        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+        NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev),
+        one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lk,
     )  # fmt: skip
     if tmp_amax is not None and amax_buf is not None and valid_step_dev is not None:
         amax_buf.copy_(torch.where(valid_step_dev, tmp_amax, amax_buf))

@@ -24,7 +24,14 @@ from ..core.grouping_policy import (
 from ..core.primitives import is_xla_device, to_signed_i64
 from ..core.runtime_hooks import register_emb_rowv_ops
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
-from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
+from .backend import (
+    TRITON_ZIPSR_AVAILABLE,
+    _triton_jit,
+    needs_nv_noftz_ptx,
+    tl,
+    triton_launch_kwargs,
+)
+from .nv_noftz_math import nv_ceil, nv_div_rn, nv_floor, nv_sqrt_rn
 from .shell_helpers import _compute_bias_correction_rt
 from .triton_adamw.quant_helpers import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
 
@@ -83,6 +90,7 @@ def _emb_row_v_fp32_m_int8_kernel(
     CAPTURED_STEP: tl.constexpr = False,
     USE_BF16_SR: tl.constexpr = False,
     PHILOX_ROUNDS: tl.constexpr = 7,
+    NV_NOFTZ_PTX: tl.constexpr = False,
 ):
     flt_max_f: tl.constexpr = 3.4028234663852886e38
     if HAS_LR_SCALE:
@@ -109,7 +117,7 @@ def _emb_row_v_fp32_m_int8_kernel(
     b2_f = beta2.to(tl.float32)
     if CAPTURED_STEP:
         step_f = tl.load(step_ptr).to(tl.float32)
-        _bc1_unused, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f)
+        _bc1_unused, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f, NV_NOFTZ_PTX)  # fmt: skip
         is_first_rt = step_f <= 1.5
     else:
         inv_bc1_f = inv_bc1.to(tl.float32)
@@ -144,7 +152,7 @@ def _emb_row_v_fp32_m_int8_kernel(
         return
     v_new = b2_f * v_prev + one_m_beta2 * (sum_g2 * inv_cols)
     tl.store(v_row_ptr + r, v_new)
-    inv_den = tl.div_rn(1.0, tl.sqrt_rn(tl.maximum(v_new, 0.0)) * inv_sbc2_f + eps_f)
+    inv_den = nv_div_rn(1.0, nv_sqrt_rn(tl.maximum(v_new, 0.0), NV_NOFTZ_PTX) * inv_sbc2_f + eps_f, NV_NOFTZ_PTX)  # fmt: skip
     # Pass 2: block-128 symmetric INT8 first moment m + decoupled weight decay update.
     decay_step = lr_f * wd_f
     pairs_per_row = (cols_64 + 1) // 2
@@ -194,8 +202,8 @@ def _emb_row_v_fp32_m_int8_kernel(
         is_zero = amax == 0.0
         s_new = tl.where(is_zero, 0.0, tl.maximum(amax * (1.0 / 127.0), 1e-35))
         s_div = tl.where(is_zero, 1.0, s_new)
-        scaled = tl.minimum(tl.maximum(m_new / s_div, -127.0), 127.0)
-        q_f = tl.where(scaled >= 0.0, tl.floor(scaled + 0.5), tl.ceil(scaled - 0.5))
+        scaled = tl.minimum(tl.maximum(nv_div_rn(m_new, s_div, NV_NOFTZ_PTX), -127.0), 127.0)
+        q_f = tl.where(scaled >= 0.0, nv_floor(scaled + 0.5, NV_NOFTZ_PTX), nv_ceil(scaled - 0.5, NV_NOFTZ_PTX))  # fmt: skip
         q_i8 = tl.where(is_zero, 0, q_f.to(tl.int32)).to(tl.int8)
         tl.store(m_q_ptr + elem_offs, q_i8, mask=mask)
         tl.store(m_scale_ptr + s_row_base + b_64, s_new.to(tl.float32))
@@ -450,8 +458,14 @@ def launch_emb_rowv_int8_m_step(
         is_first = step_next == 1
         step_ptr = st["v_row"]
     lr_scale_ptr = lr_scale if has_lr_scale else st["v_row"]
+    is_w64 = (
+        dev.type == "cuda"
+        and getattr(torch.version, "hip", None) is not None
+        and torch.cuda.is_available()
+        and getattr(torch.cuda.get_device_properties(dev), "warp_size", 32) == 64
+    )
     lk = triton_launch_kwargs(
-        dev, num_warps=4, num_stages=1, kernel_fn=_emb_row_v_fp32_m_int8_kernel
+        dev, num_warps=(1 if is_w64 else 4), num_stages=1, kernel_fn=_emb_row_v_fp32_m_int8_kernel
     )
     _emb_row_v_fp32_m_int8_kernel[(v_dim,)](
         p_local,
@@ -484,6 +498,7 @@ def launch_emb_rowv_int8_m_step(
         CAPTURED_STEP=captured_step,
         USE_BF16_SR=bool(use_bf16_sr and p_local.dtype == torch.bfloat16),
         PHILOX_ROUNDS=int(philox_rounds),
+        NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev),
         **lk,
     )
     return "triton_emb_rowv_int8_m"
