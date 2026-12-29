@@ -1,0 +1,264 @@
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Pure-JSON environment diagnostics CLI (`zipsr-doctor`)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+from collections.abc import Sequence
+from typing import Any
+
+import torch
+
+from .. import __version__
+
+_EMPTY_GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+
+
+def _finding(code: str, severity: str, detail: str, remediation: str) -> dict[str, str]:
+    return {
+        "code": code,
+        "severity": severity,
+        "detail": detail,
+        "remediation": remediation,
+    }
+
+
+def _env_disables_gpu() -> bool:
+    for key in _EMPTY_GPU_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None and val.strip() == "":
+            return True
+    return False
+
+
+def _probe_triton_meta() -> tuple[bool, str | None]:
+    try:
+        import importlib.metadata as meta
+
+        return True, str(meta.version("triton"))
+    except Exception:
+        pass
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is not None:
+            return True, None
+    except Exception:
+        pass
+    return False, None
+
+
+def _parse_torch_pair(version_str: str) -> tuple[int, int]:
+    base = version_str.split("+", 1)[0].split("-", 1)[0]
+    parts = base.split(".")
+    try:
+        return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        return 0, 0
+
+
+def _detect_backend() -> tuple[str, str | None, list[dict[str, str]]]:
+    hip_ver = getattr(torch.version, "hip", None)
+    cuda_ver = getattr(torch.version, "cuda", None)
+    if hip_ver is not None:
+        return "rocm", str(hip_ver), [
+            _finding(
+                "TE_HIP_GUARD",
+                "info",
+                "ROCm/HIP build detected; NVIDIA TransformerEngine/Blackwell paths remain guarded.",
+                "Use native ROCm Triton or reference paths instead of CUDA sm_10x/sm_12x routes.",
+            )
+        ]
+    if cuda_ver is not None:
+        return "cuda", str(cuda_ver), []
+    return "cpu", None, []
+
+
+def _collect_environment() -> tuple[dict[str, Any], list[dict[str, str]]]:
+    backend_kind, accel_ver, findings = _detect_backend()
+    triton_ok, triton_ver = _probe_triton_meta()
+    torch_ver = str(torch.__version__)
+    if _parse_torch_pair(torch_ver) < (2, 4):
+        findings.append(
+            _finding(
+                "TORCH_VERSION_LOW",
+                "fail",
+                f"Detected torch {torch_ver}, below minimum 2.4.",
+                "Upgrade PyTorch to >= 2.4.",
+            )
+        )
+    if not triton_ok:
+        findings.append(
+            _finding(
+                "TRITON_MISSING",
+                "warn",
+                "Optional Triton package not detected; eager CPU/fallback path remains active.",
+                "On Linux x86_64 CUDA install zipsr-adamw[triton]; keep bundled Triton on ROCm.",
+            )
+        )
+    env_info = {
+        "python_version": platform.python_version(),
+        "torch_version": torch_ver,
+        "triton_version": triton_ver,
+        "triton_available": bool(triton_ok),
+        "backend_kind": backend_kind,
+        "cuda_or_hip_version": accel_ver,
+        "os_system": platform.system(),
+        "machine": platform.machine(),
+    }
+    return env_info, findings
+
+
+def _classify_gpu_arch(idx: int, props: Any, is_hip: bool) -> tuple[str, str, bool, str, list[dict[str, str]]]:
+    if is_hip:
+        gcn = str(getattr(props, "gcnArchName", "") or "unknown").split(":")[0]
+        return "rocm_amd", gcn, False, "unsupported_rocm", [
+            _finding(
+                "ROCM_CAPABILITY_GUARD",
+                "info",
+                f"Device {idx} uses AMD architecture {gcn}; Blackwell sm_10x/sm_12x checks skipped.",
+                "Keep NV_NOFTZ_PTX disabled on ROCm builds.",
+            )
+        ]
+    maj, minr = torch.cuda.get_device_capability(idx)
+    route = "tcgen05_tmem" if maj == 10 else ("mma_sync_mxf8f6f4" if maj == 12 else "unsupported")
+    return "cuda_nvidia", f"sm_{maj}{minr}", maj >= 10, route, []
+
+
+def _probe_single_gpu(idx: int, is_hip: bool) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    props = torch.cuda.get_device_properties(idx)
+    arch_family, cap_str, cvt_rs, mxfp8_route, findings = _classify_gpu_arch(idx, props, is_hip)
+    dev_rec = {
+        "index": idx,
+        "arch_family": arch_family,
+        "capability": cap_str,
+        "total_vram_bytes": int(getattr(props, "total_memory", 0)),
+        "bf16_supported": bool(torch.cuda.is_bf16_supported()) if hasattr(torch.cuda, "is_bf16_supported") else False,
+        "cvt_rs_bf16x2_supported": cvt_rs,
+        "mxfp8_route": mxfp8_route,
+        "allow_tf32": bool(getattr(torch.backends.cuda.matmul, "allow_tf32", False)),
+        "cudagraph_capture_ok": None,
+    }
+    return dev_rec, findings
+
+
+def _probe_devices(cpu_only: bool) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    if cpu_only or _env_disables_gpu():
+        return [], []
+    if not torch.cuda.is_available():
+        return [], []
+    is_hip = getattr(torch.version, "hip", None) is not None
+    count = int(torch.cuda.device_count())
+    devices: list[dict[str, Any]] = []
+    findings: list[dict[str, str]] = []
+    for idx in range(count):
+        rec, dev_findings = _probe_single_gpu(idx, is_hip)
+        devices.append(rec)
+        findings.extend(dev_findings)
+    return devices, findings
+
+
+def _run_cpu_smoke_step() -> tuple[bool, list[dict[str, str]]]:
+    try:
+        from ..optim import ZipSRAdamW
+
+        torch.manual_seed(0)
+        layer = torch.nn.Linear(10, 10, bias=False).to(dtype=torch.bfloat16)
+        opt = ZipSRAdamW(
+            layer.parameters(),
+            lr=1e-3,
+            mode="bf16_sr_noeco",
+            min_numel=64,
+            use_triton=False,
+            warn_untagged_params=False,
+        )
+        layer.weight.grad = torch.ones_like(layer.weight) * 0.01
+        opt.step()
+        if not bool(torch.isfinite(layer.weight).all()):
+            raise RuntimeError("Non-finite weight after CPU smoke step.")
+        return True, []
+    except Exception as exc:
+        return False, [
+            _finding(
+                "SMOKE_STEP_FAIL",
+                "fail",
+                f"CPU ZipSRAdamW smoke step failed: {type(exc).__name__}.",
+                "Inspect installation integrity and PyTorch CPU compatibility.",
+            )
+        ]
+
+
+def run_doctor(*, cpu_only: bool = False) -> dict[str, Any]:
+    """Run privacy-safe diagnostics and return the RFC 8259 JSON report dict."""
+    env_info, findings = _collect_environment()
+    devices, dev_findings = _probe_devices(cpu_only=cpu_only)
+    findings.extend(dev_findings)
+    smoke_ok, smoke_findings = _run_cpu_smoke_step()
+    findings.extend(smoke_findings)
+
+    severities = {f["severity"] for f in findings}
+    if "fail" in severities:
+        status = "fail"
+        ok = False
+    elif "warn" in severities:
+        status = "warn"
+        ok = True
+    else:
+        status = "pass"
+        ok = True
+
+    return {
+        "schema_version": "1.0",
+        "command": "zipsr-doctor",
+        "zipsr_version": __version__,
+        "ok": ok,
+        "status": status,
+        "findings": findings,
+        "capabilities": {
+            "cpu_only_mode": bool(cpu_only or _env_disables_gpu()),
+            "triton_available": bool(env_info["triton_available"]),
+            "gpu_count": len(devices),
+            "bf16_cpu_smoke": bool(smoke_ok),
+        },
+        "environment": env_info,
+        "devices": devices,
+        "smoke_step_ok": bool(smoke_ok),
+    }
+
+
+def _render_text(report: dict[str, Any]) -> str:
+    env = report["environment"]
+    lines = [
+        f"zipsr-doctor v{report['zipsr_version']} status={report['status']} ok={report['ok']}",
+        f"backend={env['backend_kind']} torch={env['torch_version']} triton={env['triton_version']}",
+        f"devices={len(report['devices'])} smoke_step_ok={report['smoke_step_ok']}",
+    ]
+    for item in report["findings"]:
+        lines.append(f"[{item['severity'].upper()}] {item['code']}: {item['detail']}")
+    return "\n".join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zipsr-doctor",
+        description="Inspect ZipSR-AdamW runtime compatibility without leaking host paths or env vars.",
+    )
+    parser.add_argument("--cpu-only", action="store_true", help="Never probe CUDA/ROCm devices.")
+    parser.add_argument("--json", action="store_true", help="Emit strict JSON report to stdout.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    report = run_doctor(cpu_only=bool(args.cpu_only))
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
+    else:
+        print(_render_text(report))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

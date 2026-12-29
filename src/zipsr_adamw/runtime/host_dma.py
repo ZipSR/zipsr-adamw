@@ -58,11 +58,16 @@ def create_device_stream(device: torch.device | str, *, device_mod: Any | None =
     dev = torch.device(device)
     mod = get_device_module(dev) if device_mod is None else device_mod
     return mod.Stream(device=dev)
-def create_device_event(device: torch.device | str, *, device_mod: Any | None = None) -> Any:
+def create_device_event(
+    device: torch.device | str,
+    *,
+    device_mod: Any | None = None,
+    enable_timing: bool = False,
+) -> Any:
     """Create a backend-agnostic accelerator event (`CUDA`/`ROCm`/`XPU`)."""
     dev = torch.device(device)
     mod = get_device_module(dev) if device_mod is None else device_mod
-    return mod.Event()
+    return mod.Event(enable_timing=True) if enable_timing else mod.Event()
 @dataclass(frozen=True, slots=True)
 class LeaseToken:
     owner: str

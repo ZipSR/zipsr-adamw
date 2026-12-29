@@ -87,6 +87,13 @@
   - Added split-pass async dual-stream `MoeExpertPager` with backward prefetch, unified `float64 cum_log_wd` + `uint32 last_step[E]` lazy expert decay across AdamW/Muon/Dion, zero-load `0 B`-error static `plan_memory()` + `auto_plan=True` + `cli/plan_memory.py`, `ologan-sleek>=0.2.3` pin, `ExpertSlotSyncGuard` (`da1f81e..d2e17c6`), PyTorch `2.4` compatibility fixes (`89b4a82`, `714508a`), and `SmolLM3-3B` `3+1` fixes (`26bf831`, cross-stream `ev_alloc` fence fixing cold-start `NaN`, RX 7800 XT 15-step `10.9967 GiB < 11.18 GiB`).
   - Backfilled public Ologan trilogy links (`ologan/sleek-experiments` commit `ecbf7f6e`) in `README.md` with honest scope boundaries (`FU-W1-NV-NOFTZ` and `Split-MXFP8` `Pilot A` deferred to `v0.3.0`).
 
+## v0.3.0-ECO CLI, Agent Skill & RL Weight-Sync Positioning
+- CLI Entrypoints (`pyproject.toml` `[project.scripts]`, PEP 639 `setuptools>=77`): `zipsr`, `zipsr-doctor`, `zipsr-bench`, `zipsr-plan-memory`, `zipsr-convert` (including `bridge-weights`), `zipsr-export-delta`.
+- Official Agent Skill (shipped in `sdist` only, zero `wheel` namespace pollution): `skills/zipsr-adamw/SKILL.md` with 1-level `references/{cli_json_schema.md,framework_guards.md,tri_silicon_bridge.md}`.
+- Common `--json` envelope: `schema_version="1.0"`, `command`, `zipsr_version`, `ok`, `status`, `findings`, `capabilities` (`allow_nan=False`, zero host paths/env vars).
+- Peripheral adapters (zero hard deps beyond `torch>=2.4`): `integrations/auto_config.py` (`auto_zipsr`), `integrations/telemetry_callbacks.py` (`DuckLogSink` without `commit=`, `TensorBoardSink`, `JsonlSink`, `ZipSRTelemetryCallback`), `integrations/torchtitan_adapter.py` (dual-era `<= v0.2.2` / `>= v0.3.0`), `integrations/trainer_setup.py` (`make_trl_zipsr_optimizer` / `setup_zipsr_optimizer`), `cli/tri_silicon.py` (`bf16-safetensors`, `mlx-safetensors`, `sleek-manifest`, `CVE-2026-65920` sandbox).
+- RL sparse weight-sync positioning: prior works `PULSE` (`arXiv:2602.03839`) and `vime v0.4.0` (`Apache-2.0`) established sparse BF16 delta synchronization using FP32 master weights or historical snapshots; `zipsr-adamw` focuses specifically on zero FP32 master copy + zero historical snapshot online in-kernel `carry-flip` emission paired with quantized `Split-MXFP8` rollout reload (`sync/split_mxfp8_delta.py` + `integrations/split_mxfp8_bridge.py`).
+
 ## Related Papers (A2O Labs)
 - arXiv:2612.32866 (ZipSRAdamW: Masterless 4-Bit AdamW via Emb32/LN32 Protection, Zero-Division Preconditioner-Space Stochastic Rounding, and Single-Pass Fused Triton Kernels)
 - arXiv:2610.38169 (Active-row deterministic embedding reduction replay)

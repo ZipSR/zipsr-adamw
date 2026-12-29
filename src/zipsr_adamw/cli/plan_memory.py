@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ..runtime.memory_planner import plan_memory
-from ..sync.checkpoint_io import _reject_symlink
+from ..sync.checkpoint_io import _validate_safe_path
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -35,8 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
-    cfg_path = Path(args.config)
-    _reject_symlink(cfg_path, "config")
+    cfg_path = _validate_safe_path(Path(args.config), "config")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     plan = plan_memory(
         cfg,
@@ -53,7 +52,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         step_in_backward=bool(args.step_in_backward),
     )
     if args.json:
-        print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+        from .. import __version__
+
+        feasible = plan.recommended_tier != "infeasible"
+        payload = plan.to_dict()
+        payload.update(
+            {
+                "schema_version": "1.0",
+                "command": "zipsr-plan-memory",
+                "zipsr_version": __version__,
+                "ok": feasible,
+                "status": "pass" if feasible else "fail",
+                "findings": []
+                if feasible
+                else [
+                    {
+                        "code": "PLAN_INFEASIBLE",
+                        "severity": "fail",
+                        "detail": str(plan.reason),
+                        "remediation": "Increase budget or enable gradient_checkpointing / layer_pager.",
+                    }
+                ],
+                "capabilities": {"zero_load_planner": True},
+            }
+        )
+        print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
     else:
         print(
             f"tier={plan.recommended_tier} static_weight_bytes={plan.static_weight_bytes} "

@@ -9,4 +9,5 @@ include CONTRIBUTING.md
 include CODEOWNERS
 include AI_POLICY.md
 include src/zipsr_adamw/core/arch_profiles.json
+recursive-include skills/zipsr-adamw *.md
 global-exclude __pycache__ *.py[cod] *.so *.pt *.pth *.ckpt *.bin *.safetensors *.whl *.pkl

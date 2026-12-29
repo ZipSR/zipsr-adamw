@@ -39,6 +39,33 @@ _DEFAULT_EXCLUDED_PEFT_LEAVES: frozenset[str] = frozenset({"embed_tokens", "lm_h
 def _reject_symlink(path: Path, role: str) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink {role} path: {path}")
+def _validate_safe_path(path: Path, role: str, *, base_dir: Path | None = None) -> Path:
+    """Validate path against traversal (`..`), symlink escapes, and CVE-2026-65920."""
+    if ".." in path.parts:
+        raise ValueError(f"Refusing parent traversal in {role} path: {path}")
+    if base_dir is not None:
+        if path.is_absolute():
+            raise ValueError(f"Refusing absolute {role} path outside base_dir: {path}")
+        cur = base_dir.resolve()
+        for part in path.parts:
+            cur = cur / part
+            _reject_symlink(cur, role)
+        resolved = cur.resolve()
+        if not resolved.is_relative_to(base_dir.resolve()):
+            raise ValueError(f"Refusing escaping {role} path: {path}")
+        return resolved
+    _reject_symlink(path, role)
+    if not path.is_absolute():
+        cur = Path(".")
+        for part in path.parts:
+            cur = cur / part
+            _reject_symlink(cur, role)
+    else:
+        for parent in path.parents:
+            if parent == Path(path.anchor):
+                break
+            _reject_symlink(parent, role)
+    return path.resolve()
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     _reject_symlink(path, "output")
     path.parent.mkdir(parents=True, exist_ok=True)

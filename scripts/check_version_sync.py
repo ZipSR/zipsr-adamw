@@ -18,6 +18,7 @@ _TARGETS: tuple[tuple[str, str, str], ...] = (
     ("calc_spec", "tools/zipsr_calc/zipsr_calc/calc_spec.py", r'^ZIPSR_VERSION\s*=\s*"([^"]+)"'),
     ("calc_pyproject", "tools/zipsr_calc/pyproject.toml", r'^version\s*=\s*"([^"]+)"'),
     ("citation", "CITATION.cff", r'^version:\s*"([^"]+)"'),
+    ("skill", "skills/zipsr-adamw/SKILL.md", r'^\s*version:\s*"([^"]+)"'),
 )
 
 
