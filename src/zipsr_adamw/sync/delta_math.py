@@ -19,6 +19,14 @@ from ..kernels.epilogue_delta_ema import (
     DELTA_MODE_XOR_U16,
 )
 from .expert_slot_guard import ExpertSlotSyncGuard, validate_expert_slot_sync_header  # noqa: F401
+from .zdr_guards import (
+    check_model_eplb_and_aliases,
+    check_offload_map_and_draft_lock,
+    check_slice_guard_eplb_epoch,
+    check_zdr_v3_header_versions,
+    detect_shared_storage_aliases,  # noqa: F401
+    validate_stacked_shard_completeness,  # noqa: F401
+)
 
 CHECKPOINT_LAYOUT: str = "checkpoint_layout"
 REPACKED_MOE_LAYOUT: str = "repacked_moe"
@@ -70,6 +78,7 @@ REPACKED_MOE_BACKENDS: frozenset[str] = frozenset(
         "HPC",
         "MONE",
         "ROCM_AITER",
+        "AITER_MEGA_MOE",
         "AITER_FLYDSL_MXFP4_BF16",
         "CPU",
         "XPU",
@@ -268,7 +277,18 @@ def compute_layout_signature(
         "w13_layout_tag": norm_tag,
         "process_weights_applied": bool(process_weights_applied),
     }
-def _validate_zdr_v3_slice_guards(header_sig: Mapping[str, Any]) -> None:
+def _validate_zdr_v3_slice_guards(
+    header_sig: Mapping[str, Any],
+    *,
+    expected_eplb_epoch: int | None = None,
+    target_tp_topology_hash: str | None = None,
+) -> None:
+    check_zdr_v3_header_versions(
+        header_sig,
+        expected_eplb_epoch=expected_eplb_epoch,
+        target_tp_topology_hash=target_tp_topology_hash,
+        error_cls=AnchorFullSyncRequired,
+    )
     guards = header_sig.get("slice_guards")
     if not isinstance(guards, list):
         raise ValueError("Invalid zdr_layout_v3 sparse delta header: missing or non-list 'slice_guards'.")
@@ -279,6 +299,7 @@ def _validate_zdr_v3_slice_guards(header_sig: Mapping[str, Any]) -> None:
             sk = g.get("slice_key") if isinstance(g, Mapping) else None
             st = g.get("state") if isinstance(g, Mapping) else type(g).__name__
             raise ValueError(f"Sparse delta header references non-open slice guard {sk!r} (state={st!r}); wait for EPLB rebalance release or enable allow_repack_reload=True.")
+        check_slice_guard_eplb_epoch(g, expected_eplb_epoch=expected_eplb_epoch, error_cls=AnchorFullSyncRequired)
         slot_key = (str(g.get("layer_name", "")), int(g.get("physical_slot_id", -1)))
         if slot_key in seen_slots:
             raise ValueError(f"Duplicate physical_slot_id in zdr_layout_v3 slice_guards: {slot_key!r}.")
@@ -287,7 +308,17 @@ def _validate_zdr_v3_slice_guards(header_sig: Mapping[str, Any]) -> None:
     exp_sth, hdr_sth = _fnv1a64_hex(digest_items), header_sig.get("slice_table_hash")
     if hdr_sth is not None and hdr_sth != exp_sth:
         raise ValueError(f"zdr_layout_v3 slice_table_hash mismatch: header={hdr_sth!r} vs computed={exp_sth!r}.")
-def validate_sparse_delta_layout(header_sig: Mapping[str, Any] | None, *, target_moe_backend: str | None = None, target_w13_layout_tag: str = "canonical_gate_up", allow_repack_reload: bool = False, expected_layer_set_hash: str | None = None, target_layer_names: Iterable[str] | None = None) -> bool:
+def validate_sparse_delta_layout(
+    header_sig: Mapping[str, Any] | None,
+    *,
+    target_moe_backend: str | None = None,
+    target_w13_layout_tag: str = "canonical_gate_up",
+    allow_repack_reload: bool = False,
+    expected_layer_set_hash: str | None = None,
+    target_layer_names: Iterable[str] | None = None,
+    expected_eplb_epoch: int | None = None,
+    target_tp_topology_hash: str | None = None,
+) -> bool:
     """Fail-closed MoE expert layout guard against silent `w13` corruption (NeMo-RL #5846..."""
     tgt_be = _norm_moe_backend(target_moe_backend)
     if _is_blocked_moe_backend(tgt_be) and not allow_repack_reload:
@@ -311,7 +342,11 @@ def validate_sparse_delta_layout(header_sig: Mapping[str, Any] | None, *, target
     if hdr_schema is not None and hdr_schema != SCHEMA_VER_ZDR_V3:
         raise ValueError(f"Unrecognized sparse delta header schema_ver: {hdr_schema!r}.")
     if hdr_schema == SCHEMA_VER_ZDR_V3 and not allow_repack_reload:
-        _validate_zdr_v3_slice_guards(header_sig)
+        _validate_zdr_v3_slice_guards(
+            header_sig,
+            expected_eplb_epoch=expected_eplb_epoch,
+            target_tp_topology_hash=target_tp_topology_hash,
+        )
     return True
 class AnchorFullSyncRequired(RuntimeError):
     """Raised when sparse delta sync must fall back to a full checkpoint anchor."""
@@ -354,6 +389,9 @@ def _inspect_static_buffer_pool_node(label: str, obj: Any) -> str:
     og = getattr(obj, "offload_group_size", None)
     if isinstance(og, int) and not isinstance(og, bool) and og > 0:
         return f"{label}.offload_group_size={og}"
+    extra_hit = check_offload_map_and_draft_lock(label, obj)
+    if extra_hit:
+        return extra_hit
     for attr in ("pool", "buffer_pool", "static_buffer_pool"):
         sub = getattr(obj, attr, None)
         if sub is not None and "StaticBufferPool" in type(sub).__name__:
@@ -363,6 +401,8 @@ def _inspect_static_buffer_pool_node(label: str, obj: Any) -> str:
             p_og = getattr(p, "offload_group_size", 0)
             if p_og and int(p_og) > 0:
                 return f"{label}.param.offload_group_size={int(p_og)}"
+            if getattr(p, "_cpu_storage", None) is not None:
+                return f"{label}.param._cpu_storage"
             pool_h = getattr(p, "_static_buffer_pool", None) or getattr(p, "_prefetch_pool", None)
             if pool_h is not None or "StaticBufferPool" in type(getattr(p, "_offload_pool", None)).__name__:
                 return f"{label}.param:StaticBufferPool"
@@ -443,9 +483,9 @@ def check_sparse_plannable(
         return False, f"vllm_static_buffer_pool_offload:{off_detail}"
     if model is None:
         return True, "ok"
-    for flag in ("enable_eplb", "quantizes_on_load", "allow_rocm_bf16x3_router_gemm"):
-        if bool(getattr(model, flag, False)):
-            return False, f"model_{flag}"
+    bad_reason = check_model_eplb_and_aliases(model, use_load_plan=use_load_plan)
+    if bad_reason:
+        return False, bad_reason
     return _check_vllm_sparse_plannable(model)
 def _check_vllm_sparse_plannable(model: Any) -> tuple[bool, str]:
     try:

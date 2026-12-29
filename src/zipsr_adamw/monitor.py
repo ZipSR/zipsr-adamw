@@ -32,10 +32,25 @@ MONITOR_METRIC_KEYS: tuple[str, ...] = (
     "zipsr/reserved_slot_14",
     "zipsr/reserved_slot_15",
 )
+RLVR_MONITOR_SLOT_ALIASES: dict[str, str] = {
+    "zipsr/rlvr_policy_entropy": "zipsr/reserved_slot_12",
+    "zipsr/rlvr_ref_kl": "zipsr/reserved_slot_13",
+    "zipsr/rlvr_spec_accept_rate": "zipsr/reserved_slot_14",
+    "zipsr/sync_canary_logit_hash_drift": "zipsr/reserved_slot_15",
+}
 _METRIC_NAME_TO_IDX: dict[str, int] = {}
 for _idx, _full_key in enumerate(MONITOR_METRIC_KEYS):
     _METRIC_NAME_TO_IDX[_full_key] = _idx
     _METRIC_NAME_TO_IDX[_full_key.split("/", 1)[1]] = _idx
+for _alias_key, _slot_key in RLVR_MONITOR_SLOT_ALIASES.items():
+    _slot_idx = _METRIC_NAME_TO_IDX[_slot_key]
+    _METRIC_NAME_TO_IDX[_alias_key] = _slot_idx
+    _METRIC_NAME_TO_IDX[_alias_key.split("/", 1)[1]] = _slot_idx
+def compute_canary_logit_hash(logits: torch.Tensor) -> int:
+    """Return a deterministic 64-bit bit-pattern digest for reload canary logit drift checks."""
+    import hashlib
+    raw = logits.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=8, person=b"zipsr-canary").digest(), "little")
 def _is_rocm_build() -> bool:
     return getattr(torch.version, "hip", None) is not None
 class CallbackSink:
@@ -417,6 +432,10 @@ class ZipSRMonitor:
         step_weight_flip_ratio: torch.Tensor | float | None = None,
         delta_overflow_block_ratio: torch.Tensor | float | None = None,
         anchor_staleness_lambda: torch.Tensor | float | None = None,
+        rlvr_policy_entropy: torch.Tensor | float | None = None,
+        rlvr_ref_kl: torch.Tensor | float | None = None,
+        rlvr_spec_accept_rate: torch.Tensor | float | None = None,
+        sync_canary_logit_hash_drift: torch.Tensor | float | None = None,
         weight: torch.Tensor | float | None = None,
     ) -> None:
         """Accumulate any subset of the 16 telemetry metrics purely on device (zero `.item()`)."""
@@ -447,6 +466,10 @@ class ZipSRMonitor:
             (8, step_weight_flip_ratio),
             (9, delta_overflow_block_ratio),
             (10, anchor_staleness_lambda),
+            (12, rlvr_policy_entropy),
+            (13, rlvr_ref_kl),
+            (14, rlvr_spec_accept_rate),
+            (15, sync_canary_logit_hash_drift),
         )
         for col, val in named:
             if val is not None:
@@ -702,12 +725,14 @@ set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
 __all__ = [
     "MONITOR_METRIC_KEYS",
     "MONITOR_NUM_METRICS",
+    "RLVR_MONITOR_SLOT_ALIASES",
     "CallbackSink",
     "PrometheusOTelSink",
     "WandBSink",
     "ZipSRMonitor",
     "active_monitor_step",
     "begin_opt_monitor",
+    "compute_canary_logit_hash",
     "finish_opt_monitor",
     "record_optimizer_step_stats",
 ]
