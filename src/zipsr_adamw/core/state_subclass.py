@@ -5,11 +5,13 @@ cleanly to pure `torch.Tensor` (`__torch_dispatch__` + `__torch_function__`) wit
 hard `torchao` dependency.
 """
 from __future__ import annotations
+import contextlib
+import contextvars
 import hashlib
 import math
 import pickle
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, TypeGuard
 import torch
 from ..quant import (
@@ -22,6 +24,17 @@ from ..quant import (
     quantize_nf4_block128,
 )
 from .primitives import unwrap_local
+_ALLOW_UNALIGNED_DIM0_RESHARD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "zipsr_allow_unaligned_dim0_reshard", default=False
+)
+@contextlib.contextmanager
+def allow_unaligned_dim0_reshard(enabled: bool = True) -> Iterator[None]:
+    """Allow unaligned `dim=0` slicing via explicit dequantize->slice->requant fallback."""
+    tok = _ALLOW_UNALIGNED_DIM0_RESHARD.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _ALLOW_UNALIGNED_DIM0_RESHARD.reset(tok)
 def _resolve_torchao_base() -> tuple[type[torch.Tensor], bool]:
     # Never eagerly trigger a third-party `torchao` import at module load time.
     if "torchao" in sys.modules:
@@ -228,11 +241,17 @@ class ZipSRState4Bit(_BaseTensorClass):  # type: ignore[misc,valid-type]
         outer_stride: Any = None,
     ) -> ZipSRState4Bit:
         kind, shape, block_size, dtype = tensor_attributes
+        base_shape = tuple(int(s) for s in shape)
+        eff_shape = tuple(int(s) for s in outer_size) if outer_size is not None else base_shape
+        if math.prod(eff_shape) != math.prod(base_shape):
+            raise ValueError(
+                f"ZipSRState4Bit outer_size={eff_shape} numel mismatch vs {base_shape}"
+            )
         return cls(
             tensor_data_dict["codes"],
             tensor_data_dict["scale"],
             kind=kind,
-            shape=shape,
+            shape=eff_shape,
             block_size=block_size,
             dtype=dtype,
         )
