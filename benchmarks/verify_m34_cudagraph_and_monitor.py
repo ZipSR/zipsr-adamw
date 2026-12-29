@@ -17,7 +17,7 @@ Validates on CUDA/ROCm accelerators (do NOT execute on CPU-only workers):
   1. `torch.compile(fullgraph=True)` records 0 graph breaks on `zipsr_adamw::step_moe3d_captured`.
   2. 200-step `torch.cuda.CUDAGraph` replay updates every active expert (`0` frozen active experts),
      keeps cold experts bit-exact (`0.0` mutation), and matches exact `expert_steps[E]` counts.
-  3. `ZipSRMonitor` `[256, 8]` FP32 ring buffer (`8,192` bytes) records with 0 host syncs during
+  3. `ZipSRMonitor` `[256, 16]` FP32 ring buffer (`16,384` bytes) records with 0 host syncs during
      capture/replay and drains cleanly post-replay.
 """
 
@@ -33,7 +33,7 @@ from zipsr_adamw.kernels.triton_moe3d import (
     init_moe3d_expert_state,
     launch_zipsr_moe3d_step,
 )
-from zipsr_adamw.monitor import CallbackSink, ZipSRMonitor
+from zipsr_adamw.monitor import MONITOR_NUM_METRICS, CallbackSink, ZipSRMonitor
 
 
 def verify_m34_gpu(
@@ -157,7 +157,7 @@ def verify_m34_gpu(
     assert cold_max_diff == 0.0, report
     assert frozen_active == 0, report
     assert steps_exact, report
-    assert mon.ring_nbytes() == 8192, report
+    assert mon.ring_nbytes() == mon.ring_capacity * MONITOR_NUM_METRICS * 4, report
     return report
 
 

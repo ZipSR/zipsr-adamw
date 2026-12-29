@@ -357,7 +357,7 @@ def _zipsr_adamw_block_step_device(
     delta_max_entries=0, DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
     CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
-    dirty_bitmap_ptr=None,
+    dirty_bitmap_ptr=None, USE_DELTA_DESC: tl.constexpr = False, delta_desc_ptr=None,
 ):  # fmt: skip
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
     Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_flip_add, mon_valid_add, mon_rho_add)`.
@@ -568,22 +568,33 @@ def _zipsr_adamw_block_step_device(
     if HAS_DIRTY_BITMAP and _any_dirty:
         _bm_word_idx = blk_id_64 >> 5
         _bm_bit_mask = tl.full((), 1, dtype=tl.uint32) << (blk_id_64 & 31).to(tl.uint32)
-        tl.atomic_or(dirty_bitmap_ptr + _bm_word_idx, _bm_bit_mask)
+        _bm_ptr = tl.load(delta_desc_ptr + 5).to(tl.pointer_type(tl.uint32)) if USE_DELTA_DESC else dirty_bitmap_ptr  # fmt: skip
+        tl.atomic_or(_bm_ptr + _bm_word_idx, _bm_bit_mask)
     mon_flip_add = 0.0
     if EPILOGUE == 3:
         _mon_flip = _dirty_b.to(tl.float32) * valid_f if HAS_MASK else _dirty_b.to(tl.float32)
         mon_flip_add = tl.sum(_mon_flip, axis=0)
     elif EPILOGUE == 4:
         if _bc > 0:
-            _bd64 = tl.atomic_add(delta_cursor_ptr, _bc).to(tl.int64)
+            if USE_DELTA_DESC:
+                _d_idx_ptr = tl.load(delta_desc_ptr + 0).to(tl.pointer_type(tl.int32))
+                _d_val_ptr = tl.load(delta_desc_ptr + 1).to(tl.pointer_type(tl.uint16))
+                _d_cur_ptr = tl.load(delta_desc_ptr + 2).to(tl.pointer_type(tl.int32))
+                _d_ovf_ptr = tl.load(delta_desc_ptr + 3).to(tl.pointer_type(tl.int32))
+                _d_max_e = tl.load(delta_desc_ptr + 4).to(tl.int64)
+            else:
+                _d_idx_ptr, _d_val_ptr = delta_idx_ptr, delta_val_ptr
+                _d_cur_ptr, _d_ovf_ptr = delta_cursor_ptr, delta_ovf_ptr
+                _d_max_e = delta_max_entries
+            _bd64 = tl.atomic_add(_d_cur_ptr, _bc).to(tl.int64)
             _elem_ok = (elem_base + 127) <= 0x7FFFFFFF
-            if _elem_ok & (_bd64 >= 0) & (_bd64 + _bc.to(tl.int64) <= delta_max_entries):
+            if _elem_ok & (_bd64 >= 0) & (_bd64 + _bc.to(tl.int64) <= _d_max_e):
                 _lp64 = tl.maximum(tl.cumsum(_dm.to(tl.int32), axis=0) - 1, 0).to(tl.int64)
                 _emit = (_w_old_bits ^ _w_new_bits) if DELTA_MODE == 1 else _w_new_bits
-                tl.store(delta_idx_ptr + _bd64 + _lp64, (elem_base + offs_128.to(tl.int64)).to(tl.int32), mask=_dm)  # fmt: skip
-                tl.store(delta_val_ptr + _bd64 + _lp64, _emit.to(tl.uint16), mask=_dm)
+                tl.store(_d_idx_ptr + _bd64 + _lp64, (elem_base + offs_128.to(tl.int64)).to(tl.int32), mask=_dm)  # fmt: skip
+                tl.store(_d_val_ptr + _bd64 + _lp64, _emit.to(tl.uint16), mask=_dm)
             else:
-                tl.atomic_or(delta_ovf_ptr, 1)
+                tl.atomic_or(_d_ovf_ptr, 1)
     cta_amax_out = cta_amax_in
     if EPILOGUE == 1:
         if FP8_SUBMODE == 0 or FP8_SUBMODE == 3:

@@ -39,6 +39,7 @@ from .backend import (
     triton,
     validate_triton_kernel_dtypes,
 )  # fmt: skip
+from .rocm_launch import iter_rocm_cta_chunks
 from .shells import (
     _TRITON_OP_MODE,
     _step_single_captured_impl,
@@ -270,27 +271,29 @@ def launch_zipsr_single_step(
         )  # fmt: skip
         return
     if int(epilogue) == EPILOGUE_MONITOR or not in_place_donated or skip_zero_dirty_store or dirty_bitmap is not None or g_blk_off != 0:  # fmt: skip
-        grid = (triton.cdiv(n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp),)
+        total_ctas = triton.cdiv(n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp)
         bm_arg = dirty_bitmap if dirty_bitmap is not None else m_sc_plain
-        zipsr_adamw_4bit_single_v3_kernel[grid](
-            p_plain, g_plain, m_q_plain, m_sc_plain, v_q_plain, v_sc_plain, k_plain, packed_tbl,
-            sqrt_pair_u64, n_el, float(lr), p_plain, p_plain, lr_scale_t, int(step_counter),
-            float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sqrt_bc2),
-            float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
-            to_signed_i64(int(base_seed)),
-            monitor_row_ptr=(monitor_row if monitor_row is not None else m_sc_plain),
-            monitor_cnt_ptr=(monitor_cnt if monitor_cnt is not None else m_sc_plain),
-            BLOCKS_PER_PROGRAM=eff_bpp, IS_FIRST_STEP=bool(is_first_step),
-            WEIGHT_MODE=int(weight_mode), USE_CAUTIOUS=bool(use_cautious),
-            M_STOCHASTIC=bool(m_stochastic), USE_L1_LUT=bool(eff_lut),
-            PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale,
-            LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
-            CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-            TILE_ROWS=eff_tr, IN_PLACE_DONATED=bool(in_place_donated),
-            SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
-            HAS_DIRTY_BITMAP=(dirty_bitmap is not None), dirty_bitmap_ptr=bm_arg,
-            HAS_GLOBAL_BLOCK_OFFSET=(g_blk_off != 0), global_block_offset=g_blk_off, **lkwargs,
-        )  # fmt: skip
+        for c_off, c_ctas in iter_rocm_cta_chunks(p_plain.device, total_ctas, int(lkwargs["num_warps"])):  # fmt: skip
+            zipsr_adamw_4bit_single_v3_kernel[(c_ctas,)](
+                p_plain, g_plain, m_q_plain, m_sc_plain, v_q_plain, v_sc_plain, k_plain, packed_tbl,
+                sqrt_pair_u64, n_el, float(lr), p_plain, p_plain, lr_scale_t, int(step_counter),
+                float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sqrt_bc2),
+                float(eps), float(weight_decay), float(eco_ef_gain), float(eco_ef_cap),
+                to_signed_i64(int(base_seed)),
+                monitor_row_ptr=(monitor_row if monitor_row is not None else m_sc_plain),
+                monitor_cnt_ptr=(monitor_cnt if monitor_cnt is not None else m_sc_plain),
+                BLOCKS_PER_PROGRAM=eff_bpp, IS_FIRST_STEP=bool(is_first_step),
+                WEIGHT_MODE=int(weight_mode), USE_CAUTIOUS=bool(use_cautious),
+                M_STOCHASTIC=bool(m_stochastic), USE_L1_LUT=bool(eff_lut),
+                PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale,
+                LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
+                CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+                TILE_ROWS=eff_tr, IN_PLACE_DONATED=bool(in_place_donated),
+                SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
+                HAS_DIRTY_BITMAP=(dirty_bitmap is not None), dirty_bitmap_ptr=bm_arg,
+                HAS_GLOBAL_BLOCK_OFFSET=(g_blk_off != 0), global_block_offset=g_blk_off,
+                HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkwargs,
+            )  # fmt: skip
         return
     run_fn = (
         torch.ops.zipsr_adamw.step_single
@@ -402,22 +405,23 @@ def launch_zipsr_multitensor_step(
         lr_s, step_s, ib1_s, bc1_s, ib2_s, eff_first = 0.0, 0, 1.0, 1.0, 1.0, False
     else:
         lr_s, step_s, ib1_s, bc1_s, ib2_s, eff_first = float(lr), int(step_counter), float(inv_bc1), float(bc1), float(inv_sqrt_bc2), bool(is_first_step)  # fmt: skip
-    zipsr_adamw_4bit_multitensor_v3_kernel[(total_ctas,)](
-        bucket["p_ptrs"], bucket["g_ptrs"], bucket["mq_ptrs"], bucket["ms_ptrs"],
-        bucket["vq_ptrs"], bucket["vs_ptrs"], bucket["kahan_ptrs"],
-        bucket["cta_starts"], bucket["n_blks"], bucket["seeds"], bucket["wds"],
-        packed_tbl, sqrt_pair_u64, n_tensors, lr_s, step_s,
-        float(beta1), float(beta2), ib1_s, bc1_s, ib2_s,
-        float(eps), float(eco_ef_gain), float(eco_ef_cap),
-        monitor_row_ptr=monitor_row if monitor_row is not None else packed_tbl,
-        monitor_cnt_ptr=monitor_cnt if monitor_cnt is not None else packed_tbl,
-        cap_scalars_ptr=cap_sc_ptr, BLOCKS_PER_PROGRAM=eff_bpp, LOG2_T=log2_t,
-        P_IS_BF16=bool(bucket["p_is_bf16"]), G_IS_BF16=bool(bucket["g_is_bf16"]),
-        IS_FIRST_STEP=eff_first, WEIGHT_MODE=int(weight_mode),
-        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_stochastic),
-        USE_L1_LUT=bool(eff_lut), PHILOX_ROUNDS=int(philox_rounds),
-        LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
-        CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
-        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-        TILE_ROWS=eff_tr, **lkwargs,
-    )  # fmt: skip
+    for c_off, c_ctas in iter_rocm_cta_chunks(device, total_ctas, int(lkwargs["num_warps"])):
+        zipsr_adamw_4bit_multitensor_v3_kernel[(c_ctas,)](
+            bucket["p_ptrs"], bucket["g_ptrs"], bucket["mq_ptrs"], bucket["ms_ptrs"],
+            bucket["vq_ptrs"], bucket["vs_ptrs"], bucket["kahan_ptrs"],
+            bucket["cta_starts"], bucket["n_blks"], bucket["seeds"], bucket["wds"],
+            packed_tbl, sqrt_pair_u64, n_tensors, lr_s, step_s,
+            float(beta1), float(beta2), ib1_s, bc1_s, ib2_s,
+            float(eps), float(eco_ef_gain), float(eco_ef_cap),
+            monitor_row_ptr=monitor_row if monitor_row is not None else packed_tbl,
+            monitor_cnt_ptr=monitor_cnt if monitor_cnt is not None else packed_tbl,
+            cap_scalars_ptr=cap_sc_ptr, BLOCKS_PER_PROGRAM=eff_bpp, LOG2_T=log2_t,
+            P_IS_BF16=bool(bucket["p_is_bf16"]), G_IS_BF16=bool(bucket["g_is_bf16"]),
+            IS_FIRST_STEP=eff_first, WEIGHT_MODE=int(weight_mode),
+            USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_stochastic),
+            USE_L1_LUT=bool(eff_lut), PHILOX_ROUNDS=int(philox_rounds),
+            LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
+            CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
+            CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+            TILE_ROWS=eff_tr, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkwargs,
+        )  # fmt: skip

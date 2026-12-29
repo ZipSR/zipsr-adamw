@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import types
 import warnings
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -142,6 +143,21 @@ def _is_inside_checkpoint_forward(max_depth: int = 24) -> bool:
 _MEGATRAIN_FP32_BPP: float = 12.0  # 4.0 FP32 master + 4.0 m + 4.0 v
 _ZIPSR_TRUNK_BPP: float = 3.0625  # 2.0 BF16 SR weight + 1.0625 NF4/Dyn4 state
 _HOST_RAM_GUARD_FRACTION: float = 0.85
+class _WeakIdentitySet:
+    """Weak reference set keyed by object identity (safe for multi-element Tensors)."""
+    def __init__(self) -> None:
+        self._refs: dict[int, weakref.ref[Any]] = {}
+    def add(self, obj: Any) -> None:
+        oid = id(obj)
+        ref = weakref.ref(obj, lambda r, k=oid: self._refs.pop(k, None) if self._refs.get(k) is r else None)
+        self._refs[oid] = ref
+    def __contains__(self, obj: Any) -> bool:
+        ref = self._refs.get(id(obj))
+        return ref is not None and ref() is obj
+_MATERIALIZED_PAGED_WEIGHTS = _WeakIdentitySet()
+_WRAPPED_HF_GC_FUNCS = _WeakIdentitySet()
+def is_materialized_paged_weight(tensor: Any) -> bool:
+    return tensor in _MATERIALIZED_PAGED_WEIGHTS
 def _dedup_layers(layers: Sequence[nn.Module]) -> list[nn.Module]:
     out: list[nn.Module] = []
     seen: set[int] = set()
@@ -312,6 +328,9 @@ class _PagedLayerRecord:
     ld_hook_handle: Any = None
     ld_post_hook_handle: Any = None
     grad_hook_handles: list[Any] = field(default_factory=list)
+    hf_gc_taken_over: bool = False
+    orig_hf_gc_func: Any = None
+    materialized_depth: int = 0
 def _evict_param_to_host(pager: Any, p: nn.Parameter) -> None:
     orig_dev, orig_dt, orig_shape = p.device, p.dtype, tuple(int(s) for s in p.shape)
     slab_dt = torch.bfloat16 if (pager.demote_to_bf16 and orig_dt == torch.float32) else orig_dt
@@ -346,9 +365,14 @@ def _materialize_layer_weights(pager: Any, rec: _PagedLayerRecord, grad_enabled:
     for p in rec.unique_params:
         hw_dt = pager._sync_host_weight_pin(p, p.device if p.device.type != "cpu" else pager._orig_meta[p][0]).dtype
         c_dt = inp_dt if (inp_dt is not None and not autocast_on and inp_dt != hw_dt and has_fp32_res) else hw_dt
-        w_map[id(p)] = _FetchPagedParamFn.apply(p, pager, rec.layer_id, p, c_dt, True, slot_hint, is_recompute) if grad_enabled else pager._materialize_param_for_forward(rec.layer_id, p, compute_dtype=c_dt, grad_enabled_outer=False, slot_hint=slot_hint, is_recompute=False)
+        w_mat = _FetchPagedParamFn.apply(p, pager, rec.layer_id, p, c_dt, True, slot_hint, is_recompute) if grad_enabled else pager._materialize_param_for_forward(rec.layer_id, p, compute_dtype=c_dt, grad_enabled_outer=False, slot_hint=slot_hint, is_recompute=False)
+        try:
+            _MATERIALIZED_PAGED_WEIGHTS.add(w_mat)
+        except TypeError:
+            pass
+        w_map[id(p)] = w_mat
     return w_map
-def _run_paged_layer_inner(pager: Any, rec: _PagedLayerRecord, *args: Any, **kwargs: Any) -> Any:
+def _run_paged_layer_inner(pager: Any, rec: _PagedLayerRecord, *args: Any, _call_fn: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
     grad_on = bool(torch.is_grad_enabled())
     in_reent = (not grad_on) and _is_inside_checkpoint_forward() and _any_input_requires_grad(args, kwargs)
     is_recomp, tok = grad_on and _is_inside_checkpoint_recompute(), None
@@ -364,24 +388,52 @@ def _run_paged_layer_inner(pager: Any, rec: _PagedLayerRecord, *args: Any, **kwa
         pager._fwd_seen_layers.add(rec.layer_id)
     w_map = _materialize_layer_weights(pager, rec, grad_on, is_recomp, _first_floating_input_dtype(args, kwargs))
     saved = [(b.owner, b.attr_name, b.param) for b in rec.bindings]
+    rec.materialized_depth += 1
     try:
         for b in rec.bindings:
             b.owner._parameters[b.attr_name] = w_map[id(b.param)]  # type: ignore[assignment]
-        return rec.orig_forward(*args, **kwargs)
+        return (_call_fn or rec.orig_forward)(*args, **kwargs)
     finally:
+        rec.materialized_depth -= 1
         for owner, attr_name, orig_p in saved:
             owner._parameters[attr_name] = orig_p
         if tok is not None:
             pager._active_fwd_tokens.discard(tok)
         pager._bwd_weight_pin.pop(rec.layer_id, None)
+def _make_paged_hf_gc_wrapper(pager: Any, rec: _PagedLayerRecord, orig_gc_fn: Callable[..., Any]) -> Callable[..., Any]:
+    def _wrapped_gc(fn: Callable[..., Any], *f_args: Any, **f_kwargs: Any) -> Any:
+        if pager._detached or rec.materialized_depth > 0:
+            return orig_gc_fn(fn, *f_args, **f_kwargs)
+        def _mat_and_run(*a: Any, **kw: Any) -> Any:
+            return _run_paged_layer_inner(pager, rec, *a, _call_fn=fn, **kw)
+        return orig_gc_fn(_mat_and_run, *f_args, **f_kwargs)
+    try:
+        _WRAPPED_HF_GC_FUNCS.add(_wrapped_gc)
+    except TypeError:
+        pass
+    return _wrapped_gc
+def _take_over_hf_gc(pager: Any, rec: _PagedLayerRecord) -> None:
+    if bool(getattr(rec.module, "gradient_checkpointing", False)):
+        rec.module.gradient_checkpointing = False
+        rec.hf_gc_taken_over = True
+    gc_fn = getattr(rec.module, "_gradient_checkpointing_func", None)
+    if callable(gc_fn):
+        try:
+            already = gc_fn in _WRAPPED_HF_GC_FUNCS
+        except TypeError:
+            already = False
+        if not already:
+            rec.orig_hf_gc_func = gc_fn
+            rec.module._gradient_checkpointing_func = _make_paged_hf_gc_wrapper(pager, rec, gc_fn)
 def _make_paged_forward(pager: Any, rec: _PagedLayerRecord) -> Callable[..., Any]:
     def _run_inner(*args: Any, **kwargs: Any) -> Any:
         return _run_paged_layer_inner(pager, rec, *args, **kwargs)
     def _paged_forward(*args: Any, **kwargs: Any) -> Any:
         if pager._detached:
             return rec.orig_forward(*args, **kwargs)
+        _take_over_hf_gc(pager, rec)
         need_ckpt = bool(torch.is_grad_enabled()) and not _is_inside_checkpoint_forward() and not _is_inside_checkpoint_recompute()
-        if need_ckpt and pager.auto_checkpoint:
+        if need_ckpt and (pager.auto_checkpoint or rec.hf_gc_taken_over):
             return _torch_checkpoint(_run_inner, *args, use_reentrant=False, **kwargs)
         if need_ckpt:
             pager._unckpt_fwd_layers.add(rec.layer_id)
@@ -432,6 +484,7 @@ def _attach_layers_impl(self, layer_list: list[nn.Module], eligible_ids: set[int
         if not bindings:
             continue
         rec = _PagedLayerRecord(lid, mod, mod.forward, bindings, unique_params)
+        _take_over_hf_gc(self, rec)
         mod.forward = _make_paged_forward(self, rec)
         _register_layer_hooks(self, rec)
         self._layer_records.append(rec)

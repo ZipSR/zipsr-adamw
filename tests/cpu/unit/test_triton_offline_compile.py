@@ -150,9 +150,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
                 "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32", "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8",
                 "amax_out_ptr": "*fp32", "n_cols": "i64", "tgt_ptr": "*bf16", "tgt_kahan_ptr": "*i8", "tau": "fp32",
-                "tau_ptr": "*fp32", "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_idx_ptr": "*i32",
-                "delta_val_ptr": "*u16", "delta_cursor_ptr": "*i32", "delta_ovf_ptr": "*i32",
-                "delta_max_entries": "i32",
+                "tau_ptr": "*fp32", "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_desc_ptr": "*i64",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1, "IS_FIRST_STEP": False, "WEIGHT_MODE": 2, "USE_CAUTIOUS": True,
@@ -170,7 +168,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
             fn=zipsr_adamw_4bit_multitensor_v3_kernel,
             signature={
                 "p_ptrs_ptr": "*i64", "g_ptrs_ptr": "*i64", "mq_ptrs_ptr": "*i64", "ms_ptrs_ptr": "*i64",
-                "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i32",
+                "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i64",
                 "n_blks_ptr": "*i64", "seeds_ptr": "*i64", "wds_ptr": "*fp32", "packed_tbl_ptr": "*u32",
                 "sqrt_pair_u64_ptr": "*u64", "n_tensors": "i32", "lr": "fp32", "step_counter": "i64", "beta1": "fp32",
                 "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32", "inv_sqrt_bc2": "fp32", "eps": "fp32",
@@ -245,9 +243,7 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
                 "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32", "base_seed": "i64", "fp8_row_data_ptr": "*fp8e4nv", "fp8_row_scale_ptr": "*u8",
                 "amax_out_ptr": "*fp32", "n_cols": "i64", "tgt_ptr": "*bf16", "tgt_kahan_ptr": "*i8", "tau": "fp32",
-                "tau_ptr": "*fp32", "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_idx_ptr": "*i32",
-                "delta_val_ptr": "*u16", "delta_cursor_ptr": "*i32", "delta_ovf_ptr": "*i32",
-                "delta_max_entries": "i32",
+                "tau_ptr": "*fp32", "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_desc_ptr": "*i64",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1, "IS_FIRST_STEP": False, "WEIGHT_MODE": 2, "USE_CAUTIOUS": True,
@@ -352,9 +348,7 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
                 "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32", "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8",
                 "amax_out_ptr": "*fp32", "n_cols": "i64", "tgt_ptr": "*bf16", "tgt_kahan_ptr": "*i8", "tau": "fp32",
-                "tau_ptr": "*fp32", "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_idx_ptr": "*i32",
-                "delta_val_ptr": "*u16", "delta_cursor_ptr": "*i32", "delta_ovf_ptr": "*i32",
-                "delta_max_entries": "i32",
+                "tau_ptr": "*fp32", "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_desc_ptr": "*i64",
             },
             constexprs={
                 "BLOCKS_PER_PROGRAM": 1, "IS_FIRST_STEP": False, "WEIGHT_MODE": 2, "TARGET_MODE": target_mode,
@@ -402,8 +396,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(shell_name: str, e
                     "eco_ef_gain": "fp32", "eco_ef_cap": "fp32", "base_seed": "i64", "fp8_row_data_ptr": "*u8",
                     "fp8_row_scale_ptr": "*u8", "amax_out_ptr": "*fp32", "n_cols": "i64", "tgt_ptr": "*bf16",
                     "tgt_kahan_ptr": "*i8", "tau": "fp32", "tau_ptr": "*fp32", "monitor_row_ptr": "*fp32",
-                    "monitor_cnt_ptr": "*fp32", "delta_idx_ptr": "*i32", "delta_val_ptr": "*u16",
-                    "delta_cursor_ptr": "*i32", "delta_ovf_ptr": "*i32", "delta_max_entries": "i32",
+                    "monitor_cnt_ptr": "*fp32", "delta_desc_ptr": "*i64",
                 },
                 constexprs={
                     "BLOCKS_PER_PROGRAM": 1, "IS_FIRST_STEP": False, "WEIGHT_MODE": 2, "USE_CAUTIOUS": True,
@@ -419,7 +412,7 @@ def test_offline_compile_wave3_shells_x_epilogues_zero_spills(shell_name: str, e
                 fn=zipsr_multitensor_shell_kernel,
                 signature={
                     "p_ptrs_ptr": "*i64", "g_ptrs_ptr": "*i64", "mq_ptrs_ptr": "*i64", "ms_ptrs_ptr": "*i64",
-                    "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i32",
+                    "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i64",
                     "n_blks_ptr": "*i64", "seeds_ptr": "*i64", "wds_ptr": "*fp32", "packed_tbl_ptr": "*u32",
                     "sqrt_pair_u64_ptr": "*u64", "n_tensors": "i32", "lr": "fp32", "step_counter": "i64",
                     "beta1": "fp32", "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32", "inv_sqrt_bc2": "fp32",
@@ -568,7 +561,7 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
         cache_mod = "" if is_hip else ".ca"
         sig = {
             "p_ptrs_ptr": "*i64", "g_ptrs_ptr": "*i64", "mq_ptrs_ptr": "*i64", "ms_ptrs_ptr": "*i64",
-            "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i32",
+            "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i64",
             "n_blks_ptr": "*i64", "seeds_ptr": "*i64", "wds_ptr": "*fp32", "packed_tbl_ptr": "*u32",
             "sqrt_pair_u64_ptr": "*u64", "n_tensors": "i32", "lr": "fp32", "step_counter": "i64", "beta1": "fp32",
             "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32", "inv_sqrt_bc2": "fp32", "eps": "fp32",
@@ -630,12 +623,11 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
         "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32", "eco_ef_cap": "fp32",
         "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8", "amax_out_ptr": "*fp32",
         "n_cols": "i64", "tgt_ptr": "*bf16", "tgt_kahan_ptr": "*i8", "tau": "fp32", "tau_ptr": "*fp32",
-        "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_idx_ptr": "*i32", "delta_val_ptr": "*u16",
-        "delta_cursor_ptr": "*i32", "delta_ovf_ptr": "*i32", "delta_max_entries": "i32",
+        "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_desc_ptr": "*i64",
     }
     mt_sig = {
         "p_ptrs_ptr": "*i64", "g_ptrs_ptr": "*i64", "mq_ptrs_ptr": "*i64", "ms_ptrs_ptr": "*i64",
-        "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i32",
+        "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i64",
         "n_blks_ptr": "*i64", "seeds_ptr": "*i64", "wds_ptr": "*fp32", "packed_tbl_ptr": "*u32",
         "sqrt_pair_u64_ptr": "*u64", "n_tensors": "i32", "lr": "fp32", "step_counter": "i64", "beta1": "fp32",
         "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32", "inv_sqrt_bc2": "fp32", "eps": "fp32",
@@ -673,6 +665,24 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
         comp_m = triton.compile(src_m, target=target, options={"num_warps": 2, "num_stages": 1})
         assert ".wavefront_size: 64" in comp_m.asm["amdgcn"]
         _assert_zero_spills(comp_m, f"mt_wm{wm}_cap_bpp4_nw2@gfx942")
+        # EPILOGUE=4 with packed 6-pointer delta descriptor on cdna3 (num_warps=2, bpp=4, waves_per_eu=2).
+        for has_bm in (False, True):
+            src_ep4 = _make_ast_source(
+                fn=zipsr_single_shell_kernel,
+                signature={**single_sig, "dirty_bitmap_ptr": "*u32"},
+                constexprs={
+                    "BLOCKS_PER_PROGRAM": 4, "IS_FIRST_STEP": False, "WEIGHT_MODE": wm, "USE_CAUTIOUS": True,
+                    "M_STOCHASTIC": False, "USE_L1_LUT": True, "PHILOX_ROUNDS": 7, "CAPTURED_TENSORS": True,
+                    "HAS_LR_PTR": True, "HAS_LR_SCALE": True, "CAPTURED_STEP": False, "LUT_CACHE_MOD": "",
+                    "EPILOGUE": EPILOGUE_DIRTY_XOR_DELTA, "FP8_SUBMODE": 0, "SCALE_IS_INV": False,
+                    "HAS_AMAX_OUT": False, "TARGET_MODE": 0, "M_CODEBOOK": 0, "DELTA_MODE": 1,
+                    "SWIZZLE_32_4_4": False, "CAUTIOUS_MAX_SCALE": 0.0, "TILE_ROWS": 1,
+                    "HAS_DIRTY_BITMAP": has_bm,
+                },
+            )
+            comp_ep4 = triton.compile(src_ep4, target=target, options={"num_warps": 2, "num_stages": 1, "waves_per_eu": 2})
+            assert ".wavefront_size: 64" in comp_ep4.asm["amdgcn"]
+            _assert_zero_spills(comp_ep4, f"single_ep4_desc_wm{wm}_bm{has_bm}_bpp4_nw2_wpe2@gfx942")
 @pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_dirty_requant_kernels() -> None:
     import triton
@@ -734,12 +744,11 @@ def test_offline_compile_w2_1_tile2d_eight_arch_zero_spills() -> None:
         "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32", "eco_ef_cap": "fp32",
         "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8", "amax_out_ptr": "*fp32",
         "n_cols": "i64", "tgt_ptr": "*bf16", "tgt_kahan_ptr": "*i8", "tau": "fp32", "tau_ptr": "*fp32",
-        "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_idx_ptr": "*i32", "delta_val_ptr": "*u16",
-        "delta_cursor_ptr": "*i32", "delta_ovf_ptr": "*i32", "delta_max_entries": "i32",
+        "monitor_row_ptr": "*fp32", "monitor_cnt_ptr": "*fp32", "delta_desc_ptr": "*i64",
     }
     m_sig = {
         "p_ptrs_ptr": "*i64", "g_ptrs_ptr": "*i64", "mq_ptrs_ptr": "*i64", "ms_ptrs_ptr": "*i64",
-        "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i32",
+        "vq_ptrs_ptr": "*i64", "vs_ptrs_ptr": "*i64", "kahan_ptrs_ptr": "*i64", "cta_starts_ptr": "*i64",
         "n_blks_ptr": "*i64", "seeds_ptr": "*i64", "wds_ptr": "*fp32", "packed_tbl_ptr": "*u32",
         "sqrt_pair_u64_ptr": "*u64", "n_tensors": "i32", "lr": "fp32", "step_counter": "i64", "beta1": "fp32",
         "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32", "inv_sqrt_bc2": "fp32", "eps": "fp32",

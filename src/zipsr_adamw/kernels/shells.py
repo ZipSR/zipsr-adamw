@@ -11,6 +11,7 @@ import torch
 
 from ..quant import ADAMW4BIT_BLOCK_SIZE
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton
+from .rocm_launch import iter_rocm_cta_chunks
 from .shell_helpers import (
     _HAS_CUSTOM_OP,
     _HAS_TRITON_OP,
@@ -59,13 +60,13 @@ def zipsr_single_shell_kernel(
     CAPTURED_STEP: tl.constexpr = False, LUT_CACHE_MOD: tl.constexpr = None,
     EPILOGUE: tl.constexpr = 0, FP8_SUBMODE: tl.constexpr = 0, SCALE_IS_INV: tl.constexpr = False,
     HAS_AMAX_OUT: tl.constexpr = False, TARGET_MODE: tl.constexpr = 0,
-    M_CODEBOOK: tl.constexpr = 0, delta_idx_ptr=None, delta_val_ptr=None,
-    delta_cursor_ptr=None, delta_ovf_ptr=None, delta_max_entries=0,
+    M_CODEBOOK: tl.constexpr = 0, delta_desc_ptr=None,
     DELTA_MODE: tl.constexpr = 0, SWIZZLE_32_4_4: tl.constexpr = False,
     CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, TILE_ROWS: tl.constexpr = 1,
     IN_PLACE_DONATED: tl.constexpr = True, SKIP_ZERO_DIRTY_STORE: tl.constexpr = False,
     HAS_DIRTY_BITMAP: tl.constexpr = False, dirty_bitmap_ptr=None,
     HAS_GLOBAL_BLOCK_OFFSET: tl.constexpr = False, global_block_offset=0,
+    HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0,
 ):  # fmt: skip
     """1D/2D contiguous addressing shell supporting `EPILOGUE` in `{0..4}` and `TILE_ROWS` in `{1, 4, 8}`."""
     tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
@@ -90,7 +91,10 @@ def zipsr_single_shell_kernel(
         tau_f, valid_tau, one_m_tau_f = tl.full((), 0.0, dtype=tl.float32), False, tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
     nonzero_lr, eps_f, decay_f = eff_lr_f != 0.0, eps.to(tl.float32), 1.0 - eff_lr_f * weight_decay.to(tl.float32)  # fmt: skip
     eco_gain_f, eco_cap_f, inv_lr_f = eco_ef_gain.to(tl.float32), eco_ef_cap.to(tl.float32), tl.div_rn(1.0, tl.maximum(eff_lr_f, 1e-8))  # fmt: skip
-    blk0_64 = (tl.zeros((), dtype=tl.int64) + tl.program_id(axis=0)) * BLOCKS_PER_PROGRAM
+    pid_64 = tl.zeros((), dtype=tl.int64) + tl.program_id(axis=0)
+    if HAS_CTA_OFFSET:
+        pid_64 = pid_64 + cta_offset
+    blk0_64 = pid_64 * BLOCKS_PER_PROGRAM
     if HAS_GLOBAL_BLOCK_OFFSET:
         g_blk_off_64 = tl.zeros((), dtype=tl.int64) + global_block_offset
     else:
@@ -149,13 +153,12 @@ def zipsr_single_shell_kernel(
                     SCALE_IS_INV=SCALE_IS_INV, HAS_AMAX_OUT=HAS_AMAX_OUT, TARGET_MODE=TARGET_MODE,
                     IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=use_cap_step,
                     ALWAYS_RT_FIRST=False, M_CODEBOOK=M_CODEBOOK,
-                    delta_idx_ptr=delta_idx_ptr, delta_val_ptr=delta_val_ptr,
-                    delta_cursor_ptr=delta_cursor_ptr, delta_ovf_ptr=delta_ovf_ptr,
-                    delta_max_entries=delta_max_entries, DELTA_MODE=DELTA_MODE,
+                    DELTA_MODE=DELTA_MODE,
                     SWIZZLE_32_4_4=SWIZZLE_32_4_4, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
                     IN_PLACE_DONATED=IN_PLACE_DONATED,
                     SKIP_ZERO_DIRTY_STORE=SKIP_ZERO_DIRTY_STORE,
                     HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=dirty_bitmap_ptr,
+                    USE_DELTA_DESC=(EPILOGUE == 4), delta_desc_ptr=delta_desc_ptr,
                 )  # fmt: skip
                 if EPILOGUE == 3:
                     mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
@@ -214,7 +217,7 @@ def zipsr_multitensor_shell_kernel(
     DELTA_MODE: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
     TILE_ROWS: tl.constexpr = 1, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
-    dirty_bitmap_ptrs_ptr=None,
+    dirty_bitmap_ptrs_ptr=None, HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4` and `TILE_ROWS`)."""
     tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
@@ -236,6 +239,8 @@ def zipsr_multitensor_shell_kernel(
     if not ((lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)):
         return
     pid = tl.program_id(axis=0).to(tl.int64)
+    if HAS_CTA_OFFSET:
+        pid = pid + cta_offset
     if UNIFORM_CTAS_PER_TENSOR:
         t_idx = pid // UNIFORM_CTAS_PER_TENSOR
         cta_start = t_idx * UNIFORM_CTAS_PER_TENSOR
@@ -493,20 +498,20 @@ def _step_single_impl(
     cautious_max_scale: float = 0.0, tile_rows: int = 1,
 ) -> None:  # fmt: skip
     n_elements = p.numel()
-    grid = (triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program),)
-    _wrap_launch(zipsr_single_shell_kernel)[grid](
-        p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, lr, p, p,
-        lr_scale_t, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay,
-        eco_ef_gain, eco_ef_cap, base_seed, fp8_row_data_ptr=p, fp8_row_scale_ptr=m_scale,
-        amax_out_ptr=m_scale, n_cols=1, tgt_ptr=p, tgt_kahan_ptr=kahan, tau=0.0, tau_ptr=m_scale,
-        monitor_row_ptr=m_scale, monitor_cnt_ptr=m_scale, BLOCKS_PER_PROGRAM=blocks_per_program,
-        IS_FIRST_STEP=is_first_step, WEIGHT_MODE=weight_mode, USE_CAUTIOUS=use_cautious,
-        M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
-        CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale, LUT_CACHE_MOD=lut_cache_mod,
-        EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook, CAUTIOUS_MAX_SCALE=cautious_max_scale,
-        TILE_ROWS=tile_rows,
-        **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
-    )  # fmt: skip
+    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu)
+    for c_off, c_ctas in iter_rocm_cta_chunks(p.device, triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program), num_warps):  # fmt: skip
+        _wrap_launch(zipsr_single_shell_kernel)[(c_ctas,)](
+            p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, lr, p, p,
+            lr_scale_t, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay,
+            eco_ef_gain, eco_ef_cap, base_seed, fp8_row_data_ptr=p, fp8_row_scale_ptr=m_scale,
+            amax_out_ptr=m_scale, n_cols=1, tgt_ptr=p, tgt_kahan_ptr=kahan, tau=0.0, tau_ptr=m_scale,
+            monitor_row_ptr=m_scale, monitor_cnt_ptr=m_scale, BLOCKS_PER_PROGRAM=blocks_per_program,
+            IS_FIRST_STEP=is_first_step, WEIGHT_MODE=weight_mode, USE_CAUTIOUS=use_cautious,
+            M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
+            CAPTURED_TENSORS=False, HAS_LR_SCALE=has_lr_scale, LUT_CACHE_MOD=lut_cache_mod,
+            EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook, CAUTIOUS_MAX_SCALE=cautious_max_scale,
+            TILE_ROWS=tile_rows, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **extra_kw,
+        )  # fmt: skip
 def _step_single_captured_impl(
     p: torch.Tensor, g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
     v_q: torch.Tensor, v_scale: torch.Tensor, kahan: torch.Tensor, lr_scale_t: torch.Tensor,
@@ -520,20 +525,21 @@ def _step_single_captured_impl(
 ) -> None:  # fmt: skip
     """Device-resident capturable op reading `lr_t`, `step_t`, and optional `lr_scale_t` on-device."""
     n_elements = p.numel()
-    grid = (triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program),)
-    _wrap_launch(zipsr_single_shell_kernel)[grid](
-        p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, 0.0, lr_t,
-        step_t, lr_scale_t, 0, beta1, beta2, 1.0, 1.0, 1.0, eps, weight_decay, eco_ef_gain,
-        eco_ef_cap, base_seed, fp8_row_data_ptr=p, fp8_row_scale_ptr=m_scale, amax_out_ptr=m_scale,
-        n_cols=1, tgt_ptr=p, tgt_kahan_ptr=kahan, tau=0.0, tau_ptr=m_scale,
-        monitor_row_ptr=m_scale, monitor_cnt_ptr=m_scale, BLOCKS_PER_PROGRAM=blocks_per_program,
-        IS_FIRST_STEP=False, WEIGHT_MODE=weight_mode, USE_CAUTIOUS=use_cautious,
-        M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
-        CAPTURED_TENSORS=True, HAS_LR_PTR=True, HAS_LR_SCALE=has_lr_scale,
-        LUT_CACHE_MOD=lut_cache_mod, EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook,
-        CAUTIOUS_MAX_SCALE=cautious_max_scale, TILE_ROWS=tile_rows,
-        **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu),
-    )  # fmt: skip
+    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu)
+    for c_off, c_ctas in iter_rocm_cta_chunks(p.device, triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program), num_warps):  # fmt: skip
+        _wrap_launch(zipsr_single_shell_kernel)[(c_ctas,)](
+            p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, 0.0, lr_t,
+            step_t, lr_scale_t, 0, beta1, beta2, 1.0, 1.0, 1.0, eps, weight_decay, eco_ef_gain,
+            eco_ef_cap, base_seed, fp8_row_data_ptr=p, fp8_row_scale_ptr=m_scale, amax_out_ptr=m_scale,
+            n_cols=1, tgt_ptr=p, tgt_kahan_ptr=kahan, tau=0.0, tau_ptr=m_scale,
+            monitor_row_ptr=m_scale, monitor_cnt_ptr=m_scale, BLOCKS_PER_PROGRAM=blocks_per_program,
+            IS_FIRST_STEP=False, WEIGHT_MODE=weight_mode, USE_CAUTIOUS=use_cautious,
+            M_STOCHASTIC=m_stochastic, USE_L1_LUT=use_l1_lut, PHILOX_ROUNDS=philox_rounds,
+            CAPTURED_TENSORS=True, HAS_LR_PTR=True, HAS_LR_SCALE=has_lr_scale,
+            LUT_CACHE_MOD=lut_cache_mod, EPILOGUE=EPILOGUE_NONE, M_CODEBOOK=m_codebook,
+            CAUTIOUS_MAX_SCALE=cautious_max_scale, TILE_ROWS=tile_rows,
+            HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **extra_kw,
+        )  # fmt: skip
 def _step_moe3d_captured_impl(
     p_2d: torch.Tensor, g_2d: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor,
     v_q: torch.Tensor, v_scale: torch.Tensor, kahan_arg: torch.Tensor,

@@ -37,6 +37,7 @@ from .backend import (
     validate_triton_kernel_dtypes,
     warn_triton_dtype_fallback_once,
 )
+from .rocm_launch import iter_rocm_cta_chunks
 from .shells import (
     _zipsr_mt_cap_prep_kernel,
     check_epilogue_supported,
@@ -67,6 +68,7 @@ class DeltaBuffers:
     max_entries: int
     cnt_b_u8: torch.Tensor | None = None
     e_base: int = 120
+    _desc_cache: dict[tuple[int, ...], torch.Tensor] = field(default_factory=dict, init=False, repr=False)
     def reset(self) -> None:
         self.cursor_i32.zero_()
         self.overflow_i32.zero_()
@@ -74,6 +76,27 @@ class DeltaBuffers:
             self.cnt_b_u8.zero_()
     def read_count_and_overflow(self) -> tuple[int, bool]:
         return int(self.cursor_i32.item()), int(self.overflow_i32.item()) != 0
+def pack_delta_descriptor(
+    delta_buffers: DeltaBuffers,
+    dirty_bitmap: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pack the 6 `EPILOGUE=4` pointers/cap into one cached device `int64[6]` descriptor."""
+    bm_ptr = int(dirty_bitmap.data_ptr()) if dirty_bitmap is not None else 0
+    key = (
+        int(delta_buffers.idx_i32.data_ptr()),
+        int(delta_buffers.val_u16.data_ptr()),
+        int(delta_buffers.cursor_i32.data_ptr()),
+        int(delta_buffers.overflow_i32.data_ptr()),
+        int(delta_buffers.max_entries),
+        bm_ptr,
+    )
+    cache = delta_buffers._desc_cache
+    hit = cache.get(key)
+    if hit is not None and hit.device == delta_buffers.idx_i32.device:
+        return hit
+    desc = torch.tensor(key, dtype=torch.int64, device=delta_buffers.idx_i32.device)
+    cache[key] = desc
+    return desc
 @dataclass
 class MultiTensorDeltaBuffers:
     """Contiguous static slab for batched multi-tensor `EPILOGUE=4` sparse delta emission."""
@@ -349,32 +372,33 @@ def launch_zipsr_delta_epilogue_step(
     k_arg = k_plain if k_plain is not None else torch.empty(0, dtype=torch.int8, device=dev)
     _prof, bpp, eff_lut, cache_mod, packed_tbl, sqrt_pair_u64, lkw, m_cb_id = prepare_triton_launch_env(
         dev, kernel_fn=zipsr_single_shell_kernel, blocks_per_program=blocks_per_program,
-        use_l1_lut=use_l1_lut, m_codebook=m_codebook, num_warps=num_warps, num_stages=num_stages,
-        maxnreg=maxnreg, waves_per_eu=waves_per_eu, available=TRITON_ZIPSR_AVAILABLE,
+        use_l1_lut=use_l1_lut, m_codebook=m_codebook,
+        num_warps=(2 if (num_warps is None and resolve_backend_profile(dev).family == "cdna3") else num_warps),
+        num_stages=num_stages, maxnreg=maxnreg, waves_per_eu=waves_per_eu, available=TRITON_ZIPSR_AVAILABLE,
         launch_kwargs_fn=triton_launch_kwargs, l1_tables_fn=build_zipsr_v3_l1_tables,
         profile_fn=resolve_backend_profile,
     )  # fmt: skip
-    zipsr_single_shell_kernel[(triton.cdiv(n_blk, bpp),)](
-        p_plain, g_plain, m_q, m_sc, v_q, v_sc, k_arg, packed_tbl, sqrt_pair_u64, n_el, adv.lr_f,
-        adv.lr_t if adv.lr_t is not None else p_plain, adv.step_dev if adv.step_dev is not None else m_sc,
-        adv.lr_sc_dev if adv.lr_sc_dev is not None else m_sc, adv.step_int, float(beta1), float(beta2),
-        float(adv.inv_bc1), float(adv.bc1), float(adv.inv_sqrt_bc2), float(eps), float(weight_decay),
-        float(eco_ef_gain), float(eco_ef_cap), to_signed_i64(int(base_seed)),
-        fp8_row_data_ptr=p_plain, fp8_row_scale_ptr=m_sc, amax_out_ptr=m_sc, n_cols=1,
-        tgt_ptr=p_plain, tgt_kahan_ptr=k_arg, tau=0.0, tau_ptr=m_sc, monitor_row_ptr=m_sc, monitor_cnt_ptr=m_sc,
-        BLOCKS_PER_PROGRAM=bpp, IS_FIRST_STEP=adv.is_first, WEIGHT_MODE=int(weight_mode),
-        USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=eff_lut,
-        PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=adv.use_cap, HAS_LR_PTR=adv.use_cap,
-        HAS_LR_SCALE=(adv.lr_sc_dev is not None), LUT_CACHE_MOD=cache_mod, EPILOGUE=EPILOGUE_DIRTY_XOR_DELTA,
-        M_CODEBOOK=m_cb_id, delta_idx_ptr=delta_buffers.idx_i32, delta_val_ptr=delta_buffers.val_u16,
-        delta_cursor_ptr=delta_buffers.cursor_i32, delta_ovf_ptr=delta_buffers.overflow_i32,
-        delta_max_entries=cap, DELTA_MODE=int(delta_mode),
-        CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-        IN_PLACE_DONATED=bool(in_place_donated),
-        SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
-        HAS_DIRTY_BITMAP=(dirty_bitmap is not None),
-        dirty_bitmap_ptr=(dirty_bitmap if dirty_bitmap is not None else m_sc), **lkw,
-    )  # fmt: skip
+    delta_desc = pack_delta_descriptor(delta_buffers, dirty_bitmap=dirty_bitmap)
+    for c_off, c_ctas in iter_rocm_cta_chunks(dev, triton.cdiv(n_blk, bpp), int(lkw["num_warps"])):
+        zipsr_single_shell_kernel[(c_ctas,)](
+            p_plain, g_plain, m_q, m_sc, v_q, v_sc, k_arg, packed_tbl, sqrt_pair_u64, n_el, adv.lr_f,
+            adv.lr_t if adv.lr_t is not None else p_plain, adv.step_dev if adv.step_dev is not None else m_sc,
+            adv.lr_sc_dev if adv.lr_sc_dev is not None else m_sc, adv.step_int, float(beta1), float(beta2),
+            float(adv.inv_bc1), float(adv.bc1), float(adv.inv_sqrt_bc2), float(eps), float(weight_decay),
+            float(eco_ef_gain), float(eco_ef_cap), to_signed_i64(int(base_seed)),
+            fp8_row_data_ptr=p_plain, fp8_row_scale_ptr=m_sc, amax_out_ptr=m_sc, n_cols=1,
+            tgt_ptr=p_plain, tgt_kahan_ptr=k_arg, tau=0.0, tau_ptr=m_sc, monitor_row_ptr=m_sc, monitor_cnt_ptr=m_sc,
+            BLOCKS_PER_PROGRAM=bpp, IS_FIRST_STEP=adv.is_first, WEIGHT_MODE=int(weight_mode),
+            USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr), USE_L1_LUT=eff_lut,
+            PHILOX_ROUNDS=int(philox_rounds), CAPTURED_TENSORS=adv.use_cap, HAS_LR_PTR=adv.use_cap,
+            HAS_LR_SCALE=(adv.lr_sc_dev is not None), LUT_CACHE_MOD=cache_mod, EPILOGUE=EPILOGUE_DIRTY_XOR_DELTA,
+            M_CODEBOOK=m_cb_id, delta_desc_ptr=delta_desc, DELTA_MODE=int(delta_mode),
+            CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+            IN_PLACE_DONATED=bool(in_place_donated),
+            SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
+            HAS_DIRTY_BITMAP=(dirty_bitmap is not None),
+            dirty_bitmap_ptr=delta_desc, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkw,
+        )  # fmt: skip
     return "triton"
 def launch_zipsr_multitensor_delta_epilogue_step(
     bucket: dict[str, Any], delta_buffers: MultiTensorDeltaBuffers, *,
@@ -456,25 +480,26 @@ def launch_zipsr_multitensor_delta_epilogue_step(
         bc1 = max(1.0 - float(beta1) ** int(step_counter), 1e-30)
         bc2 = max(1.0 - float(beta2) ** int(step_counter), 1e-30)
         inv_bc1, inv_sbc2, eff_lr_f = 1.0 / bc1, 1.0 / (bc2**0.5), float(lr)
-    total_ctas = int(bucket["total_ctas"])
-    zipsr_multitensor_shell_kernel[(total_ctas,)](
-        bucket["p_ptrs"], bucket["g_ptrs"], bucket["mq_ptrs"], bucket["ms_ptrs"], bucket["vq_ptrs"],
-        bucket["vs_ptrs"], bucket["kahan_ptrs"], bucket["cta_starts"], bucket["n_blks"],
-        bucket["seeds"], bucket["wds"], packed_tbl, sqrt_pair_u64, n_t, eff_lr_f, int(step_counter),
-        float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sbc2), float(eps),
-        float(eco_ef_gain), float(eco_ef_cap), monitor_row_ptr=packed_tbl,
-        monitor_cnt_ptr=packed_tbl, cap_scalars_ptr=cap_sc_ptr,
-        BLOCKS_PER_PROGRAM=bpp, LOG2_T=max(1, n_t.bit_length()), P_IS_BF16=True,
-        G_IS_BF16=bool(bucket.get("g_is_bf16", True)), IS_FIRST_STEP=bool(is_first_step),
-        WEIGHT_MODE=int(weight_mode), USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr),
-        USE_L1_LUT=eff_lut, PHILOX_ROUNDS=int(philox_rounds), LUT_CACHE_MOD=cache_mod,
-        EPILOGUE=EPILOGUE_DIRTY_XOR_DELTA, M_CODEBOOK=m_cb_id, CAPTURED_SCALARS=is_cap,
-        UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
-        delta_idx_slab_ptr=delta_buffers.idx_slab_i32, delta_val_slab_ptr=delta_buffers.val_slab_u16,
-        delta_cursors_ptr=delta_buffers.cursors_i32, delta_ovfs_ptr=delta_buffers.overflows_i32,
-        delta_slab_offs_ptr=delta_buffers.slab_offsets_i64, delta_caps_ptr=delta_buffers.caps_i64,
-        DELTA_MODE=int(delta_mode), CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale), **lkw,
-    )  # fmt: skip
+    for c_off, c_ctas in iter_rocm_cta_chunks(dev, int(bucket["total_ctas"]), int(lkw["num_warps"])):
+        zipsr_multitensor_shell_kernel[(c_ctas,)](
+            bucket["p_ptrs"], bucket["g_ptrs"], bucket["mq_ptrs"], bucket["ms_ptrs"], bucket["vq_ptrs"],
+            bucket["vs_ptrs"], bucket["kahan_ptrs"], bucket["cta_starts"], bucket["n_blks"],
+            bucket["seeds"], bucket["wds"], packed_tbl, sqrt_pair_u64, n_t, eff_lr_f, int(step_counter),
+            float(beta1), float(beta2), float(inv_bc1), float(bc1), float(inv_sbc2), float(eps),
+            float(eco_ef_gain), float(eco_ef_cap), monitor_row_ptr=packed_tbl,
+            monitor_cnt_ptr=packed_tbl, cap_scalars_ptr=cap_sc_ptr,
+            BLOCKS_PER_PROGRAM=bpp, LOG2_T=max(1, n_t.bit_length()), P_IS_BF16=True,
+            G_IS_BF16=bool(bucket.get("g_is_bf16", True)), IS_FIRST_STEP=bool(is_first_step),
+            WEIGHT_MODE=int(weight_mode), USE_CAUTIOUS=bool(use_cautious), M_STOCHASTIC=bool(m_nf4_sr),
+            USE_L1_LUT=eff_lut, PHILOX_ROUNDS=int(philox_rounds), LUT_CACHE_MOD=cache_mod,
+            EPILOGUE=EPILOGUE_DIRTY_XOR_DELTA, M_CODEBOOK=m_cb_id, CAPTURED_SCALARS=is_cap,
+            UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
+            delta_idx_slab_ptr=delta_buffers.idx_slab_i32, delta_val_slab_ptr=delta_buffers.val_slab_u16,
+            delta_cursors_ptr=delta_buffers.cursors_i32, delta_ovfs_ptr=delta_buffers.overflows_i32,
+            delta_slab_offs_ptr=delta_buffers.slab_offsets_i64, delta_caps_ptr=delta_buffers.caps_i64,
+            DELTA_MODE=int(delta_mode), CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
+            HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, **lkw,
+        )  # fmt: skip
     return "triton"
 register_delta_epilogue_launcher(launch_zipsr_delta_epilogue_step)
 SUPPORTED_TARGET_EMA_MODES: tuple[str, ...] = ("bf16_sr", "bf16_kahan_sr")
@@ -647,6 +672,7 @@ __all__ = [
     "launch_zipsr_delta_epilogue_step",
     "launch_zipsr_multitensor_delta_epilogue_step",
     "launch_zipsr_target_ema_step",
+    "pack_delta_descriptor",
     "validate_target_ema_mode",
     "zipsr_adamw_4bit_target_ema_v3_kernel",
 ]

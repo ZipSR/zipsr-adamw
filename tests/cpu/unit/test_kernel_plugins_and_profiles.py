@@ -625,7 +625,7 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
     ("arch", "family", "num_warps", "bpp", "bpp_mt"),
     [
         ("gfx1101:sramecc+:xnack-", "rdna34", 1, 8, 4),
-        ("gfx942", "cdna3", 2, 1, 4),
+        ("gfx942", "cdna3", 1, 4, 4),
         ("gfx90a", "cdna2", 2, 4, 4),
         ("gfx803", "hip_generic", 1, 4, 4),
     ],
@@ -693,3 +693,70 @@ def test_resolve_backend_profile_blackwell_num_stages(
         torch.cuda.get_device_capability = saved_cap  # type: ignore[method-assign]
         backend._BACKEND_PROFILE_CACHE.clear()
         backend._BACKEND_PROFILE_CACHE.update(saved_cache)
+
+
+def test_rocm_cta_launch_chunk_planner_and_int64_cta_starts() -> None:
+    from collections import OrderedDict
+    from zipsr_adamw.kernels.rocm_launch import (
+        ROCM_MAX_CTAS_PER_LAUNCH,
+        ROCM_MAX_GRID_THREADS,
+        max_ctas_per_rocm_launch,
+        plan_cta_launch_chunks,
+    )
+    from zipsr_adamw.kernels.dispatch_mt import build_or_get_mt_bucket
+
+    for nw in (1, 2, 4, 8):
+        cap = max_ctas_per_rocm_launch(nw, warp_size=64)
+        assert 1 <= cap <= ROCM_MAX_CTAS_PER_LAUNCH
+        assert cap * nw * 64 <= ROCM_MAX_GRID_THREADS
+
+    # Exact 32B scale CTA count that overflowed HSA uint32 grid_size_x (63,432,970 * 128 = 8.12B).
+    total_32b = 63_432_970
+    assert plan_cta_launch_chunks(total_32b, is_hip=False, num_warps=2) == [(0, total_32b)]
+    assert plan_cta_launch_chunks(4096, is_hip=True, num_warps=2) == [(0, 4096)]
+    chunks = plan_cta_launch_chunks(total_32b, is_hip=True, num_warps=2, warp_size=64)
+    assert len(chunks) >= 8
+    cur = 0
+    for off, cnt in chunks:
+        assert off == cur and cnt > 0
+        assert cnt * 2 * 64 <= ROCM_MAX_GRID_THREADS
+        cur += cnt
+    assert cur == total_32b
+
+    # Verify build_or_get_mt_bucket emits int64 cta_starts (matching int64 n_blks).
+    p = torch.zeros(128, dtype=torch.bfloat16)
+    g = torch.zeros(128, dtype=torch.bfloat16)
+    mq = torch.zeros(64, dtype=torch.uint8)
+    ms = torch.zeros(1, dtype=torch.float32)
+    item = {
+        "p_local": p, "g_local": g, "m_q": mq, "m_scale": ms,
+        "v_q": mq.clone(), "v_scale": ms.clone(), "kahan": None,
+        "n_blk": 1, "seed_i64": 7, "wd": 0.0,
+    }
+    bucket, created = build_or_get_mt_bucket(OrderedDict(), 8, ("cpu", 0), [item], blocks_per_program=4)
+    assert created is True
+    assert bucket["cta_starts"].dtype == torch.int64
+    assert bucket["n_blks"].dtype == torch.int64
+
+
+def test_pack_delta_descriptor_layout_and_cache() -> None:
+    from zipsr_adamw.kernels.epilogue_delta_ema import allocate_delta_buffers, pack_delta_descriptor
+
+    db = allocate_delta_buffers(64, device="cpu")
+    d0 = pack_delta_descriptor(db, dirty_bitmap=None)
+    assert d0.dtype == torch.int64 and tuple(d0.shape) == (6,)
+    assert d0.tolist() == [
+        int(db.idx_i32.data_ptr()),
+        int(db.val_u16.data_ptr()),
+        int(db.cursor_i32.data_ptr()),
+        int(db.overflow_i32.data_ptr()),
+        64,
+        0,
+    ]
+    assert pack_delta_descriptor(db, dirty_bitmap=None) is d0
+
+    bm = torch.zeros(4, dtype=torch.uint32)
+    d1 = pack_delta_descriptor(db, dirty_bitmap=bm)
+    assert d1 is not d0
+    assert int(d1[5].item()) == int(bm.data_ptr())
+    assert pack_delta_descriptor(db, dirty_bitmap=bm) is d1
