@@ -27,7 +27,11 @@ def nv_sqrt_rn(x, NV_NOFTZ_PTX: tl.constexpr = False):
         return tl.inline_asm_elementwise(
             "sqrt.rn.f32 $0, $1;", "=f,f", [_as_f32(x)], dtype=tl.float32, is_pure=True, pack=1
         )
-    return tl.sqrt_rn(x)
+    xf = _as_f32(x)
+    is_sub = (xf > 0.0) & (xf < 1.1754943508222875e-38)
+    xs = tl.where(is_sub, xf * 16777216.0, xf)
+    r = tl.sqrt_rn(xs)
+    return tl.where(is_sub, r * 0.000244140625, r)
 
 
 @_triton_jit

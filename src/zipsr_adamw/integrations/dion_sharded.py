@@ -15,6 +15,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from ..core.primitives import derive_hsdp_sr_seed
 from ..runtime.host_dma import create_device_event
 from .dion_ops import (
     DION_G_STOCK_XOR,
@@ -27,7 +28,12 @@ from .dion_ops import (
 )
 from .muon_async_overlap import attach_post_optim_event
 from .muon_int8_triton import MUON_INT8_BLOCK_SIZE, launch_muon_bf16_sr_writeback
-from .split_mxfp8 import SplitMXFP8Tensor, dequantize_split_mxfp8, quantize_split_mxfp8
+from .split_mxfp8 import (
+    SplitMXFP8Tensor,
+    _validate_no_e4m3_nan,
+    _validate_no_e8m0_nan,
+    quantize_split_mxfp8,
+)
 
 VALID_DISTRIBUTED_DION_MODES: tuple[str, ...] = ("sharded_lowbit",)
 
@@ -138,22 +144,33 @@ def _factors_sharded_wide(
     return p_cur, r_cur, _colnorm_sharded_rows(p_cur, float(cfg.colnorm_eps), pg)
 
 
-def _gather_mxfp8_triples(q_loc: SplitMXFP8Tensor, out_dtype: torch.dtype, pg: Any) -> tuple[torch.Tensor, int]:
+def _dequant_forward_no_s4(
+    e4_u8: torch.Tensor,
+    sc_u8: torch.Tensor,
+    q_meta: SplitMXFP8Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Zero-residual forward decode (`e4m3 * 2^(ue8m0 - 127)`); `s4_residual` stays local."""
+    _validate_no_e8m0_nan(sc_u8)
+    e4_t = e4_u8.view(q_meta.e4m3_data.dtype)
+    _validate_no_e4m3_nan(e4_t)
+    pr, pc = q_meta.padded_shape
+    td = q_meta.tile_dim
+    eff = torch.ldexp(torch.ones_like(sc_u8, dtype=torch.float32), sc_u8.to(dtype=torch.int32) - 127)
+    w_tiled = e4_t.to(dtype=torch.float32).view(pr // td, td, pc // td, td).permute(0, 2, 1, 3) * eff.unsqueeze(-1).unsqueeze(-1)
+    return w_tiled.permute(0, 2, 1, 3).reshape(pr, pc)[: q_meta.orig_shape[0], : q_meta.orig_shape[1]].to(dtype=out_dtype)
+
+
+def _gather_mxfp8_forward_pairs(q_loc: SplitMXFP8Tensor, out_dtype: torch.dtype, pg: Any) -> tuple[torch.Tensor, int]:
+    """AllGather only `(e4m3, shared_ue8m0)` (`~1.00098 B/p`); never send local `s4_residual`."""
     ws = int(dist.get_world_size(group=pg))
     e4_u8 = q_loc.e4m3_data.contiguous().view(torch.uint8)
+    sc_u8 = q_loc.shared_ue8m0.contiguous()
     e4_g = [torch.empty_like(e4_u8) for _ in range(ws)]
-    sc_g = [torch.empty_like(q_loc.shared_ue8m0) for _ in range(ws)]
-    s4_g = [torch.empty_like(q_loc.s4_residual) for _ in range(ws)]
+    sc_g = [torch.empty_like(sc_u8) for _ in range(ws)]
     dist.all_gather(e4_g, e4_u8, group=pg)
-    dist.all_gather(sc_g, q_loc.shared_ue8m0.contiguous(), group=pg)
-    dist.all_gather(s4_g, q_loc.s4_residual.contiguous(), group=pg)
-    parts = [
-        dequantize_split_mxfp8(
-            SplitMXFP8Tensor(e4_g[i].view(q_loc.e4m3_data.dtype), sc_g[i], s4_g[i], q_loc.orig_shape, q_loc.padded_shape),
-            dtype=out_dtype,
-        )
-        for i in range(ws)
-    ]
+    dist.all_gather(sc_g, sc_u8, group=pg)
+    parts = [_dequant_forward_no_s4(e4_g[i], sc_g[i], q_loc, out_dtype) for i in range(ws)]
     return torch.cat(parts, dim=0).contiguous(), ws
 
 
@@ -164,19 +181,19 @@ def quantize_and_gather_split_mxfp8_weights(
     base_seed: int = 0,
     step_counter: int = 1,
 ) -> tuple[torch.Tensor, int, int]:
-    """AllGather `Shard(0)` weights as `Split-MXFP8` payload; return `(full_w, lowbit_bytes, bf16_bytes)`."""
+    """AllGather `Shard(0)` forward weights as `(E4M3, UE8M0)` (~50% reduction vs BF16)."""
     q_loc: SplitMXFP8Tensor = quantize_split_mxfp8(
         w_local.to(dtype=torch.float32), base_seed=base_seed, step_counter=step_counter
     )
     low_b = int(
         q_loc.e4m3_data.numel() * q_loc.e4m3_data.element_size()
         + q_loc.shared_ue8m0.numel() * q_loc.shared_ue8m0.element_size()
-        + q_loc.s4_residual.numel() * q_loc.s4_residual.element_size()
     )
     bf16_b = int(w_local.numel() * 2)
     if not (process_group is not None and dist.is_available() and dist.is_initialized()):
-        return dequantize_split_mxfp8(q_loc, dtype=w_local.dtype), low_b, bf16_b
-    full_w, ws = _gather_mxfp8_triples(q_loc, w_local.dtype, process_group)
+        e4_u8 = q_loc.e4m3_data.contiguous().view(torch.uint8)
+        return _dequant_forward_no_s4(e4_u8, q_loc.shared_ue8m0, q_loc, w_local.dtype), low_b, bf16_b
+    full_w, ws = _gather_mxfp8_forward_pairs(q_loc, w_local.dtype, process_group)
     return full_w, low_b * ws, bf16_b * ws
 
 
@@ -205,6 +222,19 @@ def _compute_sharded_factors_and_upd(
     return p_cur, r_cur, q_cur_loc @ r_cur.t()
 
 
+def _resolve_shard_sr_seed(
+    cfg: ShardedLowbitDionConfig,
+    world_size: int,
+    row_start: int,
+    global_shape: tuple[int, int],
+    param_name: str,
+) -> int:
+    if int(world_size) == 1 and int(row_start) == 0:
+        return int(cfg.seed)
+    tag = param_name if param_name else f"dion_sharded_{global_shape[0]}x{global_shape[1]}"
+    return derive_hsdp_sr_seed(int(cfg.seed), int(cfg.step_num), tag, (int(row_start),))
+
+
 @torch.no_grad()
 def dion_sharded_step(
     p_local: torch.Tensor,
@@ -217,6 +247,7 @@ def dion_sharded_step(
     cfg: ShardedLowbitDionConfig,
     process_group: Any = None,
     fsdp_module: Any = None,
+    param_name: str = "",
 ) -> float:
     """Execute one row-sharded low-bit Decoupled ZipSR-Dion step using global `p.shape`."""
     _validate_mode(cfg.distributed_dion_mode)
@@ -232,10 +263,12 @@ def dion_sharded_step(
     _update_residual_chunked(
         g_f32, state, p_cur, r_cur, mu=float(cfg.momentum), is_first=(int(cfg.step_num) == 1), use_triton=cfg.use_triton
     )
+    ws = int(dist.get_world_size(group=process_group)) if (process_group is not None and dist.is_available() and dist.is_initialized()) else len(shard_rows)
+    sr_seed = _resolve_shard_sr_seed(cfg, ws, row_start, global_shape, param_name)
     launch_muon_bf16_sr_writeback(
         p_local, upd_loc.to(dtype=p_local.dtype).contiguous(),
         lr=float(cfg.lr), eff_lr=scaled_lr, weight_decay=float(cfg.weight_decay),
-        base_seed=int(cfg.seed), step_counter=int(cfg.step_num), philox_rounds=int(cfg.philox_rounds), use_triton=cfg.use_triton,
+        base_seed=sr_seed, step_counter=int(cfg.step_num), philox_rounds=int(cfg.philox_rounds), use_triton=cfg.use_triton,
     )
     state["P_prev"].copy_(p_cur.to(dtype=torch.bfloat16))
     state["R_prev"].copy_(r_cur.to(dtype=torch.bfloat16))

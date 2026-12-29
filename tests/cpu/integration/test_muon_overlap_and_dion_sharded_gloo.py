@@ -21,6 +21,7 @@ from zipsr_adamw.integrations.dion_ops import (
 )
 from zipsr_adamw.integrations.dion_sharded import (
     ShardedLowbitDionConfig,
+    _resolve_shard_sr_seed,
     dion_sharded_step,
     quantize_and_gather_split_mxfp8_weights,
 )
@@ -127,7 +128,11 @@ def _compare_sharded_vs_ref(rank: int, ws: int, g_rows: int, g_cols: int, d_rank
         assert scaled_lr == pytest.approx(0.01 * ((g_rows / g_cols) ** 0.5), rel=1e-12)
     assert torch.allclose(st_sh["P_prev"].float(), st_ref["P_prev"][r0:r1].float(), atol=5e-2, rtol=5e-2)
     assert torch.allclose(st_sh["R_prev"].float(), st_ref["R_prev"].float(), atol=5e-2, rtol=5e-2)
-    assert torch.equal(st_sh["m_perp_e8m0"], st_ref["m_perp_e8m0"][r0:r1])
+    if ws == 1:
+        assert torch.equal(st_sh["m_perp_e8m0"], st_ref["m_perp_e8m0"][r0:r1])
+    else:
+        e8_diff = (st_sh["m_perp_e8m0"].to(torch.int32) - st_ref["m_perp_e8m0"][r0:r1].to(torch.int32)).abs().max().item()
+        assert int(e8_diff) <= 1
     m_sh_deq = dequant_m_perp_block(st_sh["m_perp_q"], st_sh["m_perp_e8m0"])
     m_ref_deq = dequant_m_perp_block(st_ref["m_perp_q"][r0:r1], st_ref["m_perp_e8m0"][r0:r1])
     assert torch.allclose(m_sh_deq, m_ref_deq, atol=5e-2, rtol=5e-2)
@@ -146,10 +151,18 @@ def _dion_gloo_worker(rank: int, port: int) -> None:
         full_w, low_b, bf16_b = quantize_and_gather_split_mxfp8_weights(
             w_shard, process_group=dist.group.WORLD, base_seed=5, step_counter=1
         )
-        assert full_w.shape == (128, 32) and low_b < bf16_b
+        assert full_w.shape == (128, 32) and low_b <= int(bf16_b * 0.52)
         assert torch.isfinite(full_w).all()
     finally:
         dist.destroy_process_group()
+
+
+def test_dion_sharded_seed_decorrelation_by_row_start() -> None:
+    cfg = ShardedLowbitDionConfig(seed=23, step_num=1)
+    assert _resolve_shard_sr_seed(cfg, 1, 0, (64, 32), "layers.0.w") == 23
+    seeds = [_resolve_shard_sr_seed(cfg, 4, r0, (64, 32), "layers.0.w") for r0 in (0, 16, 32, 48)]
+    assert len(set(seeds)) == 4
+    assert _resolve_shard_sr_seed(cfg, 1, 16, (64, 32), "layers.0.w") != 23
 
 
 def test_dion_sharded_lowbit_4rank_gloo_tall_and_wide() -> None:
