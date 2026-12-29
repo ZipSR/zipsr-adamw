@@ -90,8 +90,7 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
                 )
             else:
                 raise RuntimeError(
-                    "CPUOffloadZipSR was archived to extras/distributed_archive/pager.py; "
-                    "use LayerPagedZipSR instead."
+                    "CPUOffloadZipSR has been removed; use LayerPagedZipSR instead."
                 )
         trainer.optimizer = opt
     return trainer.optimizer

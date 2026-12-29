@@ -506,7 +506,7 @@ def get_dcp_storage_backend(name: str) -> dict[str, Any]:
     if spec is None:
         raise RuntimeError(
             f"DCP storage backend {key!r} is not registered. "
-            "See `extras/staging_archive/fdp_storage` for the archived backend."
+            "Use PyTorch native DCP with Block-128 planners."
         )
     return spec
 _EXPERT_PAGER_CLS: Any = None
@@ -519,6 +519,6 @@ def get_expert_pager_cls() -> Any:
     if _EXPERT_PAGER_CLS is None:
         raise RuntimeError(
             "ExpertPagedZipSR is not registered. "
-            "See `extras/staging_archive/moe_pager` for the archived pager."
+            "Use `MoeExpertPager` from `zipsr_adamw.distributed` instead."
         )
     return _EXPERT_PAGER_CLS

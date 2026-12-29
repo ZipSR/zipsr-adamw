@@ -27,8 +27,8 @@ def _load_fp8_te_2d_helpers() -> tuple[
     Callable[..., bool],
     list[tuple[str, str]],
 ]:
-    """Compile real 2D fail-closed helpers from archived `extras/optional_plugins/fp8_te.py`."""
-    path = REPO_ROOT / "extras" / "optional_plugins" / "fp8_te.py"
+    """Compile real 2D fail-closed helpers from `src/zipsr_adamw/integrations/te_v3.py`."""
+    path = REPO_ROOT / "src" / "zipsr_adamw" / "integrations" / "te_v3.py"
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
     wanted = {"_unbind_target", "_is_te_2d32_compact_workspace", "_bind_te_workspace"}

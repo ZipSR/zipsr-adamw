@@ -568,7 +568,7 @@ def export_delta(base_source: Mapping[str, torch.Tensor] | str | Path, ft_source
     if norm_fmt == "zdr2-safetensors":
         return export_zipsr_delta(base_source, ft_source, out_path)
     if norm_fmt != "ulp-diff":
-        raise ValueError(f"Delta format {fmt!r} archived to extras/legacy_delta_codecs/; use 'zdr2-safetensors' or 'ulp-diff'.")
+        raise ValueError(f"Unsupported delta format {fmt!r}; use 'zdr2-safetensors' or 'ulp-diff'.")
     out_p = Path(out_path)
     _reject_symlink(out_p, "output")
     base_sd = load_state_dict_source(base_source, allow_unsafe_pickle=allow_unsafe_pickle)
