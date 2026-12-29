@@ -81,7 +81,9 @@ from .muon_ortho import (
     DEFAULT_MAX_BUCKET_BATCH,
     DEFAULT_MAX_BUCKET_BYTES,
     apply_normuon_post_ortho_local,
+    build_ortho_spec_buckets,
     ortho_batch_polar_express,
+    prepare_muon_bucket_entry,
     wrap_normuon_v_dtensor,
 )
 from .muon_graph_ops import (
@@ -161,6 +163,10 @@ class MuonWithZipSRAux(Optimizer):
         self._use_cautious, self._cautious_2d_only, self._emb_state_fp32 = bool(use_cautious), bool(cautious_2d_only), bool(emb_state_fp32)
         self._use_triton, self._promote_dtypes, self._exempt_patterns = bool(use_triton), bool(promote_dtypes), tuple(exempt_patterns)
         self._extra_aux_kwargs = dict(aux_kwargs or {})
+        raw_free_grad = self._extra_aux_kwargs.pop("free_grad_in_step", False)
+        if not isinstance(raw_free_grad, bool):
+            raise TypeError(f"free_grad_in_step must be bool, got {type(raw_free_grad).__name__}")
+        self.free_grad_in_step: bool = raw_free_grad
         self.use_main_grad: bool = validate_use_main_grad(self._extra_aux_kwargs.get("use_main_grad", False))
         self.muon_state: dict[torch.Tensor, dict[str, Any]] = {}
         self.external_muon: Any | None = muon_optimizer if muon_optimizer is not None else (muon_optimizer_factory(muon_groups) if muon_optimizer_factory is not None else None)
@@ -444,28 +450,25 @@ class MuonWithZipSRAux(Optimizer):
             if self.muon_weight_mode == "bf16_sr":
                 st["step"] = step_num
         return upd_in, step_num
+    def _step_muon_bucket(self, chunk: list[tuple[Any, ...]]) -> None:
+        prepared = [item for spec in chunk if (item := prepare_muon_bucket_entry(self, spec)) is not None]
+        if not prepared:
+            return
+        ortho_out = self._ortho_and_normuon(prepared)
+        del prepared
+        self._asm.zero_written_slots(ortho_out)
+        for item in ortho_out:
+            self._writeback_entry(*item)
+        del ortho_out
     def _step_builtin_muon(self) -> None:
-        prepared: list[tuple[Any, ...]] = []
+        active_specs: list[tuple[Any, ...]] = []
         for g in self._muon_groups:
             lr, wd = float(g["lr"]), float(g.get("weight_decay", 0.0))
             mom, nesterov = float(g.get("momentum", 0.95)), bool(g.get("nesterov", True))
-            for idx, p in enumerate(g["params"]):
-                grad = resolve_param_grad(p, use_main_grad=self.use_main_grad)
-                if grad is None or (lr == 0.0 and wd == 0.0):
-                    continue
-                p_loc, g_loc = _unwrap_local(p), _unwrap_local(grad.detach())
-                eff_lr = self._compute_eff_lr(lr, int(p.shape[0]), int(p.shape[1]))
-                upd_in, step_num = (
-                    self._prepare_int8_momentum(p, g_loc, mom, nesterov)
-                    if self.muon_momentum_mode == "int8_block128"
-                    else self._prepare_fp32_momentum(p, g_loc, mom, nesterov)
-                )
-                prepared.append((g, idx, p, p_loc, upd_in, step_num, lr, wd, eff_lr))
-        self._asm.begin_step(self._muon_groups, prepared)
-        prepared = self._ortho_and_normuon(prepared)
-        self._asm.zero_written_slots(prepared)
-        for item in prepared:
-            self._writeback_entry(*item)
+            active_specs.extend((g, idx, p, _unwrap_local(p), lr, wd, mom, nesterov) for idx, p in enumerate(g["params"]) if resolve_param_grad(p, use_main_grad=self.use_main_grad) is not None and (lr != 0.0 or wd != 0.0))  # fmt: skip
+        self._asm.begin_step(self._muon_groups, active_specs)
+        for chunk in build_ortho_spec_buckets(active_specs, ortho_method=self.ortho_method, variant=self.polar_express_variant, work_dtype=self.ortho_work_dtype, max_bucket_bytes=self.max_ortho_bucket_bytes, max_batch=self.max_ortho_batch):  # fmt: skip
+            self._step_muon_bucket(chunk)
         self._asm.sync_all_reduce()
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         loss = None

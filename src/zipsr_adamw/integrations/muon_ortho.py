@@ -191,6 +191,41 @@ def build_ortho_buckets(
         cap = max(1, min(eff_max_batch, max(1, int(max_bucket_bytes)) // max(1, bkey[0] * bkey[1] * elem_bytes)))  # fmt: skip
         chunks.extend(grouped[bkey][i : i + cap] for i in range(0, len(grouped[bkey]), cap))
     return chunks
+def _spec_bucket_key(spec: tuple[Any, ...], work_dtype: torch.dtype, ortho_method: str, variant: str) -> tuple[Any, ...]:
+    g, p, p_loc = spec[0], spec[2], spec[3]
+    return (int(p.shape[0]), int(p.shape[1]), str(work_dtype), str(p_loc.device), _placement_sig(p), int(g.get("ns_steps", 5)), ortho_method, variant)  # fmt: skip
+def _chunk_grouped_buckets(grouped: dict[tuple[Any, ...], list[Any]], elem_bytes: int, max_bucket_bytes: int, max_batch: int) -> list[list[Any]]:
+    eff_b = max(1, min(int(max_batch), DEFAULT_MAX_BUCKET_BATCH))
+    lim = max(1, int(max_bucket_bytes))
+    chunks: list[list[Any]] = []
+    for bkey in sorted(grouped):
+        cap = max(1, min(eff_b, lim // max(1, bkey[0] * bkey[1] * elem_bytes)))
+        chunks.extend(grouped[bkey][i : i + cap] for i in range(0, len(grouped[bkey]), cap))
+    return chunks
+def build_ortho_spec_buckets(
+    specs: list[tuple[Any, ...]], *, ortho_method: str, variant: str,
+    work_dtype: torch.dtype, max_bucket_bytes: int = DEFAULT_MAX_BUCKET_BYTES,
+    max_batch: int = DEFAULT_MAX_BUCKET_BATCH,
+) -> list[list[tuple[Any, ...]]]:
+    """Group zero-allocation active param specs into streaming global-shape ortho buckets."""
+    grouped: dict[tuple[Any, ...], list[tuple[Any, ...]]] = defaultdict(list)
+    for spec in specs:
+        grouped[_spec_bucket_key(spec, work_dtype, ortho_method, variant)].append(spec)
+    return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, max_bucket_bytes, max_batch)
+def prepare_muon_bucket_entry(opt: Any, spec: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    """Prepare one active parameter's BF16 update buffer; release `.grad` only if opted in."""
+    from ..core.grad_source import resolve_param_grad
+    from ..core.primitives import unwrap_local
+    p = spec[2]
+    grad = resolve_param_grad(p, use_main_grad=opt.use_main_grad)
+    if grad is None:
+        return None
+    fn = opt._prepare_int8_momentum if opt.muon_momentum_mode == "int8_block128" else opt._prepare_fp32_momentum
+    upd_in, step_num = fn(p, unwrap_local(grad.detach()), spec[6], spec[7])
+    del grad
+    if opt.free_grad_in_step and not opt.use_main_grad:
+        p.grad = None
+    return (spec[0], spec[1], p, spec[3], upd_in, step_num, spec[4], spec[5], opt._compute_eff_lr(spec[4], int(p.shape[0]), int(p.shape[1])))  # fmt: skip
 def apply_normuon_post_ortho_local(
     ortho: torch.Tensor,
     v_prev: torch.Tensor | None,

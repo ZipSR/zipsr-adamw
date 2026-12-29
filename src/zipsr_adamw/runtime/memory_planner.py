@@ -43,6 +43,7 @@ _MATRIX_OPT_EXTRA_EXCLUDED: tuple[str, ...] = (
 )
 
 _GIB = float(1024**3)
+_DEFAULT_MUON_ORTHO_BUCKET_BYTES: int = 128 * 1024 * 1024  # mirrors integrations/muon_ortho.DEFAULT_MAX_BUCKET_BYTES
 _DTYPE_BYTES: dict[str, int] = {
     "bf16": 2,
     "bfloat16": 2,
@@ -557,10 +558,31 @@ def _resolve_host_limit(host_ram_budget_gb: float | None, check_host_ram: bool) 
     return None
 
 
+def _estimate_muon_ortho_transient_bytes(
+    per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
+    *,
+    optimizer: str,
+    max_ortho_bucket_bytes: int,
+) -> int:
+    if optimizer != "muon":
+        return 0
+    total_2d_bf16 = sum(
+        2 * math.prod(ent.shape)
+        for ent, _wb, _sb in per_entry
+        if ent.requires_grad and ent.role == "trunk_2d" and not _is_matrix_opt_excluded(ent)
+    )
+    return int(min(total_2d_bf16, max(0, int(max_ortho_bucket_bytes))))
+
+
 def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
     sw, ss, bd, pe = _compute_static_ledger(spec, emb_state_mode=cfg["emb"], **cfg["lkw"])
     ss_rv = _compute_static_ledger(spec, emb_state_mode="row_v_int8_m", **cfg["lkw"])[1]
-    dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"])
+    muon_ortho_b = _estimate_muon_ortho_transient_bytes(
+        pe, optimizer=cfg["lkw"]["optimizer"], max_ortho_bucket_bytes=cfg["ortho_bucket"],
+    )
+    if cfg["lkw"]["optimizer"] == "muon":
+        bd["muon_ortho_transient"] = muon_ortho_b
+    dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + muon_ortho_b
     tier_t = _select_tier(
         spec, pe, static_w=sw, static_s=ss, static_s_rowv=ss_rv,
         usable_vram=cfg["vram"], usable_host=cfg["host"], **cfg["dyn"],
@@ -596,6 +618,7 @@ def plan_memory(
     normuon_dtype: str = "float32",
     dion_rank: int | None = None,
     dion_rank_fraction: float = 0.25,
+    max_ortho_bucket_bytes: int = _DEFAULT_MUON_ORTHO_BUCKET_BYTES,
     profile: str = "default",
     check_host_ram: bool = False,
     promote_embeddings: bool | None = None,
@@ -613,7 +636,7 @@ def plan_memory(
     u_vram = None if vram_budget_gb is None else max(0, int(float(vram_budget_gb) * _GIB * (1.0 - float(vram_reserve_fraction))))
     u_host = _resolve_host_limit(host_ram_budget_gb, check_host_ram)
     dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward}
-    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "host": u_host, "dyn": dyn_cfg})
+    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "host": u_host, "dyn": dyn_cfg, "ortho_bucket": int(max_ortho_bucket_bytes)})
 
 
 __all__ = ["MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory", "spec_from_hf_config", "spec_from_module"]

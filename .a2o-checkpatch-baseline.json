@@ -94,7 +94,6 @@
     "A2O-W03|integrations/lerobot.py|fn_locals_soft:_unpack_state_dict_from_safetensors": 1,
     "A2O-W03|integrations/muon.py|fn_loc_soft:__init__": 1,
     "A2O-W03|integrations/muon.py|fn_locals_soft:_export_aux_state_part": 1,
-    "A2O-W03|integrations/muon.py|fn_locals_soft:_step_builtin_muon": 1,
     "A2O-W03|integrations/muon_int8_triton.py|fn_locals_soft:_emit_mono_trit_ref": 1,
     "A2O-W03|integrations/muon_ops.py|fn_loc_hard:split_muon_and_zipsr_param_groups": 1,
     "A2O-W03|integrations/muon_ops.py|fn_locals_hard:split_muon_and_zipsr_param_groups": 1,
@@ -215,8 +214,8 @@
   "rule_counts": {
     "A2O-W01": 10,
     "A2O-W02": 26,
-    "A2O-W03": 177
+    "A2O-W03": 176
   },
   "schema_version": 1,
-  "total_findings": 213
+  "total_findings": 212
 }
