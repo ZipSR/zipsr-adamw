@@ -54,6 +54,8 @@ class ZipSRMegatronDistributedOptimizer:
         block_size: int = ZIPSR_BLOCK_SIZE,
         align_bytes: int = MEGATRON_ALIGN_BYTES,
         megatron_module_name: str = "megatron.core.optimizer.distrib_optimizer",
+        prepare_grads_fn: Callable[[], bool] | None = None,
+        is_stub_optimizer: bool = False,
     ) -> None:
         if reuse_grad_buf_for_mxfp8_param_ag:
             raise ValueError(
@@ -62,6 +64,8 @@ class ZipSRMegatronDistributedOptimizer:
             )
         self.param_groups: list[dict[str, Any]] = list(param_groups)
         self._step_single_param_fn = step_single_param_fn
+        self._prepare_grads_fn = prepare_grads_fn
+        self.is_stub_optimizer = bool(is_stub_optimizer)
         self.reuse_grad_buf_for_mxfp8_param_ag = False
         self.block_size = int(block_size)
         self.align_bytes = int(align_bytes)
@@ -69,6 +73,32 @@ class ZipSRMegatronDistributedOptimizer:
         self.fp32_master_bytes = 0
         self.main_param_copy_calls = 0
         self.stepped_param_count = 0
+        self.last_stepped_param_count = 0
+
+    def prepare_grads(self) -> bool:
+        """Prepare gradients for stepping (`False` signals non-finite abort to `ChainedOptimizer`)."""
+        if self.is_stub_optimizer or self._prepare_grads_fn is None:
+            return True
+        return bool(self._prepare_grads_fn())
+
+    def sharded_state_dict(
+        self,
+        model_sharded_state_dict: dict[str, Any] | None = None,
+        is_loading: bool = False,
+    ) -> dict[str, Any]:
+        """Return `Megatron-Core core_v0.21.0` sharded state dict using strictly `str`/`int` keys."""
+        del model_sharded_state_dict, is_loading
+        return {
+            "optimizer": {
+                "stepped_param_count": int(self.stepped_param_count),
+                "fp32_master_bytes": 0,
+                "param_groups": [
+                    {str(k): v for k, v in grp.items() if k != "params"}
+                    for grp in self.param_groups
+                ],
+                "state": {},
+            }
+        }
 
     @staticmethod
     def has_megatron_core() -> bool:
@@ -108,8 +138,14 @@ class ZipSRMegatronDistributedOptimizer:
         ready_buckets: Iterable[Any] | None = None,
         *,
         all_gather_fn: Callable[[], None] | None = None,
-    ) -> int:
-        """Step each ready `ParamAndGradBuffer` bucket directly from `param.main_grad`."""
+    ) -> bool:
+        """Step each ready `ParamAndGradBuffer` bucket; return `bool` for `ChainedOptimizer._step()`."""
+        if self.is_stub_optimizer:
+            self.last_stepped_param_count = 0
+            return True
+        if not self.prepare_grads():
+            self.last_stepped_param_count = 0
+            return False
         total = 0
         if ready_buckets is None:
             for g in self.param_groups:
@@ -122,8 +158,9 @@ class ZipSRMegatronDistributedOptimizer:
                 total += self._step_bucket_params(params)
         if all_gather_fn is not None:
             all_gather_fn()
+        self.last_stepped_param_count = total
         self.stepped_param_count += total
-        return total
+        return True
 
 
 __all__ = [

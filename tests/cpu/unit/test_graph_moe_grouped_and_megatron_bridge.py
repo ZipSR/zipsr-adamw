@@ -158,9 +158,32 @@ def test_megatron_bridge_contract_and_dion_capturable_helpers() -> None:
         [_MockBucket([p_ok])],
         all_gather_fn=lambda: gathered.__setitem__("calls", gathered["calls"] + 1),
     )
-    assert n == 1 and len(stepped) == 1 and gathered["calls"] == 1
+    assert n is True and opt.last_stepped_param_count == 1 and len(stepped) == 1 and gathered["calls"] == 1
     opt.zero_grad()
     assert float(p_ok.main_grad.abs().max().item()) == 0.0  # type: ignore[attr-defined]
+
+    # BUGFIX-MEG: even param count (2) must keep ChainedOptimizer `success &= ...` True.
+    p_a = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
+    p_b = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
+    p_a.main_grad = torch.ones_like(p_a)  # type: ignore[attr-defined]
+    p_b.main_grad = torch.ones_like(p_b)  # type: ignore[attr-defined]
+    opt_even = ZipSRMegatronDistributedOptimizer(
+        [{"params": [p_a, p_b], "lr": 1e-3}],
+        step_single_param_fn=lambda p, g: None,
+    )
+    success = True
+    success &= opt_even.step_with_ready_grads([_MockBucket([p_a, p_b])])
+    assert success is True and opt_even.stepped_param_count == 2
+    ssd = opt_even.sharded_state_dict()
+    assert all(isinstance(k, (str, int)) for k in ssd["optimizer"].keys())
+    assert all(isinstance(k, (str, int)) for g in ssd["optimizer"]["param_groups"] for k in g.keys())
+
+    opt_stub = ZipSRMegatronDistributedOptimizer([], step_single_param_fn=lambda p, g: None, is_stub_optimizer=True)
+    assert opt_stub.step_with_ready_grads() is True and opt_stub.last_stepped_param_count == 0
+    opt_abort = ZipSRMegatronDistributedOptimizer(
+        [{"params": [p_a]}], step_single_param_fn=lambda p, g: None, prepare_grads_fn=lambda: False
+    )
+    assert opt_abort.step_with_ready_grads() is False and opt_abort.stepped_param_count == 0
 
     # Capturable Dion & RMS helpers match eager reference.
     gen = torch.Generator().manual_seed(77)
