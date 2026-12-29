@@ -706,12 +706,12 @@ def test_breaking3_rlvr_sync_sglang_named_tensors_begin_end_and_finally() -> Non
     assert events[1][2] == "flattened_bucket"
     assert events[2] == "end"
     assert len(ser_log) == 4 and all(isinstance(x, dict) for x in ser_log)
-    # Exception still runs end_weight_update() via finally.
+    # Exception skips end_weight_update() (fail-closed: avoid committing torn weights).
     events.clear()
     sync_fail = ZipSRWeightSync(m, _SGv10Engine(fail_update=True), backend="sglang", transport="colocate_ipc")
     with pytest.raises(RuntimeError, match="injected update error"):
         sync_fail.push_weights()
-    assert events[0] == "begin" and events[-1] == "end"
+    assert events[0] == "begin" and "end" not in events
     # Legacy serialized_named_tensors with tp_size=2 gets 2 per-rank payloads.
     ser_log.clear()
     leg_calls: list[Any] = []

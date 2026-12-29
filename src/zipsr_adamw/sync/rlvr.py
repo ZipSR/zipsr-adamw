@@ -372,7 +372,7 @@ class ZipSRWeightSync:
             return self._vllm_wt_attr("start_weight_update"), self._vllm_wt_attr("finish_weight_update")
         return None, None
     def _finish_sync_lifecycle(self, end_fn: Any | None, *, ok: bool) -> None:
-        if end_fn is not None and (ok or self.backend == "sglang"):
+        if end_fn is not None and ok:
             end_fn()
     def _push_one_tensor(self, name: str, tensor: torch.Tensor, param: torch.Tensor, step_num: int, st: dict[str, Any]) -> None:
         t_local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
