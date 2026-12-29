@@ -170,6 +170,14 @@ def auto_zipsr(
     )
     if dry_run:
         return plan
+    if kwargs.pop("deepspeed_zero3", False):
+        from .deepspeed_zero3 import ZipSRDeepSpeedOptimizer
+
+        return ZipSRDeepSpeedOptimizer(
+            lr=plan.lr,
+            weight_decay=plan.weight_decay,
+            use_triton=bool(kwargs.pop("use_triton", plan.use_triton)),
+        )
     if plan.recommended_tier == "infeasible":
         raise MemoryError(f"auto_zipsr plan infeasible: {plan.reason}")
 

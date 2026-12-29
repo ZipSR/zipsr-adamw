@@ -1,0 +1,172 @@
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Zero-fork `ZipSRDeepSpeedOptimizer` wrapper and 5-trainer thin config factories."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+import torch
+
+from .partition_bridge import ZipSRDeepSpeedZero3Bridge, step_zero3_partition
+from .version_guards import validate_zero3_ds_config
+
+
+def build_zipsr_ds_config(
+    *,
+    stage: int = 3,
+    grad_accum_dtype: str = "fp32",
+    zero_allow_untested_optimizer: bool = True,
+    train_micro_batch_size_per_gpu: int = 1,
+    gradient_accumulation_steps: int = 1,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build zero-fork DeepSpeed ZeRO-3 config omitting `'optimizer'` for zero-copy aliasing."""
+    cfg: dict[str, Any] = {
+        "train_micro_batch_size_per_gpu": int(train_micro_batch_size_per_gpu),
+        "gradient_accumulation_steps": int(gradient_accumulation_steps),
+        "zero_allow_untested_optimizer": bool(zero_allow_untested_optimizer),
+        "bf16": {
+            "enabled": True,
+            "bf16_master_weights_and_gradients": True,
+            "bf16_optimizer_states": True,
+        },
+        "data_types": {"grad_accum_dtype": str(grad_accum_dtype)},
+        "zero_optimization": {
+            "stage": int(stage),
+            "offload_optimizer": {"device": "none"},
+            "offload_param": {"device": "none"},
+            "zero_quantized_weights": False,
+            "zero_quantized_nontrainable_weights": False,
+            "zero_hpz_partition_size": 1,
+        },
+    }
+    if extra:
+        cfg.update(dict(extra))
+    validate_zero3_ds_config(cfg)
+    return cfg
+
+
+class ZipSRDeepSpeedOptimizer:
+    """Thin optimizer wrapper preserving FP32 grads (`preserve_grad_accum_dtype=True`) & meta."""
+
+    preserve_grad_accum_dtype: bool = True
+
+    def __init__(
+        self,
+        bridge: ZipSRDeepSpeedZero3Bridge | None = None,
+        *,
+        lr: float = 1e-4,
+        weight_decay: float = 0.0,
+        global_seed: int = 0,
+        use_cautious: bool = False,
+        use_triton: bool = False,
+    ) -> None:
+        self.bridge = bridge if bridge is not None else ZipSRDeepSpeedZero3Bridge(global_seed=global_seed)
+        self.lr = float(lr)
+        self.weight_decay = float(weight_decay)
+        self.use_cautious = bool(use_cautious)
+        self.use_triton = bool(use_triton)
+        self.step_num: int = 0
+        self.param_groups: list[dict[str, Any]] = [{"lr": self.lr, "weight_decay": self.weight_decay, "params": []}]
+
+    def step_shard(
+        self,
+        p_ds: torch.Tensor,
+        g_fp32: torch.Tensor,
+        *,
+        param_name: str,
+        rank: int,
+        partition_numel: int,
+        valid_numel: int,
+        process_group: Any = None,
+    ) -> int:
+        st = self.bridge.get_or_init_4bit_state(param_name, valid_numel, p_ds)
+        next_step = int(st["step"]) + 1
+        g_off, _active = step_zero3_partition(
+            p_ds, g_fp32, st, param_name=param_name, rank=rank,
+            partition_numel=partition_numel, valid_numel=valid_numel,
+            global_seed=self.bridge.global_seed, step_int=next_step,
+            lr=self.lr, wd=self.weight_decay, use_cautious=self.use_cautious,
+            use_triton=self.use_triton, process_group=process_group,
+        )
+        self.step_num = max(self.step_num, next_step)
+        return g_off
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        self.bridge.captured_fp32_grads.clear()
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "zipsr_meta": {
+                "schema": "zipsr_zero3_v1",
+                "global_seed": self.bridge.global_seed,
+                "step_num": self.step_num,
+            },
+            "states": dict(self.bridge.states),
+        }
+
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        meta = state_dict.get("zipsr_meta")
+        if not isinstance(meta, Mapping) or meta.get("schema") != "zipsr_zero3_v1":
+            raise ValueError("Missing or invalid zipsr_meta in ZipSRDeepSpeedOptimizer state_dict.")
+        self.bridge.global_seed = int(meta["global_seed"])
+        self.step_num = int(meta["step_num"])
+        self.bridge.states = dict(state_dict.get("states", {}))
+
+
+def make_zipsr_ds_optimizer(
+    model: Any,
+    training_args: Any = None,
+    *,
+    lr: float | None = None,
+    weight_decay: float | None = None,
+    global_seed: int = 0,
+    use_triton: bool = False,
+) -> ZipSRDeepSpeedOptimizer:
+    """HF Trainer + Accelerate factory (omits `'optimizer'` in `ds_config.json`)."""
+    eff_lr = float(lr if lr is not None else getattr(training_args, "learning_rate", 1e-4))
+    eff_wd = float(weight_decay if weight_decay is not None else getattr(training_args, "weight_decay", 0.0))
+    return ZipSRDeepSpeedOptimizer(lr=eff_lr, weight_decay=eff_wd, global_seed=global_seed, use_triton=use_triton)
+
+
+def route_llamafactory_zipsr_ds(
+    ds_config: Mapping[str, Any],
+    *,
+    lr: float = 1e-4,
+    weight_decay: float = 0.0,
+) -> tuple[dict[str, Any], ZipSRDeepSpeedOptimizer]:
+    """LLaMA-Factory route stripping `'optimizer'` and returning `ZipSRDeepSpeedOptimizer`."""
+    cleaned = {k: v for k, v in ds_config.items() if k != "optimizer"}
+    cleaned["zero_allow_untested_optimizer"] = True
+    validate_zero3_ds_config(cleaned)
+    return cleaned, ZipSRDeepSpeedOptimizer(lr=lr, weight_decay=weight_decay)
+
+
+def route_axolotl_zipsr_ds(
+    ds_config: Mapping[str, Any],
+    *,
+    lr: float = 1e-4,
+    weight_decay: float = 0.0,
+) -> tuple[dict[str, Any], ZipSRDeepSpeedOptimizer]:
+    """Axolotl plugin route enforcing zero-fork ZeRO-3 config."""
+    return route_llamafactory_zipsr_ds(ds_config, lr=lr, weight_decay=weight_decay)
+
+
+def apply_openrlhf_zipsr_ds_policy(
+    ds_config: Mapping[str, Any],
+    *,
+    lr: float = 1e-5,
+    weight_decay: float = 0.0,
+) -> tuple[dict[str, Any], ZipSRDeepSpeedOptimizer]:
+    """OpenRLHF Actor 3-line policy: strip `'optimizer'`, allow untested, return ZeRO-3 opt."""
+    return route_llamafactory_zipsr_ds(ds_config, lr=lr, weight_decay=weight_decay)
+
+
+__all__ = [
+    "ZipSRDeepSpeedOptimizer",
+    "apply_openrlhf_zipsr_ds_policy",
+    "build_zipsr_ds_config",
+    "make_zipsr_ds_optimizer",
+    "route_axolotl_zipsr_ds",
+    "route_llamafactory_zipsr_ds",
+]

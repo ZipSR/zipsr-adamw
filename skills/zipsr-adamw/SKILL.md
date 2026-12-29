@@ -20,7 +20,7 @@ Use this skill to operate `zipsr-adamw` safely across CPU, NVIDIA CUDA, AMD ROCm
 |---|---|---|---|
 | 1. Diagnose | `zipsr doctor --json` (or `--cpu-only --json`) | Probe backend, PyTorch/Triton, ROCm guards, and CPU smoke step without initializing GPUs in CPU-only mode. | `references/cli_json_schema.md` |
 | 2. Plan Memory | `zipsr plan-memory --config config.json --json` | Zero-load static weight + optimizer byte ledger and tier recommendation (`resident`, `resident_emb_rowv`, `layer_pager`, `infeasible`). | `references/cli_json_schema.md` |
-| 3. Integrate | `auto_zipsr(model, ...)` / `make_trl_zipsr_optimizer(model, args)` / `ZipSRTorchTitanContainer` | Protect `embed`/`norm`/`lm_head` in FP32, enforce `.train()`, dual activation-checkpointing names, BF16 GradScaler guards, and zero-sync telemetry. | `references/framework_guards.md` |
+| 3. Integrate | `auto_zipsr(model, ...)` / `make_trl_zipsr_optimizer(model, args)` / `ZipSRTorchTitanContainer` / `ZipSRDeepSpeedOptimizer` | Protect `embed`/`norm`/`lm_head` in FP32, enforce `.train()`, dual activation-checkpointing names, BF16 GradScaler guards, zero-fork `DeepSpeed >= 0.20.2` ZeRO-3 (`WBF-Z3-01..03`, `DS_BUILD_OPS=0` on ROCm), and zero-sync telemetry. | `references/framework_guards.md` |
 | 4. Benchmark & Bridge | `zipsr bench --json --markdown` & `zipsr convert bridge-weights ...` | Anti-distortion microbenchmark (`>= 100 ms` warmup, explicit `l2_flush`, 4-metric VRAM) and CVE-2026-65920-sandboxed streaming weight conversion. | `references/tri_silicon_bridge.md` |
 
 ## Positioning & RL Weight-Sync Scope
