@@ -82,7 +82,7 @@ def test_verify_tla_trace_refinement_readonly_bridge() -> None:
     assert data["verdict"] == "PASS"
     assert data["tla_trace_cpp_clean_before"] is True
     assert data["tla_trace_cpp_clean_after"] is True
-    assert len(data["checks"]) == 2
+    assert len(data["checks"]) == 3
     for ch in data["checks"]:
         assert ch["positive_ok"] is True
         assert ch["planted_fault_ok"] is True
