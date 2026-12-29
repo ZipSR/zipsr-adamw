@@ -1,0 +1,215 @@
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Isotropic 32x32 Split-MXFP8 (E4M3 + UE8M0 + s4 residual) with zero weight shadows."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from ..quant import philox4x32
+
+MXFP8_TILE_DIM: int = 32
+MXFP8_SWIZZLE_ROW_ALIGN: int = 128
+MXFP8_SWIZZLE_COL_ALIGN: int = 4
+MXFP8_E4M3_SAFE_MAX: float = 440.0
+MXFP8_E8M0_NAN: int = 0xFF
+MXFP8_E8M0_MAX_FINITE: int = 0xFE
+MXFP8_VEC32_META_OVERHEAD_PCT: float = 3.125
+
+
+@dataclass(frozen=True)
+class MXFP8HardwareRoute:
+    """Blackwell MXFP8 hardware dispatch decision (fail-closed for `major < 10`)."""
+
+    sm_major: int
+    sm_minor: int
+    backend: str
+    allow_tcgen05: bool
+    allow_tmem: bool
+    allow_cublaslt_vec32: bool
+
+
+def probe_mxfp8_hardware_route(
+    sm_major: int | None = None,
+    sm_minor: int | None = None,
+) -> MXFP8HardwareRoute:
+    """Route `sm_100` (tcgen05+TMEM) vs `sm_120` (mma.sync only) vs `major < 10` (raise)."""
+    if sm_major is None:
+        if not torch.cuda.is_available():
+            raise RuntimeError("Native hardware MXFP8 VEC32 requires Blackwell GPU (major >= 10); no CUDA device.")
+        maj, minr = torch.cuda.get_device_capability()
+    else:
+        maj = int(sm_major)
+        minr = int(0 if sm_minor is None else sm_minor)
+    if maj < 10:
+        raise RuntimeError(f"Hardware MXFP8 VEC32_UE8M0 unsupported on sm_{maj}{minr} (requires major >= 10).")
+    if maj == 10:
+        return MXFP8HardwareRoute(maj, minr, "tcgen05_tmem", True, True, True)
+    if maj == 12:
+        return MXFP8HardwareRoute(maj, minr, "mma_sync_mxf8f6f4", False, False, True)
+    raise RuntimeError(f"Unsupported Blackwell SM major={maj} (sm_{maj}{minr}); expected 10 or 12.")
+
+
+def _validate_no_e8m0_nan(shared_ue8m0: torch.Tensor) -> None:
+    if bool((shared_ue8m0 == MXFP8_E8M0_NAN).any().item()):
+        raise ValueError("Rejected MXFP8 scale containing reserved E8M0 NaN byte (0xFF).")
+
+
+def _pack_signed_i4(q_i8: torch.Tensor) -> torch.Tensor:
+    q = torch.clamp(q_i8.to(dtype=torch.int8), -7, 7).reshape(-1)
+    if q.numel() % 2 != 0:
+        q = F.pad(q, (0, 1))
+    u = (q + 8).to(dtype=torch.uint8)
+    return (u[0::2] | (u[1::2] << 4)).contiguous()
+
+
+def _unpack_signed_i4(packed: torch.Tensor, numel: int) -> torch.Tensor:
+    lo = (packed & 0x0F).to(dtype=torch.int8) - 8
+    hi = ((packed >> 4) & 0x0F).to(dtype=torch.int8) - 8
+    return torch.stack((lo, hi), dim=-1).reshape(-1)[:numel].to(dtype=torch.float32)
+
+
+def _compute_tile_ue8m0(tiled: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    amax = tiled.abs().amax(dim=(-2, -1))
+    raw_scale = torch.clamp(amax / MXFP8_E4M3_SAFE_MAX, min=2.0 ** -127)
+    exp_i = torch.ceil(torch.log2(raw_scale)).to(dtype=torch.int32) + 127
+    exp_u8 = torch.clamp(exp_i, 0, MXFP8_E8M0_MAX_FINITE).to(dtype=torch.uint8)
+    eff = torch.ldexp(torch.ones_like(amax, dtype=torch.float32), exp_u8.to(dtype=torch.int32) - 127)
+    return exp_u8, eff
+
+
+def _sr_quant_s4(res: torch.Tensor, base_seed: int, step_counter: int, philox_rounds: int) -> torch.Tensor:
+    offs = torch.arange(res.numel(), dtype=torch.int64, device=res.device)
+    r0 = philox4x32(int(base_seed), offs, step_counter=int(step_counter), n_rounds=int(philox_rounds))[0]
+    u01 = (r0 & 0xFFFF).to(dtype=torch.float32) * (1.0 / 65536.0)
+    fl = torch.floor(res)
+    sr = fl + (u01 < (res - fl)).to(dtype=torch.float32)
+    return torch.clamp(sr, -7.0, 7.0).to(dtype=torch.int8)
+
+
+def _sub_e4m3_ulp_step(e4m3_f32: torch.Tensor) -> torch.Tensor:
+    exp_val = torch.floor(torch.log2(e4m3_f32.abs().clamp_min(2.0 ** -6)))
+    return torch.ldexp(torch.ones_like(e4m3_f32), (exp_val - 3.0).to(dtype=torch.int32))
+
+
+@dataclass(frozen=True)
+class SplitMXFP8Tensor:
+    """Persistent isotropic 32x32 Split-MXFP8 storage (`0` B FP8 weight data shadow)."""
+
+    e4m3_data: torch.Tensor
+    shared_ue8m0: torch.Tensor
+    s4_residual: torch.Tensor
+    orig_shape: tuple[int, int]
+    padded_shape: tuple[int, int]
+    tile_dim: int = MXFP8_TILE_DIM
+
+    def fp8_weight_shadow_bytes(self) -> int:
+        """Strictly zero duplicate FP8 weight transpose/copy shadow buffer."""
+        return 0
+
+    def bytes_per_param(self) -> float:
+        """Persistent storage bytes per logical element (`~1.5009765625` B/p when 32-aligned)."""
+        total = self.e4m3_data.numel() + self.shared_ue8m0.numel() + self.s4_residual.numel()
+        return float(total) / float(max(1, math.prod(self.orig_shape)))
+
+
+def _tile_pad_2d(weight: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int], tuple[int, int]]:
+    r, c = int(weight.shape[0]), int(weight.shape[1])
+    pr = ((r + MXFP8_TILE_DIM - 1) // MXFP8_TILE_DIM) * MXFP8_TILE_DIM
+    pc = ((c + MXFP8_TILE_DIM - 1) // MXFP8_TILE_DIM) * MXFP8_TILE_DIM
+    w_pad = F.pad(weight.detach().to(dtype=torch.float32), (0, pc - c, 0, pr - r))
+    tiled = w_pad.view(pr // MXFP8_TILE_DIM, MXFP8_TILE_DIM, pc // MXFP8_TILE_DIM, MXFP8_TILE_DIM).permute(0, 2, 1, 3)
+    return tiled, (r, c), (pr, pc)
+
+
+def _expand_s4_2d(tensor: SplitMXFP8Tensor) -> torch.Tensor:
+    pr, pc = tensor.padded_shape
+    td = tensor.tile_dim
+    return _unpack_signed_i4(tensor.s4_residual, pr * pc).view(pr // td, pc // td, td, td).permute(0, 2, 1, 3).reshape(pr, pc)
+
+
+def quantize_split_mxfp8(
+    weight: torch.Tensor,
+    *,
+    base_seed: int = 0,
+    step_counter: int = 0,
+    philox_rounds: int = 7,
+) -> SplitMXFP8Tensor:
+    """Quantize a 2D weight tensor into isotropic 32x32 `E4M3 + UE8M0 + s4` (`440.0` cap)."""
+    if weight.ndim != 2:
+        raise ValueError(f"Split-MXFP8 expects a 2D tensor, got shape {tuple(weight.shape)}")
+    tiled, orig_shape, padded_shape = _tile_pad_2d(weight)
+    exp_u8, eff = _compute_tile_ue8m0(tiled)
+    w_norm = torch.clamp(tiled / eff.unsqueeze(-1).unsqueeze(-1), -MXFP8_E4M3_SAFE_MAX, MXFP8_E4M3_SAFE_MAX)
+    e4_t = w_norm.to(dtype=torch.float8_e4m3fn)
+    res_scaled = ((w_norm - e4_t.to(dtype=torch.float32)) / _sub_e4m3_ulp_step(e4_t.to(dtype=torch.float32))) * 16.0
+    s4_q = _sr_quant_s4(res_scaled.reshape(-1), base_seed, step_counter, philox_rounds)
+    return SplitMXFP8Tensor(e4_t.permute(0, 2, 1, 3).reshape(padded_shape).contiguous(), exp_u8.contiguous(), _pack_signed_i4(s4_q), orig_shape, padded_shape)
+
+
+def dequantize_split_mxfp8(tensor: SplitMXFP8Tensor, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Reconstruct 2D tensor from isotropic `SplitMXFP8Tensor` (rejects `E8M0 == 0xFF`)."""
+    _validate_no_e8m0_nan(tensor.shared_ue8m0)
+    pr, pc = tensor.padded_shape
+    td = tensor.tile_dim
+    e4_f = tensor.e4m3_data.to(dtype=torch.float32)
+    w_norm = e4_f + (_expand_s4_2d(tensor) / 16.0) * _sub_e4m3_ulp_step(e4_f)
+    eff = torch.ldexp(torch.ones_like(tensor.shared_ue8m0, dtype=torch.float32), tensor.shared_ue8m0.to(dtype=torch.int32) - 127)
+    w_tiled = w_norm.view(pr // td, td, pc // td, td).permute(0, 2, 1, 3) * eff.unsqueeze(-1).unsqueeze(-1)
+    return w_tiled.permute(0, 2, 1, 3).reshape(pr, pc)[: tensor.orig_shape[0], : tensor.orig_shape[1]].to(dtype=dtype)
+
+
+def _swizzle_128x4_u8(scale_2d: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+    rows, cols = int(scale_2d.shape[0]), int(scale_2d.shape[1])
+    pr = ((rows + MXFP8_SWIZZLE_ROW_ALIGN - 1) // MXFP8_SWIZZLE_ROW_ALIGN) * MXFP8_SWIZZLE_ROW_ALIGN
+    pc = ((cols + MXFP8_SWIZZLE_COL_ALIGN - 1) // MXFP8_SWIZZLE_COL_ALIGN) * MXFP8_SWIZZLE_COL_ALIGN
+    padded = F.pad(scale_2d, (0, pc - cols, 0, pr - rows))
+    blocks = padded.view(pr // 128, 4, 32, pc // 4, 4).permute(0, 3, 2, 1, 4).contiguous()
+    return blocks.reshape(pr, pc), (pr, pc)
+
+
+def derive_vec32_swizzled_scales(
+    tensor: SplitMXFP8Tensor,
+    *,
+    direction: str = "fwd",
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Derive metadata-only 128x4 5D Swizzle `VEC32` scales for fwd (`X W^T`) or bwd (`dY W`)."""
+    _validate_no_e8m0_nan(tensor.shared_ue8m0)
+    if direction not in ("fwd", "bwd"):
+        raise ValueError(f"direction must be 'fwd' or 'bwd', got {direction!r}")
+    ue = tensor.shared_ue8m0
+    if direction == "fwd":
+        scale_2d = ue.repeat_interleave(tensor.tile_dim, dim=0)
+    else:
+        scale_2d = ue.transpose(0, 1).repeat_interleave(tensor.tile_dim, dim=0)
+    swz, pad_shape = _swizzle_128x4_u8(scale_2d)
+    meta = {
+        "direction": direction,
+        "logical_scale_shape": tuple(int(d) for d in scale_2d.shape),
+        "swizzled_shape": pad_shape,
+        "raw_meta_bytes": int(scale_2d.numel()),
+        "swizzled_meta_bytes": int(swz.numel()),
+        "vec32_meta_pct": MXFP8_VEC32_META_OVERHEAD_PCT,
+        "fp8_weight_shadow_bytes": tensor.fp8_weight_shadow_bytes(),
+    }
+    return swz, meta
+
+
+__all__ = [
+    "MXFP8HardwareRoute",
+    "MXFP8_E4M3_SAFE_MAX",
+    "MXFP8_E8M0_MAX_FINITE",
+    "MXFP8_E8M0_NAN",
+    "MXFP8_SWIZZLE_COL_ALIGN",
+    "MXFP8_SWIZZLE_ROW_ALIGN",
+    "MXFP8_TILE_DIM",
+    "MXFP8_VEC32_META_OVERHEAD_PCT",
+    "SplitMXFP8Tensor",
+    "dequantize_split_mxfp8",
+    "derive_vec32_swizzled_scales",
+    "probe_mxfp8_hardware_route",
+    "quantize_split_mxfp8",
+]
