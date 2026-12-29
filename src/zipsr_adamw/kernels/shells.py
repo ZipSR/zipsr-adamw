@@ -61,8 +61,8 @@ def zipsr_single_shell_kernel(
     HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
 ):  # fmt: skip
     """1D/2D contiguous addressing shell supporting `EPILOGUE` in `{0..4}` and `TILE_ROWS` in `{1, 4, 8}`."""
-    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
-    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (BLOCKS_PER_PROGRAM % TILE_ROWS == 0), "BLOCKS_PER_PROGRAM must be divisible by TILE_ROWS")  # fmt: skip
+    tl.static_assert((TILE_ROWS is None or TILE_ROWS == 1) or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
+    tl.static_assert((TILE_ROWS is None or TILE_ROWS == 1) or (BLOCKS_PER_PROGRAM % TILE_ROWS == 0), "BLOCKS_PER_PROGRAM must be divisible by TILE_ROWS")  # fmt: skip
     do_step, eff_lr_f = _validate_lr_and_scale(lr, lr_ptr, lr_scale_ptr, HAS_LR_PTR, HAS_LR_SCALE)
     if not do_step:
         return
@@ -155,7 +155,7 @@ def zipsr_single_shell_kernel(
                 if EPILOGUE == 3:
                     mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
                     mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
-    if EPILOGUE == 1 and FP8_SUBMODE == 2 and HAS_AMAX_OUT:
+    if (EPILOGUE == 1 and FP8_SUBMODE == 2) and HAS_AMAX_OUT:
         tl.atomic_max(amax_out_ptr, cta_amax.to(tl.int32, bitcast=True))
     if EPILOGUE == 3:
         _flush_monitor_epilogue(monitor_row_ptr, monitor_cnt_ptr, mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum, NV_NOFTZ_PTX)  # fmt: skip
@@ -212,10 +212,10 @@ def zipsr_multitensor_shell_kernel(
     dirty_bitmap_ptrs_ptr=None, HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4` and `TILE_ROWS`)."""
-    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
-    tl.static_assert(TILE_ROWS is None or TILE_ROWS == 1 or (BLOCKS_PER_PROGRAM % TILE_ROWS == 0), "BLOCKS_PER_PROGRAM must be divisible by TILE_ROWS")  # fmt: skip
+    tl.static_assert((TILE_ROWS is None or TILE_ROWS == 1) or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
+    tl.static_assert((TILE_ROWS is None or TILE_ROWS == 1) or (BLOCKS_PER_PROGRAM % TILE_ROWS == 0), "BLOCKS_PER_PROGRAM must be divisible by TILE_ROWS")  # fmt: skip
     tl.static_assert(
-        not (EPILOGUE == 4 and (WEIGHT_MODE == 0 or not P_IS_BF16 or M_CODEBOOK != 0)),
+        not (EPILOGUE == 4 and ((WEIGHT_MODE == 0 or not P_IS_BF16) or M_CODEBOOK != 0)),
         "EPILOGUE=4 in multitensor shell requires BF16 param, weight_mode in {1,2,3}, m_codebook='nf4'",
     )
     flt_max_f: tl.constexpr = 3.4028234663852886e38

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -119,3 +120,42 @@ def test_verify_triton_formal_amd_e32_e64_detection(tmp_path: Path) -> None:
     ptx_chk = next(c for c in data["results"] if c["check"] == "audit_ptx_and_numerics")
     for tag in ("v_rsq_f32_e32", "v_rcp_f32_e32", "v_rsq_f32_e64", "v_rcp_f32_e64"):
         assert any(tag in v for v in ptx_chk["violations"]), f"Missing {tag} in {ptx_chk['violations']}"
+
+
+def _is_triton_jit_decorator(dec: ast.expr) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(target, ast.Name):
+        return target.id in ("_triton_jit", "jit")
+    return isinstance(target, ast.Attribute) and target.attr == "jit"
+
+
+def _scan_jit_fn_chains(rel: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[str], list[str]]:
+    bools: list[str] = []
+    cmps: list[str] = []
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.BoolOp) and len(sub.values) >= 3:
+            bools.append(f"{rel}:{sub.lineno} ({len(sub.values)} operands)")
+        if isinstance(sub, ast.Compare) and len(sub.ops) >= 2:
+            cmps.append(f"{rel}:{sub.lineno} ({len(sub.ops)} ops)")
+    return bools, cmps
+
+
+def test_triton_jit_no_chained_boolop_or_compare() -> None:
+    """Block Triton 3.2/3.3/3.4 compiler errors from chained BoolOp (>=3) or Compare (>=2)."""
+    jit_count = 0
+    bad_bools: list[str] = []
+    bad_cmps: list[str] = []
+    for path in sorted((REPO_ROOT / "src" / "zipsr_adamw").rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                _is_triton_jit_decorator(d) for d in node.decorator_list
+            ):
+                jit_count += 1
+                b_hits, c_hits = _scan_jit_fn_chains(rel, node)
+                bad_bools.extend(b_hits)
+                bad_cmps.extend(c_hits)
+    assert jit_count > 0
+    assert not bad_bools, "Chained BoolOp in @triton.jit: " + ", ".join(bad_bools)
+    assert not bad_cmps, "Chained Compare in @triton.jit: " + ", ".join(bad_cmps)

@@ -62,7 +62,7 @@ def _zipsr_adamw_block_step_device(
     else:
         w = tl.load(p_blk + offs_128).to(tl.float32)
         g = tl.load(g_blk + offs_128).to(tl.float32)
-    if IS_FIRST_STATIC and not CAPTURED_TENSORS and not ALWAYS_RT_FIRST:
+    if (IS_FIRST_STATIC and not CAPTURED_TENSORS) and not ALWAYS_RT_FIRST:
         m_prev = tl.zeros([128], dtype=tl.float32)
         v_prev = tl.zeros([128], dtype=tl.float32)
     elif ALWAYS_RT_FIRST:
@@ -231,7 +231,7 @@ def _zipsr_adamw_block_step_device(
             m_store = (m_new + tl.minimum(tl.maximum(fb, -cap), cap)) * valid_f
         else:
             m_store = m_new + tl.minimum(tl.maximum(fb, -cap), cap)
-    if skip_p_store_enabled or HAS_DIRTY_BITMAP or EPILOGUE == 3 or EPILOGUE == 4:
+    if (skip_p_store_enabled or HAS_DIRTY_BITMAP) or (EPILOGUE == 3 or EPILOGUE == 4):
         if WEIGHT_MODE == 0:
             _w_old_bits = w.to(tl.uint32, bitcast=True)
             _w_new_bits = w_post_f32.to(tl.uint32, bitcast=True)
