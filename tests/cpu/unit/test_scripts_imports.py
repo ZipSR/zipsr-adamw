@@ -1,0 +1,36 @@
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""AST regression test verifying every `from zipsr_adamw... import ...` in `scripts/*.py`."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_scripts_zipsr_adamw_imports_resolve() -> None:
+    scripts_dir = REPO_ROOT / "scripts"
+    py_files = sorted(scripts_dir.glob("*.py"))
+    assert py_files, f"No scripts found under {scripts_dir}"
+
+    checked = 0
+    broken: list[str] = []
+    for path in py_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            if not node.module or not node.module.startswith("zipsr_adamw"):
+                continue
+            mod = importlib.import_module(node.module)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                checked += 1
+                if not hasattr(mod, alias.name):
+                    broken.append(f"{path.name}:{node.lineno}: {node.module}.{alias.name}")
+
+    assert checked > 0
+    assert not broken, "Broken zipsr_adamw imports in scripts/: " + ", ".join(broken)

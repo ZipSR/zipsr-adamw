@@ -499,8 +499,8 @@ def _run_stage_b_and_c(dev: torch.device, asm_dir: Path, *, is_hip: bool = False
     from zipsr_adamw.kernels.epilogue_delta_ema import (
         allocate_delta_buffers,
         launch_zipsr_delta_epilogue_step,
-        launch_zipsr_target_ema_step,
     )
+    from zipsr_adamw.kernels.epilogues.target_ema import launch_zipsr_target_ema_step
     from zipsr_adamw.kernels.epilogue_fp8 import launch_zipsr_fp8_epilogue_step
     from zipsr_adamw.kernels.shells import (
         EPILOGUE_MONITOR,
