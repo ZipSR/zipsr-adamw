@@ -31,7 +31,7 @@ import zipsr_adamw
 from zipsr_adamw import (
     TargetEMAEpilogueHandle, ZipSRAdamW, attach_target_encoder_ema_epilogue, edm2_exp_to_std, edm2_std_to_exp,
 )
-from zipsr_adamw.kernels.epilogue_delta_ema import launch_zipsr_target_ema_step
+from zipsr_adamw.kernels.epilogues.target_ema import launch_zipsr_target_ema_step
 from zipsr_adamw.runtime.epilogue_plugins import step_target_ema_eager
 from zipsr_adamw.runtime.ema import EDM2_MAX_SIGMA_REL
 def test_polyak_window_incremental_parity_drift_reset_chunked_nan_and_legacy_ckpt() -> None:

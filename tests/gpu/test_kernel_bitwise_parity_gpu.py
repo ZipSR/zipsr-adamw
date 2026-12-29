@@ -27,7 +27,8 @@ from zipsr_adamw.kernels import (
     TRITON_ZIPSR_AVAILABLE, WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050, WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER, launch_zipsr_moe3d_step, launch_zipsr_multitensor_step, launch_zipsr_single_step,
 )
-from zipsr_adamw.kernels.epilogue_delta_ema import SUPPORTED_TARGET_EMA_MODES, launch_zipsr_target_ema_step
+from zipsr_adamw.kernels.epilogue_delta_ema import SUPPORTED_TARGET_EMA_MODES
+from zipsr_adamw.kernels.epilogues.target_ema import launch_zipsr_target_ema_step
 from zipsr_adamw.kernels.epilogue_fp8 import SUPPORTED_FP8_EPILOGUE_MODES, launch_zipsr_fp8_epilogue_step
 from zipsr_adamw.kernels.triton_moe3d import init_moe3d_expert_state
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, GUARDED_ABSMAX_EPS

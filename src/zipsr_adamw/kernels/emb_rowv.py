@@ -26,7 +26,7 @@ from ..core.runtime_hooks import register_emb_rowv_ops
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton_launch_kwargs
 from .shell_helpers import _compute_bias_correction_rt
-from .step_device import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
+from .triton_adamw.quant_helpers import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
 
 
 def init_emb_rowv_state(

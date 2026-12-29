@@ -11,7 +11,7 @@ from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16, allocate_delta_buffers, launch_zipsr_delta_epilogue_step,
 )
 from zipsr_adamw.kernels.plugin_api import TritonZipSRKernelBackend, make_step_scalars_0d, resolve_kernel_backend
-from zipsr_adamw.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
+from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from zipsr_adamw.sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
 
 pytestmark = [

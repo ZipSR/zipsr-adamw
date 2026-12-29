@@ -33,7 +33,7 @@ from ..kernels.shells import (
 from ..kernels.shells import (
     zipsr_moe3d_shell_kernel as zipsr_adamw_4bit_moe3d_v3_kernel,
 )
-from ..kernels.step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from ..kernels.triton_adamw.quant_helpers import EPILOGUE_MONITOR, EPILOGUE_NONE
 from ..quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS, FP32_MAX
 from .backend import (
     DEFAULT_BLOCKS_PER_PROGRAM,
@@ -50,7 +50,7 @@ from .backend import (
     triton_launch_kwargs,
     validate_triton_kernel_dtypes,
 )  # fmt: skip
-from .step_device import (
+from .triton_adamw.quant_helpers import (
     _bf16_half_ulp_f32,
     _pack_kahan_i8_rtn_triton,
     _philox4x32_scalar_hi,

@@ -14,7 +14,8 @@ _MAP = {
     ".builder": frozenset({"ZipSRBundle", "build_zipsr_adamw", "unfreeze_module_for_zipsr"}),
     ".epilogue_plugins": frozenset({"FP8EpilogueTarget", "TargetEMAEpilogueHandle", "attach_target_encoder_ema_epilogue", "attach_torchao_fp8_epilogue"}),
     ".grad_pipeline": frozenset({"GradPipeline", "NonFiniteGradGuard", "attach_nonfinite_grad_guard"}),
-    ".host_dma": frozenset({"AsyncDMAEngine", "HostMemoryBudget", "PinnedSlabArena"}),
+    ".host_dma": frozenset({"HostMemoryBudget"}),
+    ".host_dma_arena": frozenset({"AsyncDMAEngine", "PinnedSlabArena"}),
     ".memory_planner": frozenset({"MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory"}),
     ".presets": frozenset({"PRESET_CONFIGS", "build_zipsr_preset"}),
 }  # fmt: skip

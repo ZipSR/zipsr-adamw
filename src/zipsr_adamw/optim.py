@@ -17,13 +17,11 @@ from .core.config import (
     MoEConfig,
     PrecisionConfig,
     emit_startup_summary,
-    resolve_fp32_island_cautious,
     resolve_optimizer_configs,
     warn_mps_fallback_once,
 )
 from .core.grad_source import (
     clear_main_grads,
-    resolve_param_grad,
     validate_main_grad_controller_compat,
     validate_use_main_grad,
 )
@@ -39,24 +37,15 @@ from .core.primitives import (
     compute_ddp_sr_step_seed,
     derive_hsdp_sr_seed,
     extract_dtensor_shard_coord,
-    get_device_module,
     has_non_dim0_shard,
-    is_accelerator_tensor,
-    is_triton_device,
-    is_xla_device,
-    wrap_like_dtensor,
 )
 from .core.primitives import is_dtensor as _is_dtensor
 from .core.primitives import unwrap_local as _unwrap_local
 from .core.runtime_hooks import (
-    StepContext,
     StepControllerProtocol,
     ZipSRPlugin,
-    active_monitor_step,
     begin_opt_monitor,
-    finish_opt_monitor,
     get_param_name,
-    record_optimizer_step_stats,
 )
 from .core.schema import (
     MODE_TO_INT as _MODE_TO_INT,
@@ -98,34 +87,18 @@ from .core.step_cpu import (
 from .kernels.backend import validate_m_codebook
 from .kernels.dispatch import (
     _is_cuda_capturing,
-    apply_target_ema_fp32_param,
     build_or_get_mt_bucket,
     check_dtensor_block_aligned,
-    enqueue_fp32_step_item,
-    enqueue_mt_if_eligible,
-    flush_fp32_buckets,
-    flush_mt_buckets,
-    flush_odd_dim_fp32_summary,
     init_kernel_backend_state,
     init_param_state,
-    maybe_dispatch_any_epilogue,
-    maybe_step_emb_rowv,
     record_odd_dim_fp32_fallback,
     resolve_init_param_groups,
-    run_moe3d_step,
     should_use_emb_rowv,
-    try_launch_triton_single,
     validate_add_param_group_dtensor,
 )
 from .kernels.plugin_api import ZipSRKernelBackend
 from .kernels.triton_v3 import (
-    TRITON_ZIPSR_AVAILABLE,
     WEIGHT_MODE_FP32_MASTER,
-    _is_compiling,
-    launch_zipsr_multitensor_step,
-    launch_zipsr_single_step,
-    triton_launch_kwargs,
-    validate_triton_kernel_dtypes,
 )
 
 __all__ = [
@@ -372,51 +345,8 @@ class ZipSRAdamW(Optimizer):
         self._plugin_scalar_bufs.clear()
     def switch_mode(self, mode: str) -> dict[str, Any]:
         """Hot-switch quantized BF16 mode between `'bf16_sr_noeco'` and `'bf16_int8_kahan'`."""
-        allowed = ("bf16_sr_noeco", "bf16_int8_kahan")
-        if mode not in allowed or self.mode not in allowed:
-            raise ValueError(f"switch_mode supports {allowed} only (from={self.mode!r}, to={mode!r})")  # fmt: skip
-        if self.eco_ef_gain != 0.0:
-            raise ValueError(f"switch_mode requires eco_ef_gain == 0.0, got {self.eco_ef_gain!r}")
-        for dev in {_unwrap_local(p).device for g in self.param_groups for p in g["params"]}:
-            if _is_cuda_capturing(dev):
-                raise RuntimeError("Cannot call switch_mode() during active CUDA Graph capture.")
-        from_mode, k_alloc, k_freed, skipped_fp32, skipped_ovr = self.mode, 0, 0, 0, 0
-        self.mode, self.weight_mode = mode, _MODE_TO_INT[mode]
-        sw_ints = (_MODE_TO_INT["bf16_sr_noeco"], _MODE_TO_INT["bf16_int8_kahan"])
-        for g in self.param_groups:
-            g_ovr = g.get("mode")
-            is_ext_ovr = g_ovr is not None and g_ovr not in allowed
-            if g_ovr in allowed:
-                g["mode"] = mode
-            if not is_ext_ovr and g.get("weight_mode") in sw_ints:
-                g["weight_mode"] = self.weight_mode
-            for p in g["params"]:
-                st = self.state.get(p)
-                if st is None or "step" not in st:
-                    continue
-                p_loc = _unwrap_local(p)
-                if is_ext_ovr:
-                    skipped_ovr += 1
-                    continue
-                if should_use_emb_rowv(self, p, g) or p_loc.dtype != torch.bfloat16 or p_loc.numel() == 0:  # fmt: skip
-                    skipped_fp32 += 1
-                    continue
-                if mode == "bf16_int8_kahan" and st.get("kahan_i8") is None:
-                    if "expert_steps" in st:
-                        k_loc = torch.zeros((int(p_loc.shape[0]), math.prod(p_loc.shape[1:])), dtype=torch.int8, device=p_loc.device)  # fmt: skip
-                        st["kahan_i8"] = wrap_like_dtensor(k_loc, p, shape=(int(p.shape[0]),) + tuple(k_loc.shape[1:])) if _is_dtensor(p) else k_loc  # fmt: skip
-                    elif _is_dtensor(p):
-                        st["kahan_i8"] = wrap_like_dtensor(torch.zeros(p_loc.shape, dtype=torch.int8, device=p_loc.device), p)  # fmt: skip
-                    else:
-                        st["kahan_i8"] = torch.zeros(p_loc.numel(), dtype=torch.int8, device=p_loc.device)  # fmt: skip
-                    k_alloc += 1
-                elif mode == "bf16_sr_noeco" and "kahan_i8" in st:
-                    st.pop("kahan_i8", None)
-                    k_freed += 1
-        self._mt_cache.clear()
-        self._plugin_mt_handles.clear()
-        self._fp32_state_decision_cache.clear()
-        return {"from_mode": from_mode, "to_mode": mode, "kahan_allocated": k_alloc, "kahan_freed": k_freed, "skipped_fp32": skipped_fp32, "skipped_override": skipped_ovr}  # fmt: skip
+        from .kernels.optim_step import run_switch_mode
+        return run_switch_mode(self, mode, is_capturing_fn=_is_cuda_capturing)
     def register_plugin(self, plugin: ZipSRPlugin) -> None:
         if not isinstance(plugin, ZipSRPlugin):
             raise TypeError(f"Expected a ZipSRPlugin instance, got {type(plugin).__name__}")
@@ -615,57 +545,8 @@ class ZipSRAdamW(Optimizer):
         self, p: torch.Tensor, group: dict[str, Any], p_idx: int, global_p_idx: int, *,
         grad_override: torch.Tensor | None = None, lr_scale: torch.Tensor | None = None,
     ) -> None:  # fmt: skip
-        g = resolve_param_grad(p, use_main_grad=self.use_main_grad, grad_override=grad_override, transient_overrides=self._transient_grad_overrides)  # fmt: skip
-        if g is None:
-            return
-        if g.is_sparse:
-            raise RuntimeError("ZipSRAdamW does not support sparse gradients")
-        if torch.is_complex(p) or torch.is_complex(g):
-            raise RuntimeError("ZipSRAdamW does not support complex parameters or gradients")
-        p_local, g_local = _unwrap_local(p), _unwrap_local(g)
-        if p_local.numel() == 0:
-            return
-        lr, (b1, b2) = group["lr"], group["betas"]
-        eps, wd = float(group["eps"]), float(group["weight_decay"])
-        capturable = bool(group.get("capturable", self.capturable))
-        use_fp32_state = self._should_use_fp32_state(p, group)
-        st, initialized = self._get_or_init_state(p, group, use_fp32_state=use_fp32_state, capturable=capturable)  # fmt: skip
-        if initialized and not capturable and _is_zero_lr(lr):
-            return
-        if maybe_step_emb_rowv(self, p, p_local, g_local, group, st, lr_scale):
-            return
-        if use_fp32_state:
-            self._step_fp32_state_param(p_local, g_local, st, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd, capturable=capturable, use_cautious=resolve_fp32_island_cautious(self, p, p_local, group), base_seed=self._derive_seed(p, group, p_idx, global_p_idx, 0), lr_scale=lr_scale, group=group)  # fmt: skip
-            apply_target_ema_fp32_param(self, p, p_local, lr_scale=lr_scale)
-            return
-        if self._should_use_moe3d(p, group):
-            am = run_moe3d_step(self, p, p_local, g_local, group, st, p_idx, global_p_idx, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd, capturable=capturable, lr_scale=lr_scale)  # fmt: skip
-            record_optimizer_step_stats(self.monitor, step=active_monitor_step(self), st=st, lr_scale=lr_scale, active_mask=am)  # fmt: skip
-            return
-        base_seed = self._derive_seed(p, group, p_idx, global_p_idx, 0)
-        eff_mode, use_cautious = self._effective_weight_mode(p_local, group), self._should_apply_cautious(p, group)  # fmt: skip
-        ep_kw = dict(lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd, base_seed=base_seed, capturable=capturable, eff_mode=eff_mode, use_cautious=use_cautious, lr_scale=lr_scale)  # fmt: skip
-        if maybe_dispatch_any_epilogue(
-            self, p, p_local, g_local, st, **ep_kw
-        ) or try_launch_triton_single(
-            self,
-            p,
-            p_local,
-            g_local,
-            st,
-            triton_available=TRITON_ZIPSR_AVAILABLE,
-            is_triton_device_fn=is_triton_device,
-            validate_dtypes_fn=validate_triton_kernel_dtypes,
-            launch_single_fn=launch_zipsr_single_step,
-            param_id=global_p_idx,
-            **ep_kw,
-        ):
-            record_optimizer_step_stats(self.monitor, step=active_monitor_step(self), st=st, lr_scale=lr_scale)  # fmt: skip
-            return
-        if self.triton_maxnreg is not None:
-            triton_launch_kwargs(p_local.device, num_warps=self.triton_num_warps, num_stages=self.triton_num_stages, maxnreg=self.triton_maxnreg)  # fmt: skip
-        self._step_quant_cpu_or_eager(p_local, g_local, st, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd, base_seed=base_seed, capturable=capturable, use_cautious=use_cautious, lr_scale=lr_scale, group=group)  # fmt: skip
-        record_optimizer_step_stats(self.monitor, step=active_monitor_step(self), st=st, lr_scale=lr_scale)  # fmt: skip
+        from .kernels.optim_step import run_step_one_param
+        run_step_one_param(self, p, group, p_idx, global_p_idx, grad_override=grad_override, lr_scale=lr_scale)
     def step_single_param(self, param: torch.Tensor, *, grad_override: torch.Tensor | None = None, lr_scale: torch.Tensor | None = None) -> None:  # fmt: skip
         """Update a single parameter in O(1) via cached index map (`step_in_backward=True`)."""
         while self._pending_step_fences:
@@ -683,100 +564,12 @@ class ZipSRAdamW(Optimizer):
             self._step_one_param(param, group, local_idx, global_idx, grad_override=grad_override, lr_scale=lr_scale)  # fmt: skip
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         """Perform a single optimization step following the standard PyTorch `Optimizer` contract."""
+        from .kernels.optim_step import run_optimizer_step
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-        use_mt_or_foreach = not _is_compiling()
-        mt_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-        fp32_foreach_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-        fp32_fallback_items: list[dict[str, Any]] = []
-        with torch.no_grad():
-            self._global_step += 1
-            step_ctx: StepContext | None = None
-            if self._plugins:
-                step_ctx = StepContext(step=self._global_step, loss=float(loss) if isinstance(loss, (int, float)) else None, metadata={"raw_loss": loss} if loss is not None else {})  # fmt: skip
-                for _plugin in list(self._plugins.values()):
-                    _plugin.on_step_pre(self, step_ctx)
-                    if step_ctx.skip_step:
-                        self._global_step -= 1
-                        return loss
-            begin_opt_monitor(self)
-            global_idx = 0
-            for group in self.param_groups:
-                lr, (b1, b2) = group["lr"], group["betas"]
-                eps, wd = float(group["eps"]), float(group["weight_decay"])
-                capturable = bool(group.get("capturable", self.capturable))
-                for local_idx, p in enumerate(group["params"]):
-                    g = resolve_param_grad(p, use_main_grad=self.use_main_grad, transient_overrides=self._transient_grad_overrides)  # fmt: skip
-                    if (
-                        not use_mt_or_foreach
-                        or g is None
-                        or g.is_sparse
-                        or torch.is_complex(p)
-                        or torch.is_complex(g)
-                        or self._should_use_moe3d(p, group)
-                        or should_use_emb_rowv(self, p, group)
-                    ):
-                        self._step_one_param(p, group, local_idx, global_idx)
-                        global_idx += 1
-                        continue
-                    p_local, g_local = _unwrap_local(p), _unwrap_local(g)
-                    if p_local.numel() == 0:
-                        global_idx += 1
-                        continue
-                    use_fp32_state = self._should_use_fp32_state(p, group)
-                    st, initialized = self._get_or_init_state(p, group, use_fp32_state=use_fp32_state, capturable=capturable)  # fmt: skip
-                    if initialized and not capturable and _is_zero_lr(lr):
-                        global_idx += 1
-                        continue
-                    if use_fp32_state:
-                        if capturable or is_xla_device(p_local.device):
-                            self._step_one_param(p, group, local_idx, global_idx)
-                        else:
-                            enqueue_fp32_step_item(self, fp32_foreach_buckets, fp32_fallback_items, p, p_local, g_local, group, st, local_idx, global_idx, lr=lr, b1=float(b1), b2=float(b2), eps=eps, wd=wd)  # fmt: skip
-                        global_idx += 1
-                        continue
-                    if (
-                        id(p) not in self._fp8_epilogue_targets
-                        and id(p) not in self._target_ema_targets
-                        and enqueue_mt_if_eligible(
-                            self,
-                            mt_buckets,
-                            p,
-                            p_local,
-                            g_local,
-                            group,
-                            st,
-                            local_idx,
-                            global_idx,
-                            lr=lr,
-                            b1=float(b1),
-                            b2=float(b2),
-                            eps=eps,
-                            wd=wd,
-                            triton_available=TRITON_ZIPSR_AVAILABLE,
-                            is_triton_device_fn=is_triton_device,
-                            validate_dtypes_fn=validate_triton_kernel_dtypes,
-                            capturable=capturable,
-                        )
-                    ):
-                        global_idx += 1
-                        continue
-                    self._step_one_param(p, group, local_idx, global_idx)
-                    global_idx += 1
-            flush_mt_buckets(
-                self, mt_buckets, is_accelerator_tensor_fn=is_accelerator_tensor,
-                get_device_module_fn=get_device_module, launch_single_fn=launch_zipsr_single_step,
-                launch_mt_fn=launch_zipsr_multitensor_step,
-            )  # fmt: skip
-            flush_fp32_buckets(self, fp32_foreach_buckets, fp32_fallback_items)
-            finish_opt_monitor(self, use_mt_or_foreach)
-            if step_ctx is not None and self._plugins:
-                for _plugin in list(self._plugins.values()):
-                    _plugin.on_step_post(self, step_ctx)
-            flush_odd_dim_fp32_summary(self)
-        return loss
+        return run_optimizer_step(self, loss)
     def step_with_probe(self, closure: Callable[[], Any] | None = None) -> dict[str, Any]:
         """Run `step(closure)` and return lightweight state telemetry (unwrapping DTensor)."""
         loss = self.step(closure=closure)

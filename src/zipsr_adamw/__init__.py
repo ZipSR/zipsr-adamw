@@ -49,7 +49,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "ADAMW4BIT_BLOCK_SIZE": (".quant", "ADAMW4BIT_BLOCK_SIZE"),
     "ADAMW4BIT_MIN_NUMEL": (".quant", "ADAMW4BIT_MIN_NUMEL"),
     "ArchProfile": (".core.grouping_policy", "ArchProfile"),
-    "AsyncDMAEngine": (".runtime.host_dma", "AsyncDMAEngine"),
+    "AsyncDMAEngine": (".runtime.host_dma_arena", "AsyncDMAEngine"),
     "CallbackSink": (".monitor", "CallbackSink"),
     "DDPTransientFP32GradController": (
         ".distributed.mesh_ddp",
@@ -75,7 +75,7 @@ _COMPAT_EXPORTS: dict[str, tuple[str, str]] = {
     "NF4_LEVELS_TUPLE": (".quant", "NF4_LEVELS_TUPLE"),
     "PRESET_CONFIGS": (".runtime.presets", "PRESET_CONFIGS"),
     "ParamOverrideRule": (".grouping", "ParamOverrideRule"),
-    "PinnedSlabArena": (".runtime.host_dma", "PinnedSlabArena"),
+    "PinnedSlabArena": (".runtime.host_dma_arena", "PinnedSlabArena"),
     "PrometheusOTelSink": (".monitor", "PrometheusOTelSink"),
     "SUPPORTED_FP8_EPILOGUE_MODES": (
         ".kernels.epilogue_fp8",

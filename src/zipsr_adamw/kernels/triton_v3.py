@@ -53,7 +53,7 @@ from .shells import (
 from .shells import (
     zipsr_single_shell_kernel as zipsr_adamw_4bit_single_v3_kernel,
 )
-from .step_device import (
+from .triton_adamw.quant_helpers import (
     EPILOGUE_DIRTY_XOR_DELTA,
     EPILOGUE_MONITOR,
     EPILOGUE_NONE,
@@ -71,9 +71,7 @@ from .step_device import (
     _quant_zipsr_dyn4_l1_nodiv,
     _quant_zipsr_dyn4_reg_nodiv,
 )
-from .step_device import (
-    _zipsr_adamw_block_step_device as _zipsr_v3_tile_update,
-)
+from .triton_adamw.block_step import _zipsr_adamw_block_step_device as _zipsr_v3_tile_update
 
 __all__ = [
     "BackendProfile", "DEFAULT_BLOCKS_PER_PROGRAM", "TRITON_ZIPSR_AVAILABLE",

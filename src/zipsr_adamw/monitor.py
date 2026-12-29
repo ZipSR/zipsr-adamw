@@ -2,7 +2,7 @@
 """Zero-sync GPU-resident `ZipSRMonitor` ring buffer and lazy telemetry sinks (`M3.4`)."""
 from __future__ import annotations
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import Any
 import torch
 from .core.primitives import get_device_module
@@ -13,174 +13,28 @@ from .core.runtime_hooks import (
     set_active_monitor_provider,
 )
 from .runtime.host_dma import create_device_event, safe_pin_memory
-MONITOR_NUM_METRICS: int = 16
-MONITOR_METRIC_KEYS: tuple[str, ...] = (
-    "zipsr/sub_ulp_update_ratio",
-    "zipsr/cautious_active_rate",
-    "zipsr/m_scale_log_mean",
-    "zipsr/v_scale_log_mean",
-    "zipsr/lagged_clip_triggered",
-    "zipsr/hsdp_hash_drift_flag",
-    "zipsr/cold_expert_skip_ratio",
-    "zipsr/nonfinite_step_flag",
-    "zipsr/step_weight_flip_ratio",
-    "zipsr/delta_overflow_block_ratio",
-    "zipsr/anchor_staleness_lambda",
-    "zipsr/update_ulp_snr_rho",
-    "zipsr/reserved_slot_12",
-    "zipsr/reserved_slot_13",
-    "zipsr/reserved_slot_14",
-    "zipsr/reserved_slot_15",
+from .runtime.telemetry.hooks import (
+    _MONITOR_HOOK_PROVIDER,  # noqa: F401
+    _MonitorHookProvider,  # noqa: F401
+    active_monitor_step,
+    begin_opt_monitor,
+    finish_opt_monitor,
+    record_optimizer_step_stats,
 )
-RLVR_MONITOR_SLOT_ALIASES: dict[str, str] = {
-    "zipsr/rlvr_policy_entropy": "zipsr/reserved_slot_12",
-    "zipsr/rlvr_ref_kl": "zipsr/reserved_slot_13",
-    "zipsr/rlvr_spec_accept_rate": "zipsr/reserved_slot_14",
-    "zipsr/sync_canary_logit_hash_drift": "zipsr/reserved_slot_15",
-}
-_METRIC_NAME_TO_IDX: dict[str, int] = {}
-for _idx, _full_key in enumerate(MONITOR_METRIC_KEYS):
-    _METRIC_NAME_TO_IDX[_full_key] = _idx
-    _METRIC_NAME_TO_IDX[_full_key.split("/", 1)[1]] = _idx
-for _alias_key, _slot_key in RLVR_MONITOR_SLOT_ALIASES.items():
-    _slot_idx = _METRIC_NAME_TO_IDX[_slot_key]
-    _METRIC_NAME_TO_IDX[_alias_key] = _slot_idx
-    _METRIC_NAME_TO_IDX[_alias_key.split("/", 1)[1]] = _slot_idx
-def compute_canary_logit_hash(logits: torch.Tensor) -> int:
-    """Return a deterministic 64-bit bit-pattern digest for reload canary logit drift checks."""
-    import hashlib
-    raw = logits.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
-    return int.from_bytes(hashlib.blake2b(raw, digest_size=8, person=b"zipsr-canary").digest(), "little")
-def _is_rocm_build() -> bool:
-    return getattr(torch.version, "hip", None) is not None
-class CallbackSink:
-    """Invoke a user callback `fn(row, step=step_id)` for each flushed telemetry row."""
-    def __init__(self, fn: Callable[..., Any]) -> None:
-        if not callable(fn):
-            raise TypeError(f"CallbackSink expects a callable, got {type(fn).__name__}")
-        self.fn = fn
-    def emit(self, row: dict[str, float], step: int) -> None:
-        self.fn(row, step=step)
-class WandBSink:
-    """Lazy Weights & Biases sink (`import wandb` runs inside `emit()` only)."""
-    def __init__(
-        self,
-        project: str | None = None,
-        *,
-        prefix: str = "",
-        strict: bool = False,
-        **init_kwargs: Any,
-    ) -> None:
-        self.project = project
-        self.prefix = str(prefix)
-        self.strict = bool(strict)
-        self.init_kwargs = dict(init_kwargs)
-        self.dropped_rows: int = 0
-        self.emitted_rows: int = 0
-    def emit(self, row: dict[str, float], step: int) -> None:
-        try:
-            import wandb
-        except ImportError:
-            self.dropped_rows += 1
-            if self.strict:
-                raise
-            return
-        if self.project is not None and getattr(wandb, "run", None) is None:
-            wandb.init(project=self.project, **self.init_kwargs)
-        payload = {f"{self.prefix}{k}": float(v) for k, v in row.items() if k != "step"}
-        wandb.log(payload, step=int(step))
-        self.emitted_rows += 1
-class PrometheusOTelSink:
-    """Lazy Prometheus / OpenTelemetry sink (zero top-level framework imports)."""
-    def __init__(
-        self,
-        namespace: str = "zipsr",
-        *,
-        mode: str = "auto",
-        strict: bool = False,
-    ) -> None:
-        if mode not in ("auto", "prometheus", "otel"):
-            raise ValueError(
-                f"PrometheusOTelSink mode must be 'auto', 'prometheus', or 'otel', got {mode!r}"
-            )
-        self.namespace = str(namespace)
-        self.mode = mode
-        self.strict = bool(strict)
-        self.last_values: dict[str, float] = {}
-        self.dropped_rows: int = 0
-        self.emitted_rows: int = 0
-        self.active_backend: str | None = None
-        self._prom_gauges: dict[str, Any] = {}
-        self._otel_meter: Any = None
-        self._otel_gauges: dict[str, Any] = {}
-    def _metric_name(self, key: str) -> str:
-        short = key.split("/", 1)[1] if "/" in key else key
-        return f"{self.namespace}_{short}" if self.namespace else short
-    def _try_emit_prometheus(self, row: dict[str, float]) -> bool:
-        try:
-            import prometheus_client
-        except ImportError:
-            return False
-        gauge_cls = prometheus_client.Gauge
-        for key, val in row.items():
-            if key == "step":
-                continue
-            mname = self._metric_name(key)
-            g = self._prom_gauges.get(mname)
-            if g is None:
-                g = gauge_cls(mname, f"ZipSR telemetry metric {key}")
-                self._prom_gauges[mname] = g
-            g.set(float(val))
-        self.active_backend = "prometheus"
-        return True
-    def _try_emit_otel(self, row: dict[str, float]) -> bool:
-        try:
-            import opentelemetry.metrics as otel_metrics
-        except ImportError:
-            return False
-        if self._otel_meter is None:
-            self._otel_meter = otel_metrics.get_meter(self.namespace or "zipsr")
-        for key, val in row.items():
-            if key == "step":
-                continue
-            mname = self._metric_name(key)
-            if hasattr(self._otel_meter, "create_gauge"):
-                g = self._otel_gauges.get(mname)
-                if g is None:
-                    g = self._otel_meter.create_gauge(mname)
-                    self._otel_gauges[mname] = g
-                g.set(float(val))
-            elif mname not in self._otel_gauges and hasattr(
-                self._otel_meter, "create_observable_gauge"
-            ):
-                def _make_cb(metric_key: str) -> Callable[[Any], Any]:
-                    def _cb(_options: Any) -> list[Any]:
-                        return [otel_metrics.Observation(self.last_values.get(metric_key, 0.0))]
-                    return _cb
-                self._otel_gauges[mname] = self._otel_meter.create_observable_gauge(
-                    mname, callbacks=[_make_cb(key)]
-                )
-        self.active_backend = "otel"
-        return True
-    def emit(self, row: dict[str, float], step: int) -> None:
-        del step
-        for key, val in row.items():
-            if key != "step":
-                self.last_values[key] = float(val)
-        emitted = False
-        if self.mode in ("auto", "prometheus"):
-            emitted = self._try_emit_prometheus(row)
-        if not emitted and self.mode in ("auto", "otel"):
-            emitted = self._try_emit_otel(row)
-        if emitted:
-            self.emitted_rows += 1
-            return
-        self.dropped_rows += 1
-        if self.strict:
-            raise ImportError(
-                f"PrometheusOTelSink(mode={self.mode!r}, strict=True) could not import "
-                "prometheus_client or opentelemetry.metrics."
-            )
+from .runtime.telemetry.metrics_schema import (
+    _METRIC_NAME_TO_IDX,  # noqa: F401
+    MONITOR_METRIC_KEYS,
+    MONITOR_NUM_METRICS,
+    RLVR_MONITOR_SLOT_ALIASES,
+    compute_canary_logit_hash,
+)
+from .runtime.telemetry.sinks import (
+    CallbackSink,
+    PrometheusOTelSink,
+    WandBSink,
+    _is_rocm_build,  # noqa: F401
+)
+
 class ZipSRMonitor:
     """Fixed-size GPU-resident ring buffer telemetry with zero per-step `.item()` sync."""
     def __init__(
@@ -614,114 +468,6 @@ class ZipSRMonitor:
             rows.extend(self._emit_from_host_mirror())
             self._pending_event = None
         return rows
-def record_optimizer_step_stats(
-    monitor: ZipSRMonitor | None,
-    *,
-    step: int | torch.Tensor,
-    st: dict[str, Any] | None = None,
-    lr_scale: torch.Tensor | None = None,
-    active_mask: torch.Tensor | None = None,
-) -> None:
-    """Lightweight helper invoked by `ZipSRAdamW` without bloating `optim.py`."""
-    if monitor is None or not monitor.enabled:
-        return
-    m_scale = st.get("m_scale") if st is not None else None
-    v_scale = st.get("v_scale") if st is not None else None
-    if m_scale is None and st is not None and "exp_avg" in st:
-        m_obj = st["exp_avg"]
-        m_scale = getattr(m_obj, "scale", None)
-    if v_scale is None and st is not None and "exp_avg_sq" in st:
-        v_obj = st["exp_avg_sq"]
-        v_scale = getattr(v_obj, "scale", None)
-    monitor.record_step_stats_from_tensors(
-        step=step,
-        m_scale=m_scale,
-        v_scale=v_scale,
-        active_mask=active_mask,
-        lr_scale=lr_scale,
-    )
-def active_monitor_step(optimizer: Any) -> int | torch.Tensor:
-    """Return the active monitor step cursor (device Tensor when `capturable=True`)."""
-    st_t = getattr(optimizer, "_monitor_step_t", None)
-    if isinstance(st_t, torch.Tensor):
-        return st_t
-    return int(getattr(optimizer, "_monitor_step_idx", 0))
-def begin_opt_monitor(optimizer: Any, *, fallback_monitor: ZipSRMonitor | None = None) -> None:
-    """Start a monitor step once per optimizer step, using a device Tensor when `capturable=True`."""
-    opt_mon = getattr(optimizer, "monitor", None)
-    mon = opt_mon if opt_mon is not None else fallback_monitor
-    if mon is None or not getattr(mon, "enabled", True):
-        return
-    if getattr(optimizer, "_monitor_step_begun", False):
-        return
-    eff_cap = bool(
-        getattr(optimizer, "capturable", False)
-        or any(bool(g.get("capturable", False)) for g in getattr(optimizer, "param_groups", ()))
-    )
-    if eff_cap and hasattr(optimizer, "_monitor_step_t"):
-        st_t = getattr(optimizer, "_monitor_step_t", None)
-        if not isinstance(st_t, torch.Tensor) or st_t.device != mon.device:
-            st_t = torch.zeros((), dtype=torch.int64, device=mon.device)
-            optimizer._monitor_step_t = st_t
-        st_t.add_(1)
-        mon.begin_step(st_t)
-    else:
-        nxt = int(getattr(optimizer, "_monitor_step_idx", 0)) + 1
-        if hasattr(optimizer, "_monitor_step_idx"):
-            optimizer._monitor_step_idx = nxt
-        mon.begin_step(nxt)
-    if hasattr(optimizer, "_monitor_step_begun"):
-        optimizer._monitor_step_begun = True
-def finish_opt_monitor(
-    optimizer: Any,
-    use_flush: bool = True,
-    *,
-    fallback_monitor: ZipSRMonitor | None = None,
-) -> None:
-    """Close the active monitor step and trigger non-blocking flush when not capturable."""
-    opt_mon = getattr(optimizer, "monitor", None)
-    mon = opt_mon if opt_mon is not None else fallback_monitor
-    if hasattr(optimizer, "_monitor_step_begun"):
-        optimizer._monitor_step_begun = False
-    if (
-        mon is not None
-        and getattr(mon, "enabled", True)
-        and use_flush
-        and not bool(getattr(optimizer, "capturable", False))
-    ):
-        mon.maybe_flush(int(getattr(optimizer, "_monitor_step_idx", 0)))
-class _MonitorHookProvider:
-    """Default `MonitorHookProtocol` implementation registered by `zipsr_adamw.monitor`."""
-    def active_monitor_step(self, optimizer: Any) -> int | torch.Tensor:
-        return active_monitor_step(optimizer)
-    def begin_opt_monitor(self, optimizer: Any, *, fallback_monitor: Any = None) -> None:
-        begin_opt_monitor(optimizer, fallback_monitor=fallback_monitor)
-    def finish_opt_monitor(
-        self,
-        optimizer: Any,
-        use_flush: bool = True,
-        *,
-        fallback_monitor: Any = None,
-    ) -> None:
-        finish_opt_monitor(optimizer, use_flush=use_flush, fallback_monitor=fallback_monitor)
-    def record_optimizer_step_stats(
-        self,
-        monitor: Any,
-        *,
-        step: int | Any,
-        st: dict[str, Any] | None = None,
-        lr_scale: Any = None,
-        active_mask: Any = None,
-    ) -> None:
-        record_optimizer_step_stats(
-            monitor,
-            step=step,
-            st=st,
-            lr_scale=lr_scale,
-            active_mask=active_mask,
-        )
-_MONITOR_HOOK_PROVIDER = _MonitorHookProvider()
-set_active_monitor_provider(_MONITOR_HOOK_PROVIDER)
 __all__ = [
     "MONITOR_METRIC_KEYS",
     "MONITOR_NUM_METRICS",

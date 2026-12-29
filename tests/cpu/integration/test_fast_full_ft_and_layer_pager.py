@@ -389,7 +389,7 @@ def test_s1_layer_paged_sib_resident_split() -> None:
 def test_layer_pager_slab_h2d_staging_matches_host_bytes_4718592() -> None:
     """Zero-mock regression test for v0.2.9p2 _stage_hw_to_slab_pair (BG-W1-08)."""
     from zipsr_adamw.distributed.layer_pager import _stage_hw_to_slab_pair
-    from zipsr_adamw.runtime.host_dma import SlabSlot
+    from zipsr_adamw.runtime.host_dma_arena import SlabSlot
 
     class _TwoLayerBF16(nn.Module):
         def __init__(self) -> None:

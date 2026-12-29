@@ -200,155 +200,34 @@ class ZipsrEmb32StepController:
         self._awaiting_step_finalize = False
         self._final_step_touched_pids.clear()
     def _ensure_lagged_clip_buffers(self) -> None:
-        if self._accum_sq_norm_t is None:
-            self._accum_sq_norm_t = torch.zeros((), dtype=torch.float32, device=self._clip_device)
-        if self._prev_norm_t is None:
-            self._prev_norm_t = torch.zeros((), dtype=torch.float32, device=self._clip_device)
-        if self._lagged_lr_scale_t is None:
-            self._lagged_lr_scale_t = torch.ones((), dtype=torch.float32, device=self._clip_device)
-        if self._step_has_nonfinite_t is None:
-            self._step_has_nonfinite_t = torch.zeros(
-                (), dtype=torch.float32, device=self._clip_device
-            )
-        if self._has_prev_norm_t is None:
-            self._has_prev_norm_t = torch.zeros((), dtype=torch.bool, device=self._clip_device)
+        from .runtime.controller_lagged import ensure_lagged_clip_buffers
+        ensure_lagged_clip_buffers(self)
     def _reset_lagged_accum(self) -> None:
-        if self._accum_sq_norm_t is not None:
-            self._accum_sq_norm_t.zero_()
-        if self._step_has_nonfinite_t is not None:
-            self._step_has_nonfinite_t.zero_()
-        if self._step_nf_count_t is not None:
-            self._step_nf_count_t.zero_()
-        self._awaiting_step_finalize = False
-        self._final_step_touched_pids.clear()
+        from .runtime.controller_lagged import reset_lagged_accum
+        reset_lagged_accum(self)
     def _sib_guard_mode(self) -> str | None:
-        base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
-        objs = (self.optimizer, base_opt)
-        plugins = [pl for o in objs if isinstance(getattr(o, "_plugins", None), dict) for pl in o._plugins.values()]
-        for pl in plugins:
-            gm = getattr(pl, "step_in_backward_mode", "reject") if type(pl).__name__ == "NonFiniteGradGuard" else None
-            if gm in ("per_tensor", "zdr2_rollback"):
-                return str(gm)
-        return None
+        from .runtime.controller_lagged import sib_guard_mode
+        return sib_guard_mode(self)
     def _per_tensor_guard(self) -> Any:
         return self._sib_guard_mode()
     def _per_tensor_nonfinite_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
-        if not self.step_in_backward or self._sib_guard_mode() is None:
-            return None
-        g_f32 = g_used if g_used.dtype is torch.float32 else g_used.float()
-        is_fin = torch.isfinite(torch.linalg.vector_norm(g_f32))
-        cdev = self._clip_device
-        nf_f = (~is_fin).to(device=cdev, dtype=torch.float32)
-        if self._step_has_nonfinite_t is None or self._step_has_nonfinite_t.device != cdev:
-            self._step_has_nonfinite_t = torch.zeros((), dtype=torch.float32, device=cdev)
-        if self._step_nf_count_t is None or self._step_nf_count_t.device != cdev:
-            self._step_nf_count_t = torch.zeros((), dtype=torch.float32, device=cdev)
-        self._step_has_nonfinite_t.copy_(torch.maximum(self._step_has_nonfinite_t, nf_f))
-        self._step_nf_count_t.add_(nf_f)
-        return is_fin.to(device=g_used.device, dtype=torch.float32)
+        from .runtime.controller_lagged import per_tensor_nonfinite_lr_scale
+        return per_tensor_nonfinite_lr_scale(self, g_used)
     def _resolve_eff_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
         eff = self._accum_and_get_lagged_lr_scale(g_used)
         return eff if eff is not None else self._per_tensor_nonfinite_lr_scale(g_used)
     def _accum_and_get_lagged_lr_scale(self, g_used: torch.Tensor) -> torch.Tensor | None:
-        """Accumulate param squared norm on-device and return fused 0-D `lr_scale_t` (zero `.item()`)."""
-        if not (self.step_in_backward and self.lagged_global_clip):
-            return None
-        self._ensure_lagged_clip_buffers()
-        assert (
-            self._accum_sq_norm_t is not None
-            and self._lagged_lr_scale_t is not None
-            and self._step_has_nonfinite_t is not None
-        )
-        g_f32 = g_used if g_used.dtype is torch.float32 else g_used.float()
-        p_norm = torch.linalg.vector_norm(g_f32)
-        is_fin = torch.isfinite(p_norm)
-        nf_f = (~is_fin).to(device=self._step_has_nonfinite_t.device, dtype=torch.float32)
-        self._step_has_nonfinite_t.copy_(torch.maximum(self._step_has_nonfinite_t, nf_f))
-        if self._step_nf_count_t is None or self._step_nf_count_t.device != nf_f.device:
-            self._step_nf_count_t = torch.zeros((), dtype=torch.float32, device=nf_f.device)
-        self._step_nf_count_t.add_(nf_f)
-        p_sq = p_norm * p_norm
-        f32_max = torch.full_like(p_sq, torch.finfo(torch.float32).max)
-        safe_sq = torch.where(
-            is_fin,
-            torch.where(torch.isfinite(p_sq), p_sq, f32_max),
-            torch.zeros_like(p_sq),
-        )
-        if safe_sq.device != self._accum_sq_norm_t.device:
-            safe_sq = safe_sq.to(device=self._accum_sq_norm_t.device)
-        self._accum_sq_norm_t.add_(safe_sq)
-        base_scale = self._lagged_lr_scale_t
-        if base_scale.device != g_used.device:
-            base_scale = base_scale.to(device=g_used.device)
-        return base_scale * is_fin.to(device=g_used.device, dtype=torch.float32)
+        from .runtime.controller_lagged import accum_and_get_lagged_lr_scale
+        return accum_and_get_lagged_lr_scale(self, g_used)
     def _finalize_lagged_clip_step(self) -> bool:
-        if not (self.step_in_backward and self.lagged_global_clip):
-            return False
-        self._ensure_lagged_clip_buffers()
-        assert (
-            self._accum_sq_norm_t is not None
-            and self._prev_norm_t is not None
-            and self._lagged_lr_scale_t is not None
-            and self._step_has_nonfinite_t is not None
-            and self._has_prev_norm_t is not None
-            and self.max_grad_norm is not None
-        )
-        raw_norm = torch.sqrt(torch.clamp(self._accum_sq_norm_t, min=0.0))
-        safe_norm = torch.where(torch.isfinite(raw_norm), raw_norm, torch.zeros_like(raw_norm))
-        prev_norm_old = self._prev_norm_t
-        scale_old = self._lagged_lr_scale_t
-        if self.lagged_clip_ema_beta > 0.0:
-            beta = self.lagged_clip_ema_beta
-            ema_norm = beta * prev_norm_old + (1.0 - beta) * safe_norm
-            prev_n = torch.where(self._has_prev_norm_t, ema_norm, safe_norm)
-        else:
-            prev_n = safe_norm
-        has_nf = self._step_has_nonfinite_t > 0.0
-        new_scale = torch.clamp(float(self.max_grad_norm) / (prev_n + 1e-6), max=1.0)
-        self._prev_norm_t.copy_(torch.where(has_nf, prev_norm_old, prev_n))
-        self._lagged_lr_scale_t.copy_(torch.where(has_nf, scale_old, new_scale))
-        self._has_prev_norm_t.copy_(
-            torch.where(has_nf, self._has_prev_norm_t, torch.ones_like(self._has_prev_norm_t))
-        )
-        self._has_prev_norm = True
-        self._last_lagged_norm_t = self._prev_norm_t.clone()
-        self._record_lagged_monitor_metrics()
-        nf_detected = bool(float(cast(float, self._step_has_nonfinite_t.tolist())) > 0.0)
-        self._accum_sq_norm_t.zero_()
-        self._step_has_nonfinite_t.zero_()
-        return nf_detected
+        from .runtime.controller_lagged import finalize_lagged_clip_step
+        return finalize_lagged_clip_step(self)
     def _record_lagged_monitor_metrics(self) -> None:
-        from .core.runtime_hooks import begin_opt_monitor
-        mon = self.monitor if self.monitor is not None else getattr(self.optimizer, "monitor", None)
-        if mon is None or not getattr(mon, "enabled", True):
-            return
-        if not getattr(self.optimizer, "_monitor_step_begun", False):
-            begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
-        assert self._lagged_lr_scale_t is not None and self._step_has_nonfinite_t is not None
-        mon.record_metrics(lagged_clip_triggered=(self._lagged_lr_scale_t < 1.0).to(dtype=torch.float32), nonfinite_step_flag=self._step_has_nonfinite_t)
+        from .runtime.controller_lagged import record_lagged_monitor_metrics
+        record_lagged_monitor_metrics(self)
     def _maybe_warn_ga_scaling_contract(self) -> None:
-        if (
-            not self._warned_ga_scaling_contract
-            and self.grad_accum > 1
-            and self.use_transient_fp32_grad
-        ):
-            self._warned_ga_scaling_contract = True
-            if self.scale_grads_by_inv_ga:
-                contract = (
-                    "scale_grads_by_inv_ga=True (pass UNSCALED micro-loss.backward(); "
-                    "pre-dividing by grad_accum would cause 1/grad_accum^2 double scaling)"
-                )
-            else:
-                contract = (
-                    "scale_grads_by_inv_ga=False (pass pre-divided (loss / grad_accum).backward(); "
-                    "unscaled micro-losses would inflate accumulated gradients by grad_accum)"
-                )
-            warnings.warn(
-                f"ZipsrEmb32StepController: transient FP32 grad accumulation is active with "
-                f"grad_accum={self.grad_accum} and {contract}.",
-                UserWarning,
-                stacklevel=3,
-            )
+        from .runtime.controller_lagged import maybe_warn_ga_scaling_contract
+        maybe_warn_ga_scaling_contract(self)
     @property
     def use_transient_fp32_grad(self) -> bool:
         """Resolved boolean indicating whether transient FP32 gradient accumulation is active."""

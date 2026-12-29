@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from zipsr_adamw.kernels.epilogues.target_ema import launch_zipsr_target_ema_step
+
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_RTN_ECO050, WEIGHT_MODE_BF16_SR_NOECO
 
 from tests._helpers.sync_guard import forbid_tensor_item
@@ -26,7 +28,7 @@ import pytest
 import torch
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.epilogue_delta_ema import (
-    launch_zipsr_target_ema_step, step_target_ema_eager, zipsr_adamw_4bit_target_ema_v3_kernel,
+    step_target_ema_eager, zipsr_adamw_4bit_target_ema_v3_kernel,
 )
 import shutil
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN, iter_triton_compiled_kernels, scan_kernel_spills

@@ -179,7 +179,7 @@ def test_sf_u5_pseudo_smoothing_kill_switches_and_sf_u3_stripped() -> None:
         assert bad not in {k.lower() for k in POLAR_EXPRESS_COEFFS}
 
     repo_root = REPO_ROOT
-    src_dev = (repo_root / "src" / "zipsr_adamw" / "kernels" / "step_device.py").read_text(encoding="utf-8")
+    src_dev = (repo_root / "src" / "zipsr_adamw" / "kernels" / "triton_adamw" / "block_step.py").read_text(encoding="utf-8")
     wm1_block = src_dev.split("elif WEIGHT_MODE == 1:", 1)[1].split("elif WEIGHT_MODE == 2:", 1)[0]
     assert "_fp32_to_bf16_sr_u16_triton" in wm1_block
     assert "USE_SMOOTH_CAUTIOUS" not in src_dev
@@ -497,7 +497,7 @@ def test_cautious_max_scale_rlvr_colocated_use_cautious_false_noop() -> None:
     assert torch.equal(p_a, p_b)
 
 def test_triton_core_and_shells_have_constexpr_cautious_max_scale() -> None:
-    sd_src = (SRC_ROOT / "kernels" / "step_device.py").read_text(encoding="utf-8")
+    sd_src = (SRC_ROOT / "kernels" / "triton_adamw" / "block_step.py").read_text(encoding="utf-8")
     sh_src = (SRC_ROOT / "kernels" / "shells.py").read_text(encoding="utf-8")
     sd_tree = ast.parse(sd_src)
     sh_tree = ast.parse(sh_src)

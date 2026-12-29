@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_FP32_MASTER
 from zipsr_adamw.kernels.dispatch import flush_mt_buckets, try_launch_triton_single
-from zipsr_adamw.kernels.step_device import EPILOGUE_MONITOR
+from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_MONITOR
 from zipsr_adamw.monitor import ZipSRMonitor
 
 def test_moe3d_negative_and_overflow_tensor_lr_do_not_advance_state() -> None:

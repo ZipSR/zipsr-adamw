@@ -21,7 +21,8 @@ from ..core.runtime_hooks import (
     set_step_provider,
 )
 from ..core.step_cpu import step_quant_cpu_or_eager
-from ..kernels.epilogue_delta_ema import SUPPORTED_TARGET_EMA_MODES, validate_target_ema_mode
+from ..kernels.epilogue_delta_ema import SUPPORTED_TARGET_EMA_MODES
+from ..kernels.epilogues.target_ema import validate_target_ema_mode
 from ..kernels.epilogue_fp8 import (
     FP8_E4M3FN_MAX,
     MXFP8_BLOCK_SIZE,

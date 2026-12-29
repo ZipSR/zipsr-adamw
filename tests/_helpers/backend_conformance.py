@@ -34,7 +34,7 @@ from zipsr_adamw.kernels.epilogue_delta_ema import allocate_delta_buffers
 from zipsr_adamw.kernels.plugin_api import (
     STATE_LAYOUT_CONTRACT, ZipSRKernelBackend, ZipSRMultiTensorKernelBackend, make_step_scalars_0d,
 )
-from zipsr_adamw.kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
+from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from zipsr_adamw.sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
 

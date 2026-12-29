@@ -12,7 +12,7 @@ import threading
 import warnings
 from typing import Any, Protocol, runtime_checkable
 import torch
-from ..kernels.step_device import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
+from ..kernels.triton_adamw.quant_helpers import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from ..quant import DEFAULT_PHILOX_ROUNDS
 from .backend import (
     TRITON_ZIPSR_AVAILABLE,

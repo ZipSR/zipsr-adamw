@@ -33,7 +33,7 @@ from .shells import (
 from .shells import (
     zipsr_single_shell_kernel as zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
 )
-from .step_device import (
+from .triton_adamw.quant_helpers import (
     EPILOGUE_FP8_MXFP8,
     FP8_SUBMODE_FP8_ROWWISE,
     FP8_SUBMODE_FP8_TENSORWISE,

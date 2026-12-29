@@ -22,7 +22,7 @@ from .plugin_api import (
     check_plugin_cautious_or_warn,
     filter_opt_kwargs,
 )
-from .step_device import EPILOGUE_MONITOR
+from .triton_adamw.quant_helpers import EPILOGUE_MONITOR
 def _mt_shared():
     from . import dispatch as _d
     return _d

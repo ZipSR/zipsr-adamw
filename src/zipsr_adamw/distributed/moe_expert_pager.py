@@ -21,9 +21,9 @@ from ..core.runtime_hooks import (
     get_layer_pager,
     set_expert_pager,
 )
+from ..runtime.host_dma_arena import PinnedSlabArena
 from ..runtime.host_dma import (
     HostMemoryBudget,
-    PinnedSlabArena,
     allocate_aligned_host_tensor,
     create_device_event,
     create_device_stream,

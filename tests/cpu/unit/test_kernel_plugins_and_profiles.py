@@ -32,7 +32,7 @@ from zipsr_adamw.kernels.plugin_api import (
     ENV_KERNEL_BACKEND, ZipSRKernelBackend, discover_kernel_backends, register_kernel_backend, reset_kernel_backend_discovery,
     resolve_kernel_backend, unregister_kernel_backend,
 )
-from zipsr_adamw.kernels.step_device import EPILOGUE_NONE
+from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_NONE
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from zipsr_adamw.kernels.plugin_api import STATE_LAYOUT_CONTRACT, ZipSRMultiTensorKernelBackend, make_step_scalars_0d
 from zipsr_adamw.sync.bridges import build_vllm_sparse_patch_payload

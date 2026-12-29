@@ -24,7 +24,7 @@ from ..core.runtime_hooks import (
 from ..grouping import split_zipsr_param_groups
 from ..optim import ZipSRAdamW
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
-from ..runtime.host_dma import PinnedSlabArena as _AlignedSlabPool
+from ..runtime.host_dma_arena import PinnedSlabArena as _AlignedSlabPool
 from ..runtime.host_dma import allocate_aligned_host_tensor as _allocate_aligned_host_tensor
 from ..runtime.host_dma import (
     create_device_event,

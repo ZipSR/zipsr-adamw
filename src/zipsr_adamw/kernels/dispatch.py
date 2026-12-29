@@ -45,7 +45,7 @@ from .plugin_api import (
     has_external_kernel_backends,
     resolve_kernel_backend,
 )
-from .step_device import EPILOGUE_MONITOR, EPILOGUE_NONE
+from .triton_adamw.quant_helpers import EPILOGUE_MONITOR, EPILOGUE_NONE
 def _looks_untagged_model(tensors: list[Any]) -> bool:
     if len(tensors) >= 2:
         return True
@@ -565,6 +565,8 @@ from .dispatch_epilogue import (  # noqa: E402, F401
 from .dispatch_mt import (  # noqa: E402, F401
     _try_dispatch_plugin_mt,
     build_or_get_mt_bucket,
+)
+from .mt_dispatch.mt_flush import (  # noqa: E402, F401
     enqueue_mt_if_eligible,
     flush_mt_buckets,
 )
