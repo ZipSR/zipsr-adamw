@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -234,7 +234,7 @@ def _route_step_param(
     if direct:
         opt._step_one_param(p, group, local_idx, global_idx)
         return
-    p_local, g_local = _unwrap_local(p), _unwrap_local(g)
+    p_local, g_local = _unwrap_local(p), _unwrap_local(cast(torch.Tensor, g))
     if p_local.numel() == 0:
         return
     if not _enqueue_if_batched(opt, p, p_local, g_local, group, local_idx, global_idx, buckets):

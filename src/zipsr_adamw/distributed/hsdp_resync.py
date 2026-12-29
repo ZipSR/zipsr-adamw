@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -121,8 +121,8 @@ class HSDPReplicaHashGuard:
             return [(str(k), v) for k, v in sorted(params_or_named.items())]
         items = list(params_or_named)
         if items and isinstance(items[0], tuple) and len(items[0]) == 2:
-            return sorted(((str(k), v) for k, v in items), key=lambda pair: pair[0])
-        return [(f"param_{i}", p) for i, p in enumerate(items)]
+            return sorted(((str(k), v) for k, v in cast(list[tuple[str, torch.Tensor]], items)), key=lambda pair: pair[0])
+        return [(f"param_{i}", p) for i, p in enumerate(cast(list[torch.Tensor], items))]
 
     @torch.no_grad()
     def check_and_resync(

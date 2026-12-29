@@ -2,7 +2,7 @@
 """Strict zdr2/zdr_layout_v3 guards for shared storage, stacked shards, EPLB, and draft sync."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import torch
@@ -13,7 +13,7 @@ def check_zdr_v3_header_versions(
     *,
     expected_eplb_epoch: int | None,
     target_tp_topology_hash: str | None,
-    error_cls: type[RuntimeError],
+    error_cls: Callable[..., RuntimeError],
 ) -> None:
     """Validate TP topology hash and speculative draft model version parity."""
     if target_tp_topology_hash is not None and header_sig.get("tp_topology_hash") != target_tp_topology_hash:
@@ -33,7 +33,7 @@ def check_slice_guard_eplb_epoch(
     guard: Mapping[str, Any],
     *,
     expected_eplb_epoch: int | None,
-    error_cls: type[RuntimeError],
+    error_cls: Callable[..., RuntimeError],
 ) -> None:
     """Reject stale EPLB phys2log mapping epochs inside a zdr_layout_v3 slice guard."""
     ep = int(guard.get("epoch_token", 0))
@@ -70,7 +70,7 @@ def detect_shared_storage_aliases(source: Any) -> tuple[bool, str]:
 def _check_stacked_groups(
     present: set[str],
     groups: Mapping[str, Iterable[str]],
-    error_cls: type[RuntimeError],
+    error_cls: Callable[..., RuntimeError],
 ) -> None:
     for grp_name, members in groups.items():
         req = [str(m) for m in members]
@@ -83,7 +83,7 @@ def _check_stacked_groups(
 def _check_shard_counts(
     loaded: Mapping[str, int],
     expected: Mapping[str, int],
-    error_cls: type[RuntimeError],
+    error_cls: Callable[..., RuntimeError],
 ) -> None:
     for name, exp_cnt in expected.items():
         got_cnt = int(loaded.get(name, 0))

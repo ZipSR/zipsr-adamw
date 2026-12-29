@@ -149,8 +149,8 @@ class _WeakIdentitySet:
         self._refs: dict[int, weakref.ref[Any]] = {}
     def add(self, obj: Any) -> None:
         oid = id(obj)
-        ref = weakref.ref(obj, lambda r, k=oid: self._refs.pop(k, None) if self._refs.get(k) is r else None)
-        self._refs[oid] = ref
+        def _drop(r: Any, k: int = oid) -> None: self._refs.pop(k, None) if self._refs.get(k) is r else None
+        self._refs[oid] = weakref.ref(obj, _drop)
     def __contains__(self, obj: Any) -> bool:
         ref = self._refs.get(id(obj))
         return ref is not None and ref() is obj
@@ -414,7 +414,7 @@ def _make_paged_hf_gc_wrapper(pager: Any, rec: _PagedLayerRecord, orig_gc_fn: Ca
     return _wrapped_gc
 def _take_over_hf_gc(pager: Any, rec: _PagedLayerRecord) -> None:
     if bool(getattr(rec.module, "gradient_checkpointing", False)):
-        rec.module.gradient_checkpointing = False
+        setattr(rec.module, "gradient_checkpointing", False)  # noqa: B010
         rec.hf_gc_taken_over = True
     gc_fn = getattr(rec.module, "_gradient_checkpointing_func", None)
     if callable(gc_fn):
@@ -424,7 +424,7 @@ def _take_over_hf_gc(pager: Any, rec: _PagedLayerRecord) -> None:
             already = False
         if not already:
             rec.orig_hf_gc_func = gc_fn
-            rec.module._gradient_checkpointing_func = _make_paged_hf_gc_wrapper(pager, rec, gc_fn)
+            setattr(rec.module, "_gradient_checkpointing_func", _make_paged_hf_gc_wrapper(pager, rec, gc_fn))  # noqa: B010
 def _make_paged_forward(pager: Any, rec: _PagedLayerRecord) -> Callable[..., Any]:
     def _run_inner(*args: Any, **kwargs: Any) -> Any:
         return _run_paged_layer_inner(pager, rec, *args, **kwargs)

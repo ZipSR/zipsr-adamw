@@ -133,7 +133,7 @@ def make_block128_dcp_planners(block_size: int = ADAMW4BIT_BLOCK_SIZE) -> tuple[
     """Lazily construct `Block128SavePlanner` / `Block128LoadPlanner` subclassing PyTorch DCP."""
     from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner, DefaultSavePlanner
 
-    class Block128SavePlanner(DefaultSavePlanner):  # type: ignore[misc]
+    class Block128SavePlanner(DefaultSavePlanner):
         def create_local_plan(self) -> Any:
             plan = super().create_local_plan()
             for item in getattr(plan, "items", ()):
@@ -144,14 +144,14 @@ def make_block128_dcp_planners(block_size: int = ADAMW4BIT_BLOCK_SIZE) -> tuple[
                     )
             return plan
 
-    class Block128LoadPlanner(DefaultLoadPlanner):  # type: ignore[misc]
+    class Block128LoadPlanner(DefaultLoadPlanner):
         def __init__(self, *args: Any, allow_unaligned_reshard: bool = False, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self.allow_unaligned_reshard = bool(allow_unaligned_reshard)
 
         def resolve_data(self, read_item: Any) -> Any:
             with allow_unaligned_dim0_reshard(self.allow_unaligned_reshard):
-                return super().resolve_data(read_item)
+                return super().resolve_data(read_item)  # type: ignore[misc]
 
     return Block128SavePlanner, Block128LoadPlanner
 

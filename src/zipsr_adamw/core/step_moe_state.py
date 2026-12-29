@@ -151,7 +151,7 @@ def _moe3d_kahan_wb(
         return w_raw.to(dtype=out_dtype).clone(), m_new, None
     w_eff = w_pad + (torch.nn.functional.pad(kahan_row.to(dtype=torch.float32), (0, pad_len)) * (1.0 / 127.0)) * bf16_half_ulp_f32(w_pad)
     wd_e = (w_eff * catchup_f) * decay_f
-    w_id = torch.where(nz_lr_t, wd_e - lr_f * upd, wd_e) if is_cap else ((wd_e - lr_f * upd) if float(lr_f) != 0.0 else wd_e)
+    w_id = torch.where(nz_lr_t, wd_e - lr_f * upd, wd_e) if (is_cap and nz_lr_t is not None) else ((wd_e - lr_f * upd) if float(lr_f) != 0.0 else wd_e)
     w_bf = w_id.to(dtype=torch.bfloat16)
     kn = pack_kahan_i8_rtn(w_id - w_bf.to(dtype=torch.float32), bf16_half_ulp_f32(w_bf.to(dtype=torch.float32)))[:expert_numel]
     wo = torch.where((lr_f == 0.0) & (decay_f == 1.0) & (catchup_f == 1.0), w_raw.to(dtype=out_dtype), w_bf[:expert_numel].to(dtype=out_dtype)) if is_cap else w_bf[:expert_numel].to(dtype=out_dtype)
@@ -173,14 +173,14 @@ def _moe3d_kahan_or_eco_wb(
         )
     is_cap = isinstance(lr_f, torch.Tensor)
     w_dec = (w_pad * catchup_f) * decay_f
-    w_id = torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec) if is_cap else ((w_dec - lr_f * upd) if float(lr_f) != 0.0 else w_dec)
+    w_id = torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec) if (is_cap and nz_lr_t is not None) else ((w_dec - lr_f * upd) if float(lr_f) != 0.0 else w_dec)
     w_bf = w_id.to(dtype=torch.bfloat16)
     wo = w_bf[:expert_numel].to(dtype=out_dtype)
     if not is_cap and float(lr_f) == 0.0:
         return wo, m_new, None
     inv_lr = (1.0 / torch.clamp(lr_f, min=1e-8)) if is_cap else (1.0 / max(float(lr_f), 1e-8))
     fb = eco_ef_gain * (w_bf.to(dtype=torch.float32) - w_id) * den * bc1 * inv_lr
-    fb = torch.where(nz_lr_t, fb, torch.zeros_like(fb)) if is_cap else fb
+    fb = torch.where(nz_lr_t, fb, torch.zeros_like(fb)) if (is_cap and nz_lr_t is not None) else fb
     cap = torch.maximum(m_new.abs(), g_pad.abs()) * eco_ef_cap
     return wo, (m_new + torch.clamp(fb, min=-cap, max=cap)) * valid_1d, None
 
@@ -197,7 +197,7 @@ def moe3d_writeback_expert(
     is_cap = isinstance(lr_f, torch.Tensor)
     if weight_mode in (WEIGHT_MODE_FP32_MASTER, WEIGHT_MODE_BF16_SR_NOECO):
         w_dec = (w_pad * catchup_f) * decay_f
-        w_id = torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec) if is_cap else ((w_dec - lr_f * upd) if float(lr_f) != 0.0 else w_dec)
+        w_id = torch.where(nz_lr_t, w_dec - lr_f * upd, w_dec) if (is_cap and nz_lr_t is not None) else ((w_dec - lr_f * upd) if float(lr_f) != 0.0 else w_dec)
         if weight_mode == WEIGHT_MODE_FP32_MASTER:
             return w_id[:expert_numel].to(dtype=out_dtype), m_new, None
         r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)
