@@ -159,3 +159,45 @@ def test_triton_jit_no_chained_boolop_or_compare() -> None:
     assert jit_count > 0
     assert not bad_bools, "Chained BoolOp in @triton.jit: " + ", ".join(bad_bools)
     assert not bad_cmps, "Chained Compare in @triton.jit: " + ", ".join(bad_cmps)
+
+
+def _has_module_tl_binding(tree: ast.Module) -> bool:
+    for node in tree.body:
+        stmts = (
+            [*node.body, *(h for hd in node.handlers for h in hd.body)]
+            if isinstance(node, ast.Try)
+            else (node.body if isinstance(node, (ast.If, ast.With)) else [node])
+        )
+        for st in stmts:
+            if isinstance(st, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name) == "tl" for a in st.names):
+                return True
+            if isinstance(st, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "tl" for t in st.targets):
+                return True
+    return False
+
+
+def _has_local_tl_annotated_jit(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+            _is_triton_jit_decorator(d) for d in node.decorator_list
+        ):
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if arg.annotation is not None and "tl" in ast.unparse(arg.annotation):
+                    return True
+    return False
+
+
+def test_triton_jit_no_future_annotations_with_local_tl() -> None:
+    """Block Triton 3.3 NameError('tl is not defined') from postponed annotations + local tl."""
+    bad: list[str] = []
+    for root in ("src", "scripts", "tests/gpu"):
+        for path in sorted((REPO_ROOT / root).rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            has_future = any(
+                isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+                for n in tree.body
+            )
+            if has_future and not _has_module_tl_binding(tree) and _has_local_tl_annotated_jit(tree):
+                bad.append(rel)
+    assert not bad, "from __future__ import annotations with non-global tl in @triton.jit: " + ", ".join(bad)

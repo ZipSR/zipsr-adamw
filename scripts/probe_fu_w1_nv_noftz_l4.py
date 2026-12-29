@@ -12,8 +12,6 @@ Stages:
   D: Emit JSON receipt and exit `0` iff `overall_pass == True`.
 """
 
-from __future__ import annotations
-
 import argparse
 import ctypes
 import hashlib
