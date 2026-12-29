@@ -2,25 +2,19 @@
 """Step controller for gradient accumulation, transient FP32 grads, and `step_in_backward`."""
 from __future__ import annotations
 import contextlib
-import math
 import warnings
 from collections.abc import Iterable, Iterator
 from typing import Any, cast
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from .core.grad_source import validate_main_grad_controller_compat
-from .core.primitives import is_dtensor as _is_dtensor
+from .runtime.controller_helpers import (
+    controller_state_dict, finalize_sib_plugins_and_monitor, finalize_zdr2_step,
+    load_controller_state_dict, rollback_zdr2_state, step_param_zdr2,
+    validate_controller_init as _validate_controller_init,
+    validate_step_in_backward,
+)
 DEFAULT_TRANSIENT_FP32_MIN_GA: int = 5
-def _validate_controller_init(grad_accum: int, use_transient: bool | str, ema_beta: float, lagged_clip: bool, max_norm: float | None) -> None:
-    if int(grad_accum) < 1:
-        raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
-    if use_transient not in (True, False, "auto"):
-        raise ValueError(f"use_transient_fp32_grad must be bool or 'auto', got {use_transient!r}")
-    if not (0.0 <= float(ema_beta) < 1.0):
-        raise ValueError(f"lagged_clip_ema_beta must be in [0.0, 1.0), got {ema_beta}")
-    if lagged_clip and (max_norm is None or not math.isfinite(float(max_norm)) or float(max_norm) <= 0.0):
-        raise ValueError(f"lagged_global_clip=True requires a finite positive max_grad_norm, got {max_norm!r}")
 class ZipsrEmb32StepController:
     """Coordinate microstep accumulation, optional transient FP32 grads, and safe backwar..."""
     def __init__(
@@ -81,124 +75,13 @@ class ZipsrEmb32StepController:
         if self.use_transient_fp32_grad or self.step_in_backward:
             self.install_backward_hooks()
     def _validate_step_in_backward(self) -> None:
-        base_opt_chk: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
-        for pl in (getattr(base_opt_chk, "_plugins", None) or {}).values():
-            if type(pl).__name__ == "NonFiniteGradGuard":
-                gm = getattr(pl, "step_in_backward_mode", "reject")
-                if gm not in ("per_tensor", "zdr2_rollback"):
-                    raise ValueError(
-                        "step_in_backward=True is incompatible with NonFiniteGradGuard "
-                        "(backward-hook steps bypass ZipSRAdamW.step() and on_step_pre)."
-                    )
-                if gm == "per_tensor" and not getattr(pl, "_warned_sib_per_tensor", False):
-                    pl._warned_sib_per_tensor = True
-                    warnings.warn(
-                        "NonFiniteGradGuard(step_in_backward_mode='per_tensor'): without ZDR2, in-place "
-                        "BF16-SR and 4-bit updates from earlier layers are irreversible; this mode skips "
-                        "only non-finite individual tensors (not global atomic rollback).",
-                        UserWarning,
-                        stacklevel=3,
-                    )
-        if self.scaler is not None or getattr(base_opt_chk, "_grad_scaler", None) is not None:
-            raise ValueError(
-                "step_in_backward=True cannot be combined with GradScaler (requires global unscale)."
-            )
-        if self.max_grad_norm is not None and not self.lagged_global_clip:
-            raise ValueError(
-                "step_in_backward=True is incompatible with global max_grad_norm; "
-                "use per_param_clip_norm, pass lagged_global_clip=True, or disable step_in_backward."
-            )
-        if self.lagged_global_clip and (
-            self.max_grad_norm is None
-            or not math.isfinite(float(self.max_grad_norm))
-            or float(self.max_grad_norm) <= 0.0
-        ):
-            raise ValueError(
-                f"lagged_global_clip=True requires a finite positive max_grad_norm, got {self.max_grad_norm!r}"
-            )
-        if self.ddp_controller is not None:
-            raise ValueError(
-                "step_in_backward=True cannot be combined with DDPTransientFP32GradController."
-            )
-        ddp_cls = nn.parallel.DistributedDataParallel
-        if isinstance(self.model, ddp_cls) or any(
-            isinstance(m, ddp_cls) for m in self.model.modules()
-        ):
-            raise ValueError(
-                "step_in_backward=True is incompatible with DistributedDataParallel (DDP fires "
-                "post_accumulate_grad_hook before bucket all-reduce); switch to "
-                "preset='small_cluster_fsdp2' (FSDP2 post-reduce-scatter) or LocalStepsZDR2Wrapper."
-            )
-        for p in self._params:
-            if _is_dtensor(p):
-                raise RuntimeError(
-                    "step_in_backward=True does not support DTensor / FSDP2 sharded parameters."
-                )
-        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-            raise ValueError(
-                "step_in_backward=True on ZipsrEmb32StepController does not support multi-rank "
-                "non-DTensor models (would step on unreduced rank-local gradients and diverge); "
-                "use DDPTransientFP32GradController for DDP or FSDP2StepInBackwardController for FSDP2."
-            )
+        validate_step_in_backward(self)
     def state_dict(self) -> dict[str, Any]:
         """Serialize lagged clipping buffers and microstep state for checkpoint resume."""
-        return {
-            "prev_norm_t": (
-                self._prev_norm_t.detach().to(device="cpu", dtype=torch.float32).clone()
-                if self._prev_norm_t is not None
-                else None
-            ),
-            "lagged_lr_scale_t": (
-                self._lagged_lr_scale_t.detach().to(device="cpu", dtype=torch.float32).clone()
-                if self._lagged_lr_scale_t is not None
-                else None
-            ),
-            "has_prev_norm_t": (
-                self._has_prev_norm_t.detach().to(device="cpu", dtype=torch.bool).clone()
-                if self._has_prev_norm_t is not None
-                else None
-            ),
-            "has_prev_norm": bool(self._has_prev_norm),
-            "microstep_idx": int(self._microstep_idx),
-        }
+        return controller_state_dict(self)
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore lagged clipping buffers and microstep state onto `_clip_device`."""
-        if not isinstance(state_dict, dict):
-            raise ValueError(
-                f"controller state_dict must be a dict, got {type(state_dict).__name__}"
-            )
-        if self.lagged_global_clip:
-            self._ensure_lagged_clip_buffers()
-        pn = state_dict.get("prev_norm_t")
-        if pn is not None:
-            if self._prev_norm_t is None:
-                self._ensure_lagged_clip_buffers()
-            assert self._prev_norm_t is not None
-            self._prev_norm_t.copy_(
-                torch.as_tensor(pn, dtype=torch.float32, device=self._clip_device).reshape(())
-            )
-        ls = state_dict.get("lagged_lr_scale_t")
-        if ls is not None:
-            if self._lagged_lr_scale_t is None:
-                self._ensure_lagged_clip_buffers()
-            assert self._lagged_lr_scale_t is not None
-            self._lagged_lr_scale_t.copy_(
-                torch.as_tensor(ls, dtype=torch.float32, device=self._clip_device).reshape(())
-            )
-        hp = state_dict.get("has_prev_norm_t")
-        if hp is not None:
-            if self._has_prev_norm_t is None:
-                self._ensure_lagged_clip_buffers()
-            assert self._has_prev_norm_t is not None
-            self._has_prev_norm_t.copy_(
-                torch.as_tensor(hp, dtype=torch.bool, device=self._clip_device).reshape(())
-            )
-        if "has_prev_norm" in state_dict:
-            self._has_prev_norm = bool(state_dict["has_prev_norm"])
-        if "microstep_idx" in state_dict:
-            self._microstep_idx = int(state_dict["microstep_idx"])
-        self._awaiting_step_finalize = False
-        self._final_step_touched_pids.clear()
+        load_controller_state_dict(self, state_dict)
     def _ensure_lagged_clip_buffers(self) -> None:
         from .runtime.controller_lagged import ensure_lagged_clip_buffers
         ensure_lagged_clip_buffers(self)
@@ -281,51 +164,11 @@ class ZipsrEmb32StepController:
             self.optimizer.prefetch_param(self._params[p_pos - 1])
         self._touched_ids.discard(pid)
     def _step_param_zdr2(self, param: nn.Parameter, g_ov: torch.Tensor, eff_ls: torch.Tensor | None, pid: int) -> None:
-        if param.dtype != torch.bfloat16 or not param.is_contiguous():
-            # [BG-V029P1-5]: defer FP32 / non-BF16 islands until nf_cnt == 0 in finalize.
-            self._zdr2_deferred.append((param, g_ov, eff_ls, pid))
-            return
-        from .sync.branch_table import WeightBranchTable
-        from .sync.delta_math import compute_signed_ulp_delta
-        from .sync.ring import VersionedDeltaRing
-        base_opt: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
-        st_map = getattr(base_opt, "state", None)
-        old_st = st_map.get(param) if isinstance(st_map, dict) else None
-        snap = None if not old_st else {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in old_st.items()}
-        w_before = param.detach().clone()
-        self.optimizer.step_single_param(param, grad_override=g_ov, **({"lr_scale": eff_ls} if eff_ls is not None else {}))
-        patch = compute_signed_ulp_delta(str(pid), w_before, param.detach())
-        if self._zdr2_table is None:
-            self._zdr2_table = WeightBranchTable(VersionedDeltaRing(capacity=4))
-            self._zdr2_table.branch("sib_step", version=0)
-        if patch.indices_i32.numel() > 0:
-            self._zdr2_table.append_branch_step("sib_step", [patch], clone=False)
-            self._zdr2_patches.append((param, patch))
-        self._zdr2_state_snaps.append((param, snap))
+        step_param_zdr2(self, param, g_ov, eff_ls, pid)
     def _rollback_zdr2_state(self) -> None:
-        if self._zdr2_table is not None and self._zdr2_patches:
-            target_map = {str(id(p)): p.detach() for p, _ in self._zdr2_patches}
-            self._zdr2_table.checkout_delta("sib_step", ("sib_step", 0), target_params=target_map)
-        base_opt: Any = getattr(self.optimizer, "base_optimizer", self.optimizer)
-        st_map = getattr(base_opt, "state", None)
-        if not isinstance(st_map, dict):
-            return
-        for p, snap in reversed(self._zdr2_state_snaps):
-            st_map.pop(p, None) if snap is None else st_map.__setitem__(p, snap)
+        rollback_zdr2_state(self)
     def _finalize_zdr2_step(self, nf_detected: bool) -> None:
-        if self._sib_guard_mode() != "zdr2_rollback":
-            return
-        try:
-            if nf_detected:
-                self._rollback_zdr2_state()
-            else:
-                for p, g_ov, eff_ls, _pid in self._zdr2_deferred:
-                    self.optimizer.step_single_param(p, grad_override=g_ov, **({"lr_scale": eff_ls} if eff_ls is not None else {}))
-        finally:
-            self._zdr2_table = None
-            self._zdr2_patches.clear()
-            self._zdr2_state_snaps.clear()
-            self._zdr2_deferred.clear()
+        finalize_zdr2_step(self, nf_detected)
     def _accum_transient_from_hook(self, t: torch.Tensor, pid: int) -> None:
         g_f32 = t.grad.detach().to(dtype=torch.float32) if t.grad is not None else torch.empty(0)
         if self._inv_ga() != 1.0:
@@ -520,26 +363,7 @@ class ZipsrEmb32StepController:
             self.optimizer.step_single_param(p, grad_override=grad, **({"lr_scale": eff_ls} if eff_ls is not None else {}))
         self._touched_ids.discard(pid)
     def _finalize_sib_plugins_and_monitor(self, nf_detected: bool, nf_cnt: int) -> None:
-        from .core.runtime_hooks import StepContext, begin_opt_monitor, finish_opt_monitor
-        base_opt = getattr(self.optimizer, "base_optimizer", self.optimizer)
-        for obj in (self.optimizer, *((base_opt,) if base_opt is not self.optimizer else ())):
-            if hasattr(obj, "_global_step"):
-                obj._global_step = int(getattr(obj, "_global_step", 0)) + 1
-        mon = self.monitor if self.monitor is not None else getattr(base_opt, "monitor", getattr(self.optimizer, "monitor", None))
-        try:
-            plugins = getattr(base_opt, "_plugins", None) or (getattr(self.optimizer, "_plugins", None) if base_opt is not self.optimizer else None)
-            if plugins:
-                s_ctx = StepContext(step=int(getattr(base_opt, "_global_step", 0)), has_nonfinite=nf_detected, metadata={"step_in_backward": True, "nonfinite_tensor_count": nf_cnt})
-                for plugin in list(plugins.values()):
-                    plugin.on_step_post(base_opt, s_ctx)
-            if mon is not None and getattr(mon, "enabled", True):
-                if not getattr(base_opt, "_monitor_step_begun", False):
-                    begin_opt_monitor(base_opt, fallback_monitor=self.monitor)
-                finish_opt_monitor(base_opt, fallback_monitor=self.monitor)
-        finally:
-            for obj in (base_opt, *((self.optimizer,) if base_opt is not self.optimizer else ())):
-                if hasattr(obj, "_monitor_step_begun"):
-                    obj._monitor_step_begun = False
+        finalize_sib_plugins_and_monitor(self, nf_detected, nf_cnt)
     def _step_in_backward_finalize(self, set_to_none: bool) -> dict[str, Any]:
         if not self._hook_handles:
             raise RuntimeError("step_in_backward=True requires backward hooks to be installed; call install_backward_hooks() before backward().")

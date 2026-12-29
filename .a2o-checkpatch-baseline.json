@@ -1,15 +1,5 @@
 {
   "fingerprints": {
-    "A2O-W01|core/config.py|soft_loc": 1,
-    "A2O-W01|core/grouping_policy.py|soft_loc": 1,
-    "A2O-W01|core/runtime_hooks.py|soft_loc": 1,
-    "A2O-W01|core/schema.py|soft_loc": 1,
-    "A2O-W01|core/step_cpu.py|soft_loc": 1,
-    "A2O-W01|core/step_moe_cpu.py|soft_loc": 1,
-    "A2O-W01|quant.py|soft_loc": 1,
-    "A2O-W01|runtime/ema/aggregators.py|soft_loc": 1,
-    "A2O-W01|runtime/ema/engine.py|soft_loc": 1,
-    "A2O-W01|runtime/epilogue_plugins.py|soft_loc": 1,
     "A2O-W02|cli/convert.py|nesting:_verify_zipsr_ckpt": 1,
     "A2O-W02|cli/convert_io.py|nesting:_apply_split_group_flags": 1,
     "A2O-W02|controller.py|nesting:step": 1,
@@ -20,7 +10,6 @@
     "A2O-W02|core/schema.py|nesting:deserialize_load_state_dict": 1,
     "A2O-W02|core/schema.py|nesting:validate_state_tensor_dtypes": 1,
     "A2O-W02|core/state_ops.py|nesting:_resolve_view_shape": 1,
-    "A2O-W02|core/step_cpu.py|nesting:step_quant_cpu_or_eager": 1,
     "A2O-W02|distributed/mesh_ddp.py|nesting:step_and_release": 1,
     "A2O-W02|grouping.py|nesting:promote_embeddings_and_norms_to_fp32": 1,
     "A2O-W02|integrations/muon.py|nesting:_build_group_id_to_param": 1,
@@ -66,14 +55,11 @@
     "A2O-W03|core/state_ops.py|fn_locals_hard:_op_constant_pad_nd": 1,
     "A2O-W03|core/state_ops.py|fn_locals_hard:_op_slice": 1,
     "A2O-W03|core/state_ops.py|fn_locals_soft:_op_cat": 1,
-    "A2O-W03|core/step_cpu.py|fn_loc_hard:step_fp32_state_param": 1,
-    "A2O-W03|core/step_cpu.py|fn_loc_hard:step_quant_cpu_or_eager": 1,
-    "A2O-W03|core/step_cpu.py|fn_loc_soft:writeback_bf16_policy": 1,
+    "A2O-W03|core/step_cpu.py|fn_loc_soft:step_quant_cpu_or_eager": 1,
     "A2O-W03|core/step_cpu.py|fn_locals_hard:step_fp32_state_param": 1,
     "A2O-W03|core/step_cpu.py|fn_locals_hard:step_quant_cpu_or_eager": 1,
-    "A2O-W03|core/step_cpu.py|fn_locals_hard:writeback_bf16_policy": 1,
-    "A2O-W03|core/step_moe_cpu.py|fn_loc_hard:_moe3d_expert_step_math": 1,
     "A2O-W03|core/step_moe_cpu.py|fn_loc_hard:_run_moe3d_cpu_ref": 1,
+    "A2O-W03|core/step_moe_cpu.py|fn_loc_soft:_moe3d_expert_step_math": 1,
     "A2O-W03|core/step_moe_cpu.py|fn_loc_soft:flush_fp32_foreach_bucket": 1,
     "A2O-W03|core/step_moe_cpu.py|fn_locals_hard:_moe3d_expert_step_math": 1,
     "A2O-W03|core/step_moe_cpu.py|fn_locals_hard:_run_moe3d_cpu_ref": 1,
@@ -212,10 +198,9 @@
     "A2O-W03|sync/rlvr.py|fn_locals_soft:_send_colocate_sglang": 1
   },
   "rule_counts": {
-    "A2O-W01": 10,
-    "A2O-W02": 26,
-    "A2O-W03": 176
+    "A2O-W02": 25,
+    "A2O-W03": 173
   },
   "schema_version": 1,
-  "total_findings": 212
+  "total_findings": 198
 }
