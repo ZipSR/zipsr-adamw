@@ -259,23 +259,23 @@ def split_dion_and_zipsr_param_groups(
     return dion_groups, aux_groups, emb_ids, norm_ids
 
 
-def colnorm_fp32(mat: torch.Tensor, *, eps: float = 1e-8) -> torch.Tensor:
-    """Normalize columns of a 2D matrix in FP32 with `clamp_min(eps)` and finiteness guard."""
+def colnorm_fp32(mat: torch.Tensor, *, eps: float = 1e-8, capturable: bool = False) -> torch.Tensor:
+    """Normalize columns of a 2D matrix in FP32 with `clamp_min(eps)` and optional finiteness guard."""
     safe_eps = validate_colnorm_eps(eps)
     mat_f32 = mat.to(dtype=torch.float32)
     col_norm = torch.linalg.vector_norm(mat_f32, dim=0, keepdim=True)
     out = mat_f32 / col_norm.clamp_min(safe_eps)
-    if not bool(torch.isfinite(out).all().item()):
+    if not capturable and not bool(torch.isfinite(out).all().item()):
         raise FloatingPointError("Non-finite value produced by FP32 ColNorm.")
     return out
 
 
-def qr_canonical_fp32(mat: torch.Tensor) -> torch.Tensor:
+def qr_canonical_fp32(mat: torch.Tensor, *, capturable: bool = False) -> torch.Tensor:
     """Reduced FP32 QR with sign-canonicalized columns (`diag(R) >= 0`)."""
     q, r = torch.linalg.qr(mat.to(dtype=torch.float32), mode="reduced")
     sgn = torch.where(torch.diagonal(r) < 0.0, -1.0, 1.0)
     out = q * sgn.unsqueeze(0)
-    if not bool(torch.isfinite(out).all().item()):
+    if not capturable and not bool(torch.isfinite(out).all().item()):
         raise FloatingPointError("Non-finite value produced by canonical FP32 QR.")
     return out
 
@@ -496,14 +496,17 @@ def dion_step_single_tensor(
     state["R_prev"].copy_(r_cur.to(dtype=torch.bfloat16))
 
 
-def lowrank_frobenius_norm_fp32(p_mat: torch.Tensor, r_mat: torch.Tensor) -> float:
-    """Compute `||P R^T||_F` in FP32 via `sqrt(max(tr((P^T P)(R^T R)), 0.0))` (O(r^2) memory)."""
+def lowrank_frobenius_norm_fp32_tensor(p_mat: torch.Tensor, r_mat: torch.Tensor) -> torch.Tensor:
+    """Device-resident `||P R^T||_F` in FP32 with zero `.item()` host sync."""
     p_f = p_mat.detach().to(dtype=torch.float32)
     r_f = r_mat.detach().to(dtype=torch.float32)
-    gram_p = p_f.t() @ p_f
-    gram_r = r_f.t() @ r_f
-    tr_val = float((gram_p * gram_r).sum(dtype=torch.float32).item())
-    return math.sqrt(max(tr_val, 0.0))
+    tr_val = ((p_f.t() @ p_f) * (r_f.t() @ r_f)).sum(dtype=torch.float32)
+    return torch.sqrt(tr_val.clamp_min(0.0))
+
+
+def lowrank_frobenius_norm_fp32(p_mat: torch.Tensor, r_mat: torch.Tensor) -> float:
+    """Compute `||P R^T||_F` in FP32 via `sqrt(max(tr((P^T P)(R^T R)), 0.0))` (O(r^2) memory)."""
+    return float(lowrank_frobenius_norm_fp32_tensor(p_mat, r_mat).item())
 
 
 def compute_dion_rho_perp(
