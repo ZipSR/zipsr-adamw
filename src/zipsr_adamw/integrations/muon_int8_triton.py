@@ -9,9 +9,7 @@ Guardrails:
 """
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
-from typing import Any
 
 import torch
 
@@ -22,6 +20,14 @@ from ..core.primitives import (
     to_signed_i64,
 )
 from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton, triton_launch_kwargs
+from ..kernels.shells import _register_triton_or_custom_op
+from .muon_graph_ops import (
+    build_wb_delta_kwargs as _build_wb_delta_kwargs,
+    compute_muon_trunk_bytes_per_param,  # noqa: F401
+    launch_prepare_triton_kernel,
+    launch_wb_triton_kernel,
+    resolve_w_sq_target as _resolve_w_sq_target,
+)
 from ..kernels.epilogue_delta_ema import (
     DELTA_MODE_MONO_TRIT_1ULP,
     DELTA_MODE_OVERWRITE_U16,
@@ -357,9 +363,35 @@ def _validate_prepare_tensors(g: torch.Tensor, m_q: torch.Tensor, m_scale: torch
     if m_q.shape != (rows, cols) or out_bf16.shape != (rows, cols) or m_scale.shape != (rows, n_blk):
         raise ValueError(f"muon_int8_prepare shape mismatch: g={tuple(g.shape)} m_q={tuple(m_q.shape)} m_scale={tuple(m_scale.shape)} out_bf16={tuple(out_bf16.shape)}")
     return rows, cols, n_blk
+def _muon_prepare_triton_op_impl(
+    g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor, out_bf16: torch.Tensor,
+    beta: float, nesterov: bool, is_first: bool, is_e8m0: bool,
+) -> None:
+    launch_prepare_triton_kernel(
+        _muon_int8_momentum_prepare_kernel, g, m_q, m_scale, out_bf16,
+        beta, nesterov, is_first, is_e8m0, MUON_INT8_BLOCK_SIZE,
+    )
+
+
+def _muon_wb_triton_op_impl(
+    p: torch.Tensor, ortho: torch.Tensor, eff_decay: float, eff_lr: float,
+    base_seed: int, step_lo: int, step_hi: int, philox_rounds: int, use_cwd: bool,
+) -> None:
+    launch_wb_triton_kernel(
+        _muon_bf16_sr_writeback_kernel, p, ortho, eff_decay, eff_lr,
+        base_seed, step_lo, step_hi, philox_rounds, use_cwd,
+    )
+
+
+_MUON_OP_MODE: str = _register_triton_or_custom_op([
+    ("zipsr_adamw::muon_int8_prepare", _muon_prepare_triton_op_impl, ("m_q", "m_scale", "out_bf16"), lambda g, m_q, m_scale, out_bf16, beta, nesterov, is_first, is_e8m0: None),
+    ("zipsr_adamw::muon_bf16_sr_writeback", _muon_wb_triton_op_impl, ("p",), lambda p, ortho, eff_decay, eff_lr, base_seed, step_lo, step_hi, philox_rounds, use_cwd: None),
+])
+
+
 def launch_muon_int8_prepare(g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor, out_bf16: torch.Tensor, *, beta: float, nesterov: bool = True, is_first: bool = False, scale_dtype: str = "fp32", use_triton: bool = True) -> torch.Tensor:
     """Launch fused Triton INT8 Muon momentum prepare on GPU, or exact CPU reference fallback."""
-    rows, cols, n_blk = _validate_prepare_tensors(g, m_q, m_scale, out_bf16, scale_dtype, MUON_INT8_BLOCK_SIZE)
+    rows, cols, _n_blk = _validate_prepare_tensors(g, m_q, m_scale, out_bf16, scale_dtype, MUON_INT8_BLOCK_SIZE)
     if not (m_q.device == g.device and m_scale.device == g.device and out_bf16.device == g.device):
         raise ValueError("muon_int8_prepare requires all tensors on the same device.")
     exp_ms_dt = torch.uint8 if scale_dtype == "e8m0" else torch.float32
@@ -372,33 +404,16 @@ def launch_muon_int8_prepare(g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.
     if rows == 0 or cols == 0:
         return out_bf16
     if use_triton and TRITON_ZIPSR_AVAILABLE and g.device.type in ("cuda", "xpu") and all(t.is_contiguous() for t in (g, m_q, m_scale, out_bf16)):
-        lk = triton_launch_kwargs(g.device, kernel_fn=_muon_int8_momentum_prepare_kernel)
-        _muon_int8_momentum_prepare_kernel[(rows, n_blk)](g, m_q, m_scale, out_bf16, rows, cols, n_blk, float(beta), 1.0 - float(beta), IS_FIRST=bool(is_first), NESTEROV=bool(nesterov), IS_E8M0=(scale_dtype == "e8m0"), BLOCK_C=MUON_INT8_BLOCK_SIZE, **lk)
+        if _MUON_OP_MODE in ("triton_op", "custom_op") and hasattr(torch.ops.zipsr_adamw, "muon_int8_prepare"):
+            torch.ops.zipsr_adamw.muon_int8_prepare(
+                g, m_q, m_scale, out_bf16, float(beta), bool(nesterov), bool(is_first), scale_dtype == "e8m0"
+            )
+        else:
+            _muon_prepare_triton_op_impl(g, m_q, m_scale, out_bf16, float(beta), bool(nesterov), bool(is_first), scale_dtype == "e8m0")
         return out_bf16
     if _MUON_PREPARE_REF_FN is None:
         raise RuntimeError("Muon CPU ref not registered; import zipsr_adamw.integrations.muon first.")
     return _MUON_PREPARE_REF_FN(g, m_q, m_scale, out_bf16, beta=beta, nesterov=nesterov, is_first=is_first, scale_dtype=scale_dtype)
-def _resolve_w_sq_target(
-    n_blocks: int, dev: torch.device, w_sq_sum_buf: torch.Tensor | None,
-    deterministic_norm: bool | None, w_sq_scratch: torch.Tensor | None,
-) -> tuple[bool, bool, torch.Tensor | None, torch.Tensor | None]:
-    has_wsq = w_sq_sum_buf is not None
-    det_norm = bool(torch.are_deterministic_algorithms_enabled() if deterministic_norm is None else deterministic_norm) if has_wsq else False
-    scratch = (w_sq_scratch[:n_blocks] if (w_sq_scratch is not None and w_sq_scratch.numel() >= n_blocks) else torch.empty((n_blocks,), dtype=torch.float32, device=dev)) if det_norm else None
-    return has_wsq, det_norm, scratch, (scratch if det_norm else w_sq_sum_buf)
-
-
-def _build_wb_delta_kwargs(ep: int, db: DeltaBuffers | None) -> dict[str, Any]:
-    if ep != 4 or db is None:
-        return {}
-    return {
-        "delta_idx_ptr": db.idx_i32, "delta_val_ptr": db.val_u16,
-        "delta_cursor_ptr": db.cursor_i32, "delta_ovf_ptr": db.overflow_i32,
-        "delta_max_entries": int(db.max_entries), "delta_cnt_b_ptr": db.cnt_b_u8,
-        "delta_e_base": int(db.e_base),
-    }
-
-
 def _launch_muon_wb_triton(
     p: torch.Tensor, ortho: torch.Tensor, eff_decay: float, eff_lr: float,
     base_seed: int, step_counter: int | torch.Tensor, philox_rounds: int,
@@ -413,6 +428,13 @@ def _launch_muon_wb_triton(
     block = MUON_INT8_BLOCK_SIZE if (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP) else 256
     n_blocks = triton.cdiv(numel, block)
     st_u64 = int(step_counter) & 0xFFFFFFFFFFFFFFFF
+    if ep == 0 and w_sq_sum_buf is None and eff_lr_buf is None and not isinstance(step_counter, torch.Tensor):
+        if _MUON_OP_MODE in ("triton_op", "custom_op") and hasattr(torch.ops.zipsr_adamw, "muon_bf16_sr_writeback"):
+            torch.ops.zipsr_adamw.muon_bf16_sr_writeback(
+                p, ortho, float(eff_decay), float(eff_lr), to_signed_i64(int(base_seed)),
+                st_u64 & 0xFFFFFFFF, (st_u64 >> 32) & 0xFFFFFFFF, int(philox_rounds), bool(use_cwd),
+            )
+            return p
     has_wsq, det_norm, scratch, wsq_ptr = _resolve_w_sq_target(n_blocks, p.device, w_sq_sum_buf, deterministic_norm, w_sq_scratch)
     _muon_bf16_sr_writeback_kernel[(n_blocks,)](
         p, ortho, numel, eff_decay, float(eff_lr), to_signed_i64(int(base_seed)),
@@ -469,27 +491,6 @@ def launch_muon_bf16_sr_writeback(
         delta_buffers=delta_buffers, use_cwd=bool(use_cwd), decay_override=decay_override,
         w_sq_sum_buf=w_sq_sum_buf, w_sq_sum_slot=int(w_sq_sum_slot), eff_lr_buf=eff_lr_buf,
     )  # fmt: skip
-def compute_muon_trunk_bytes_per_param(
-    rows: int,
-    cols: int,
-    *,
-    muon_momentum_mode: str = "int8_block128",
-    muon_weight_mode: str = "bf16_sr",
-    muon_scale_dtype: str = "fp32",
-    block_size: int = MUON_INT8_BLOCK_SIZE,
-) -> float:
-    """Analytical persistent bytes/param for a 2D Muon trunk tensor."""
-    numel = max(1, int(rows) * int(cols))
-    w_bytes = numel * (2 if muon_weight_mode == "bf16_sr" else 4)
-    if muon_momentum_mode == "fp32":
-        m_bytes = numel * 4
-    elif muon_momentum_mode == "int8_block128":
-        n_blk = math.ceil(int(cols) / int(block_size))
-        s_elem = 1 if muon_scale_dtype == "e8m0" else 4
-        m_bytes = numel * 1 + int(rows) * n_blk * s_elem
-    else:
-        raise ValueError(f"Unsupported muon_momentum_mode={muon_momentum_mode!r}")
-    return float(w_bytes + m_bytes) / float(numel)
 def _dequant_muon_prev(m_q: torch.Tensor, m_scale: torch.Tensor, dev: torch.device, rows: int, cols: int, n_blk: int, bs: int, pad: int, scale_dtype: str) -> torch.Tensor:
     s_prev = decode_e8m0_to_f32(m_scale).to(device=dev) if scale_dtype == "e8m0" else m_scale.to(device=dev, dtype=torch.float32)
     mq_f = m_q.to(dtype=torch.float32)

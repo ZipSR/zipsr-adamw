@@ -621,3 +621,9 @@ def flush_muon_moe3d_lazy_entry(param: torch.Tensor, entry: dict[str, Any]) -> i
             scale_int8_e8m0_decay(entry["m_q"][e_id], entry["m_scale"][e_id], cur_step - s_prev, entry["beta"])
     tracker.mark_all_synced(cur_step)
     return len(pending)
+
+
+from .muon_graph_ops import (  # noqa: E402, F401
+    resolve_rms_matched_eff_lr_device,
+    step_muon_moe3d_capturable_masked,
+)

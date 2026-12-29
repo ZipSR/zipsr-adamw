@@ -10,7 +10,7 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 from torch.optim import Optimizer
-from ..core.grad_source import resolve_param_grad
+from ..core.grad_source import clear_main_grads, resolve_param_grad, validate_use_main_grad
 from ..core.moe_lazy_decay import validate_muon_lazy_mode
 from ..core.primitives import (
     DELTA_MODE_SIGNED_ULP_MOD16,
@@ -84,26 +84,11 @@ from .muon_ortho import (
     ortho_batch_polar_express,
     wrap_normuon_v_dtensor,
 )
-def _cast_muon_groups_bf16(groups: list[dict[str, Any]]) -> None:
-    for mg in groups:
-        for p in mg["params"]:
-            if p.is_floating_point() and p.dtype != torch.bfloat16:
-                p.data = p.data.to(dtype=torch.bfloat16)
-def _clone_state_dict_entry(st: dict[str, Any]) -> dict[str, Any]:
-    return {k: (v.detach().clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v)) for k, v in st.items()}
-def _remap_groups_with_ids(groups: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[int, int]]:
-    out_groups: list[dict[str, Any]] = []
-    id_map: dict[int, int] = {}
-    nxt = 0
-    for g in groups:
-        g_ids: list[int] = []
-        for p in g["params"]:
-            if id(p) not in id_map:
-                id_map[id(p)] = nxt
-                nxt += 1
-            g_ids.append(id_map[id(p)])
-        out_groups.append({**{k: copy.deepcopy(v) for k, v in g.items() if k != "params"}, "params": g_ids})
-    return out_groups, id_map
+from .muon_graph_ops import (
+    cast_muon_groups_bf16 as _cast_muon_groups_bf16,
+    clone_state_dict_entry as _clone_state_dict_entry,
+    remap_groups_with_ids as _remap_groups_with_ids,
+)
 def _build_group_id_to_param(live_groups: list[dict[str, Any]], saved_groups: list[dict[str, Any]], load_hparams: bool, label: str) -> dict[Any, nn.Parameter]:
     if len(saved_groups) != len(live_groups):
         raise ValueError(f"Loaded {label} state_dict has {len(saved_groups)} groups, expected {len(live_groups)}")
@@ -176,6 +161,7 @@ class MuonWithZipSRAux(Optimizer):
         self._use_cautious, self._cautious_2d_only, self._emb_state_fp32 = bool(use_cautious), bool(cautious_2d_only), bool(emb_state_fp32)
         self._use_triton, self._promote_dtypes, self._exempt_patterns = bool(use_triton), bool(promote_dtypes), tuple(exempt_patterns)
         self._extra_aux_kwargs = dict(aux_kwargs or {})
+        self.use_main_grad: bool = validate_use_main_grad(self._extra_aux_kwargs.get("use_main_grad", False))
         self.muon_state: dict[torch.Tensor, dict[str, Any]] = {}
         self.external_muon: Any | None = muon_optimizer if muon_optimizer is not None else (muon_optimizer_factory(muon_groups) if muon_optimizer_factory is not None else None)
         self._state_override: defaultdict[torch.Tensor, Any] | None = None
@@ -197,10 +183,12 @@ class MuonWithZipSRAux(Optimizer):
         self._hook_for_profile = None
         self._patch_step_function()
     def _make_aux_optimizer(self, groups: list[dict[str, Any]], lr: float, betas: tuple[float, float], eps: float, wd: float) -> ZipSRAdamW:
+        aux_kw = dict(self._extra_aux_kwargs)
+        aux_kw.setdefault("use_main_grad", self.use_main_grad)
         return ZipSRAdamW(
             groups, lr=lr, betas=betas, eps=eps, weight_decay=wd, mode=self._mode,
             use_cautious=self._use_cautious, cautious_2d_only=self._cautious_2d_only,
-            emb_state_fp32=self._emb_state_fp32, use_triton=self._use_triton, **dict(self._extra_aux_kwargs),
+            emb_state_fp32=self._emb_state_fp32, use_triton=self._use_triton, **aux_kw,
         )
     @property
     def state(self) -> defaultdict[torch.Tensor, Any]:
@@ -270,6 +258,8 @@ class MuonWithZipSRAux(Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self.external_muon is not None:
             self.external_muon.zero_grad(set_to_none=set_to_none)
+        elif self.use_main_grad:
+            clear_main_grads(self._muon_groups, set_to_none=set_to_none)
         else:
             self._zero_builtin_muon_grads(set_to_none)
         if self.aux_optimizer is not None:
@@ -460,7 +450,7 @@ class MuonWithZipSRAux(Optimizer):
             lr, wd = float(g["lr"]), float(g.get("weight_decay", 0.0))
             mom, nesterov = float(g.get("momentum", 0.95)), bool(g.get("nesterov", True))
             for idx, p in enumerate(g["params"]):
-                grad = resolve_param_grad(p, use_main_grad=False)
+                grad = resolve_param_grad(p, use_main_grad=self.use_main_grad)
                 if grad is None or (lr == 0.0 and wd == 0.0):
                     continue
                 p_loc, g_loc = _unwrap_local(p), _unwrap_local(grad.detach())
