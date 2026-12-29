@@ -286,7 +286,9 @@ def main(argv: list[str] | None = None) -> int:
     tla_repo_clean = (fp_before == "") and (fp_after == "")
     all_ok = tla_repo_clean and all(c["positive_ok"] and c["planted_fault_ok"] for c in checks)
     any_inc = any(
-        c["positive_exit_code"] == EXIT_INFRA_INCONCLUSIVE or c["planted_fault_exit_code"] == EXIT_INFRA_INCONCLUSIVE
+        c["positive_exit_code"] == EXIT_INFRA_INCONCLUSIVE
+        or c["planted_fault_exit_code"] == EXIT_INFRA_INCONCLUSIVE
+        or c["positive_verdict"] == "TOOL_MISSING"
         for c in checks
     )
     rc = EXIT_PASS if all_ok else (EXIT_INFRA_INCONCLUSIVE if any_inc else EXIT_FAIL)

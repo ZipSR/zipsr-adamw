@@ -137,7 +137,7 @@ files = ["src/zipsr_adamw", "fuzz"]
 
 [tool.coverage.run]
 omit = [
-    "src/zipsr_adamw/kernels/step_device.py",
+    "src/zipsr_adamw/kernels/triton_adamw/block_step.py",
     "src/zipsr_adamw/kernels/triton_v3.py",
     "src/zipsr_adamw/kernels/emb_rowv.py",
     "src/zipsr_adamw/integrations/muon_int8_triton.py",

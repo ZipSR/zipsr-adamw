@@ -8,6 +8,5 @@ include SECURITY.md
 include CONTRIBUTING.md
 include CODEOWNERS
 include AI_POLICY.md
-include RELEASE_NOTES_*.md
 include src/zipsr_adamw/core/arch_profiles.json
 global-exclude __pycache__ *.py[cod] *.so *.pt *.pth *.ckpt *.bin *.safetensors *.whl *.pkl

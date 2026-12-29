@@ -22,7 +22,8 @@ import time
 import torch
 import torch.nn as nn
 
-from zipsr_adamw import SUPPORTED_MODES, build_zipsr_adamw
+from zipsr_adamw import build_zipsr_adamw
+from zipsr_adamw.core.schema import SUPPORTED_MODES
 from zipsr_adamw.losses import chunked_linear_cross_entropy
 
 

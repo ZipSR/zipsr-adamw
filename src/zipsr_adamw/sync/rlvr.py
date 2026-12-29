@@ -371,6 +371,9 @@ class ZipSRWeightSync:
         if self.backend == "vllm_v1" and self.transport == "nccl_bucketed":
             return self._vllm_wt_attr("start_weight_update"), self._vllm_wt_attr("finish_weight_update")
         return None, None
+    def _finish_sync_lifecycle(self, end_fn: Any | None, *, ok: bool) -> None:
+        if end_fn is not None and (ok or self.backend == "sglang"):
+            end_fn()
     def _push_one_tensor(self, name: str, tensor: torch.Tensor, param: torch.Tensor, step_num: int, st: dict[str, Any]) -> None:
         t_local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
         log_sh = get_logical_shape(param)
@@ -486,9 +489,11 @@ class ZipSRWeightSync:
                     if in_fsdp:
                         flush_fn(st)
                 flush_fn(st)
-        finally:
-            if end_fn is not None:
-                end_fn()
+        except BaseException:
+            self._finish_sync_lifecycle(end_fn, ok=False)
+            raise
+        else:
+            self._finish_sync_lifecycle(end_fn, ok=True)
         denom = float(max(1, st["bytes"]))
         layout_sig = compute_layout_signature(seen_names, moe_backend=self.moe_backend, w13_layout_tag=self.w13_layout_tag, process_weights_applied=self.process_weights_applied)
         if expert_slot_sync is not None:

@@ -90,11 +90,28 @@ def test_kahan_residual_preserves_sub_ulp_updates() -> None:
 
 def test_split_mxfp8_hardware_routing_fail_closed() -> None:
     r100 = probe_mxfp8_hardware_route(10, 0)
-    assert r100.backend == "tcgen05_tmem" and r100.allow_tcgen05 is True and r100.allow_tmem is True
+    assert (
+        r100.backend == "tcgen05_tmem"
+        and r100.allow_tcgen05 is True
+        and r100.allow_tmem is True
+        and r100.allow_sm10x_grouped_mxfp8 is True
+    )
+    r103 = probe_mxfp8_hardware_route(10, 3)
+    assert (
+        r103.backend == "tcgen05_tmem"
+        and r103.allow_tcgen05 is True
+        and r103.allow_tmem is True
+        and r103.allow_sm10x_grouped_mxfp8 is True
+    )
     r120 = probe_mxfp8_hardware_route(12, 0)
-    assert r120.backend == "mma_sync_mxf8f6f4" and r120.allow_tcgen05 is False and r120.allow_tmem is False
+    assert (
+        r120.backend == "mma_sync_mxf8f6f4"
+        and r120.allow_tcgen05 is False
+        and r120.allow_tmem is False
+        and r120.allow_sm10x_grouped_mxfp8 is False
+    )
     for maj, minr in ((9, 0), (8, 9), (8, 0), (7, 5)):
-        with pytest.raises(RuntimeError, match="unsupported"):
+        with pytest.raises(RuntimeError, match="requires sm_10x or sm_12x"):
             probe_mxfp8_hardware_route(maj, minr)
 
 

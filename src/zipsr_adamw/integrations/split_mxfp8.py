@@ -22,7 +22,7 @@ MXFP8_VEC32_META_OVERHEAD_PCT: float = 3.125
 
 @dataclass(frozen=True)
 class MXFP8HardwareRoute:
-    """Blackwell MXFP8 hardware dispatch decision (fail-closed for `major < 10`)."""
+    """Blackwell MXFP8 hardware dispatch decision (fail-closed outside `sm_10x`/`sm_12x`)."""
 
     sm_major: int
     sm_minor: int
@@ -30,26 +30,27 @@ class MXFP8HardwareRoute:
     allow_tcgen05: bool
     allow_tmem: bool
     allow_cublaslt_vec32: bool
+    allow_sm10x_grouped_mxfp8: bool = False
 
 
 def probe_mxfp8_hardware_route(
     sm_major: int | None = None,
     sm_minor: int | None = None,
 ) -> MXFP8HardwareRoute:
-    """Route `sm_100` (tcgen05+TMEM) vs `sm_120` (mma.sync only) vs `major < 10` (raise)."""
+    """Route `sm_10x` (tcgen05+TMEM+grouped) vs `sm_12x` (mma.sync only) vs others (raise)."""
     if sm_major is None:
         if not torch.cuda.is_available():
-            raise RuntimeError("Native hardware MXFP8 VEC32 requires Blackwell GPU (major >= 10); no CUDA device.")
+            raise RuntimeError("Native hardware MXFP8 VEC32 requires Blackwell GPU (sm_10x or sm_12x); no CUDA device.")
         maj, minr = torch.cuda.get_device_capability()
     else:
         maj = int(sm_major)
         minr = int(0 if sm_minor is None else sm_minor)
     if maj < 10:
-        raise RuntimeError(f"Hardware MXFP8 VEC32_UE8M0 unsupported on sm_{maj}{minr} (requires major >= 10).")
+        raise RuntimeError(f"Hardware MXFP8 VEC32_UE8M0 unsupported on sm_{maj}{minr} (requires sm_10x or sm_12x).")
     if maj == 10:
-        return MXFP8HardwareRoute(maj, minr, "tcgen05_tmem", True, True, True)
+        return MXFP8HardwareRoute(maj, minr, "tcgen05_tmem", True, True, True, True)
     if maj == 12:
-        return MXFP8HardwareRoute(maj, minr, "mma_sync_mxf8f6f4", False, False, True)
+        return MXFP8HardwareRoute(maj, minr, "mma_sync_mxf8f6f4", False, False, True, False)
     raise RuntimeError(f"Unsupported Blackwell SM major={maj} (sm_{maj}{minr}); expected 10 or 12.")
 
 
