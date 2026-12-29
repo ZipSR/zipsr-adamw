@@ -485,6 +485,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf.add_argument("--dry-run", action="store_true")
     p_hf.add_argument("--verify", action="store_true")
     p_hf.add_argument("--allow-unsafe-pickle", action="store_true")
+    from .tri_silicon import register_bridge_subparser
+
+    register_bridge_subparser(sub)
     return parser
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
@@ -496,6 +499,10 @@ def main(argv: list[str] | None = None) -> int:
         return _to_adamw_cmd(args)
     if args.command == "export-hf":
         return _export_hf_cmd(args)
+    if args.command == "bridge-weights":
+        from .tri_silicon import bridge_weights_cmd
+
+        return bridge_weights_cmd(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 if __name__ == "__main__":

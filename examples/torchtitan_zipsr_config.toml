@@ -1,0 +1,48 @@
+# Applies to TorchTitan <= v0.2.2 (TOML configuration era).
+#
+# For TorchTitan >= v0.3.0 / v0.5.0 (Python Configurable era, TOML removed):
+#   from zipsr_adamw.integrations.torchtitan_adapter import (
+#       ZipSRTorchTitanConfig,
+#       ZipSRTorchTitanContainer,
+#   )
+#   cfg = ZipSRTorchTitanConfig(
+#       lr=1e-4, weight_decay=0.01, mode="bf16_sr_noeco",
+#       state_format="subclass", early_step_in_backward=False, expect_dtensor=True,
+#   )
+#   optimizers = ZipSRTorchTitanContainer(model_parts, cfg)
+#   optimizers.init_state()  # avoids lr=0.0 dummy step pollution
+
+[job]
+dump_folder = "./outputs"
+description = "ZipSR-AdamW TorchTitan <= v0.2.2 reference config"
+
+[model]
+name = "llama3"
+flavor = "debugmodel"
+
+[optimizer]
+name = "ZipSRAdamW"
+lr = 1e-4
+weight_decay = 0.01
+eps = 1e-8
+early_step_in_backward = false
+
+[lr_scheduler]
+warmup_steps = 10
+
+[training]
+local_batch_size = 1
+seq_len = 512
+steps = 100
+max_norm = 1.0
+
+[parallelism]
+data_parallel_shard_degree = -1
+
+[checkpoint]
+enable_checkpoint = true
+interval = 50
+
+[activation_checkpoint]
+mode = "selective"
+selective_ac_option = "op"
