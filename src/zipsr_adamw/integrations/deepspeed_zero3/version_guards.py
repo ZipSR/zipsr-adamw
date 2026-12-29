@@ -31,7 +31,7 @@ def validate_deepspeed_version(version_str: str | None = None) -> tuple[int, int
         raise ValueError(
             f"DeepSpeed {raw} unsupported; requires >= 0.20.2 "
             "(0.18.6/0.19.7 silently clone +2 B/p due to torch.device == str bug; "
-            "<= 0.17 lacks bf16_master_weights_and_gradients)."
+            "<= 0.17 lacks bf16_master_weights_and_grads)."
         )
     return parsed
 
@@ -97,6 +97,11 @@ def validate_zero3_ds_config(
     _check_forbidden_extensions(ds_config, zero_cfg)
     stage = int(zero_cfg.get("stage", 0) or 0)
     bf16_cfg = ds_config.get("bf16")
+    if isinstance(bf16_cfg, Mapping) and "bf16_master_weights_and_gradients" in bf16_cfg:
+        raise ValueError(
+            "Use 'bf16_master_weights_and_grads' (not 'bf16_master_weights_and_gradients') "
+            "in ds_config['bf16']; DeepSpeed 0.20.x Pydantic schema forbids the long key."
+        )
     dt_cfg = ds_config.get("data_types")
     bf16_on = isinstance(bf16_cfg, Mapping) and bool(bf16_cfg.get("enabled", False))
     fp32_ga = isinstance(dt_cfg, Mapping) and str(dt_cfg.get("grad_accum_dtype", "")).lower() == "fp32"

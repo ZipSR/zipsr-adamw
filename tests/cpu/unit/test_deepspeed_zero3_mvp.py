@@ -53,8 +53,13 @@ class _TrainerArgs:
 def test_eight_fail_closed_guards_and_rocm_no_jit() -> None:
     base = build_zipsr_ds_config()
     assert "optimizer" not in base
-    assert base["bf16"]["bf16_master_weights_and_gradients"] is True
+    assert base["bf16"]["bf16_master_weights_and_grads"] is True
     assert validate_rocm_no_jit(base, env={"DS_BUILD_OPS": "0"}) is True
+
+    bad_key_cfg = build_zipsr_ds_config()
+    bad_key_cfg["bf16"] = {**bad_key_cfg["bf16"], "bf16_master_weights_and_gradients": True}
+    with pytest.raises(ValueError, match="bf16_master_weights_and_grads"):
+        validate_zero3_ds_config(bad_key_cfg)
 
     for bad_ver in ("0.17.0", "0.18.6", "0.19.7"):
         with pytest.raises(ValueError, match="0.20.2"):

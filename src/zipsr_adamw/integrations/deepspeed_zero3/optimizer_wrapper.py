@@ -27,7 +27,7 @@ def build_zipsr_ds_config(
         "zero_allow_untested_optimizer": bool(zero_allow_untested_optimizer),
         "bf16": {
             "enabled": True,
-            "bf16_master_weights_and_gradients": True,
+            "bf16_master_weights_and_grads": True,
             "bf16_optimizer_states": True,
         },
         "data_types": {"grad_accum_dtype": str(grad_accum_dtype)},
