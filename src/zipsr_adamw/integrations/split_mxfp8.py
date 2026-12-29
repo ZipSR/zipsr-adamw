@@ -9,6 +9,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from ..kernels.epilogue_fp8 import f32_to_e8m0_rceil_ref
 from ..quant import philox4x32
 
 MXFP8_TILE_DIM: int = 32
@@ -59,6 +60,11 @@ def _validate_no_e8m0_nan(shared_ue8m0: torch.Tensor) -> None:
         raise ValueError("Rejected MXFP8 scale containing reserved E8M0 NaN byte (0xFF).")
 
 
+def _validate_no_e4m3_nan(e4m3_data: torch.Tensor) -> None:
+    if bool(((e4m3_data.view(torch.uint8) & 0x7F) == 0x7F).any().item()):
+        raise ValueError("Rejected MXFP8 payload containing reserved E4M3 NaN byte (0x7F/0xFF).")
+
+
 def _pack_signed_i4(q_i8: torch.Tensor) -> torch.Tensor:
     q = torch.clamp(q_i8.to(dtype=torch.int8), -7, 7).reshape(-1)
     if q.numel() % 2 != 0:
@@ -75,9 +81,7 @@ def _unpack_signed_i4(packed: torch.Tensor, numel: int) -> torch.Tensor:
 
 def _compute_tile_ue8m0(tiled: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     amax = tiled.abs().amax(dim=(-2, -1))
-    raw_scale = torch.clamp(amax / MXFP8_E4M3_SAFE_MAX, min=2.0 ** -127)
-    exp_i = torch.ceil(torch.log2(raw_scale)).to(dtype=torch.int32) + 127
-    exp_u8 = torch.clamp(exp_i, 0, MXFP8_E8M0_MAX_FINITE).to(dtype=torch.uint8)
+    exp_u8, _rcp = f32_to_e8m0_rceil_ref(amax)
     eff = torch.ldexp(torch.ones_like(amax, dtype=torch.float32), exp_u8.to(dtype=torch.int32) - 127)
     return exp_u8, eff
 
@@ -142,6 +146,8 @@ def quantize_split_mxfp8(
     """Quantize a 2D weight tensor into isotropic 32x32 `E4M3 + UE8M0 + s4` (`440.0` cap)."""
     if weight.ndim != 2:
         raise ValueError(f"Split-MXFP8 expects a 2D tensor, got shape {tuple(weight.shape)}")
+    if not bool(torch.isfinite(weight).all()):
+        raise ValueError("Split-MXFP8 requires finite weights; got NaN/Inf.")
     tiled, orig_shape, padded_shape = _tile_pad_2d(weight)
     exp_u8, eff = _compute_tile_ue8m0(tiled)
     w_norm = torch.clamp(tiled / eff.unsqueeze(-1).unsqueeze(-1), -MXFP8_E4M3_SAFE_MAX, MXFP8_E4M3_SAFE_MAX)
@@ -154,6 +160,7 @@ def quantize_split_mxfp8(
 def dequantize_split_mxfp8(tensor: SplitMXFP8Tensor, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Reconstruct 2D tensor from isotropic `SplitMXFP8Tensor` (rejects `E8M0 == 0xFF`)."""
     _validate_no_e8m0_nan(tensor.shared_ue8m0)
+    _validate_no_e4m3_nan(tensor.e4m3_data)
     pr, pc = tensor.padded_shape
     td = tensor.tile_dim
     e4_f = tensor.e4m3_data.to(dtype=torch.float32)

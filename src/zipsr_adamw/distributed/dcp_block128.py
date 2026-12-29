@@ -212,6 +212,7 @@ def _parse_torch_dtype(name: str) -> torch.dtype:
 
 
 def _load_sorted_shards(src_bundles: list[dict[str, Any]], nm: str) -> list[tuple[int, ZipSRState4Bit]]:
+    bs = int(src_bundles[0]["meta"]["block_size"])
     pairs: list[tuple[int, ZipSRState4Bit]] = []
     for b in src_bundles:
         raw = b["state4bit"][nm]
@@ -221,6 +222,16 @@ def _load_sorted_shards(src_bundles: list[dict[str, Any]], nm: str) -> list[tupl
         )
         pairs.append((int(b["meta"]["philox_block_offsets"][nm]), st))
     pairs.sort(key=lambda item: item[0])
+    if pairs[0][0] != 0:
+        raise ValueError(f"Shard {nm!r} must start at global block offset 0, got {pairs[0][0]}.")
+    for idx in range(len(pairs) - 1):
+        end_elem = pairs[idx][0] * bs + math.prod(pairs[idx][1]._shape)
+        next_elem = pairs[idx + 1][0] * bs
+        if end_elem != next_elem:
+            raise ValueError(
+                f"Shard {nm!r} gap/overlap between index {idx} and {idx + 1}: "
+                f"expected next elem offset {end_elem}, got {next_elem}."
+            )
     return pairs
 
 
@@ -261,21 +272,34 @@ def _build_rank_bundles(
     ]
 
 
+def _validate_elastic_dcp_bundles(src_bundles: list[dict[str, Any]]) -> tuple[int, list[str]]:
+    if not src_bundles:
+        raise ValueError("src_bundles must be non-empty.")
+    meta0 = src_bundles[0]["meta"]
+    expected_ws, expected_bs = int(meta0["world_size"]), int(meta0["block_size"])
+    expected_keys = sorted(src_bundles[0]["state4bit"].keys())
+    if len(src_bundles) != expected_ws:
+        raise ValueError(f"Incomplete/duplicate DCP bundles: got {len(src_bundles)}, expected world_size={expected_ws}.")
+    for idx, b in enumerate(src_bundles):
+        bm = b["meta"]
+        if int(bm["world_size"]) != expected_ws or int(bm["block_size"]) != expected_bs:
+            raise ValueError(f"DCP bundle {idx} metadata mismatch (world_size/block_size).")
+        if sorted(b["state4bit"].keys()) != expected_keys:
+            raise ValueError(f"DCP bundle {idx} state4bit keys mismatch.")
+    return expected_bs, expected_keys
+
+
 def reshard_elastic_dcp_bundles(
     src_bundles: list[dict[str, Any]],
     dst_world_size: int,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Reshard `N` rank bundles onto `dst_world_size` (`N -> N-k`) with zero block splits."""
-    if not src_bundles:
-        raise ValueError("src_bundles must be non-empty.")
     ws = int(dst_world_size)
     rank_st: list[dict[str, ZipSRState4Bit]] = [{} for _ in range(ws)]
     rank_off: list[dict[str, int]] = [{} for _ in range(ws)]
     philox_map: dict[str, list[int]] = {}
-    for nm in sorted(src_bundles[0]["state4bit"].keys()):
-        entries, philox_map[nm] = _reshard_named_entry(
-            src_bundles, nm, ws, int(src_bundles[0]["meta"]["block_size"])
-        )
+    for nm in _validate_elastic_dcp_bundles(src_bundles)[1]:
+        entries, philox_map[nm] = _reshard_named_entry(src_bundles, nm, ws, int(src_bundles[0]["meta"]["block_size"]))
         for r, (off, sh) in enumerate(entries):
             rank_st[r][nm], rank_off[r][nm] = sh, off
     return _build_rank_bundles(rank_st, rank_off, src_bundles[0], ws), philox_map

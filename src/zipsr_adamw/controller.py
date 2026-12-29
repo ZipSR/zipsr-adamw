@@ -391,7 +391,10 @@ class ZipsrEmb32StepController:
             self._final_step_touched_pids.clear()
             self.release_transient_grads(clear_native_grads=set_to_none)
         if nf_detected:
-            warnings.warn("ZipsrEmb32StepController(step_in_backward=True) detected non-finite gradient(s) during this step; affected parameter(s) were fused/skipped while earlier parameters in backward may have already stepped (half-model step skew). Lagged clip scale was held conservatively.", RuntimeWarning, stacklevel=2)
+            if self._sib_guard_mode() == "zdr2_rollback":
+                warnings.warn("ZipsrEmb32StepController(step_in_backward=True) detected non-finite gradient(s) during this step; ZDR2 atomic rollback restored pre-step weights and state.", RuntimeWarning, stacklevel=2)
+            else:
+                warnings.warn("ZipsrEmb32StepController(step_in_backward=True) detected non-finite gradient(s) during this step; affected parameter(s) were fused/skipped while earlier parameters in backward may have already stepped (half-model step skew). Lagged clip scale was held conservatively.", RuntimeWarning, stacklevel=2)
         self._finalize_sib_plugins_and_monitor(nf_detected, nf_cnt)
         out: dict[str, Any] = {"step_in_backward": True, "grad_norm": None, "flushed_params": flushed, "nonfinite_detected": nf_detected}
         if self.lagged_global_clip:

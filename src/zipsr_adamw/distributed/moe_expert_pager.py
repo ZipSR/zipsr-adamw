@@ -177,6 +177,16 @@ def _mount_layers(
     return layers, hw_map
 
 
+def _record_compute_stream(tensors: Any, dev: torch.device, cmp_s: Any) -> None:
+    if dev.type not in ("cuda", "xpu") or cmp_s is None:
+        return
+    for t in tensors:
+        t_dev = getattr(t, "device", None)
+        rec_fn = getattr(t, "record_stream", None)
+        if t_dev is not None and t_dev.type in ("cuda", "xpu") and callable(rec_fn):
+            rec_fn(cmp_s)
+
+
 class MoeExpertPager:
     """Split-Pass async dual-stream MoE expert pager with exact backward prefetch."""
 
@@ -278,7 +288,9 @@ class MoeExpertPager:
         staged, ev = h2d_tok
         ls = self.layers[layer_idx]
         fence = self.fences[layer_idx % 2]
-        sync_stream_wait(dev, current_device_stream(dev), ev)
+        cmp_s = current_device_stream(dev)
+        sync_stream_wait(dev, cmp_s, ev)
+        _record_compute_stream(staged.values(), dev, cmp_s)
         fence.transition_to_compute(layer_idx)
         if self._window_active and self.reuse_in_accum:
             for e in miss_ids:
@@ -323,8 +335,9 @@ class MoeExpertPager:
     def fetch_for_backward(self, layer_idx: int, active: list[int], dev: torch.device) -> dict[int, torch.Tensor]:
         ls = self.layers[layer_idx]
         ev = ls.pop("prefetch_event", None)
+        cmp_s = current_device_stream(dev)
         if ev is not None:
-            sync_stream_wait(dev, current_device_stream(dev), ev)
+            sync_stream_wait(dev, cmp_s, ev)
         out: dict[int, torch.Tensor] = {}
         missed = False
         for e in active:
@@ -336,7 +349,8 @@ class MoeExpertPager:
                 out[e] = self._copy_h2d_one(ls, e, dev, self._h2d_stream)
                 missed = True
         if missed and (m_ev := self._record_h2d_event(dev)) is not None:
-            sync_stream_wait(dev, current_device_stream(dev), m_ev)
+            sync_stream_wait(dev, cmp_s, m_ev)
+        _record_compute_stream(out.values(), dev, cmp_s)
         return out
 
     def commit_backward_grads(self, layer_idx: int, grad_map: dict[int, torch.Tensor]) -> None:
@@ -445,7 +459,16 @@ class MoeExpertPager:
 
     def _flush_one_lazy_expert(self, ls: dict[str, Any], e_id: int, fac: float) -> None:
         if fac != 1.0:
-            apply_lazy_wd_to_row(ls["store"].read_expert(e_id), fac)
+            host_row = ls["store"].read_expert(e_id)
+            apply_lazy_wd_to_row(host_row, fac)
+            if e_id in ls["hot_pool"]:
+                hot_t = ls["hot_pool"][e_id]
+                hot_t.copy_(host_row.to(device=hot_t.device, dtype=hot_t.dtype))
+            p = ls.get("param")
+            if p is not None:
+                p_loc = unwrap_local(p)
+                if p_loc.ndim >= 1 and 0 <= e_id < p_loc.shape[0]:
+                    p_loc.data[e_id].copy_(host_row.to(device=p_loc.device, dtype=p_loc.dtype))
             if self._asm_invalidate_cb is not None:
                 self._asm_invalidate_cb(ls["name"], e_id)
 

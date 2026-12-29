@@ -35,24 +35,46 @@ def _u64_to_i64(val: int) -> int:
 
 
 def _broadcast_param_inplace(p: torch.Tensor, *, src_rank: int, group: Any) -> None:
+    grp_ranks = dist.get_process_group_ranks(group) if group is not None else None
+    global_src = int(src_rank)
+    if grp_ranks and global_src not in grp_ranks:
+        if not (0 <= global_src < len(grp_ranks)):
+            raise ValueError(f"src_rank={src_rank} out of bounds for group ranks {grp_ranks}")
+        global_src = int(grp_ranks[global_src])
     loc = unwrap_local(p)
     if isinstance(loc, ZipSRState4Bit):
-        dist.broadcast(loc.codes, src=src_rank, group=group)
-        dist.broadcast(loc.scale, src=src_rank, group=group)
+        dist.broadcast(loc.codes, src=global_src, group=group)
+        dist.broadcast(loc.scale, src=global_src, group=group)
         return
-    dist.broadcast(loc.data, src=src_rank, group=group)
+    dist.broadcast(loc.data, src=global_src, group=group)
+
+
+def _resolve_hash_gather_device(tensors: list[torch.Tensor], backend: str) -> torch.device:
+    if "nccl" in backend.lower():
+        cuda_dev = next((unwrap_local(t).device for t in tensors if unwrap_local(t).device.type == "cuda"), None)
+        return cuda_dev if cuda_dev is not None else torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
 
 
 def _gather_hash_matrix(tensors: list[torch.Tensor], ws: int, group: Any) -> list[torch.Tensor]:
-    local_h = torch.tensor([_u64_to_i64(compute_tensor_bit_hash_u64(t)) for t in tensors], dtype=torch.int64)
+    if not tensors:
+        return []
+    try:
+        backend = str(dist.get_backend(group)).lower()
+    except Exception:
+        backend = ""
+    dev = _resolve_hash_gather_device(tensors, backend)
+    local_h = torch.tensor([_u64_to_i64(compute_tensor_bit_hash_u64(t)) for t in tensors], dtype=torch.int64, device=dev)
     gathered = [torch.zeros_like(local_h) for _ in range(ws)]
     dist.all_gather(gathered, local_h, group=group)
-    return gathered
+    return [g.cpu() for g in gathered] if dev.type != "cpu" else gathered
 
 
 def _find_drifted(
     named: list[tuple[str, torch.Tensor]], ws: int, group: Any
 ) -> list[tuple[str, torch.Tensor]]:
+    if not named:
+        return []
     gathered = _gather_hash_matrix([p for _n, p in named], ws, group)
     return [(nm, p) for i, (nm, p) in enumerate(named) if len({int(g[i].item()) for g in gathered}) > 1]
 

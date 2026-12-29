@@ -161,6 +161,29 @@ def _compute_static_ledger(
     return w_total, s_total, bd, per_entry
 
 
+def _clamp_budget_bytes(budget_gb: float, total_memory_bytes: int | float) -> float:
+    phys_gib = float(total_memory_bytes) / _GIB
+    return min(float(budget_gb), phys_gib) if phys_gib > 0.0 else float(budget_gb)
+
+
+def _cap_budget_to_physical_vram(model_or_spec: Any, budget_gb: float | None) -> float | None:
+    if budget_gb is None:
+        return None
+    eff = float(budget_gb)
+    if not isinstance(model_or_spec, nn.Module):
+        return eff
+    dev = next((t.device for t in (*model_or_spec.parameters(), *model_or_spec.buffers()) if t.device.type in ("cuda", "xpu")), None)
+    if dev is None:
+        return eff
+    props = getattr(torch.xpu if dev.type == "xpu" else torch.cuda, "get_device_properties", None)
+    if not callable(props):
+        return eff
+    try:
+        return _clamp_budget_bytes(eff, props(dev).total_memory)
+    except Exception:
+        return eff
+
+
 def _estimate_dynamic_bytes(
     spec: ModelMemorySpec,
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
@@ -169,10 +192,11 @@ def _estimate_dynamic_bytes(
     seq_len: int,
     gradient_checkpointing: bool,
     step_in_backward: bool,
+    grad_accum: int = 1,
     chunk_tokens: int = 512,
     vocab_tile: int = 4096,
 ) -> int:
-    grad_b = max((wb for ent, wb, _ in per_entry if ent.requires_grad), default=0) if step_in_backward else sum(wb for ent, wb, _ in per_entry if ent.requires_grad)
+    grad_b = max((wb for ent, wb, _ in per_entry if ent.requires_grad), default=0) if (step_in_backward and int(grad_accum) == 1) else sum(wb for ent, wb, _ in per_entry if ent.requires_grad)
     toks = max(1, int(batch_size) * int(seq_len))
     h = max(1, spec.hidden_size)
     nl = max(1, spec.num_layers)
@@ -218,24 +242,38 @@ def _solve_moe_hot_slots(
     return True, max(0, k_hot), host_all_moe
 
 
+def _layer_pager_footprint(
+    spec: ModelMemorySpec,
+    per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
+    persist_grads: bool,
+) -> tuple[int, int, int]:
+    n_l = max(1, spec.num_layers)
+    stage_b, res_b, non_layer_b = [0] * n_l, [0] * n_l, 0
+    for ent, wb, sb in per_entry:
+        res_entry_b = ((2 * wb if ent.requires_grad else wb) + sb) if persist_grads else (wb + sb)
+        if ent.layer_idx is not None and 0 <= ent.layer_idx < n_l:
+            stage_b[ent.layer_idx] += wb + sb
+            res_b[ent.layer_idx] += res_entry_b
+        else:
+            non_layer_b += res_entry_b
+    return non_layer_b, max(stage_b, default=0), max(1, sum(res_b) // n_l)
+
+
 def _try_layer_pager_tier(
     spec: ModelMemorySpec,
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
     usable_vram: int,
     dyn_lean: int,
+    *,
+    step_in_backward: bool = True,
+    grad_accum: int = 1,
 ) -> tuple[str, dict[str, Any], int, str]:
-    layer_b = [0] * max(1, spec.num_layers)
-    non_layer_b = 0
-    for ent, wb, sb in per_entry:
-        if ent.layer_idx is not None and 0 <= ent.layer_idx < len(layer_b):
-            layer_b[ent.layer_idx] += wb + sb
-        else:
-            non_layer_b += wb + sb
-    base_lp = non_layer_b + dyn_lean + 2 * max(layer_b, default=0)
+    persist_grads = (int(grad_accum) > 1) or (not bool(step_in_backward))
+    non_layer_b, max_stage_b, avg_lb = _layer_pager_footprint(spec, per_entry, persist_grads)
+    base_lp = non_layer_b + dyn_lean + 2 * max_stage_b
     if spec.num_layers > 0 and base_lp <= usable_vram:
-        avg_lb = max(1, sum(layer_b) // max(1, len(layer_b)))
         res_cnt = min(spec.num_layers - 1, max(0, (usable_vram - base_lp) // avg_lb))
-        return "layer_pager", {"resident_layer_count": int(res_cnt), "gradient_checkpointing": True, "step_in_backward": True, "activation_offload": True}, 0, f"fits_layer_pager(resident_layers={res_cnt})"
+        return "layer_pager", {"resident_layer_count": int(res_cnt), "gradient_checkpointing": True, "step_in_backward": (not persist_grads), "activation_offload": True}, 0, f"fits_layer_pager(resident_layers={res_cnt})"
     return "infeasible", {}, max(1, base_lp - usable_vram), "OOM_HOST_OR_VRAM_FAIL_CLOSED"
 
 
@@ -252,21 +290,22 @@ def _select_tier(
     seq_len: int,
     gradient_checkpointing: bool,
     step_in_backward: bool,
+    grad_accum: int = 1,
 ) -> tuple[str, dict[str, Any], int, str]:
     if usable_vram is None:
         return "resident", {}, 0, "unbounded_vram"
-    dyn_res = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=gradient_checkpointing, step_in_backward=step_in_backward)
+    dyn_res = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=gradient_checkpointing, step_in_backward=step_in_backward, grad_accum=grad_accum)
     if static_w + static_s + dyn_res <= usable_vram:
         return "resident", {}, 0, "fits_resident"
     if spec.vocab_size >= 32768 and static_w + static_s_rowv + dyn_res <= usable_vram:
         return "resident_emb_rowv", {"emb_state_mode": "row_v_int8_m"}, 0, "fits_with_emb_rowv"
-    dyn_lean = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=True, step_in_backward=True)
+    dyn_lean = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=True, step_in_backward=True, grad_accum=1)
     ok_moe, k_hot, host_moe = _solve_moe_hot_slots(per_entry, usable_vram, usable_host, dyn_lean)
     if ok_moe:
         return "moe_expert_pager", {"hot_expert_slots_per_layer": k_hot, "gradient_checkpointing": True, "step_in_backward": True}, 0, f"fits_moe_expert_pager(k_hot={k_hot},host_moe={host_moe})"
     if usable_host is not None and (static_w + static_s) > usable_host:
         return "infeasible", {}, max(1, (static_w + static_s + dyn_lean) - usable_vram), "OOM_HOST_OR_VRAM_FAIL_CLOSED"
-    return _try_layer_pager_tier(spec, per_entry, usable_vram, dyn_lean)
+    return _try_layer_pager_tier(spec, per_entry, usable_vram, dyn_lean, step_in_backward=step_in_backward, grad_accum=grad_accum)
 
 
 def _resolve_host_limit(host_ram_budget_gb: float | None, check_host_ram: bool) -> int | None:
@@ -329,6 +368,7 @@ def plan_memory(
     seq_len: int = 512,
     gradient_checkpointing: bool = False,
     step_in_backward: bool = False,
+    grad_accum: int = 1,
     min_numel: int = ADAMW4BIT_MIN_NUMEL,
     expert_chunked_3d: bool = False,
     muon_momentum_mode: str = "int8_block128",
@@ -352,9 +392,10 @@ def plan_memory(
         "use_normuon": bool(use_normuon), "normuon_dtype": normuon_dtype,
         "dion_rank": dion_rank, "dion_rank_fraction": float(dion_rank_fraction),
     }
-    u_vram = None if vram_budget_gb is None else max(0, int(float(vram_budget_gb) * _GIB * (1.0 - float(vram_reserve_fraction))))
+    eff_budget_gb = _cap_budget_to_physical_vram(model_or_spec, vram_budget_gb)
+    u_vram = None if eff_budget_gb is None else max(0, int(eff_budget_gb * _GIB * (1.0 - float(vram_reserve_fraction))))
     u_host = _resolve_host_limit(host_ram_budget_gb, check_host_ram)
-    dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward}
+    dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward, "grad_accum": max(1, int(grad_accum))}
     return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "host": u_host, "dyn": dyn_cfg, "ortho_bucket": int(max_ortho_bucket_bytes)})
 
 

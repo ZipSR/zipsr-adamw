@@ -224,7 +224,7 @@ def _check_sib_guard(ctrl: Any, optimizer: Any, allow_sib: bool, guard: Any) -> 
             "NonFiniteGradGuard(step_in_backward_mode='per_tensor') cannot be combined with "
             "torch.amp.GradScaler (requires global unscale)."
         )
-    if guard is not None and not getattr(guard, "_warned_sib_per_tensor", False):
+    if guard is not None and getattr(guard, "step_in_backward_mode", None) == "per_tensor" and not getattr(guard, "_warned_sib_per_tensor", False):
         guard._warned_sib_per_tensor = True
         warnings.warn(
             "NonFiniteGradGuard(step_in_backward_mode='per_tensor'): without ZDR2, in-place "

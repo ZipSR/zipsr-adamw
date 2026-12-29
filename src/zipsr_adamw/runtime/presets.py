@@ -462,10 +462,10 @@ def _model_param_split_counts(model: nn.Module, vocab_threshold: int = 32768) ->
         is_v = id(p) in emb_ids or (p.ndim == 2 and int(p.shape[0]) >= vocab_threshold and any(k in name.lower() for k in ("embed", "lm_head", "wte")))
         n_emb, n_trunk = (n_emb + int(p.numel()), n_trunk) if is_v else (n_emb, n_trunk + int(p.numel()))
     return n_trunk, n_emb, n_emb > 0
-def _select_resident_layers(model: nn.Module, eff_budget_gb: float, mode: str, n_trunk: int, n_emb: int, use_emb_rowv: bool) -> int | None:
+def _select_resident_layers(model: nn.Module, eff_budget_gb: float, mode: str, n_trunk: int, n_emb: int, use_emb_rowv: bool, grad_accum: int = 1) -> int | None:
     from ..distributed.layer_pager_hooks import _discover_transformer_layers
-    bpp = _estimate_bytes_per_param(mode)
-    emb_bpp = 3.03 if use_emb_rowv else 14.0
+    bpp = _estimate_bytes_per_param(mode) + (2.0 if int(grad_accum) > 1 else 0.0)
+    emb_bpp = (3.03 + (2.0 if int(grad_accum) > 1 else 0.0)) if use_emb_rowv else (14.0 + (4.0 if int(grad_accum) > 1 else 0.0))
     m_base = (n_trunk * bpp + n_emb * emb_bpp) / float(1024**3)
     m_avail = eff_budget_gb - max(2.5, 0.22 * eff_budget_gb)
     if m_base <= m_avail:
@@ -524,7 +524,7 @@ def _apply_vram_budget_defaults(
     if anchor_decay is None and anchor_kwargs is None:
         anchor_decay = 0.01
         anchor_kwargs = {"anchor_decay": 0.01, "pull_every": 16, "storage_dtype": ("nf4_block128" if eff_budget_gb <= 24.0 else "bf16")}
-    res_cnt = _select_resident_layers(model, eff_budget_gb, str(eff_kw["mode"]), n_trunk, n_emb, str(eff_kw.get("emb_state_mode", "row_v_int8_m")) == "row_v_int8_m")
+    res_cnt = _select_resident_layers(model, eff_budget_gb, str(eff_kw["mode"]), n_trunk, n_emb, str(eff_kw.get("emb_state_mode", "row_v_int8_m")) == "row_v_int8_m", grad_accum=max(1, int(eff_kw.get("grad_accum", 1))))
     m_base = (n_trunk * _estimate_bytes_per_param(str(eff_kw["mode"])) + n_emb * 3.03) / float(1024**3)
     return anchor_decay, anchor_kwargs, res_cnt, (eff_gc or eff_budget_gb <= 24.0 or m_base > 0.65 * eff_budget_gb), (eff_offload or eff_budget_gb <= 16.0 or (res_cnt is not None and eff_budget_gb <= 24.0)), True
 def _consume_auto_plan(
@@ -536,13 +536,14 @@ def _consume_auto_plan(
     if not auto_plan:
         return None, None, eff_gc, eff_offload, eff_sib
     from .memory_planner import plan_memory
+    ga = max(1, int(eff_kw.get("grad_accum", 1)))
     mp = plan_memory(
         model, optimizer=str(p_kw.get("plan_optimizer", "zipsr_adamw")),
         mode=str(eff_kw.get("mode", PRESET_CONFIGS[resolve_domain_preset(preset)].get("mode", "bf16_sr_noeco"))),
         emb_state_mode=str(eff_kw.get("emb_state_mode", "4bit")), vram_budget_gb=eff_budget_gb,
         host_ram_budget_gb=p_kw.get("plan_host_ram_budget_gb"), vram_reserve_fraction=float(p_kw.get("plan_vram_reserve_fraction", 0.12)),
         batch_size=int(p_kw.get("plan_batch_size", 1)), seq_len=int(p_kw.get("plan_seq_len", 512)),
-        gradient_checkpointing=eff_gc, step_in_backward=eff_sib,
+        gradient_checkpointing=eff_gc, step_in_backward=(eff_sib and ga == 1), grad_accum=ga,
         promote_embeddings=bool(eff_kw.get("promote_embeddings", True) and eff_kw.get("promote_dtypes", True)),
     )
     if mp.recommended_tier == "infeasible":
@@ -551,7 +552,7 @@ def _consume_auto_plan(
         eff_kw.setdefault("emb_state_mode", "row_v_int8_m")
         return mp, None, eff_gc, eff_offload, eff_sib
     if mp.recommended_tier == "layer_pager":
-        return mp, mp.recommended_kwargs.get("resident_layer_count"), True, True, True
+        return mp, mp.recommended_kwargs.get("resident_layer_count"), True, True, bool(mp.recommended_kwargs.get("step_in_backward", True))
     return mp, None, eff_gc, eff_offload, eff_sib
 
 
@@ -572,8 +573,11 @@ def enable_fast_full_ft(
         raise ValueError(f"anchor_decay must be >= 0.0, got {anchor_decay}")
     if vram_budget_gb is not None and consumer_vram_gb is not None and float(vram_budget_gb) != float(consumer_vram_gb):
         raise ValueError(f"Conflicting vram_budget_gb={vram_budget_gb} vs consumer_vram_gb={consumer_vram_gb}.")
-    eff_budget_gb = float(vram_budget_gb) if vram_budget_gb is not None else (float(consumer_vram_gb) if consumer_vram_gb is not None else None)
+    from .memory_planner import _cap_budget_to_physical_vram
+    eff_budget_gb = _cap_budget_to_physical_vram(model, float(vram_budget_gb) if vram_budget_gb is not None else (float(consumer_vram_gb) if consumer_vram_gb is not None else None))
     eff_kw, res_cnt = dict(kwargs), None
+    if eff_budget_gb is not None and eff_budget_gb <= 16.0:
+        eff_kw.setdefault("use_transient_fp32_grad", False)
     n_trunk, n_emb, has_large_v = _model_param_split_counts(model)
     if auto_emb_rowv and has_large_v and "emb_state_mode" not in eff_kw:
         eff_kw["emb_state_mode"] = "row_v_int8_m"
@@ -582,6 +586,8 @@ def enable_fast_full_ft(
     if vram_budget_gb is not None and mem_plan is None:
         assert eff_budget_gb is not None
         anchor_decay, anchor_kwargs, res_cnt, eff_gc, eff_offload, eff_sib = _apply_vram_budget_defaults(model, eff_budget_gb, eff_kw, anchor_decay, anchor_kwargs, eff_gc, eff_offload, n_trunk, n_emb)
+    elif eff_budget_gb is not None and mem_plan is not None and anchor_decay is None and anchor_kwargs is None:
+        anchor_decay, anchor_kwargs = 0.01, {"anchor_decay": 0.01, "pull_every": 16, "storage_dtype": ("nf4_block128" if eff_budget_gb <= 24.0 else "bf16")}
     if eff_gc:
         _enable_grad_checkpointing(model)
     anc_cfg = _resolve_ft_anchor_ema(PRESET_CONFIGS[resolve_domain_preset(preset)], anchor_decay, anchor_kwargs, use_ema, ema_kwargs)

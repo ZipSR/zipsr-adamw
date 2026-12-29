@@ -198,9 +198,11 @@ def finalize_sib_plugins_and_monitor(ctrl: Any, nf_detected: bool, nf_cnt: int) 
     from ..core.runtime_hooks import StepContext, begin_opt_monitor, finish_opt_monitor
 
     base_opt = getattr(ctrl.optimizer, "base_optimizer", ctrl.optimizer)
-    for obj in (ctrl.optimizer, *((base_opt,) if base_opt is not ctrl.optimizer else ())):
-        if hasattr(obj, "_global_step"):
-            obj._global_step = int(getattr(obj, "_global_step", 0)) + 1
+    zdr2_skipped = bool(nf_detected and ctrl._sib_guard_mode() == "zdr2_rollback")
+    if not zdr2_skipped:
+        for obj in (ctrl.optimizer, *((base_opt,) if base_opt is not ctrl.optimizer else ())):
+            if hasattr(obj, "_global_step"):
+                obj._global_step = int(getattr(obj, "_global_step", 0)) + 1
     mon = (
         ctrl.monitor
         if ctrl.monitor is not None
@@ -214,7 +216,7 @@ def finalize_sib_plugins_and_monitor(ctrl: Any, nf_detected: bool, nf_cnt: int) 
             s_ctx = StepContext(
                 step=int(getattr(base_opt, "_global_step", 0)),
                 has_nonfinite=nf_detected,
-                metadata={"step_in_backward": True, "nonfinite_tensor_count": nf_cnt},
+                metadata={"step_in_backward": True, "nonfinite_tensor_count": nf_cnt, "zdr2_step_skipped": zdr2_skipped},
             )
             for plugin in list(plugins.values()):
                 plugin.on_step_post(base_opt, s_ctx)
