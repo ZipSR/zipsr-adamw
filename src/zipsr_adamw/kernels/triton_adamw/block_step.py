@@ -252,11 +252,12 @@ def _zipsr_adamw_block_step_device(
             tl.store(p_blk + offs_128, w_new_out, mask=mask_128)
         else:
             tl.store(p_blk + offs_128, w_new_out)
-    if HAS_DIRTY_BITMAP and _any_dirty:
-        _bm_word_idx = blk_id_64 >> 5
-        _bm_bit_mask = tl.full((), 1, dtype=tl.uint32) << (blk_id_64 & 31).to(tl.uint32)
-        _bm_ptr = tl.load(delta_desc_ptr + 5).to(tl.pointer_type(tl.uint32)) if USE_DELTA_DESC else dirty_bitmap_ptr  # fmt: skip
-        tl.atomic_or(_bm_ptr + _bm_word_idx, _bm_bit_mask)
+    if HAS_DIRTY_BITMAP:
+        if _any_dirty:
+            _bm_word_idx = blk_id_64 >> 5
+            _bm_bit_mask = tl.full((), 1, dtype=tl.uint32) << (blk_id_64 & 31).to(tl.uint32)
+            _bm_ptr = tl.load(delta_desc_ptr + 5).to(tl.pointer_type(tl.uint32)) if USE_DELTA_DESC else dirty_bitmap_ptr  # fmt: skip
+            tl.atomic_or(_bm_ptr + _bm_word_idx, _bm_bit_mask)
     mon_flip_add = 0.0
     if EPILOGUE == 3:
         _mon_flip = _dirty_b.to(tl.float32) * valid_f if HAS_MASK else _dirty_b.to(tl.float32)
