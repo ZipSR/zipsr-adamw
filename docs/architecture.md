@@ -1,61 +1,70 @@
-# ZipSR-AdamW Architecture & Implementation Notes
+# ZipSR-AdamW v0.3.0 Architecture & Layer Specification
 
-This document holds the detailed design summary, optional feature snippets, and known limitations relocated from the top-level `README.md`.
+This document describes the modular 6-layer architecture, numerical formats, distributed protocols, and governance invariants of `zipsr-adamw` `v0.3.0` (frozen baseline commit `12f13fb0df66`).
 
-## Optimizer State Modes & Footprint
+## 6-Layer Unidirectional AST DAG
 
-- **`bf16_sr_noeco` (default)**: `2.0 B/p` BF16 weights (stochastic rounding) + `1.0625 B/p` 4-bit state (`0.5` packed `m` + `0.5` packed `v` + `0.0625` FP32 block-128 scales) = **`3.0625 B/p`** persistent on large 2D BF16 matrices (`~3.70 B/p` GPT-2 124M, `~3.15 B/p` 3.48B LLMs with `emb_state_fp32=False`).
-- **`bf16_rtn_eco050`**: `3.0625 B/p` (RTN weights + bounded error feedback into `m`, default `eco_ef_cap=0.15`).
-- **`bf16_int8_kahan`**: `4.0625 B/p` (adds `1.0 B/p` signed INT8 sub-ULP Kahan residual).
-- **`fp32_master`**: `5.0625 B/p` (FP32 parameters + 4-bit state).
-- `build_zipsr_adamw(..., cast_2d_to_bf16=True)` casts quantized 2D+ FP32 weights to BF16 when `mode != "fp32_master"`. Calling `ZipSRAdamW` directly on FP32 parameters preserves 23-bit mantissa precision (`WEIGHT_MODE_FP32_MASTER`). 1D parameters, tensors with `numel < 4096`, and tensors not divisible by `128` fall back to FP32 state.
+Enforced automatically by `tests/cpu/contracts/test_ast_layer_boundaries.py` with **zero upward dependencies**:
 
-## Cross-Platform Triton v3 Core & Shells
+| Layer | Package / Top-Level Files | Allowed Dependencies | Files | LOC | Key `v0.3.0` Modules |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| **Layer 0 · `core`** | `core/`, `grouping.py`, `quant.py` | `core` | `17` | `6,688` | `config.py`, `schema.py`, `primitives.py`, `state_subclass.py`, `state_ops.py`, `step_cpu.py`, `step_moe_cpu.py`, `moe_lazy_decay.py`, **`warm_tail.py`** |
+| **Layer 1 · `kernels`** | `kernels/`, `optim.py` | `core`, `kernels` | `25` | `8,302` | **`optim_step.py`**, **`triton_adamw/{quant_helpers,block_step,tile2d_step}.py`**, `shells.py`, `shell_helpers.py`, `emb_rowv.py`, `epilogue_fp8.py`, `epilogue_delta_ema.py`, `epilogues/target_ema.py`, `mt_dispatch/mt_flush.py`, `triton_moe3d.py`, **`nv_noftz_math.py`**, **`rocm_launch.py`**, `plugin_api.py` |
+| **Layer 2 · `losses` / `sync`** | `losses/`, `sync/` | `core`, `kernels` (+ self) | `3` / `16` | `1,023` / `6,083` | `chunked_ce.py`, `bridges.py`, `bridges_buckets.py`, `ring.py`, `ring_slice_table.py`, `delta_artifact.py`, `delta_math.py`, `dirty_requant.py`, `signed_delta_coalesce.py`, `expert_slot_guard.py`, **`zdr_guards.py`** |
+| **Layer 3 · `runtime` / `distributed`** | `runtime/`, `distributed/`, `anchor.py`, `controller.py`, `monitor.py` | `core`, `kernels`, `losses`, `sync`, `runtime` | `31` | `11,788` | `builder.py`, `presets.py`, `memory_planner.py`, `grad_pipeline.py`, `host_dma.py`, `host_dma_arena.py`, `controller_lagged.py`, **`activation_offload.py`**, **`telemetry/{metrics_schema,sinks,hooks}.py`**, `ema/`, **`dcp_block128.py`**, **`hsdp_resync.py`**, `layer_pager{,_hooks}.py`, `moe_expert_pager{,_hooks}.py` |
+| **Layer 4 · `integrations`** | `integrations/` | Layers `0–4` | `18` | `6,115` | `muon.py`, `muon_asm.py`, `muon_ortho.py`, `muon_int8_triton.py`, **`muon_graph_ops.py`**, `dion.py`, `dion_helpers.py`, `dion_asm.py`, `dion_ops.py`, **`split_mxfp8.py`**, **`megatron_bridge.py`**, **`moe_grouped.py`**, **`te_v3.py`**, `rlvr.py`, `lerobot.py`, `trainers.py` |
+| **Layer 5 · `cli`** | `cli/` | Layers `0–5` | `5` | `1,400` | `convert.py`, `convert_io.py`, `export_delta.py`, `plan_memory.py` |
 
-- Single canonical `@triton.jit` block-128 device core (`core/kernels/step_device.py::_zipsr_adamw_block_step_device`) called by 4 shells (`Single`, `MultiTensor`, `MoE3D`, `MXFP8Dual`) in `core/kernels/shells.py`.
-- Full 64-bit pointer offset indexing (`int64`) avoiding signed 32-bit overflow above `2^31` elements.
-- 64-bit deterministic Philox-4x32 keys + 64-bit byte offsets + device-resident `step` counter (`ctr2`, `ctr3`) for unbiased `capturable=True` CUDA/HIP Graph replay.
-- `EPILOGUE_DIRTY_XOR_DELTA = 4`: supported in `Single` and `MultiTensor` shells (BF16 modes `1/2/3`, `m_codebook="nf4"`, contiguous static `MultiTensorDeltaBuffers` slab, zero `W_old` reads). `MoE3D` stays fail-closed to protect 3D `int32` indexing and VGPR pressure.
-- `torch.library.triton_op` + `wrap_triton` registration (`zipsr_adamw::step_single`, `step_single_captured`, `step_moe3d_captured`), with fallback to `custom_op` (PyTorch `2.4`) or eager.
-- Default hyperparameters unchanged: `num_warps=1`, `DEFAULT_PHILOX_ROUNDS=7`, `m_codebook="nf4"`, `storage_backend="posix"`.
+*Root package shim `__init__.py`: `1` file, `187` LOC (`116` total Python files under `src/zipsr_adamw/`).*
 
-## Plugin ABI (`kernel_backend` / `ZIPSR_KERNEL_BACKEND`)
+### Governance & Static-Budget Metrics (Integrated-Head `942e1c987f57`, `R3-P2-01/03` Closed)
 
-- Resolved once in `ZipSRAdamW.__init__` (opt-in only: unset `ZIPSR_KERNEL_BACKEND` never scans/loads `entry_points`): **P1** explicit `ZipSRKernelBackend` instance > **P2** explicit string (`"auto"`, `"triton"`, `"none"`, plugin name; unknown explicit string raises `LookupError`) > **P3** explicit `ZIPSR_KERNEL_BACKEND` env var (`use_triton=False` disables `"auto"` plugin discovery; `"none"` disables Triton across all paths). First external selection logs backend name and distribution once.
-- Zero-overhead bool short-circuit when built-in Triton is active.
-- External plugins (such as `@OloganAI`'s **`ologan-sleek>=0.2.3`** — skipping yanked `0.2.2`, never unrelated PyPI `sleek==0.0.1`) receive 0-D device scalars (`lr_t, inv_bc1_t, inv_bc2_t, step_pre_t`, 0-based pre-step). `adapt_kw_multitensor_backend()` bridges kw-unpacked `prepare_multi(m_qs=...)` plugins with scalar `wd`/`seed_u64` and missing `min_mt` (default `1`).
+- **`core_non_kernels_loc`:** `7,223` (hard ceiling `< 8,000`) — `core/` + `grouping.py` + `quant.py` + `optim.py`, excluding `kernels/`.
+- **`core_total_loc`:** `15,030` (hard ceiling `<= 16,000`) — Layer 0 + Layer 1 total (`Δcore = (0, 0)` across `v0.3.0-miles` and `R3-P2-01/03`).
+- **`a2o-checkpatch` ratchet:** `198` total soft warnings (`A2O-W01=0`, `A2O-W02=25`, `A2O-W03=173`, **`A2O-E* = 0`**).
+- **CI/Formal gates (`942e1c987f57`):** `pytest tests/cpu/` `572 passed, 63 skipped`, `mypy 2.5.0` `0/165` source files, `verify_triton_formal.py` `12/12 PASS` (IEEE `div_rn` `v_rcp_f32` macro-block guard `R3-P2-03`), `verify_tla_trace_refinement.py` `3/3 PASS` (`AsyncDeltaSync.tla`, `AsyncDCP.tla`, `ZeRO3ZipSR.tla`), `safetensors_stream.py` offset/empty-tensor guards (`R3-P2-01`).
+- **Public ABI (`docs/PUBLIC_ABI.json`):** `18` curated top-level `__all__` exports, `0-Diff` compatibility lock (`[project.dependencies] == ["torch>=2.4"]`).
+- **`v0.3.0-miles` RL plugin (`integrations/miles/`, `54afad4bc686`, `Δcore = 0`):** PEP 562 lazy exports (`config_and_guards.py`, `optimizer_plugin.py`, `rdma_delta_bridge.py`), `EPILOGUE=4` `DeltaBuffers` overflow fail-closed (`AnchorFullSyncRequired`), `Split-MXFP8` RDMA bridge, and `TOP_INCOMPATIBLE` guard; projected `+35.7–40.8 GiB/GPU` KV-cache savings remains **`ESTIMATE_PENDING_SILICON`**.
+- **Placement invariants:** `runtime/telemetry/` sits in Layer 3 (because `monitor.py` depends on `runtime.host_dma`); `kernels/optim_step.py` sits in Layer 1 (keeping `core/` free of kernel imports).
 
-## Memory-Efficient Loss & Grouping
+## Optimizer State Formats & Memory Footprint
 
-- `zipsr_adamw.losses.chunked_linear_cross_entropy`: zero `.item()` syncs, zero boolean indexing, analytical softmax/softcap/z-loss backward via in-place `addmm_` (`0` Dynamo graph breaks).
-- Dot-separated segment matching for `DEFAULT_EXEMPT_CAUTIOUS_PATTERNS` (`lm_head`, embeddings, `router`, `mlp.gate`, `gate`), keeping MoE `mlp.gate` exempt while masking dense SwiGLU `mlp.gate_proj`.
-- Custom data-only architecture profiles:
-  ```python
-  from zipsr_adamw import ArchProfile, register_arch_profile
-  register_arch_profile(ArchProfile(name="my_arch", modality_fp32_tokens=("sensor_proj",)))
-  ```
+| Mode / Family | Weight Format | State Format | Persistent 2D `B/p` | Notes |
+| :--- | :--- | :--- | ---: | :--- |
+| **`bf16_sr_noeco`** (default) | BF16 + Philox-SR | `NF4` `m` + `Dyn4` `v` + FP32 block-128 scales | **`3.0625`** | Zero master weights |
+| **`bf16_rtn_eco050`** | BF16 RTN | `4-bit` `m/v` + bounded error feedback (`eco_ef_cap=0.15`) | **`3.0625`** | Zero master weights |
+| **`bf16_int8_kahan`** | BF16 + INT8 residual | `4-bit` `m/v` + FP32 scales + signed INT8 Kahan | **`4.0625`** | Sub-ULP residual tracking |
+| **`fp32_master`** | FP32 | `4-bit` `m/v` + FP32 scales | **`5.0625`** | Full 23-bit mantissa |
+| **`ZipSR-Muon` (`int8_block128`)** | BF16 + Philox-SR | Row-wise INT8 momentum + `UE8M0` scale | **`3.0078`** | Streaming buckets, `128 MiB` planner cap |
+| **`Split-MXFP8` (`integrations/split_mxfp8.py`)** | `E4M3` + `s4` residual | Shared `2D 32×32` `UE8M0` scale (`440.0` cap) | **`1.5000`** (weights) | Zero FP32 master & zero FP8 weight shadow |
 
-## Distributed & Storage Stack
+1D parameters, tensors with `numel < 4096`, and tensors not divisible by `128` automatically fall back to FP32 state. Embeddings can optionally use `emb_state_mode="row_v_int8_m"` (`1.032 B/p` optimizer state).
 
-- `ZipSRState4Bit` (`TorchAOBaseTensor` when `torchao` is loaded, else pure `torch.Tensor` subclass) with PyTorch `2.4` `_import_dtensor()` fallback and PyTorch `2.6+` `_StridedShard` recognition.
-- `AsyncZipSRCheckpointAdapter(..., storage_backend="posix" | "iouring_fdp", fdp_kwargs=...)`: double-buffered 4KB/64KB-aligned host slabs, isolated `gloo` `_ckpt_pg`, H2 step fence, strict pure-JSON `.metadata` (`schema="zipsr.fdp.dcp.v1"`, zero `pickle`), and strict 4-key Reader filtering.
-- Linux `aarch64` `io_uring`/FDP 3-tier safety: `O_DIRECT` fallback (`x86_64: 0x4000`, `aarch64: 0x10000`), `max(4096, SC_PAGESIZE)` buffer alignment (4096 B `O_DIRECT` file offset/length alignment), Tier 1 `liburing-ffi.so.2` (`LIBURING_2.4+`) → Tier 2 `libatomic.so.1` acquire/release → Tier 3 fail-closed `pwrite_odirect` → `pwrite_buffered`.
+## Triton v3 Core, Dual-Tier Non-FTZ Math & ROCm Launch Chunking
 
-## Optional Wrappers (`LayerPagedZipSR`, `MuonWithZipSRAux`)
+- **Single canonical device core:** `kernels/triton_adamw/block_step.py::_zipsr_adamw_block_step_device` (with `quant_helpers.py` and `tile2d_step.py`) backs all 4 shells (`Single`, `MultiTensor`, `MoE3D`, `MXFP8Dual`) in `kernels/shells.py`.
+- **Full 64-bit addressing & PRNG:** `int64` pointer offsets avoid signed 32-bit overflow above `2^31` elements. Global PRNG default stays `DEFAULT_PHILOX_ROUNDS=7`.
+- **Dual-tier non-FTZ CUDA math (`kernels/nv_noftz_math.py`):** Exposes `nv_div_rn`, `nv_sqrt_rn`, `nv_floor`, `nv_ceil` avoiding `.ftz`/`.approx` PTX modifiers (`0` `.ftz` across `36` `sm_86` PTX binaries and `0` `.approx`/`.ftz` across `18/18` `Tesla T4 sm_75` [`Triton 3.8.0`] PTX binaries, `0` spills, `Z3 formal_rc=0`, `4/4` planted-fault controls; `10/10` `tier1==tier2`, `5/5` vs `L4 sm_89`, `10/10` bitwise parity vs `ROCm gfx1101`).
+- **AMD MI300X launch planning (`kernels/rocm_launch.py`):** `max_ctas_per_rocm_launch`, `plan_cta_launch_chunks`, and `iter_rocm_cta_chunks` bound CTA grid launches on `gfx942`/`gfx95x` to eliminate `hipErrorInvalidValue` on large tensors.
+- **`CDNA3` (`MI300X gfx942`) default launch lock — `KEEP_CDNA3_DEFAULT_NW1_BPP4` (`Ruling #121`, `H2d`, `5cfc6cedb70b`):** `src/zipsr_adamw/kernels/backend.py:93` remains locked at `num_warps=1, blocks_per_program=4, blocks_per_program_mt=4, waves_per_eu=2` (`rdna34` untouched). In an isolated **pure-optimizer** `ZipSRAdamW (bf16_sr_noeco, emb_state_mode="4bit")` multi-tensor `opt.step()` sweep across `16` cells (`Std-7B` `55.77 GB/step`, `H2c-14B` `114.86 GB/step` × Eager/`HIPGraph` × `C0..C3`, `30` steps/cell = `480` steps, `0` non-finite, `0` VGPR/scratch spills across up to `66` compiled kernels, `HIPGraph` `host_sync_count=0`; strictly separated from E2E training step latency such as `H2c` `14.25B` `415.27 ms`, `HA-H2D-01`), `C0 (1,4)` wins `16/16` cells: **`1.52×–1.55×`** faster than `C3 (2,4)`, **`2.87×–3.01×`** faster than `C2 (4,4)`, and **`3.77×–3.91×`** faster than `C1 (4,1)`, sustaining `0.7349–0.7792 TB/s` (`13.87%–14.70%` of `MI300X` `5.3 TB/s` theoretical peak over `8.0625 B/2D-p` logical traffic, bounded by pointer-bucket binary search, Philox-7 PRNG, and `2/4` HSA chunk syncs, `HA-H2D-03`). Two-factor physical mechanism: (1) under `CDNA3` `wave64`, `BLOCK_SIZE=128` fills one wavefront at `2` elements/lane (`nw=1`), whereas `nw=2/4` leaves `50%–75%` of lanes idle and doubles binary-search overhead (`2.87×–3.01×` primary factor); (2) `bpp=1` inflates `14B` CTAs `4×` (`27,822,080 -> 111,288,320`) and HSA AQL launch chunks `3.5×` (`4 -> 14`; `7B`: `2 -> 7`), adding `1.27×–1.36×` (`3.77×–3.91×` total) and refuting small-grid `4096×4096` (`32,768` CTA) single-tensor extrapolation. *Memory & parity disclosure (`HA-H2D-02`, `HA-H2D-04`):* `H2d` `14B` reports `peak_allocated_gib=74.0465 / peak_reserved_gib=77.0898` (for true `14B` driver peak, cite `H2c` `80.0878 GiB`; `H2d` `bm_record.json`'s `3.9996 GiB` is a post-`empty_cache()` reading and excluded from `driver_peak_gib`). `H2d` Part B (`FAIL_NO_RAW_JSON`, container lacked `z3`) does **not** claim unwaived `10/10` on `MI300X`; `v0.3.0` retains `H2a r3` `9/10` `0-ULP` + `Ruling #115` conditional waiver (`C4` quantized `m_q_i8`/`m_scale_i8` `0-ULP`, FP32 `v_row 1-ULP / p 3-ULP`, `0` BF16 ULP; `36` files `0` VGPR spill / `0` HBM scratch, `3×2` on-chip `v_writelane` SGPR borrows) plus `2bd231517b94` CPU-only `wave64` reduction-tree unit test.
+- **Dirty/XOR delta epilogue (`EPILOGUE_DIRTY_XOR_DELTA = 4`):** Supported in `Single` and `MultiTensor` shells without `W_old` reads; `MoE3D` remains fail-closed to protect 3D indexing and VGPR pressure.
+- **`torch.library.triton_op` registration:** `zipsr_adamw::step_single`, `step_single_captured`, and `step_moe3d_captured` fall back cleanly to `custom_op` (PyTorch `2.4`) or eager execution.
 
-```python
-from zipsr_adamw import LayerPagedZipSR, MuonWithZipSRAux
+## Warm-Tail Escalation, Elastic DCP & HSDP Drift Self-Healing
 
-paged_opt = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=24.0, lr=1e-4, pin_memory=True)
+- **Warm-Tail Escalation (`core/warm_tail.py`):** `WarmTailEscalationLatch` monitors global `E[|Delta_w| / ULP_BF16]` via `reduce_global_ulp_snr()` with a one-way monotonic hysteresis latch (`min_consecutive_steps >= 16`) and spike circuit breaker (`max_loss_spike_nats`). Under `capturable=True`, escalation strictly uses preallocated buffers (`graph_policy="prealloc"`) or explicit invalidation — zero dynamic allocations inside CUDA/HIP Graphs. Under FSDP2/HSDP, trigger bits are reduced globally across ranks.
+- **Split-MXFP8 (`integrations/split_mxfp8.py`):** Stores persistent `2D 32×32` `E4M3` + `UE8M0` + signed `s4` residual (`1.5 B/p` total weights). Forward (`direction="fwd"`) and backward (`direction="bwd"`) derive lightweight `128×4` 5D swizzled `VEC32` scale views via `derive_vec32_swizzled_scales()` (`3.125%` metadata, `0 B` FP8 weight shadow), clamping at `440.0` to reject `0x7F` NaN encodings and padding tails to multiples of `128`. Runtime dispatch enforces a strict three-way compute-capability boundary (consistent with `NVIDIA-NeMo/Automodel #5543`, `a5f47f87d4ef`): `cc[0] == 10` (`sm_100`/`sm_103`: `tcgen05` / `TMEM` + SM10x MXFP8 grouped GEMM) vs `cc[0] == 12` (`sm_120`: dense `mma.sync` / `cuBLASLt VEC32_UE8M0` only, explicitly rejecting `tcgen05` and SM100-only `torchao` MXFP8 grouped GEMM) vs `cc[0] < 10` (fail-closed); never use `major >= 10` to admit SM10x-only kernels.
+- **Block-128 Elastic DCP (`distributed/dcp_block128.py`):** Ensures topology-invariant `N → N-k` resharding by computing Philox counters strictly from `global_logical_elem_offset // 128` (zero rank salt) and computing global L2 gradient norms (`ordered_l2_clip_grad_norm`) over fixed row tiles (`step_rows = 128 // gcd(128, row_stride)`) summed in FP64 in canonical tile order `0 .. N_tiles - 1`.
+- **HSDP Hash Patrol (`distributed/hsdp_resync.py`):** `HSDPReplicaHashGuard` computes `compute_tensor_bit_hash_u64()` digests across replica groups and automatically broadcasts Rank-0 weights on detected drift to prevent silent divergence from non-associative cross-replica collectives.
 
-muon_opt = MuonWithZipSRAux(model, muon_lr=0.02, aux_lr=3e-4, weight_decay=0.1)
-```
+## Streaming `ZipSR-Muon` & Memory Planning
 
-## Known Limitations
+- In `integrations/muon.py::_step_builtin_muon()`, active parameters are scanned with zero tensor allocation, `self._asm.begin_step()` runs **once** outside the bucket loop, each bucket (`build_ortho_spec_buckets()`, default `128 MiB`) runs `prepare -> _ortho_and_normuon -> zero_written_slots -> writeback` and frees transient BF16 buffers immediately, and `self._asm.sync_all_reduce()` runs **once** after all buckets finish (`1 all_reduce/step` hot steady state, `0-bit` parity).
+- `free_grad_in_step` defaults to `False` (read from `aux_kwargs` so frozen signatures stay `0-Diff`) and hard-exempts `use_main_grad=True` so Megatron / TE v3 `ParamAndGradBuffer` tensors are never cleared.
+- `runtime/memory_planner.py` estimates `muon_ortho_transient` as `min(total_2d_bf16_bytes, max_ortho_bucket_bytes)`.
 
-- Combining `promote_embeddings=True`/`promote_norms=True` with `cast_2d_to_bf16=True` requires `torch.amp.autocast(..., dtype=torch.bfloat16)` (or `cast_2d_to_bf16=False`).
-- `ExpertPagedZipSR` blocks `cold_weight_dtype="fp8_e4m3"` as a masterless-SR guardrail; use the `M3.1` single-pass read-only epilogue cache for FP8/MXFP8 GEMMs.
-- Live hardware verification on Linux `aarch64` (GH200/GB200), enterprise NVMe FDP (`DTYPE=2`) SMART WAF, Intel XPU, AMD CDNA3, and multi-node IB/RoCE clusters remains reserved for `v0.3.0`.
-- `ZipsrEmb32StepController(..., step_in_backward=True)` targets single-GPU training; use `FSDP2StepInBackwardController` for FSDP2.
-- `load_state_dict` uses Schema v2 (`zipsr_meta`) and fails closed on mismatch; upgrade Schema v1 via `migrate_v1_state_dict()`.
-- `use_transient_fp32_grad="auto"` activates only at `grad_accum >= 5`; pass `use_transient_fp32_grad=True` or `transient_fp32_min_grad_accum=2` for `ga=2..4`.
+## Plugin ABI & Storage Stack
+
+- **Opt-in `kernel_backend` / `ZIPSR_KERNEL_BACKEND`:** Unset env never scans `entry_points`. Compatible with **`ologan-sleek>=0.2.3`** (`BSD-3-Clause` unchanged, skipping yanked `0.2.2`; never install unrelated PyPI `sleek==0.0.1`). `ologan-sleek==0.3.0` (`sleek.ptx.NativeKernel`) requires zero `zipsr-adamw` plugin-bridge ABI changes and strictly pins `nvidia-cutlass-dsl[cu13]==4.9.1` (use a CUDA `13`-compatible environment or isolated venv).
+- **`AsyncZipSRCheckpointAdapter`:** Supports `storage_backend="posix" | "iouring_fdp"` with pure-JSON `.metadata` (zero `pickle`), adaptive `io_alignment_bytes`, and Linux `aarch64` 3-tier safety (`liburing-ffi.so.2` → `libatomic.so.1` → `pwrite_odirect`).
+- **Known Boundaries (`038c10153aa3` `4/4` cloud ratification, `21/21` slots filled, Ruling `2e71b36b7ec367b2`, `DISC-CLOUD-01..05`):** `Triton 3.8.0` Tier-1 `enable_reflect_ftz=False` is silicon-verified on `Tesla T4 sm_75` (`18/18` PTX clean, `10/10` bitwise parity with Tier-2 and `ROCm gfx1101`); `FU-W1` now also passes `10/10` `0-bit` across `sm_80` (`A100`), `sm_100` (`B200`, `R1-recheck-2`), and `sm_120` (`RTX 5090`, **`DISC-CLOUD-01`**: raw Community host probe retains `status="FAIL"` `9/10` with `max_abs_err=3.725290298461914e-09`, `quantized_pass=true`, `raw_cpu_bound_pass=true`, while all `10/10` `256-bit` `gpu_sha256` incl. `C4=2bb0307ddb215f90` match `sm_80/sm_100/sm_120` `0-bit`). `H3a PLUS-2A` closed **`H3A_EARLY_STOP_NO_SPEEDUP`** (**`DISC-CLOUD-02`**: `0.2586` vs `0.3424` ref / `0.779` `H2d`, `0-bit`, `vgpr_spill=0`, `has_scratch=false`; keeps `H2d` default). `DeepSpeed ZeRO-3` (`>= v0.20.2`, **`DISC-CLOUD-03`**) is **`TRIGGERED_MEMORY_UNLOCK_ONLY`** (`1.5B` `1.2146×` step overhead; `32B` zero offload requires `grad_accum_dtype="bf16"` on `4×A100 80GB` `63.4561 < 79.25 GiB` & `MI300X 192GB` `179.6841 < 191.69 GiB`; `MI300X` `14B` `144.9733 GiB` keeps `fp32` grads; `H3b` `DS_BUILD_OPS=0` `jit_compile_count=0`). `OPT-1` `i=0` (**`DISC-CLOUD-04`**): `sm_75` cross-kernel `28,671/28,672` (`99.9965%`) `0-ULP`; `i=0, offset=0, idx=4026` `1 BF16 ULP`. Scale lock (**`DISC-CLOUD-05`**): `R2` `114,358.88 tok/s`=`0.5421B` FSDP2 (+ `14B` `plan_memory()`); `R3` `17,911.77 tok/s`=`0.4381B` `bf16_sr_noeco` CG (not MXFP8 E2E); `reshard 4→2 & 4→3`=`blocks.0.down.weight` (`524,288` elems). `Path F2` (`1× RX 7800 XT gfx1101`, `ceda35c1a624d1e9`, `fork_equiv_test.json` `sha16=2aa18ac28e2d4193`) closed **`ALG1_NO_REGRESSION_PASS`** (NOT `WIN`, `HA-H2B-02` `< -0.001`). `Vast 2.0B` (`sm_86` sim, `VAST-2B-01..03`) closed at `+0.004883 nats` (`FAIL_PHASE2_2B_GATE`).

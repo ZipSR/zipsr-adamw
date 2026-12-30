@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use zipsr-adamw in research or engineering, please cite it as below."
-title: "zipsr-adamw: Masterless BF16 + 4-bit Stochastic-Rounded AdamW Optimizer"
-version: "0.2.10"
-date-released: "2026-12-29"
+title: "zipsr-adamw: Masterless BF16 + 4-bit Stochastic-Rounded AdamW, Muon, Dion, and Split-MXFP8 Optimizer Suite"
+version: "0.3.0"
+date-released: "2026-12-30"
 license: Apache-2.0
 repository-code: "https://github.com/a2o-labs/zipsr-adamw"
 url: "https://a2o-labs.github.io/zipsr-adamw/"
@@ -27,11 +27,18 @@ keywords:
   - triton
   - optimizer
   - adamw
+  - muon
+  - mxfp8
   - 4-bit
   - bfloat16
   - rocm
   - cuda
+  - blackwell
   - fsdp2
+  - hsdp
+  - dcp
+  - deepspeed
+  - zero-3
+  - miles
   - rlvr
-  - lora
   - llm-training

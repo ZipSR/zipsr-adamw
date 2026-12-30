@@ -2,10 +2,10 @@
 name: zipsr-adamw
 description: Configure, diagnose, benchmark, integrate, and convert weights for ZipSR-AdamW (masterless BF16 + 4-bit stochastic-rounded AdamW optimizer). Use when running zipsr doctor/plan-memory/bench, wiring auto_zipsr or HF TRL/TorchTitan/Lightning trainers, adding zero-sync telemetry callbacks, bridging Split-MXFP8 checkpoints across CUDA/ROCm/MLX/Sleek, or setting up online in-kernel carry-flip quantized rollout sync.
 license: Apache-2.0
-compatibility: Python >=3.10, PyTorch >=2.4, zipsr-adamw >=0.2.10 (core dependency torch>=2.4 only; optional triton, safetensors, frameworks).
+compatibility: Python >=3.10, PyTorch >=2.4, zipsr-adamw >=0.3.0 (core dependency torch>=2.4 only; optional triton, safetensors, frameworks).
 metadata:
   author: A2O Labs
-  version: "0.2.10"
+  version: "0.3.0"
   repository: https://github.com/a2o-labs/zipsr-adamw
   documentation: https://a2o-labs.github.io/zipsr-adamw/
 ---
