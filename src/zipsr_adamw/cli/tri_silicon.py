@@ -3,13 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
-import hashlib
 import json
-import os
 import shutil
-import struct
-import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -19,20 +14,17 @@ import torch
 from .. import __version__
 from ..integrations.split_mxfp8 import SplitMXFP8Tensor, dequantize_split_mxfp8
 from ..sync.checkpoint_io import _load_pt_safe, _validate_safe_path
+from ..sync.safetensors_stream import (
+    canonical_tensor_bytes,
+    compute_canonical_weights_sha256,
+    read_safetensors_stream,
+    write_safetensors_stream,
+)
 from .convert_io import FORBIDDEN_HF_KEY_SUBSTRINGS, _parse_size_bytes
 
 _EXTRA_FORBIDDEN = (".e4m3_data", ".shared_ue8m0", ".s4_residual")
-_PAD_PREFIX = "__zipsr_pad_"
 _SHARD_PAD_NAME = "__zipsr_shard_pad"
 _MX_SUFFIXES = (".e4m3_data", ".shared_ue8m0", ".s4_residual", ".orig_shape", ".padded_shape")
-_DTYPE_TO_ST = {
-    torch.bfloat16: "BF16",
-    torch.float16: "F16",
-    torch.float32: "F32",
-    torch.uint8: "U8",
-    torch.int8: "I8",
-}
-_ST_TO_DTYPE = {v: k for k, v in _DTYPE_TO_ST.items()}
 
 
 def _is_scale_key(name: str) -> bool:
@@ -49,54 +41,17 @@ def _assert_no_zipsr_keys(keys: Iterable[str]) -> None:
 
 
 def _canonical_tensor_bytes(t: torch.Tensor) -> tuple[str, tuple[int, ...], bytes]:
-    cpu_t = t.detach().to(device="cpu").contiguous()
-    st_dt = _DTYPE_TO_ST.get(cpu_t.dtype)
-    if st_dt is None:
-        raise ValueError(f"Unsupported tensor dtype for SafeTensors bridge: {cpu_t.dtype}")
-    raw = (
-        b""
-        if cpu_t.numel() == 0
-        else ctypes.string_at(cpu_t.data_ptr(), cpu_t.numel() * cpu_t.element_size())
-    )
-    return st_dt, tuple(int(d) for d in cpu_t.shape), raw
+    return canonical_tensor_bytes("", t)
 
 
 def compute_weights_sha256(tensors: dict[str, torch.Tensor]) -> str:
     """Layout-invariant SHA-256 matching `zipsr-mlx` (excludes `__zipsr_*` and `__metadata__`)."""
-    digest = hashlib.sha256()
-    for name in sorted(tensors.keys()):
-        if name.startswith("__zipsr_") or name == "__metadata__":
-            continue
-        st_dt, shape, raw = _canonical_tensor_bytes(tensors[name])
-        header = f"{name}|{st_dt}|{','.join(str(d) for d in shape)}|{len(raw)}\n"
-        digest.update(header.encode("utf-8"))
-        digest.update(raw)
-    return digest.hexdigest()
-
-
-def _pad_len(offset: int, align: int) -> int:
-    return 0 if align <= 1 or offset % align == 0 else (align - (offset % align))
-
-
-def _read_tensor_slice(fh: Any, data_start: int, meta: dict[str, Any]) -> torch.Tensor:
-    dt = _ST_TO_DTYPE[meta["dtype"]]
-    shape = tuple(int(d) for d in meta["shape"])
-    start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-    fh.seek(data_start + start)
-    buf = bytearray(fh.read(end - start))
-    return torch.frombuffer(buf, dtype=torch.uint8).view(dt).reshape(shape).clone()
+    return compute_canonical_weights_sha256(tensors)
 
 
 def _read_safetensors_stdlib(path: Path) -> dict[str, torch.Tensor]:
-    with path.open("rb") as fh:
-        hdr_len = struct.unpack("<Q", fh.read(8))[0]
-        header = json.loads(fh.read(hdr_len).decode("utf-8"))
-        data_start = 8 + hdr_len
-        return {
-            name: _read_tensor_slice(fh, data_start, meta)
-            for name, meta in header.items()
-            if name != "__metadata__" and not name.startswith("__zipsr_")
-        }
+    tensors, _meta = read_safetensors_stream(path)
+    return tensors
 
 
 def _as_shape_pair(raw_shape: Any, label: str) -> tuple[int, int]:
@@ -213,72 +168,22 @@ def _plan_shards(names_and_bytes: list[tuple[str, int]], max_shard_bytes: int) -
     return shards
 
 
-def _encode_header(header: dict[str, Any], t_align: int) -> bytes:
-    raw = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return raw + (b" " * _pad_len(8 + len(raw), t_align))
-
-
-def _pad_shard_tail(header: dict[str, Any], chunks: list[bytes], cursor: int, t_align: int, p_align: int) -> tuple[bytes, int]:
-    hdr_bytes = _encode_header(header, t_align)
-    for _ in range(3):
-        rem = _pad_len(8 + len(hdr_bytes) + cursor, p_align)
-        if rem == 0:
-            return hdr_bytes, cursor
-        prev = int(header[_SHARD_PAD_NAME]["shape"][0]) if _SHARD_PAD_NAME in header else 0
-        if prev:
-            chunks.pop()
-            cursor -= prev
-        new_pad = prev + rem
-        header[_SHARD_PAD_NAME] = {"dtype": "U8", "shape": [new_pad], "data_offsets": [cursor, cursor + new_pad]}
-        chunks.append(b"\x00" * new_pad)
-        cursor += new_pad
-        hdr_bytes = _encode_header(header, t_align)
-    return hdr_bytes, cursor
-
-
-def _atomic_write_shard(out_path: Path, hdr_bytes: bytes, chunks: list[bytes]) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.tmp.", dir=str(out_path.parent))
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(struct.pack("<Q", len(hdr_bytes)))
-            fh.write(hdr_bytes)
-            for chunk in chunks:
-                fh.write(chunk)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, out_path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
-
-
-def _append_aligned_tensor(
-    header: dict[str, Any], chunks: list[bytes], idx: int, key: str, tensor: torch.Tensor, cursor: int, t_align: int
-) -> int:
-    st_dt, shape, raw = _canonical_tensor_bytes(tensor)
-    gap = _pad_len(cursor, t_align)
-    if gap > 0:
-        header[f"{_PAD_PREFIX}{idx}"] = {"dtype": "U8", "shape": [gap], "data_offsets": [cursor, cursor + gap]}
-        chunks.append(b"\x00" * gap)
-        cursor += gap
-    header[key] = {"dtype": st_dt, "shape": list(shape), "data_offsets": [cursor, cursor + len(raw)]}
-    chunks.append(raw)
-    return cursor + len(raw)
-
-
 def _write_safetensors_shard(
     out_path: Path, keys: list[str], tensors: dict[str, torch.Tensor], *, meta: dict[str, str], align_mmap: bool
 ) -> int:
-    t_align = 256 if align_mmap else 1
-    header: dict[str, Any] = {"__metadata__": dict(meta)}
-    chunks: list[bytes] = []
-    cursor = 0
-    for idx, key in enumerate(keys):
-        cursor = _append_aligned_tensor(header, chunks, idx, key, tensors[key], cursor, t_align)
-    hdr_bytes, cursor = _pad_shard_tail(header, chunks, cursor, t_align, 16384 if align_mmap else 1)
-    _atomic_write_shard(out_path, hdr_bytes, chunks)
-    return 8 + len(hdr_bytes) + cursor
+    _sha, total = write_safetensors_stream(
+        out_path,
+        keys,
+        tensors,
+        metadata=meta,
+        tensor_align=256 if align_mmap else 1,
+        page_align=16384 if align_mmap else 1,
+        pad_tensor_gaps=True,
+        pad_header_align=True,
+        tail_pad_key=_SHARD_PAD_NAME,
+        tmp_prefix=f".{out_path.name}.tmp.",
+    )
+    return total
 
 
 def _check_disk_space(out_dir: Path, est_bytes: int) -> None:
@@ -325,9 +230,7 @@ def _cast_canonical_map(
 ) -> tuple[dict[str, torch.Tensor], list[tuple[str, int]], tuple[int, int]]:
     casted = {k: _cast_tensor(k, v, target_dtype, allow_lossy_cast) for k, v in canonical.items()}
     names_bytes = [(k, int(v.numel() * v.element_size())) for k, v in sorted(casted.items())]
-    total_b = sum(nb for _, nb in names_bytes)
-    total_p = sum(int(v.numel()) for v in casted.values())
-    return casted, names_bytes, (total_b, total_p)
+    return casted, names_bytes, (sum(nb for _, nb in names_bytes), sum(int(v.numel()) for v in casted.values()))
 
 
 def _prepare_bridge_payload(

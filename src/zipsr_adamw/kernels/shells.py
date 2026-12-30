@@ -5,24 +5,22 @@ All shells call `step_device._zipsr_adamw_block_step_device` with `tl.constexpr 
 """
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 
 from ..quant import ADAMW4BIT_BLOCK_SIZE
-from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, needs_nv_noftz_ptx, should_disable_reflect_ftz, tl, triton  # fmt: skip
+from .backend import _triton_jit, needs_nv_noftz_ptx, should_disable_reflect_ftz, tl, triton  # fmt: skip
 from .nv_noftz_math import nv_div_rn
 from .rocm_launch import iter_rocm_cta_chunks
 from .shell_helpers import (
-    _HAS_CUSTOM_OP,
-    _HAS_TRITON_OP,
     _build_extra_launch_kw,
     _compute_bias_correction_rt,
     _flush_monitor_epilogue,
+    _register_triton_or_custom_op,
     _resolve_one_m_betas,
     _validate_lr_and_scale,
     _wrap_launch,
     check_epilogue_supported,
+    register_default_shell_ops,
 )
 from .triton_adamw.block_step import _zipsr_adamw_block_step_device
 from .triton_adamw.quant_helpers import (
@@ -561,42 +559,13 @@ def _step_moe3d_captured_impl(
         CAUTIOUS_MAX_SCALE=cautious_max_scale, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_2d.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
         **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p_2d.device) else None)),
     )  # fmt: skip
-def _register_triton_or_custom_op(specs: list[tuple[str, Any, tuple[str, ...], Any]]) -> str:
-    ns = getattr(torch.ops, "zipsr_adamw", None)
-    if all(hasattr(ns, name.split("::", 1)[1]) for name, _, _, _ in specs):
-        return "triton_op" if (_HAS_TRITON_OP and TRITON_ZIPSR_AVAILABLE) else "custom_op"
-    if _HAS_TRITON_OP and TRITON_ZIPSR_AVAILABLE:
-        try:
-            for name, fn, mutates, _fake in specs:
-                torch.library.triton_op(name, fn, mutates_args=mutates)
-            return "triton_op"
-        except Exception:
-            pass
-    if _HAS_CUSTOM_OP:
-        try:
-            for name, fn, mutates, fake in specs:
-                op = torch.library.custom_op(name, fn, mutates_args=mutates)
-                op.register_fake(fake)
-            return "custom_op"
-        except Exception:
-            pass
-    return "eager"
-_SINGLE_MUT = ("p", "m_q", "m_scale", "v_q", "v_scale", "kahan")
-_MOE_MUT = ("p_2d", "m_q", "m_scale", "v_q", "v_scale", "kahan_arg", "monitor_row", "monitor_cnt")
-_TRITON_OP_MODE: str = _register_triton_or_custom_op(
-    [
-        ("zipsr_adamw::step_single", _step_single_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr, step_counter, beta1, beta2, inv_bc1, bc1, inv_sqrt_bc2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, is_first_step, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0, tile_rows=1: None),
-        ("zipsr_adamw::step_single_captured", _step_single_captured_impl, _SINGLE_MUT, lambda p, g, m_q, m_scale, v_q, v_scale, kahan, lr_scale_t, packed_tbl, sqrt_pair_u64, lr_t, step_t, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, philox_rounds, has_lr_scale, num_warps, num_stages, maxnreg, lut_cache_mod=".ca", waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0, tile_rows=1: None),
-    ]
-)  # fmt: skip
-_MOE3D_CUSTOM_OP_MODE: str = _register_triton_or_custom_op(
-    [
-        ("zipsr_adamw::step_moe3d_captured", _step_moe3d_captured_impl, _MOE_MUT, lambda p_2d, g_2d, m_q, m_scale, v_q, v_scale, kahan_arg, active_mask, expert_steps, id_map_arg, lr_scale_t, lr_t, packed_tbl, sqrt_pair_u64, monitor_row, monitor_cnt, expert_numel, blocks_per_expert, beta1, beta2, eps, weight_decay, eco_ef_gain, eco_ef_cap, base_seed_i64, blocks_per_program, weight_mode, use_cautious, m_stochastic, use_l1_lut, has_active_mask, has_lr_scale, has_monitor, philox_rounds, lut_cache_mod, num_warps, num_stages, maxnreg=-1, waves_per_eu=-1, m_codebook=0, cautious_max_scale=0.0: None),
-    ]
-)  # fmt: skip
+_TRITON_OP_MODE, _MOE3D_CUSTOM_OP_MODE = register_default_shell_ops(
+    _step_single_impl, _step_single_captured_impl, _step_moe3d_captured_impl
+)
 __all__ = [
     "_MOE3D_CUSTOM_OP_MODE",
     "_TRITON_OP_MODE",
+    "_register_triton_or_custom_op",
     "_step_moe3d_captured_impl",
     "_step_single_captured_impl",
     "_step_single_impl",
