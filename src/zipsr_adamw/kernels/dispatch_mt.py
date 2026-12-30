@@ -47,12 +47,12 @@ def build_or_get_mt_bucket(
             it["kahan"].data_ptr() if it["kahan"] is not None else 0,
             it["step_t"].data_ptr() if it.get("step_t") is not None else 0,
             int(it["n_blk"]),
-            int(it["seed_i64"]),
             float(it["wd"]),
             int(it.get("elem_offset", 0)),
         )
         for it in items
     )
+    seed_vals = tuple(int(it["seed_i64"]) for it in items)
     g_ptr_vals = tuple(int(it["g_local"].data_ptr()) for it in items)
     is_cap, capturing = (
         bool(items[0].get("capturable", False)),
@@ -73,6 +73,11 @@ def build_or_get_mt_bucket(
                 )
             cached["g_ptrs"].copy_(torch.tensor(g_ptr_vals, dtype=torch.int64, device="cpu"))
             cached["last_g_sig"] = g_ptr_vals
+        if cached.get("last_seeds") != seed_vals:
+            if capturing:
+                raise RuntimeError("MT seeds changed during CUDA Graph capture.")
+            cached["seeds"].copy_(torch.tensor(seed_vals, dtype=torch.int64, device="cpu"))
+            cached["last_seeds"] = seed_vals
         for entry, it in zip(cached["entries"], items, strict=True):
             entry["g"] = it["g_local"]
         return cached, False
@@ -113,6 +118,7 @@ def build_or_get_mt_bucket(
     bucket: dict[str, Any] = {
         "static_sig": static_sig,
         "last_g_sig": g_ptr_vals,
+        "last_seeds": seed_vals,
         "device": dev,
         "blocks_per_program": bpp,
         "n_tensors": len(items),
