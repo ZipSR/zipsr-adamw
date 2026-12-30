@@ -10,6 +10,12 @@ from dataclasses import dataclass
 from typing import Any
 import torch
 import torch.distributed as dist
+
+from .muon_ortho_tight import (
+    pe_loop_tight_gram0,
+    resolve_polar_express_coeffs_strict,
+    schatten4_prenorm_and_gram0,
+)
 # Strict two-enum Polar Express coefficients (arXiv:2505.16932v5).
 # NEVER divide nanochat_prebaked_1p02 a second time by 1.01 or 1.02.
 POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
@@ -77,7 +83,9 @@ def _get_coeffs(
     if n < 1 or n > 5:
         raise ValueError(f"ortho_steps must be in [1, 5], got {steps}")
     return (
-        POLAR_EXPRESS_COEFFS[variant][:n] if ortho_method == "polar_express" else (_NS5_COEFFS,) * n
+        resolve_polar_express_coeffs_strict(variant, n, POLAR_EXPRESS_COEFFS)
+        if ortho_method == "polar_express"
+        else (_NS5_COEFFS,) * n
     )
 def _pe_loop(
     x: torch.Tensor, coeffs: tuple[tuple[float, float, float], ...], w_dt: torch.dtype
@@ -127,13 +135,13 @@ def batched_polar_express_3d(
     )
     tall = int(mats.shape[1]) > int(mats.shape[2])
     x32 = m32.transpose(1, 2) if tall else m32
-    x0 = (x32 / (x32.norm(dim=(-2, -1), keepdim=True) * (1.01 if ortho_method == "polar_express" else 1.0) + (1e-6 if ortho_method == "polar_express" else 1e-7))).to(dtype=w_dt)
+    x0, gram0 = schatten4_prenorm_and_gram0(x32, w_dt, is_pe=(ortho_method == "polar_express"))
     if active_mask is not None and len(coeffs) > 1:
         s1 = min(2, max(1, len(coeffs) - 1))
         # [BG-STA-STAGE2-OPNORM]: NO second Frobenius norm before coeffs[s1:].
-        x = _pe_loop(_aurora_diag_stage2_f32(_pe_loop(x0, coeffs[:s1], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[s1:], w_dt)
+        x = _pe_loop(_aurora_diag_stage2_f32(pe_loop_tight_gram0(x0, gram0, coeffs[:s1], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[s1:], w_dt)
     else:
-        x = _pe_loop(x0, coeffs, w_dt)
+        x = pe_loop_tight_gram0(x0, gram0, coeffs, w_dt)
     return (x.transpose(1, 2) if tall else x).to(dtype=mats.dtype).contiguous()
 def polar_express_2d(
     mat: torch.Tensor,

@@ -305,9 +305,14 @@ class MuonWithZipSRAux(Optimizer):
                     f"use default ZDR2 (mode {DELTA_MODE_SIGNED_ULP_MOD16})."
                 )
             self._delta_attachments[id(p)] = (bufs, dm)
-    def configure_asm(self, mode: str = "asm_const", *, theta_peak: Any = None, decay_power: float = 0.0, t_pivot: int = 1, sub_ulp_stride: int = 0, lr_peak: Any = None) -> None:
+    def configure_asm(
+        self, mode: str = "asm_const", *, theta_peak: Any = None, decay_power: float = 0.0,
+        t_pivot: int = 1, sub_ulp_stride: int = 0, lr_peak: Any = None,
+        asm_critical_clamp: bool = True, asm_critical_safety: float = 0.85,
+        asm_zero_wd_policy: str = "warn_passthrough",
+    ) -> None:
         """Enable/disable Track D fused-norm ASM (0-Diff PUBLIC_ABI.json patch track)."""
-        self._asm.configure(self, mode, theta_peak=theta_peak, decay_power=decay_power, t_pivot=t_pivot, sub_ulp_stride=sub_ulp_stride, lr_peak=lr_peak)
+        self._asm.configure(self, mode, theta_peak=theta_peak, decay_power=decay_power, t_pivot=t_pivot, sub_ulp_stride=sub_ulp_stride, lr_peak=lr_peak, asm_critical_clamp=asm_critical_clamp, asm_critical_safety=asm_critical_safety, asm_zero_wd_policy=asm_zero_wd_policy)
     def invalidate_asm_norm_cache(self, params: Sequence[torch.Tensor] | None = None) -> None:
         self._asm.invalidate(params)
     def _sync_asm_w_sq_all_reduce(self) -> None:

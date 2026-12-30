@@ -4,12 +4,21 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
 from ..core.primitives import is_dtensor, is_shard_placement
+from .muon_asm_clamp import (
+    ASM_CLAMP_META_KEYS,
+    ASM_CORE_META_KEYS,
+    check_zero_wd_host,
+    clamp_theta_scalar,
+    clamp_theta_vec_device,
+    validate_asm_clamp_config,
+)
 
 ASM_MODES: tuple[str, ...] = ("asm_const", "asm_decay")
 _RMS_TARGET: float = 0.2
@@ -36,6 +45,9 @@ def validate_asm_config(
     lr_peak: Any = None,
     default_lr: float = 0.0,
     external_muon: Any | None = None,
+    asm_critical_clamp: bool = True,
+    asm_critical_safety: float = 0.85,
+    asm_zero_wd_policy: str = "warn_passthrough",
 ) -> dict[str, Any] | None:
     """Validate Track D ASM configuration with strict fail-closed guards."""
     mode_s = str(mode)
@@ -71,26 +83,22 @@ def validate_asm_config(
         lp_f = _reject_bool_num(lr_peak, "asm_lr_peak")
         if lp_f <= 0.0:
             raise ValueError(f"asm_lr_peak must be finite and > 0.0, got {lp_f!r}.")
+    clamp_cfg = validate_asm_clamp_config(
+        asm_critical_clamp=asm_critical_clamp,
+        asm_critical_safety=asm_critical_safety,
+        asm_zero_wd_policy=asm_zero_wd_policy,
+    )
     return {
-        "mode": mode_s,
-        "theta_peak": tp_f,
-        "decay_power": dp_f,
-        "t_pivot": int(t_pivot),
-        "sub_ulp_stride": 0,
-        "lr_peak": lp_f,
+        "mode": mode_s, "theta_peak": tp_f, "decay_power": dp_f,
+        "t_pivot": int(t_pivot), "sub_ulp_stride": 0, "lr_peak": lp_f, **clamp_cfg,
     }
 
 
 def resolve_asm_eff_lr_scalar(
-    cfg: dict[str, Any],
-    lr_t: float,
-    step_num: int,
-    rows: int,
-    cols: int,
-    r_w: float,
-    r_y: float,
+    cfg: dict[str, Any], lr_t: float, step_num: int, rows: int, cols: int,
+    r_w: float, r_y: float, wd: float | None = None,
 ) -> float:
-    """Scalar ASM effective LR matching `Spec 2` §1.1 (used by lazy 3D MoE expert step)."""
+    """Scalar ASM effective LR matching `Spec 2` §1.1 (with optional trailing `wd` clamp)."""
     if not math.isfinite(r_y) or r_y <= _RMS_MIN:
         return 0.0
     lr_f = float(lr_t)
@@ -103,7 +111,8 @@ def resolve_asm_eff_lr_scalar(
         if cfg["mode"] == "asm_decay"
         else 1.0
     )
-    return float(cfg["theta_peak"]) * q * decay_mult * (r_w / r_y)
+    theta_eff = clamp_theta_scalar(float(cfg["theta_peak"]) * q * decay_mult, wd, lr_f, cfg, [False])
+    return theta_eff * (r_w / r_y)
 
 
 def _param_shard_group(p: torch.Tensor) -> Any | None:
@@ -170,12 +179,9 @@ def _compute_asm_rms_terms(
 
 
 def compute_asm_eff_lr_vec_device(
-    cfg: dict[str, Any],
-    step_num: int,
-    params: list[torch.Tensor],
-    o_locals: list[torch.Tensor],
-    lrs: list[float],
-    w_sq_global_slice: torch.Tensor,
+    cfg: dict[str, Any], step_num: int, params: list[torch.Tensor],
+    o_locals: list[torch.Tensor], lrs: list[float], w_sq_global_slice: torch.Tensor,
+    wds: Sequence[float] | None = None,
 ) -> torch.Tensor:
     """Compute post-NorMuon vectorized `eff_lr` on device with zero `.item()` syncs."""
     r_w, r_y, max_dims = _compute_asm_rms_terms(params, o_locals, w_sq_global_slice)
@@ -190,6 +196,7 @@ def compute_asm_eff_lr_vec_device(
         float(cfg["theta_peak"]) * decay_mult
         * torch.where(lr_vec == 0.0, torch.zeros_like(lr_vec), lr_vec / float(cfg["lr_peak"]))
     )
+    theta_vec = clamp_theta_vec_device(theta_vec, lr_vec, wds, cfg)
     return torch.where(
         (~torch.isfinite(r_y)) | (r_y <= _RMS_MIN),
         torch.zeros_like(lr_vec),
@@ -205,20 +212,22 @@ def build_asm_meta(cfg: dict[str, Any] | None) -> dict[str, Any]:
     if cfg is None:
         return {}
     return {
-        "muon_adjust_lr_mode": cfg["mode"],
-        "asm_theta_peak": float(cfg["theta_peak"]),
-        "asm_decay_power": float(cfg["decay_power"]),
-        "asm_t_pivot": int(cfg["t_pivot"]),
+        "muon_adjust_lr_mode": cfg["mode"], "asm_theta_peak": float(cfg["theta_peak"]),
+        "asm_decay_power": float(cfg["decay_power"]), "asm_t_pivot": int(cfg["t_pivot"]),
         "asm_lr_peak": float(cfg["lr_peak"]),
+        "asm_critical_clamp": bool(cfg.get("asm_critical_clamp", False)),
+        "asm_critical_safety": float(cfg.get("asm_critical_safety", 0.85)),
     }
 
 
 def validate_asm_meta(cfg: dict[str, Any] | None, meta: dict[str, Any]) -> None:
     cur_asm = build_asm_meta(cfg)
-    asm_keys = ("muon_adjust_lr_mode", "asm_theta_peak", "asm_decay_power", "asm_t_pivot", "asm_lr_peak")
-    if cur_asm or any(k in meta for k in asm_keys):
-        for k in asm_keys:
+    if cur_asm or any(k in meta for k in ASM_CORE_META_KEYS):
+        for k in ASM_CORE_META_KEYS:
             if cur_asm.get(k) != meta.get(k):
+                raise ValueError(f"Checkpoint zipsr_muon_meta ASM mismatch on {k!r}: checkpoint={meta.get(k)!r} vs optimizer={cur_asm.get(k)!r}")
+        for k in ASM_CLAMP_META_KEYS:
+            if k in meta and cur_asm.get(k) != meta.get(k):
                 raise ValueError(f"Checkpoint zipsr_muon_meta ASM mismatch on {k!r}: checkpoint={meta.get(k)!r} vs optimizer={cur_asm.get(k)!r}")
 
 
@@ -237,9 +246,11 @@ class AsmNormState:
         self.valid: list[bool] = []
         self.expected_ver: list[int] = []
         self.step_num: int = 0
+        self._zero_wd_warned: list[bool] = [False]
 
     def configure(self, opt: Any, mode: str, **kw: Any) -> None:
         cfg = validate_asm_config(mode=mode, default_lr=float(opt.defaults["lr"]), external_muon=opt.external_muon, **kw)
+        self._zero_wd_warned = [False]
         if cfg is None:
             if self.prev_adj_mode is not None:
                 opt.muon_adjust_lr_mode = self.prev_adj_mode
@@ -306,8 +317,10 @@ class AsmNormState:
     def update_eff_lr(self, ortho_items: list[tuple[Any, ...]]) -> None:
         if self.cfg is None or not ortho_items or self.w_sq_global is None or self.eff_lr_vec is None:
             return
+        wds = [float(e[7]) for e in ortho_items]
+        check_zero_wd_host(wds, self.cfg, self._zero_wd_warned)
         slots_t = torch.tensor([self.slot_map[id(e[2])] for e in ortho_items], dtype=torch.long, device=self.w_sq_global.device)
-        eff_vec = compute_asm_eff_lr_vec_device(self.cfg, self.step_num, [e[2] for e in ortho_items], [e[4] for e in ortho_items], [float(e[6]) for e in ortho_items], self.w_sq_global.index_select(0, slots_t))
+        eff_vec = compute_asm_eff_lr_vec_device(self.cfg, self.step_num, [e[2] for e in ortho_items], [e[4] for e in ortho_items], [float(e[6]) for e in ortho_items], self.w_sq_global.index_select(0, slots_t), wds=wds)
         self.eff_lr_vec.index_copy_(0, slots_t, eff_vec)
 
     def zero_written_slots(self, ortho_items: list[tuple[Any, ...]]) -> None:
@@ -361,7 +374,7 @@ def step_lazy_moe3d_asm_expert(
     r_w = math.sqrt(max(float(w_sq_t[e_id].item()), 0.0) / float(numel))
     r_y = float(ortho.detach().to(torch.float32).square().mean().sqrt().item())
     eff_lr = resolve_asm_eff_lr_scalar(
-        asm_cfg, float(cfg["lr"]), int(entry["schedule"].step), int(p_e.shape[0]), int(p_e.shape[1]), r_w, r_y
+        asm_cfg, float(cfg["lr"]), int(entry["schedule"].step), int(p_e.shape[0]), int(p_e.shape[1]), r_w, r_y, wd=float(cfg["wd"])
     )
     dec = 1.0 - float(cfg["lr"]) * float(cfg["wd"])
     p_e.copy_((p_e.float() * dec - eff_lr * ortho).to(dtype=p_e.dtype))
