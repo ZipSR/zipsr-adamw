@@ -11,8 +11,10 @@ from tests.conftest import REPO_ROOT
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
 from zipsr_adamw.runtime.memory_bounds import (
     DEFAULT_MUON_ORTHO_BUCKET_BYTES,
+    DRIVER_PAD_FLOOR_BYTES,
     GIB,
     MAX_AUTO_MUON_ORTHO_BUCKET_BYTES,
+    MIB,
     compute_memory_bounds,
     resolve_max_ortho_bucket_bytes,
 )
@@ -57,13 +59,16 @@ def test_memory_plan_fields_keep_public_abi_compatible() -> None:
 
 
 def test_muon_auto_bucket_policy_and_planner_ledger() -> None:
+    assert DRIVER_PAD_FLOOR_BYTES == 1536 * MIB
+    assert MAX_AUTO_MUON_ORTHO_BUCKET_BYTES == 128 * MIB
     assert resolve_max_ortho_bucket_bytes("auto", None) == DEFAULT_MUON_ORTHO_BUCKET_BYTES
-    assert resolve_max_ortho_bucket_bytes("auto", 16 * GIB) == 128 * 1024 * 1024
-    assert resolve_max_ortho_bucket_bytes("auto", 24 * GIB) == 128 * 1024 * 1024
-    assert resolve_max_ortho_bucket_bytes("auto", 48 * GIB) == MAX_AUTO_MUON_ORTHO_BUCKET_BYTES
-    assert resolve_max_ortho_bucket_bytes("auto", 80 * GIB) == MAX_AUTO_MUON_ORTHO_BUCKET_BYTES
-    assert resolve_max_ortho_bucket_bytes("auto", 192 * GIB) == MAX_AUTO_MUON_ORTHO_BUCKET_BYTES
-    assert resolve_max_ortho_bucket_bytes(256 * 1024 * 1024, 192 * GIB) == 256 * 1024 * 1024
+    assert resolve_max_ortho_bucket_bytes("auto", 16 * GIB) == 128 * MIB
+    assert resolve_max_ortho_bucket_bytes("auto", 24 * GIB) == 128 * MIB
+    assert resolve_max_ortho_bucket_bytes("auto", 48 * GIB) == 128 * MIB
+    assert resolve_max_ortho_bucket_bytes("auto", 80 * GIB) == 128 * MIB
+    assert resolve_max_ortho_bucket_bytes("auto", 192 * GIB) == 128 * MIB
+    assert resolve_max_ortho_bucket_bytes(256 * MIB, 192 * GIB) == 256 * MIB
+    assert resolve_max_ortho_bucket_bytes(2 * 1024**3, 192 * GIB) == 2 * 1024**3
 
     with pytest.raises(ValueError, match="Unsupported"):
         resolve_max_ortho_bucket_bytes("bad")  # type: ignore[arg-type]
@@ -77,9 +82,84 @@ def test_muon_auto_bucket_policy_and_planner_ledger() -> None:
     spec = ModelMemorySpec(entries=tuple(entries), num_layers=24, hidden_size=4096, vocab_size=32000)
     p24 = plan_memory(spec, optimizer="muon", vram_budget_gb=24.0)
     p80 = plan_memory(spec, optimizer="muon", vram_budget_gb=80.0)
-    assert p24.breakdown["muon_ortho_transient"] == 128 * 1024 * 1024
-    assert p80.breakdown["muon_ortho_transient"] == 2 * 1024**3
+    p80_2g = plan_memory(spec, optimizer="muon", vram_budget_gb=80.0, max_ortho_bucket_bytes=2 * 1024**3)
+    assert p24.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p80.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p80_2g.breakdown["muon_ortho_transient"] == 2 * 1024**3
 
     model = nn.Sequential(nn.Linear(64, 64, bias=False))
     opt = MuonWithZipSRAux(model, max_ortho_bucket_bytes="auto", use_triton=False)
-    assert opt.max_ortho_bucket_bytes == 128 * 1024 * 1024
+    assert opt.max_ortho_bucket_bytes == 128 * MIB
+
+
+def _build_mi300x_spec(
+    n_layers: int, d_model: int, d_ff: int, n_heads: int, n_kv_heads: int, vocab_size: int, label: str
+) -> ModelMemorySpec:
+    d_kv = (d_model // n_heads) * n_kv_heads
+    entries = [TensorMemoryEntry("embed.weight", (vocab_size, d_model), "bfloat16", "embedding")]
+    for i in range(n_layers):
+        entries.extend(
+            [
+                TensorMemoryEntry(f"layers.{i}.attn_norm.weight", (d_model,), "float32", "norm", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.q.weight", (d_model, d_model), "bfloat16", "trunk_2d", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.k.weight", (d_kv, d_model), "bfloat16", "trunk_2d", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.v.weight", (d_kv, d_model), "bfloat16", "trunk_2d", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.o.weight", (d_model, d_model), "bfloat16", "trunk_2d", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.mlp_norm.weight", (d_model,), "float32", "norm", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.gate.weight", (d_ff, d_model), "bfloat16", "trunk_2d", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.up.weight", (d_ff, d_model), "bfloat16", "trunk_2d", layer_idx=i),
+                TensorMemoryEntry(f"layers.{i}.down.weight", (d_model, d_ff), "bfloat16", "trunk_2d", layer_idx=i),
+            ]
+        )
+    entries.append(TensorMemoryEntry("norm.weight", (d_model,), "float32", "norm"))
+    entries.append(TensorMemoryEntry("lm_head.weight", (vocab_size, d_model), "bfloat16", "lm_head"))
+    return ModelMemorySpec(entries=tuple(entries), num_layers=n_layers, hidden_size=d_model, vocab_size=vocab_size, label=label)
+
+
+def test_memory_bounds_mi300x_poda_r3_four_arms_zero_underestimation() -> None:
+    # Pod A r3 MI300X 191.69 GiB live report (poda_muon_auto_and_bounds_report.json, sha16=86921f47ed357228).
+    s14 = _build_mi300x_spec(40, 5120, 13824, 40, 40, 152064, "14.25B")
+    s32 = _build_mi300x_spec(64, 5120, 27648, 40, 8, 152064, "32.76B")
+    kw = dict(
+        optimizer="muon",
+        muon_momentum_mode="int8_block128",
+        muon_scale_dtype="e8m0",
+        vram_budget_gb=191.69,
+        batch_size=1,
+        seq_len=512,
+        gradient_checkpointing=True,
+    )
+    p14_auto = plan_memory(s14, max_ortho_bucket_bytes="auto", **kw)
+    p14_2g = plan_memory(s14, max_ortho_bucket_bytes=2 * 1024**3, **kw)
+    p32_auto = plan_memory(s32, max_ortho_bucket_bytes="auto", **kw)
+    p32_2g = plan_memory(s32, max_ortho_bucket_bytes=2 * 1024**3, **kw)
+
+    assert p14_auto.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p14_2g.breakdown["muon_ortho_transient"] == 2 * 1024**3
+    assert p32_auto.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p32_2g.breakdown["muon_ortho_transient"] == 2 * 1024**3
+
+    assert p14_auto.safe_reserved_upper_bound_gib >= 81.7295
+    assert p14_auto.recommended_tier == "resident"
+    assert p14_2g.safe_reserved_upper_bound_gib >= 97.2882
+    assert p14_2g.recommended_tier == "resident"
+    assert 170.5053 <= p32_auto.safe_reserved_upper_bound_gib <= 191.69
+    assert p32_2g.safe_reserved_upper_bound_gib >= 189.9897
+    assert p32_2g.safe_reserved_upper_bound_gib > 191.69
+
+    # Verify cap>=1 single-matrix floor (270 MiB > 128 MiB auto bucket) drives 8x eff_ortho_b.
+    p_adamw_32 = plan_memory(s32, optimizer="zipsr_adamw", vram_budget_gb=191.69, batch_size=1, seq_len=512, gradient_checkpointing=True)
+    assert p32_auto.estimated_dynamic_peak_bytes > p_adamw_32.estimated_dynamic_peak_bytes
+    single_270m = 5120 * 27648 * 2
+    assert single_270m > 128 * MIB
+    p_one = plan_memory(
+        ModelMemorySpec(entries=(TensorMemoryEntry("w", (5120, 27648), "bfloat16", "trunk_2d", layer_idx=0),), num_layers=1, hidden_size=5120, vocab_size=32),
+        optimizer="muon",
+        max_ortho_bucket_bytes="auto",
+        vram_budget_gb=191.69,
+        batch_size=1,
+        seq_len=512,
+        gradient_checkpointing=True,
+    )
+    assert p_one.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p_one.estimated_dynamic_peak_bytes >= 8 * single_270m
