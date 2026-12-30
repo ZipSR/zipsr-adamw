@@ -111,6 +111,20 @@ def _collect_environment() -> tuple[dict[str, Any], list[dict[str, str]]]:
     return env_info, findings
 
 
+def _build_sm75_finding(cap: tuple[int, int]) -> list[dict[str, str]]:
+    if cap != (7, 5):
+        return []
+    return [
+        _finding(
+            "SM75_THROUGHPUT_NOTE",
+            "info",
+            "Turing sm_75 (T4) lacks hardware BF16 Tensor Cores and uses PCIe paging; "
+            "expect 2.3x-4.8x slower step time vs QLoRA in exchange for full-parameter precision and 2x decode speedup.",
+            "Use sm_80+ for peak BF16 throughput, or keep sm_75 for full-parameter precision-critical fine-tuning.",
+        )
+    ]
+
+
 def _classify_gpu_arch(idx: int, props: Any, is_hip: bool) -> tuple[str, str, bool, str, list[dict[str, str]]]:
     if is_hip:
         gcn = str(getattr(props, "gcnArchName", "") or "unknown").split(":")[0]
@@ -124,7 +138,7 @@ def _classify_gpu_arch(idx: int, props: Any, is_hip: bool) -> tuple[str, str, bo
         ]
     maj, minr = torch.cuda.get_device_capability(idx)
     route = "tcgen05_tmem" if maj == 10 else ("mma_sync_mxf8f6f4" if maj == 12 else "unsupported")
-    return "cuda_nvidia", f"sm_{maj}{minr}", maj >= 10, route, []
+    return "cuda_nvidia", f"sm_{maj}{minr}", maj >= 10, route, _build_sm75_finding((maj, minr))
 
 
 def _probe_single_gpu(idx: int, is_hip: bool) -> tuple[dict[str, Any], list[dict[str, str]]]:

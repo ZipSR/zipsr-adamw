@@ -192,7 +192,7 @@ def _quant_nf4_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD: tl.c
     return _quant_sr_finish(
         y, lo,
         tl.load(packed_tbl_ptr + lo, cache_modifier=LUT_CACHE_MOD),
-        tl.load(packed_tbl_ptr + lo + 1, cache_modifier=LUT_CACHE_MOD),
+        tl.load(packed_tbl_ptr + (lo + 1), cache_modifier=LUT_CACHE_MOD),
         u_rand,
         NV_NOFTZ_PTX,
     )  # fmt: skip
@@ -216,7 +216,7 @@ def _quant_dynsigned_sr_l1_mul(val, inv_s, u_rand, packed_tbl_ptr, LUT_CACHE_MOD
     return _quant_sr_finish(
         y, lo,
         tl.load(packed_tbl_ptr + lo, cache_modifier=LUT_CACHE_MOD),
-        tl.load(packed_tbl_ptr + lo + 1, cache_modifier=LUT_CACHE_MOD),
+        tl.load(packed_tbl_ptr + (lo + 1), cache_modifier=LUT_CACHE_MOD),
         u_rand,
         NV_NOFTZ_PTX,
     )  # fmt: skip
@@ -266,11 +266,11 @@ def _quant_zipsr_dyn4_l1_nodiv(
     return _dyn4_finish(
         v_pos, v_bar, sqrt_v_bc2, inv_den, v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, u_rand,
         lo,
-        tl.load(packed_tbl_ptr + 16 + lo, cache_modifier=LUT_CACHE_MOD),
-        tl.load(packed_tbl_ptr + 17 + lo, cache_modifier=LUT_CACHE_MOD),
+        tl.load(packed_tbl_ptr + (lo + 16), cache_modifier=LUT_CACHE_MOD),
+        tl.load(packed_tbl_ptr + (lo + 17), cache_modifier=LUT_CACHE_MOD),
         (pair_u64 & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True),
         ((pair_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True),
-        tl.load(packed_tbl_ptr + 48 + lo, cache_modifier=LUT_CACHE_MOD),
+        tl.load(packed_tbl_ptr + (lo + 48), cache_modifier=LUT_CACHE_MOD),
     )  # fmt: skip
 EPILOGUE_NONE: int = 0
 EPILOGUE_FP8_MXFP8: int = 1

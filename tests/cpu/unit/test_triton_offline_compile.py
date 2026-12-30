@@ -685,6 +685,23 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
             comp_ep4 = triton.compile(src_ep4, target=target, options={"num_warps": 2, "num_stages": 1, "waves_per_eu": 2})
             assert ".wavefront_size: 64" in comp_ep4.asm["amdgcn"]
             _assert_zero_spills(comp_ep4, f"single_ep4_desc_wm{wm}_bm{has_bm}_bpp4_nw2_wpe2@gfx942")
+            # Production signature explicitly passing one_m_beta1/one_m_beta2 as fp32 runtime args.
+            src_ep4_prod = _make_ast_source(
+                fn=zipsr_single_shell_kernel,
+                signature={**single_sig, "dirty_bitmap_ptr": "*u32", "one_m_beta1": "fp32", "one_m_beta2": "fp32"},
+                constexprs={
+                    "BLOCKS_PER_PROGRAM": 4, "IS_FIRST_STEP": False, "WEIGHT_MODE": wm, "USE_CAUTIOUS": True,
+                    "M_STOCHASTIC": False, "USE_L1_LUT": True, "PHILOX_ROUNDS": 7, "CAPTURED_TENSORS": True,
+                    "HAS_LR_PTR": True, "HAS_LR_SCALE": True, "CAPTURED_STEP": False, "LUT_CACHE_MOD": "",
+                    "EPILOGUE": EPILOGUE_DIRTY_XOR_DELTA, "FP8_SUBMODE": 0, "SCALE_IS_INV": False,
+                    "HAS_AMAX_OUT": False, "TARGET_MODE": 0, "M_CODEBOOK": 0, "DELTA_MODE": 1,
+                    "SWIZZLE_32_4_4": False, "CAUTIOUS_MAX_SCALE": 0.0, "TILE_ROWS": 1,
+                    "HAS_DIRTY_BITMAP": has_bm,
+                },
+            )
+            comp_ep4_prod = triton.compile(src_ep4_prod, target=target, options={"num_warps": 2, "num_stages": 1, "waves_per_eu": 2})
+            assert ".wavefront_size: 64" in comp_ep4_prod.asm["amdgcn"]
+            _assert_zero_spills(comp_ep4_prod, f"single_ep4_prod_omb_wm{wm}_bm{has_bm}_bpp4_nw2_wpe2@gfx942")
 @pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_dirty_requant_kernels() -> None:
     import triton

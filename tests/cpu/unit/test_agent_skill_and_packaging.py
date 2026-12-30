@@ -112,6 +112,8 @@ def test_pyproject_pep639_dependencies_and_sdist_only_skill(tmp_path: Path) -> N
         with zipfile.ZipFile(wheels[0]) as zf:
             wnames = zf.namelist()
             assert not any("skills/" in n for n in wnames)
+            assert "zipsr_adamw/data/skill/SKILL.md" in wnames
+            assert "zipsr_adamw/data/skill/references/cli_json_schema.md" in wnames
 
 
 def _is_unsafe_torch_load(node: ast.Call) -> bool:

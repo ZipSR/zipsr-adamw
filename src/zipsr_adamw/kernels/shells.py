@@ -125,7 +125,7 @@ def zipsr_single_shell_kernel(
                 mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
     else:
         dummy_mask, dummy_vf = offs_128 >= 0, tl.full([128], 1.0, dtype=tl.float32)
-        for b_iter in range(BLOCKS_PER_PROGRAM):
+        for b_iter in tl.static_range(BLOCKS_PER_PROGRAM):
             blk_id_64 = blk0_64 + b_iter
             if blk_id_64 < n_blk_64:
                 elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
@@ -142,7 +142,7 @@ def zipsr_single_shell_kernel(
                     tgt_kahan_ptr + elem_base if (EPILOGUE == 2 and TARGET_MODE == 1) else kahan_ptr,
                     tau_f, one_m_tau_f, valid_tau,
                     WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
-                    USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
+                    USE_L1_LUT=(False if EPILOGUE == 4 else USE_L1_LUT), PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
                     HAS_MASK=False, EPILOGUE=EPILOGUE, FP8_SUBMODE=FP8_SUBMODE,
                     SCALE_IS_INV=SCALE_IS_INV, HAS_AMAX_OUT=HAS_AMAX_OUT, TARGET_MODE=TARGET_MODE,
                     IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=use_cap_step,
@@ -301,7 +301,7 @@ def zipsr_multitensor_shell_kernel(
                     d_max_e = tl.load(delta_caps_ptr + t_idx).to(tl.int64)
                 else:
                     d_idx_ptr, d_val_ptr = p_ptr, p_ptr
-                    d_cur_ptr, d_ovf_ptr, d_max_e = cta_starts_ptr, cta_starts_ptr, 0
+                    d_cur_ptr, d_ovf_ptr, d_max_e = p_ptr, p_ptr, 0
                 if HAS_DIRTY_BITMAP:
                     bm_ptr = tl.load(dirty_bitmap_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint32))
                 else:

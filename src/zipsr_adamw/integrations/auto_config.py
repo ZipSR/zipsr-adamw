@@ -2,6 +2,7 @@
 """Single-entrypoint `auto_zipsr()` facade with zero-side-effect `dry_run` planning."""
 from __future__ import annotations
 
+import warnings
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
@@ -88,6 +89,31 @@ def _find_protected_params(model: nn.Module, exclude_modules: tuple[str, ...]) -
     return tuple(protected)
 
 
+def _sm75_throughput_notice(
+    resolved_backend: str, *, capability: tuple[int, int] | None = None
+) -> str:
+    if resolved_backend != "cuda":
+        return ""
+    if capability is None:
+        if not torch.cuda.is_available():
+            return ""
+        try:
+            cap = tuple(int(x) for x in torch.cuda.get_device_capability())
+        except Exception:
+            return ""
+    else:
+        cap = (int(capability[0]), int(capability[1]))
+    if cap != (7, 5):
+        return ""
+    msg = (
+        "sm_75 (Turing T4) lacks hardware BF16 Tensor Cores and uses PCIe paging: "
+        "expect 2.3x-4.8x slower step throughput vs QLoRA in exchange for "
+        "full-parameter precision and 2x decode speedup."
+    )
+    warnings.warn(msg, UserWarning, stacklevel=3)
+    return msg
+
+
 def _plan_auto_zipsr(
     model: nn.Module,
     *,
@@ -114,6 +140,10 @@ def _plan_auto_zipsr(
     protected = _find_protected_params(model, exclude_modules)
     eff_lr = float(cfg["lr"] if lr is None else lr)
     eff_wd = float(cfg["weight_decay"] if weight_decay is None else weight_decay)
+    sm75_note = _sm75_throughput_notice(resolved_backend)
+    reason = str(mem_plan.reason)
+    if sm75_note:
+        reason = f"{reason}; {sm75_note}"
     return AutoZipSRPlan(
         preset=key,
         backend=resolved_backend,
@@ -127,7 +157,7 @@ def _plan_auto_zipsr(
         static_weight_bytes=int(mem_plan.static_weight_bytes),
         static_optimizer_state_bytes=int(mem_plan.static_optimizer_state_bytes),
         estimated_total_peak_bytes=int(mem_plan.estimated_total_peak_bytes),
-        reason=str(mem_plan.reason),
+        reason=reason,
     )
 
 

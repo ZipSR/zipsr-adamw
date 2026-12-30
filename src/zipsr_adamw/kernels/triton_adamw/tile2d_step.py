@@ -133,7 +133,7 @@ def _zipsr_adamw_tile2d_step_device(
         )
         if USE_L1_LUT:
             md = tl.load(packed_tbl_ptr + mc, cache_modifier=LUT_CACHE_MOD) * ms
-            vd = tl.load(packed_tbl_ptr + 16 + vc, cache_modifier=LUT_CACHE_MOD) * vs
+            vd = tl.load(packed_tbl_ptr + (vc + 16), cache_modifier=LUT_CACHE_MOD) * vs
         else:
             m_reg = _dequant_dynsigned_reg(mc) if M_CODEBOOK == 1 else _dequant_nf4_reg(mc)
             md = m_reg * ms

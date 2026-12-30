@@ -85,7 +85,7 @@ def _zipsr_adamw_block_step_device(
             if USE_L1_LUT:
                 m_prev = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
                 v_prev = (
-                    tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD) * vs_prev
+                    tl.load(packed_tbl_ptr + (vc_128 + 16), cache_modifier=LUT_CACHE_MOD) * vs_prev
                 )
             else:
                 m_prev = (
@@ -107,7 +107,7 @@ def _zipsr_adamw_block_step_device(
         )
         if USE_L1_LUT:
             m_dec = tl.load(packed_tbl_ptr + mc_128, cache_modifier=LUT_CACHE_MOD) * ms_prev
-            v_dec = tl.load(packed_tbl_ptr + 16 + vc_128, cache_modifier=LUT_CACHE_MOD) * vs_prev
+            v_dec = tl.load(packed_tbl_ptr + (vc_128 + 16), cache_modifier=LUT_CACHE_MOD) * vs_prev
         else:
             m_dec = (
                 _dequant_dynsigned_reg(mc_128) if M_CODEBOOK == 1 else _dequant_nf4_reg(mc_128)

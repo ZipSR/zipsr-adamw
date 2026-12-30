@@ -135,11 +135,17 @@ jobs:
 
       - name: Run CPU test suite (with coverage)
         if: matrix.coverage
-        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT --cov=zipsr_adamw --cov-report=xml:coverage.xml --cov-report=term-missing
+        run: |
+          set -euo pipefail
+          .venv-cpu/bin/pytest tests/cpu/ -v -rs --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT --cov=zipsr_adamw --cov-report=xml:coverage.xml --cov-report=term-missing | tee pytest_cpu.log
+          .venv-cpu/bin/python -B scripts/summarize_pytest_skips.py pytest_cpu.log
 
       - name: Run CPU test suite
         if: ${{ !matrix.coverage && !matrix.core_only }}
-        run: .venv-cpu/bin/pytest tests/cpu/ -v --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT
+        run: |
+          set -euo pipefail
+          .venv-cpu/bin/pytest tests/cpu/ -v -rs --durations=20 --reruns 2 --reruns-delay 1 --only-rerun SIGABRT | tee pytest_cpu.log
+          .venv-cpu/bin/python -B scripts/summarize_pytest_skips.py pytest_cpu.log
 
       - name: Run CPU core compatibility suite (PyTorch 2.4)
         if: matrix.core_only

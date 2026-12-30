@@ -1,5 +1,5 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Unified `zipsr` CLI dispatcher (`doctor`, `bench`, `convert`, `plan-memory`, `export-delta`)."""
+"""Unified `zipsr` CLI dispatcher (`doctor`, `bench`, `convert`, `plan-memory`, `export-delta`, `skill`)."""
 from __future__ import annotations
 
 import argparse
@@ -28,6 +28,10 @@ def _dispatch(subcommand: str, args: list[str]) -> int:
         from .export_delta import main as export_main
 
         return int(export_main(args))
+    if subcommand == "skill":
+        from .skill import main as skill_main
+
+        return int(skill_main(args))
     raise ValueError(f"Unsupported zipsr subcommand: {subcommand!r}")
 
 
@@ -39,7 +43,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "subcommand",
-        choices=("doctor", "bench", "convert", "plan-memory", "export-delta"),
+        choices=("doctor", "bench", "convert", "plan-memory", "export-delta", "skill"),
         help="Subcommand to execute.",
     )
     parser.add_argument(
