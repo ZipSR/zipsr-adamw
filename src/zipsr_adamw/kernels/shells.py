@@ -102,7 +102,10 @@ def zipsr_single_shell_kernel(
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
     if TILE_ROWS is not None and TILE_ROWS > 1:
-        tl.static_assert(not (HAS_GLOBAL_BLOCK_OFFSET or HAS_DIRTY_BITMAP or SKIP_ZERO_DIRTY_STORE or (not IN_PLACE_DONATED)))  # fmt: skip
+        tl.static_assert(not HAS_GLOBAL_BLOCK_OFFSET, "TILE_ROWS > 1 unsupported with HAS_GLOBAL_BLOCK_OFFSET")  # fmt: skip
+        tl.static_assert(not HAS_DIRTY_BITMAP, "TILE_ROWS > 1 unsupported with HAS_DIRTY_BITMAP")  # fmt: skip
+        tl.static_assert(not SKIP_ZERO_DIRTY_STORE, "TILE_ROWS > 1 unsupported with SKIP_ZERO_DIRTY_STORE")  # fmt: skip
+        tl.static_assert(IN_PLACE_DONATED, "TILE_ROWS > 1 requires IN_PLACE_DONATED")  # fmt: skip
         row_offs = tl.arange(0, TILE_ROWS).to(tl.int64)
         for t_iter in range(BLOCKS_PER_PROGRAM // TILE_ROWS):
             row_ids = blk0_64 + t_iter * TILE_ROWS + row_offs

@@ -142,18 +142,19 @@ def test_single_step_captured_rejects_non_tile2d_flags(case_kwargs: dict[str, An
 
 def test_shells_tile2d_branch_has_static_assert_and_mt_clamps_elem_offsets() -> None:
     tree = ast.parse(_SHELLS_PATH.read_text(encoding="utf-8"), filename=str(_SHELLS_PATH))
-    expected_assert = (
-        "tl.static_assert(not (HAS_GLOBAL_BLOCK_OFFSET or HAS_DIRTY_BITMAP "
-        "or SKIP_ZERO_DIRTY_STORE or (not IN_PLACE_DONATED)))"
-    )
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "zipsr_single_shell_kernel")
     tile_ifs = [
         n for n in ast.walk(fn)
         if isinstance(n, ast.If) and ast.unparse(n.test) == "TILE_ROWS is not None and TILE_ROWS > 1"
     ]
     assert len(tile_ifs) == 1
-    first_stmt = ast.unparse(tile_ifs[0].body[0])
-    assert first_stmt == expected_assert, f"Got: {first_stmt}"
+    head_stmts = [ast.unparse(s) for s in tile_ifs[0].body[:4]]
+    assert head_stmts == [
+        "tl.static_assert(not HAS_GLOBAL_BLOCK_OFFSET, 'TILE_ROWS > 1 unsupported with HAS_GLOBAL_BLOCK_OFFSET')",
+        "tl.static_assert(not HAS_DIRTY_BITMAP, 'TILE_ROWS > 1 unsupported with HAS_DIRTY_BITMAP')",
+        "tl.static_assert(not SKIP_ZERO_DIRTY_STORE, 'TILE_ROWS > 1 unsupported with SKIP_ZERO_DIRTY_STORE')",
+        "tl.static_assert(IN_PLACE_DONATED, 'TILE_ROWS > 1 requires IN_PLACE_DONATED')",
+    ], f"Got: {head_stmts}"
 
     v3_src = _TRITON_V3_PATH.read_text(encoding="utf-8")
     assert "req_tr = 1 if has_elem_offsets else tile_rows" in v3_src
