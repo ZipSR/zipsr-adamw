@@ -12,7 +12,9 @@ import torch.distributed as dist
 
 from ...core.primitives import derive_hsdp_sr_seed
 from ...core.step_cpu import step_fp32_state_param, step_quant_cpu_or_eager
+from ...core.step_cpu_common import _ideal_step, apply_cautious_block128, resolve_cpu_step_schedule
 from ...kernels.triton_v3 import TRITON_ZIPSR_AVAILABLE, launch_zipsr_single_step
+from ...quant import fp32_to_bf16_sr_u16, philox4x32
 from .version_guards import assert_zero_copy_alias
 
 BLOCK_SIZE = 128
@@ -137,21 +139,52 @@ def step_zero3_partition(
     return g_off, active
 
 
+def _step_bf16_island_sr(
+    p_sl: torch.Tensor, g_sl: torch.Tensor, st: dict[str, Any], *,
+    lr: float, b1: float, b2: float, eps: float, wd: float, use_cautious: bool,
+    global_seed: int, param_name: str, rank: int, g_off: int,
+) -> None:
+    """BF16-SR update honoring even/odd `global_elem_offset` & topology-invariant seed (`Z3-5`)."""
+    sched = resolve_cpu_step_schedule(lr, None, st, b1=b1, b2=b2, dev=p_sl.device, capturable=False)
+    if sched is None:
+        return
+    m, v, g_f = st["exp_avg"], st["exp_avg_sq"], g_sl.to(dtype=torch.float32)
+    m.mul_(b1).add_(g_f, alpha=1.0 - b1)
+    v.mul_(b2).addcmul_(g_f, g_f, value=1.0 - b2)
+    upd = (m * sched[5]) / (torch.sqrt(torch.clamp(v, min=0.0)) * sched[6] + eps)
+    if use_cautious and upd.numel() > 0:
+        upd = apply_cautious_block128(upd.reshape(-1), m.reshape(-1), g_f.reshape(-1), block_size=BLOCK_SIZE).view_as(upd)  # fmt: skip
+    w_ideal = _ideal_step(p_sl.reshape(-1).to(dtype=torch.float32), upd.reshape(-1), sched[1], 1.0 - sched[1] * wd)
+    seed_u64 = derive_hsdp_sr_seed(int(global_seed), int(sched[8]), param_name, (int(rank),), use_global_block_offset=True)
+    po = torch.arange(g_off // 2, (g_off + p_sl.numel() + 1) // 2, device=p_sl.device, dtype=torch.int64)
+    r0 = philox4x32(seed_u64, po, step_counter=sched[8], n_rounds=7)[0]
+    r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)[(g_off & 1) : (g_off & 1) + p_sl.numel()]
+    p_sl.copy_(fp32_to_bf16_sr_u16(w_ideal, r16).view_as(p_sl))
+
+
 def step_fp32_island_partition(
     p_ds: torch.Tensor, g_fp32: torch.Tensor, st: dict[str, Any], *,
     valid_numel: int, lr: float, b1: float = 0.9, b2: float = 0.999,
     eps: float = 1e-8, wd: float = 0.0, use_cautious: bool = False,
     global_seed: int = 0, process_group: Any = None,
+    param_name: str = "", rank: int = 0, partition_numel: int = 0,
+    global_elem_offset: int | None = None,
 ) -> int:
-    """Step one FP32-state ZeRO-3 shard (1D/norm/bias/non-aligned `P0-Z3-LIVE-02`)."""
+    """Step one FP32-state ZeRO-3 shard (1D/norm/bias/non-aligned `P0-Z3-LIVE-02`, `Z3-5`)."""
     p_sl, g_sl = p_ds[: int(valid_numel)], g_fp32[: int(valid_numel)]
     active = _reduce_cautious_scalar(int((g_sl != 0).sum().item()), p_sl.device, process_group) if use_cautious else 0
+    if p_sl.dtype == torch.bfloat16:
+        g_off = int(global_elem_offset) if global_elem_offset is not None else int(rank) * int(partition_numel)
+        _step_bf16_island_sr(
+            p_sl, g_sl, st, lr=float(lr), b1=float(b1), b2=float(b2), eps=float(eps), wd=float(wd),
+            use_cautious=use_cautious, global_seed=int(global_seed), param_name=param_name,
+            rank=int(rank), g_off=g_off,
+        )
+        return active
     step_fp32_state_param(
         p_sl, g_sl, st, lr=float(lr), b1=float(b1), b2=float(b2), eps=float(eps), wd=float(wd),
-        capturable=False, use_cautious=use_cautious,
-        eff_mode=(0 if p_sl.dtype == torch.float32 else 1),
-        block_size=BLOCK_SIZE, philox_rounds=7, eco_ef_gain=0.0, eco_ef_cap=0.0,
-        base_seed=int(global_seed),
+        capturable=False, use_cautious=use_cautious, eff_mode=0, block_size=BLOCK_SIZE,
+        philox_rounds=7, eco_ef_gain=0.0, eco_ef_cap=0.0, base_seed=int(global_seed),
     )
     return active
 
@@ -326,6 +359,8 @@ class ZipSRDeepSpeedZero3Bridge:
                 eps=opts["eps"],
                 wd=(0.0 if (len(orig_shape) < 2 or "norm" in name.lower() or "bias" in name.lower()) else float(opts["wd"])),
                 use_cautious=opts["use_cautious"], global_seed=self.global_seed, process_group=pg,
+                param_name=name, rank=rank, partition_numel=int(p_ds.numel()),
+                global_elem_offset=rank * int(p_ds.numel()),
             )
         else:
             st = self.get_or_init_4bit_state(name, valid_n, p_ds)

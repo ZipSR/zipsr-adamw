@@ -191,3 +191,52 @@ def test_cautious_scalar_device_and_pre_step_ordering() -> None:
         capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_bf16_island_rmsnorm_w1_w2_w4_even_and_odd_offset_0bit_parity() -> None:
+    """Confirm `Z3-5` eliminates rank-1 Philox collision for BF16 1D RMSNorm (even & odd offsets)."""
+    from zipsr_adamw.integrations.deepspeed_zero3.partition_bridge import step_fp32_island_partition
+
+    torch.manual_seed(2027)
+    w_init = torch.ones(512, dtype=torch.bfloat16)
+    grads = [torch.randn(512, dtype=torch.float32) * 0.002 for _ in range(3)]
+    param_name = "layers.0.input_layernorm.weight"
+
+    def _run_splits(slices: list[tuple[int, int]]) -> torch.Tensor:
+        out_parts: list[torch.Tensor] = []
+        for rank, (lo, valid_n) in enumerate(slices):
+            p_sl = w_init[lo : lo + valid_n].clone()
+            st = {
+                "step": 0,
+                "exp_avg": torch.zeros(valid_n, dtype=torch.float32),
+                "exp_avg_sq": torch.zeros(valid_n, dtype=torch.float32),
+                "fp32_island": True,
+            }
+            for g_full in grads:
+                step_fp32_island_partition(
+                    p_sl, g_full[lo : lo + valid_n].clone(), st, valid_numel=valid_n,
+                    lr=1e-3, wd=0.0, use_cautious=False, global_seed=41,
+                    param_name=param_name, rank=rank, partition_numel=valid_n,
+                    global_elem_offset=lo,
+                )
+            out_parts.append(p_sl)
+        return torch.cat(out_parts, dim=0)
+
+    w1 = _run_splits([(0, 512)])
+    w2_even = _run_splits([(0, 256), (256, 256)])
+    w4_even = _run_splits([(0, 128), (128, 128), (256, 128), (384, 128)])
+    # Odd global_elem_offset boundaries (255, 257, 383) exercise hi/lo u16 pair slicing.
+    w2_odd = _run_splits([(0, 255), (255, 257)])
+    w4_odd = _run_splits([(0, 127), (127, 130), (257, 126), (383, 129)])
+
+    for label, cand in (("W=2 even", w2_even), ("W=4 even", w4_even), ("W=2 odd", w2_odd), ("W=4 odd", w4_odd)):
+        assert torch.equal(w1, cand), f"0-bit mismatch vs W=1 on {label} BF16 RMSNorm"
+
+    # Negative check: rank-1 [256..511] must NOT reuse rank-0 [0..255] Philox stream.
+    p_ref = w_init[256:512].clone()
+    p_bug = w_init[256:512].clone()
+    st_ref = {"step": 0, "exp_avg": torch.zeros(256), "exp_avg_sq": torch.zeros(256), "fp32_island": True}
+    st_bug = {"step": 0, "exp_avg": torch.zeros(256), "exp_avg_sq": torch.zeros(256), "fp32_island": True}
+    step_fp32_island_partition(p_ref, grads[0][256:512].clone(), st_ref, valid_numel=256, lr=1e-3, global_seed=41, param_name=param_name, rank=1, partition_numel=256, global_elem_offset=256)
+    step_fp32_island_partition(p_bug, grads[0][256:512].clone(), st_bug, valid_numel=256, lr=1e-3, global_seed=41, param_name=param_name, rank=0, partition_numel=256, global_elem_offset=0)
+    assert not torch.equal(p_ref, p_bug), "Expected offset=256 and offset=0 to produce distinct SR streams"
