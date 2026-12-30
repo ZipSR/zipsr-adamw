@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 from tests.conftest import REPO_ROOT, SRC_ROOT
@@ -39,7 +40,23 @@ _FORBIDDEN_STRINGS = (
     "DDPAware" + "NovelArch",
     "Opt" + "N2b",
     "sys.path." + "insert",
+    "DISC-" + "CLOUD",
+    "RP-" + "R1-",
+    "VAST-" + "2B-",
+    "HA-" + "H2",
+    "BM-" + "COLAB",
+    "pending final written " + "audit",
+    "HTTP " + "204",
+    "reap " + "0/0",
 )
+# Internal ticket tags prohibited across all public documentation (src/ tests retain WBF-Z3-03 match assertions).
+_FORBIDDEN_PUBLIC_DOC_STRINGS = (
+    "WBF-" + "Z3",
+    "WBF-" + "MILES",
+    "WBF-" + "PERF",
+    "R3-" + "P2-",
+)
+_FORBIDDEN_WORD_REGEXES = (re.compile(r"\b" + "rs" + "id" + r"\b"),)
 
 _FORBIDDEN_TOPLEVEL_OPTIONAL_DEPS = (
     "axolotl", "vllm", "sglang", "safetensors", "bitsandbytes", "trl", "verl", "torchao", "infinity", "megatrain", "wandb",
@@ -51,7 +68,7 @@ def _iter_python_files(root: Path) -> list[Path]:
     return sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
 
 def _iter_text_files(root: Path) -> list[Path]:
-    exts = {".py", ".md", ".html", ".yaml", ".yml"}
+    exts = {".py", ".md", ".html", ".yaml", ".yml", ".txt"}
     return sorted(
         p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix.lower() in exts
     )
@@ -102,27 +119,34 @@ def test_core_ast_zero_eager_optional_framework_imports() -> None:
                         violations.append(f"{path}:{node.lineno}: eager top-level from {node.module}")
     assert not violations, f"Forbidden eager optional framework imports: {violations}"
 
+def _check_text_forbidden(path: Path, text: str, violations: list[str], *, public_doc: bool = False) -> None:
+    low = text.lower()
+    tokens = (*_FORBIDDEN_STRINGS, *_FORBIDDEN_PUBLIC_DOC_STRINGS) if public_doc else _FORBIDDEN_STRINGS
+    for tok in tokens:
+        hit = (tok.lower() in low) if tok == ("rul" + "ing") else (tok in text)
+        if hit:
+            violations.append(f"{path}: contains {tok!r}")
+    for rx in _FORBIDDEN_WORD_REGEXES:
+        if rx.search(text):
+            violations.append(f"{path}: matches {rx.pattern!r}")
+
+
 def test_repo_zero_internal_tokens() -> None:
     violations: list[str] = []
     scan_roots = [
-        SRC_ROOT,
-        REPO_ROOT / "examples",
-        REPO_ROOT / "benchmarks",
-        REPO_ROOT / "tests",
-        REPO_ROOT / "docs",
+        (SRC_ROOT, False),
+        (REPO_ROOT / "examples", False),
+        (REPO_ROOT / "benchmarks", False),
+        (REPO_ROOT / "tests", False),
+        (REPO_ROOT / "docs", True),
     ]
-    for root in scan_roots:
+    for root, is_pub in scan_roots:
         if not root.exists():
             continue
         for path in _iter_text_files(root):
-            text = path.read_text(encoding="utf-8")
-            for tok in _FORBIDDEN_STRINGS:
-                if tok in text:
-                    violations.append(f"{path}: contains {tok!r}")
-    readme = REPO_ROOT / "README.md"
-    if readme.is_file():
-        rtext = readme.read_text(encoding="utf-8")
-        for tok in _FORBIDDEN_STRINGS:
-            if tok in rtext:
-                violations.append(f"{readme}: contains {tok!r}")
+            _check_text_forbidden(path, path.read_text(encoding="utf-8"), violations, public_doc=is_pub)
+    for rel in ("README.md", "CHANGELOG.md", "llms.txt", "CITATION.cff", "skills/zipsr-adamw/SKILL.md"):
+        fp = REPO_ROOT / rel
+        if fp.is_file():
+            _check_text_forbidden(fp, fp.read_text(encoding="utf-8"), violations, public_doc=True)
     assert not violations, f"Forbidden internal tokens: {violations}"
