@@ -236,6 +236,18 @@ def _audit_int64_offsets(plant_fault: str | None) -> dict[str, Any]:
     return {"check": "audit_int64_offsets", "verdict": "PASS" if not violations else "FAIL", "violations": violations}
 
 
+def _is_llvm_ieee_div_rn_rcp(lines: list[str], idx: int, rcp_rx: re.Pattern[str]) -> bool:
+    """Allow the single `v_rcp_f32` inside LLVM's IEEE `tl.div_rn` `v_div_scale_f32..v_div_fixup_f32` macro."""
+    lo_bound, hi_bound = max(0, idx - 12), min(len(lines), idx + 13)
+    scale_idx = next((i for i in range(idx - 1, lo_bound - 1, -1) if "v_div_scale_f32" in lines[i]), None)
+    fixup_idx = next((i for i in range(idx + 1, hi_bound) if "v_div_fixup_f32" in lines[i]), None)
+    if scale_idx is None or fixup_idx is None or (fixup_idx - scale_idx) > 16:
+        return False
+    span = lines[scale_idx : fixup_idx + 1]
+    rcp_hits = sum(1 for ln in span if rcp_rx.search(ln))
+    return rcp_hits == 1
+
+
 def _audit_ptx_and_numerics(
     asm_dir: Path | None, require_asm: bool, plant_fault: str | None
 ) -> dict[str, Any]:
@@ -265,12 +277,16 @@ def _audit_ptx_and_numerics(
         return {"check": "audit_ptx_and_numerics", "verdict": "INCONCLUSIVE", "violations": ["no asm files found for --require-asm"]}
     ptx_rx = re.compile(r"\.(approx|ftz)\b")
     amd_rx = re.compile(r"(denormal-fp-math[^\n]*preserve-sign|\bv_rcp_f32(?:_e32|_e64)?\b|\bv_rsq_f32(?:_e32|_e64)?\b)")
+    amd_rcp_rx = re.compile(r"\bv_rcp_f32(?:_e32|_e64)?\b")
     for af in asm_files:
-        txt = af.read_text(encoding="utf-8", errors="replace")
-        for lineno, ln in enumerate(txt.splitlines(), start=1):
+        lines = af.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, ln in enumerate(lines):
+            lineno = idx + 1
             if af.suffix == ".ptx" and ptx_rx.search(ln):
                 violations.append(f"{af.name}:{lineno}: {ln.strip()}")
             elif af.suffix != ".ptx" and amd_rx.search(ln):
+                if amd_rcp_rx.search(ln) and "preserve-sign" not in ln and "v_rsq_f32" not in ln and _is_llvm_ieee_div_rn_rcp(lines, idx, amd_rcp_rx):
+                    continue
                 violations.append(f"{af.name}:{lineno}: {ln.strip()}")
     if plant_fault == "ptx_approx_ftz":
         for ln in ("div.approx.f32 %f1, %f2, %f3;", "add.ftz.f32 %f4, %f1, %f2;"):

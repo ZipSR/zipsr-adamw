@@ -109,9 +109,14 @@ def validate_safetensors_header(header: Mapping[str, Any], payload_size: int) ->
 def _read_tensor_entries(fh: Any, data_base: int, entries: Sequence[tuple[str, torch.dtype, tuple[int, ...], int, int]]) -> dict[str, torch.Tensor]:
     out: dict[str, torch.Tensor] = {}
     for key, dt, shape, start, end in entries:
+        if start < 0 or end < start:
+            raise ValueError(f"Invalid data_offsets for {key!r}: ({start}, {end}).")
+        if end == start:
+            out[key] = torch.empty(shape, dtype=dt)
+            continue
         fh.seek(data_base + start)
         buf = bytearray(fh.read(end - start))
-        out[key] = torch.empty(shape, dtype=dt) if not buf else torch.frombuffer(buf, dtype=torch.uint8).view(dt).reshape(shape).clone()  # fmt: skip
+        out[key] = torch.frombuffer(buf, dtype=torch.uint8).view(dt).reshape(shape).clone()
     return out
 def read_safetensors_stream(path: Path, *, base_dir: Path | None = None) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     """Validate header and read tensors safely (zero-numpy, `U64 -> int64`, CVE-2026-65920)."""
