@@ -68,10 +68,9 @@ def _tensor_nbytes(t: torch.Tensor) -> int:
     return int(t.numel()) * int(t.element_size())
 
 
-def _stream_tensor_to_file(fh: Any, t: torch.Tensor, file_hasher: Any, weights_hasher: Any, key: str) -> None:
+def _stream_tensor_to_file(fh: Any, t: torch.Tensor, file_hasher: Any) -> None:
     cpu_t = t.detach().contiguous().cpu()
     nbytes = _tensor_nbytes(cpu_t)
-    weights_hasher.update(f"{key}:{tuple(cpu_t.shape)}:".encode())
     if nbytes == 0:
         return  # WBF-ENG-04: short-circuit zero-byte tensors before ctypes.from_address!
     mv = memoryview((ctypes.c_ubyte * nbytes).from_address(int(cpu_t.data_ptr())))
@@ -79,7 +78,27 @@ def _stream_tensor_to_file(fh: Any, t: torch.Tensor, file_hasher: Any, weights_h
         chunk = mv[off : min(nbytes, off + _STREAM_CHUNK)]
         fh.write(chunk)
         file_hasher.update(chunk)
-        weights_hasher.update(chunk)
+
+
+def _compute_canonical_weights_sha256(tensors: Mapping[str, torch.Tensor]) -> str:
+    """Compute `tri_silicon`-compatible `weights_sha256` via 8 MiB `memoryview` streaming."""
+    digest = hashlib.sha256()
+    for name in sorted(tensors.keys()):
+        if name.startswith("__zipsr_") or name == "__metadata__":
+            continue
+        cpu_t = tensors[name].detach().contiguous().cpu()
+        st_dt = "U64" if name == "engram.head_seeds" else _TORCH_TO_ST.get(cpu_t.dtype)
+        if st_dt is None:
+            raise ValueError(f"Unsupported dtype {cpu_t.dtype} for tensor {name!r}.")
+        nbytes = _tensor_nbytes(cpu_t)
+        shape_s = ",".join(str(int(d)) for d in cpu_t.shape)
+        digest.update(f"{name}|{st_dt}|{shape_s}|{nbytes}\n".encode())
+        if nbytes == 0:
+            continue
+        mv = memoryview((ctypes.c_ubyte * nbytes).from_address(int(cpu_t.data_ptr())))
+        for off in range(0, nbytes, _STREAM_CHUNK):
+            digest.update(mv[off : min(nbytes, off + _STREAM_CHUNK)])
+    return digest.hexdigest()
 
 
 def _hash_single_tensor(t: torch.Tensor) -> str:
@@ -133,14 +152,14 @@ def _write_pad_bytes(fh: Any, file_h: Any, n_bytes: int) -> int:
     return n_bytes
 
 
-def _write_v1_body(fh: Any, hdr_bytes: bytes, plan: list[tuple[str, torch.Tensor, int]], file_h: Any, w_h: Any) -> int:
+def _write_v1_body(fh: Any, hdr_bytes: bytes, plan: list[tuple[str, torch.Tensor, int]], file_h: Any) -> int:
     prefix = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes
     fh.write(prefix)
     file_h.update(prefix)
     total = len(prefix)
-    for key, t, pad in plan:
+    for _key, t, pad in plan:
         total += _write_pad_bytes(fh, file_h, pad)
-        _stream_tensor_to_file(fh, t, file_h, w_h, key)
+        _stream_tensor_to_file(fh, t, file_h)
         total += _tensor_nbytes(t)
     total += _write_pad_bytes(fh, file_h, (_PAGE_ALIGN - (total % _PAGE_ALIGN)) % _PAGE_ALIGN)
     fh.flush()
@@ -150,19 +169,19 @@ def _write_v1_body(fh: Any, hdr_bytes: bytes, plan: list[tuple[str, torch.Tensor
 
 def _write_v1_atomic(
     safe_out: Path, header: dict[str, Any], plan: list[tuple[str, torch.Tensor, int]]
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     hdr_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
     safe_out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".engram_", suffix=".tmp", dir=str(safe_out.parent))
-    file_h, w_h = hashlib.sha256(), hashlib.sha256()
+    file_h = hashlib.sha256()
     try:
         with os.fdopen(fd, "wb") as fh:
-            total = _write_v1_body(fh, hdr_bytes, plan, file_h, w_h)
+            total = _write_v1_body(fh, hdr_bytes, plan, file_h)
         os.replace(tmp_name, safe_out)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
-    return file_h.hexdigest(), w_h.hexdigest(), total
+    return file_h.hexdigest(), total
 
 
 def export_engram_dual_v1(
@@ -180,6 +199,7 @@ def export_engram_dual_v1(
         raise RuntimeError("Export requires lazy_flush_idempotent_verified and r_theta_frozen_verified.")
     safe_out = _guard_path(Path(out_path), "output", base_dir=base_dir)
     table_sha = _hash_single_tensor(tensors["engram.table"])
+    weights_sha = _compute_canonical_weights_sha256(tensors)
     meta = {
         "format": WIRE_FORMAT_VERSION,
         "hash_algorithm": HASH_ALGORITHM_ID,
@@ -189,16 +209,16 @@ def export_engram_dual_v1(
         "r_theta_frozen_verified": "true",
         "r_theta_frozen_sha256": str(r_theta_frozen_sha256),
         "table_sha256": table_sha,
+        "weights_sha256": weights_sha,
         "sleek_min_version": SLEEK_MIN_VERSION,
         "sleek_tested_public": SLEEK_TESTED_PUBLIC,
     }
     header, plan = _build_v1_header(tensors, meta)
-    file_sha, weights_sha, total_bytes = _write_v1_atomic(safe_out, header, plan)
+    file_sha, total_bytes = _write_v1_atomic(safe_out, header, plan)
     manifest: dict[str, Any] = {
         **meta,
         "file_path": safe_out.name,
         "file_sha256": file_sha,
-        "weights_sha256": weights_sha,
         "total_bytes": total_bytes,
         "tensor_count": len(plan),
     }

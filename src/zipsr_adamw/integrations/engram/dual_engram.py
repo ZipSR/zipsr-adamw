@@ -110,10 +110,18 @@ class DualEngramTable:
         self.tracker = LazySlotTracker(self.num_slots, device="cpu")
         self.schedule = LazyDecaySchedule()
         self.v_row = torch.zeros(self.num_slots, dtype=torch.float32, device="cpu")
-        self.m_q_i8: torch.Tensor | None = torch.zeros((self.num_slots, self.dim), dtype=torch.int8) if optim_mode == "lazy_row_v_int8_m" else None  # fmt: skip
-        self.m_scale_i8: torch.Tensor | None = torch.zeros(self.num_slots, dtype=torch.float32) if optim_mode == "lazy_row_v_int8_m" else None  # fmt: skip
+        has_m = optim_mode == "lazy_row_v_int8_m"
+        self.m_q_i8: torch.Tensor | None = (
+            torch.zeros((self.num_slots, self.dim), dtype=torch.int8) if has_m else None
+        )
+        self.m_scale_i8: torch.Tensor | None = (
+            torch.zeros(self.num_slots, dtype=torch.float32) if has_m else None
+        )
         self._cum_log_f64 = torch.tensor([0.0], dtype=torch.float64)
-        self._slabs = [SlabSlot(0, slot_id=i, budget=budget, owner="dual_engram") for i in range(2)]
+        self._slabs = [
+            SlabSlot(0, slot_id=i, budget=budget, owner="dual_engram")
+            for i in range(2)
+        ]
         self._target_device = torch.device(target_device)
         self._enable_pin = bool(enable_pin)
         self._active_buf = 0
@@ -129,7 +137,13 @@ class DualEngramTable:
                 sl.ensure_capacity(self.slab_bytes, device=self._target_device, use_pin=self._enable_pin)
 
     def ledger(self) -> HostRAMLedger:
-        return compute_engram_host_ledger(self.num_slots, self.dim, self.optim_mode, slab_bytes=self.slab_bytes, num_slabs=len(self._slabs))  # fmt: skip
+        return compute_engram_host_ledger(
+            self.num_slots,
+            self.dim,
+            self.optim_mode,
+            slab_bytes=self.slab_bytes,
+            num_slabs=len(self._slabs),
+        )
 
     def _sync_log_wd_tensor(self) -> torch.Tensor:
         if int(self._cum_log_f64.numel()) != len(self.schedule.cum_log_wd):
@@ -239,20 +253,30 @@ class DualEngramTable:
             return 0
         ids = rel + lo
         dt = (cur_step - ls_sl[rel]).to(dtype=torch.float64)
-        self.table[ids] = (self.table[ids].to(dtype=torch.float32) * torch.exp(log_t[cur_step] - log_t[ls_sl[rel]]).to(dtype=torch.float32).unsqueeze(1)).to(dtype=torch.bfloat16)  # fmt: skip
-        self.v_row[ids] = self.v_row[ids] * torch.where((float(self.beta2) ** dt) < underflow_eps, 0.0, float(self.beta2) ** dt).to(dtype=torch.float32)  # fmt: skip
+        wd_scale = torch.exp(log_t[cur_step] - log_t[ls_sl[rel]]).to(dtype=torch.float32).unsqueeze(1)
+        self.table[ids] = (self.table[ids].to(dtype=torch.float32) * wd_scale).to(dtype=torch.bfloat16)
+        b2_pow = float(self.beta2) ** dt
+        b2_decay = torch.where(b2_pow < underflow_eps, 0.0, b2_pow).to(dtype=torch.float32)
+        self.v_row[ids] = self.v_row[ids] * b2_decay
         if self.optim_mode == "lazy_row_v_int8_m" and self.m_q_i8 is not None and self.m_scale_i8 is not None:
-            self.m_scale_i8[ids] = self.m_scale_i8[ids] * torch.where((float(self.beta1) ** dt) < underflow_eps, 0.0, float(self.beta1) ** dt).to(dtype=torch.float32)  # fmt: skip
+            b1_pow = float(self.beta1) ** dt
+            b1_decay = torch.where(b1_pow < underflow_eps, 0.0, b1_pow).to(dtype=torch.float32)
+            self.m_scale_i8[ids] = self.m_scale_i8[ids] * b1_decay
+        view[ids] = int(cur_step)
         return int(ids.numel())
 
     def flush_lazy_rows(self, *, chunk_size: int = 65_536, underflow_eps: float = 1e-9) -> int:
-        """Chunked idempotent flush of all lagging rows (2nd call returns `0`, `0-bit` unchanged)."""
+        """Chunked idempotent flush of lagging active rows (preserves untouched `ls == 0` slots)."""
         cur_step = self.schedule.step
         if cur_step <= 0 or self.num_slots == 0:
             return 0
-        view, log_t, step_sz = self.tracker.i32_view(cur_step), self._sync_log_wd_tensor(), max(1, int(chunk_size))
-        flushed = sum(self._flush_chunk(view, log_t, lo, min(self.num_slots, lo + step_sz), cur_step, underflow_eps) for lo in range(0, self.num_slots, step_sz))  # fmt: skip
-        self.tracker.mark_all_synced(cur_step)
+        view = self.tracker.i32_view(cur_step)
+        log_t = self._sync_log_wd_tensor()
+        step_sz = max(1, int(chunk_size))
+        flushed = 0
+        for lo in range(0, self.num_slots, step_sz):
+            hi = min(self.num_slots, lo + step_sz)
+            flushed += self._flush_chunk(view, log_t, lo, hi, cur_step, underflow_eps)
         return flushed
 
 

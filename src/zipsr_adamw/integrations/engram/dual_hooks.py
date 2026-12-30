@@ -28,6 +28,8 @@ class EngramStepState:
     valid_mask: torch.Tensor | None = None
     uniq_ids: torch.Tensor | None = None
     inv_map: torch.Tensor | None = None
+    inverse_map: torch.Tensor | None = None
+    _resolved_vec: torch.Tensor | None = None
 
 
 @contextlib.contextmanager
@@ -70,7 +72,7 @@ class DualEndEngramGate(nn.Module):
             return hidden
         hf = hidden.to(dtype=torch.float32)
         ef = engram_vec.to(dtype=torch.float32)
-        rms = torch.rsqrt(ef.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        rms = torch.rsqrt(ef.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
         en = ef * rms * self.norm_w.to(dtype=torch.float32)
         q = torch.matmul(hf, self.ctx_q_w.to(dtype=torch.float32).t())
         k = torch.matmul(en, self.ctx_k_w.to(dtype=torch.float32).t())
@@ -115,6 +117,36 @@ def assert_r_theta_frozen(
     return digest
 
 
+def _fetch_compact_rows(table: Any) -> torch.Tensor | None:
+    if getattr(table, "_pending_gpu", None) is not None and hasattr(table, "wait_prefetch"):
+        _u, rows = table.wait_prefetch()
+        return rows
+    if hasattr(table, "cached_prefetch"):
+        _u, rows = table.cached_prefetch()
+        return rows
+    return None
+
+
+def _resolve_engram_vec(
+    ctx: EngramStepState, target_device: torch.device, *, reuse_cache: bool
+) -> torch.Tensor | None:
+    if reuse_cache and ctx._resolved_vec is not None:
+        return ctx._resolved_vec
+    inv = ctx.inverse_map if ctx.inverse_map is not None else ctx.inv_map
+    if inv is None:
+        return None
+    gpu_rows = _fetch_compact_rows(ctx.engram_table)
+    if gpu_rows is None:
+        return None
+    inv_d = inv.to(device=gpu_rows.device, dtype=torch.int64)
+    gathered = gpu_rows.index_select(0, inv_d.clamp_min(0).reshape(-1)).view(*inv_d.shape, gpu_rows.shape[-1])
+    vec = (gathered * (inv_d >= 0).unsqueeze(-1).to(dtype=gathered.dtype)).reshape(*inv_d.shape[:-1], -1)
+    if vec.device != target_device:
+        vec = vec.to(device=target_device)
+    ctx._resolved_vec = vec
+    return vec
+
+
 def attach_dual_engram_hooks(
     model: nn.Module,
     in_gate: DualEndEngramGate,
@@ -128,22 +160,23 @@ def attach_dual_engram_hooks(
     if layers is None or max(in_layer_idx, out_layer_idx) >= len(layers):
         raise ValueError("Model `.layers` missing or shorter than requested dual-engram indices.")
 
-    def _make_hook(gate: DualEndEngramGate, *, is_out: bool) -> Any:
+    def _make_hook(gate: DualEndEngramGate, *, reuse_cache: bool) -> Any:
         def _hook(_mod: nn.Module, _inp: Any, output: Any) -> Any:
             ctx = current_engram_context()
             if ctx is None:
                 return output
-            vec = ctx.engram_table.cached_vec if hasattr(ctx.engram_table, "cached_vec") else None
-            if vec is None and is_out:
-                return output
+            is_tup = isinstance(output, tuple)
+            h = output[0] if is_tup else output
+            vec = _resolve_engram_vec(ctx, h.device, reuse_cache=reuse_cache)
             if vec is None:
                 return output
-            return gate(output, vec)
+            new_h = gate(h, vec)
+            return (new_h, *output[1:]) if is_tup else new_h
         return _hook
 
     return [
-        layers[int(in_layer_idx)].register_forward_hook(_make_hook(in_gate, is_out=False)),
-        layers[int(out_layer_idx)].register_forward_hook(_make_hook(out_gate, is_out=True)),
+        layers[int(in_layer_idx)].register_forward_hook(_make_hook(in_gate, reuse_cache=False)),
+        layers[int(out_layer_idx)].register_forward_hook(_make_hook(out_gate, reuse_cache=True)),
     ]
 
 

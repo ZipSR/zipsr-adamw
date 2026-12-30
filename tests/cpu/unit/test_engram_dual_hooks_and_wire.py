@@ -2,12 +2,15 @@
 """Unit tests for `DualEngramTable`, `hash_slots`, `dual_hooks`, and `wire_io` (`WBF-ENG-01..06`)."""
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import json
 import os
 import struct
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -122,6 +125,41 @@ def test_wbf_eng_01_host_ledger_and_0ulp_scalar_row_oracle() -> None:
     assert f1 > 0 and f2 == 0 and torch.equal(tbl.table, snap)
     assert bool(torch.isfinite(tbl.table.float()).all().item())
 
+    # Verify P1-ENG-T1-02: mid-run flush preserves cold slots (ls == 0), is 0-bit exact at wd=0.0,
+    # and stays <= 1 BF16 ULP on a re-activated row at wd=0.05 (due to pure BF16 storage without master weights).
+    for wd_val in (0.0, 0.05):
+        torch.manual_seed(23)
+        base_init = torch.randn(32, 8, dtype=torch.bfloat16) * 0.25
+        t_no_flush = DualEngramTable(32, 8, optim_mode="lazy_row_v_nomom", beta1=0.0, beta2=0.9, slab_bytes=4096)
+        t_with_flush = DualEngramTable(32, 8, optim_mode="lazy_row_v_nomom", beta1=0.0, beta2=0.9, slab_bytes=4096)
+        t_no_flush.table.copy_(base_init)
+        t_with_flush.table.copy_(base_init)
+        seq_steps = [
+            ([1, 4], torch.randn(2, 8) * 0.1), ([4, 7], torch.randn(2, 8) * 0.1),
+            ([1, 9], torch.randn(2, 8) * 0.1), ([12], torch.randn(1, 8) * 0.1),
+        ]
+        for idx, (ids_py, g) in enumerate(seq_steps):
+            ids_t = torch.tensor(ids_py, dtype=torch.int64)
+            t_no_flush.step_sparse_rows(ids_t, g, lr=0.01, wd=wd_val, global_seed=77)
+            t_with_flush.step_sparse_rows(ids_t, g, lr=0.01, wd=wd_val, global_seed=77)
+            if idx == 1:
+                assert t_with_flush.flush_lazy_rows(chunk_size=10) == 1  # only row 1 lagged
+                assert int(t_with_flush.tracker.i32_view(2)[12].item()) == 0  # cold slot stays 0!
+                assert t_with_flush.flush_lazy_rows(chunk_size=10) == 0  # idempotent
+        t_no_flush.flush_lazy_rows(chunk_size=10)
+        t_with_flush.flush_lazy_rows(chunk_size=10)
+        assert torch.equal(t_no_flush.v_row, t_with_flush.v_row)
+        assert torch.equal(t_no_flush.tracker.i32_view(4), t_with_flush.tracker.i32_view(4))
+        assert int(t_with_flush.tracker.i32_view(4)[20].item()) == 0  # never-visited row 20 stays 0
+        if wd_val == 0.0:
+            assert torch.equal(t_no_flush.table, t_with_flush.table), "wd=0.0 mid-flush broke 0-bit parity!"
+        else:
+            diff_rows = (t_no_flush.table.view(torch.int16) != t_with_flush.table.view(torch.int16)).any(dim=1)
+            assert diff_rows.nonzero().flatten().tolist() == [1]
+            u_a = t_no_flush.table[1].view(torch.uint16).to(torch.int32)
+            u_b = t_with_flush.table[1].view(torch.uint16).to(torch.int32)
+            assert int((u_a - u_b).abs().max().item()) <= 1
+
     # Double-buffer prefetch roundtrip.
     out_buf = tbl.issue_prefetch(torch.tensor([3, 7], dtype=torch.int64))
     ids_w, buf_w = tbl.wait_prefetch()
@@ -161,6 +199,13 @@ def test_splitmix64_0bit_vs_python_u64_and_cu_seqlens_isolation() -> None:
             assert int(slots[t_i, h].item()) == want
     uniq, inv = dedup_engram_slots(slots, valid)
     assert uniq.numel() > 0 and bool((inv[~valid] == -1).all().item())
+    # P2-ENG-T1-03: padding slots in nfkc_map are -1 and must be masked invalid.
+    assert bool((nfkc[6:] == -1).all().item())
+    slots_pad, valid_pad = compute_engram_slots(torch.tensor([0, 1, 10, 2, 3]), nfkc_map=nfkc, head_seeds=seeds)
+    assert bool(valid_pad[1, :4].all().item())
+    assert not bool(valid_pad[2].any().item()) and not bool(valid_pad[3].any().item())
+    assert bool(valid_pad[4, :4].all().item()) and not bool(valid_pad[4, 4:].any().item())
+    assert bool((slots_pad[~valid_pad] == 0).all().item())
 
 
 def test_dual_gate_step0_negzero_r_theta_frozen_and_checkpoint_context() -> None:
@@ -188,21 +233,60 @@ def test_dual_gate_step0_negzero_r_theta_frozen_and_checkpoint_context() -> None
         assert_r_theta_frozen(m, layer_indices=(1, 2))
     assert len(sha0) == 64
 
-    # Checkpoint recomputation preserves ContextVar.
+    # Real end-to-end DualEngramTable -> hooks (tuple & tensor outputs) -> forward/backward -> step_sparse_rows!
+    class _TupleLayer(nn.Module):
+        def __init__(self, hidden: int, *, return_tuple: bool) -> None:
+            super().__init__()
+            self.proj = nn.Linear(hidden, hidden, bias=False)
+            self.return_tuple = return_tuple
+
+        def forward(self, x: torch.Tensor) -> Any:
+            y = self.proj(x)
+            return (y, {"aux": 1}) if self.return_tuple else y
+
+    class _E2EModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_TupleLayer(16, return_tuple=True), _TupleLayer(16, return_tuple=False)])
+
+    torch.manual_seed(17)
+    nfkc_e = build_nfkc_vocab_map(["a", "b", "c", "d"], pad_to=16)
+    seeds_e = torch.randint(-(1 << 60), (1 << 60), (8, 4), dtype=torch.int64)
+    slots_e, valid_e = compute_engram_slots(torch.tensor([0, 1, 2, 3]), nfkc_map=nfkc_e, head_seeds=seeds_e)
+    uniq_e, inv_e = dedup_engram_slots(slots_e, valid_e)
+    real_tbl = DualEngramTable(int(uniq_e.max().item()) + 16, 8, optim_mode="lazy_row_v_nomom", slab_bytes=4096)
+    real_tbl.table.copy_(torch.randn_like(real_tbl.table) * 0.25)
+
+    e2e = _E2EModel()
+    in_g = DualEndEngramGate(16, 64, dtype=torch.float32)
+    out_g = DualEndEngramGate(16, 64, dtype=torch.float32)
+    with torch.no_grad():
+        in_g.gate_w.fill_(0.5)
+        out_g.gate_w.fill_(0.5)
+    handles = attach_dual_engram_hooks(e2e, in_g, out_g, in_layer_idx=0, out_layer_idx=1)
     seen: list[bool] = []
-    class _Tbl:
-        cached_vec = None
-    in_g, out_g = DualEndEngramGate(16, 8, dtype=torch.float32), DualEndEngramGate(16, 8, dtype=torch.float32)
-    handles = attach_dual_engram_hooks(m, in_g, out_g, in_layer_idx=0, out_layer_idx=3)
     try:
-        def _fn(x: torch.Tensor) -> torch.Tensor:
-            seen.append(current_engram_context() is not None)
-            return m.layers[0](x)
-        with engram_step_context(EngramStepState(engram_table=_Tbl())):
-            x = torch.randn(2, 16, requires_grad=True)
-            y = ckpt.checkpoint(_fn, x, use_reentrant=False)
+        prefetched = real_tbl.issue_prefetch(uniq_e)
+        prefetched.requires_grad_(True)
+        real_tbl._pending_gpu = prefetched
+        x = torch.randn(4, 16, requires_grad=True)
+        with torch.no_grad():
+            y_ref = e2e.layers[1](e2e.layers[0](x)[0])
+        with engram_step_context(EngramStepState(engram_table=real_tbl, inv_map=inv_e)):
+            def _fwd(inp: torch.Tensor) -> torch.Tensor:
+                seen.append(current_engram_context() is not None)
+                h0, aux = e2e.layers[0](inp)
+                assert aux == {"aux": 1}
+                return e2e.layers[1](h0)
+            y = ckpt.checkpoint(_fwd, x, use_reentrant=False)
+            assert not torch.equal(y, y_ref)  # non-identity injection confirmed!
             y.sum().backward()
         assert seen == [True, True]
+        assert prefetched.grad is not None and float(prefetched.grad.abs().sum().item()) > 0.0
+        # Verify sparse optimizer update moves the active table rows.
+        before = real_tbl.table[uniq_e].clone()
+        real_tbl.step_sparse_rows(uniq_e, prefetched.grad.float(), lr=0.05, wd=0.01, global_seed=19)
+        assert not torch.equal(real_tbl.table[uniq_e], before)
     finally:
         for hd in handles:
             hd.remove()
@@ -234,8 +318,19 @@ def test_wire_io_roundtrip_zero_numpy_and_cve_header_guards(tmp_path: Path) -> N
 
     loaded, meta = read_engram_dual_v1(Path("engram_dory2_dual_v1.safetensors"), base_dir=tmp_path)
     assert meta["format"] == WIRE_FORMAT_VERSION and loaded["engram.head_seeds"].dtype == torch.int64
+    assert meta["weights_sha256"] == man["weights_sha256"]  # P2-ENG-T1-03: written into __metadata__ too!
     assert torch.equal(loaded["engram.head_seeds"], tensors["engram.head_seeds"])
     assert torch.equal(loaded["engram.table"], tensors["engram.table"])
+    # Verify exact tri_silicon format parity on canonical weights_sha256.
+    ref_h = hashlib.sha256()
+    for nm in sorted(tensors.keys()):
+        st_dt = "U64" if nm == "engram.head_seeds" else {torch.bfloat16: "BF16", torch.int32: "I32", torch.int64: "I64"}[tensors[nm].dtype]
+        t_c = tensors[nm].contiguous().cpu()
+        nbytes = t_c.numel() * t_c.element_size()
+        raw_b = ctypes.string_at(t_c.data_ptr(), nbytes) if nbytes > 0 else b""
+        ref_h.update(f"{nm}|{st_dt}|{','.join(str(d) for d in t_c.shape)}|{len(raw_b)}\n".encode())
+        ref_h.update(raw_b)
+    assert man["weights_sha256"] == ref_h.hexdigest()
     # Verify raw header marks U64 and zero-byte tensors are safe.
     raw = out_st.read_bytes()
     hl = struct.unpack("<Q", raw[:8])[0]
@@ -249,7 +344,7 @@ def test_wire_io_roundtrip_zero_numpy_and_cve_header_guards(tmp_path: Path) -> N
             "import sys, torch; from pathlib import Path; sys.modules['numpy'] = None; "
             "from zipsr_adamw.integrations.engram.wire_io import read_engram_dual_v1, _stream_tensor_to_file; "
             "import hashlib, io; "
-            "_stream_tensor_to_file(io.BytesIO(), torch.empty(0, dtype=torch.bfloat16), hashlib.sha256(), hashlib.sha256(), 'empty'); "
+            "_stream_tensor_to_file(io.BytesIO(), torch.empty(0, dtype=torch.bfloat16), hashlib.sha256()); "
             f"d = Path({str(tmp_path)!r}); "
             "out, meta = read_engram_dual_v1(Path('engram_dory2_dual_v1.safetensors'), base_dir=d); "
             "assert len(out) == 15 and meta['lazy_flush_idempotent_verified'] == 'true'"

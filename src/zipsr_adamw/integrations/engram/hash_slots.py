@@ -34,12 +34,12 @@ def default_head_offsets(head_primes: Sequence[int] = DEFAULT_HEAD_PRIMES) -> to
 
 
 def build_nfkc_vocab_map(vocab_strings: Sequence[str], *, pad_to: int = 131_072) -> torch.Tensor:
-    """Map vocabulary strings via NFKC normalization to canonical `int32` IDs."""
+    """Map vocabulary strings via NFKC normalization to canonical `int32` IDs (`-1` for padding)."""
     canon: dict[str, int] = {}
     ids = [canon.setdefault(unicodedata.normalize("NFKC", s), len(canon)) for s in vocab_strings]
     if len(ids) > int(pad_to):
         raise ValueError(f"Vocab size {len(ids)} exceeds pad_to={pad_to}.")
-    out = torch.zeros(int(pad_to), dtype=torch.int32)
+    out = torch.full((int(pad_to),), -1, dtype=torch.int32)
     if ids:
         out[: len(ids)] = torch.tensor(ids, dtype=torch.int32)
     return out
@@ -115,7 +115,13 @@ def _eval_heads_and_mask(
         _hash_one_head(u0, um1, um2, seeds_i64[i], is_3gram=(i >= h // 2), prime=int(head_primes[i]), offset=int(offs[i].item()))
         for i in range(h)
     ]
-    valid = torch.stack([(pos >= 2 if i >= h // 2 else pos >= 1) for i in range(h)], dim=1)
+    valid = torch.stack(
+        [
+            ((pos >= 2) & (um2 >= 0) & (um1 >= 0) & (u0 >= 0)) if i >= h // 2 else ((pos >= 1) & (um1 >= 0) & (u0 >= 0))
+            for i in range(h)
+        ],
+        dim=1,
+    )
     return torch.where(valid, torch.stack(cols, dim=1), torch.zeros((u0.numel(), h), dtype=torch.int64, device=u0.device)), valid
 
 
