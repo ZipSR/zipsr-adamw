@@ -212,3 +212,20 @@ def test_zero3_w1_w2_w4_0ulp_parity_scaled_and_cautious() -> None:
                 outs[world] = torch.cat(parts)
             assert torch.equal(outs[1].view(torch.int16), outs[2].view(torch.int16))
             assert torch.equal(outs[1].view(torch.int16), outs[4].view(torch.int16))
+
+
+def test_zero3_inv_grad_scale_fail_closed_and_0ulp() -> None:
+    import math
+    import pytest
+    for bad in (0.0, -1.0, math.nan, math.inf, -math.inf, 1e300):
+        with pytest.raises(ValueError, match="GUARD-V31Z3-02"):
+            mb_mod.inv_grad_scale_fp32(bad)
+    torch.manual_seed(42)
+    g0 = torch.randn(512, dtype=torch.bfloat16) * 0.1
+    inv_s = mb_mod.inv_grad_scale_fp32(2.5)
+    g_inv = mb_mod.scale_grad_inv_fp32(g0, 512, 2.5)
+    g_fp64 = mb_mod.scale_grad_fp32(g0, 512, 2.5)
+    assert torch.equal(g_inv, g0.to(torch.float32) * inv_s)
+    ulp_diff = (g_inv.view(torch.int32) - g_fp64.view(torch.int32)).abs().max().item()
+    assert ulp_diff <= 1
+    assert torch.equal(mb_mod.scale_grad_inv_fp32(g0, 512, 1.0), g0.to(torch.float32))

@@ -212,7 +212,7 @@ def zipsr_multitensor_shell_kernel(
     TILE_ROWS: tl.constexpr = 1, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
     dirty_bitmap_ptrs_ptr=None, HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
-    HAS_ELEM_OFFSETS: tl.constexpr = False, elem_offsets_ptr=None,
+    HAS_ELEM_OFFSETS: tl.constexpr = False, elem_offsets_ptr=None, HAS_GRAD_SCALE: tl.constexpr = False, inv_grad_scale=1.0,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4`, `TILE_ROWS`, `HAS_ELEM_OFFSETS`)."""
     tl.static_assert(not (HAS_ELEM_OFFSETS and (TILE_ROWS is not None and TILE_ROWS > 1)), "HAS_ELEM_OFFSETS requires TILE_ROWS == 1")  # fmt: skip
@@ -280,7 +280,7 @@ def zipsr_multitensor_shell_kernel(
                 WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC,
                 USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD,
                 EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=CAPTURED_SCALARS,
-                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
+                M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, NV_NOFTZ_PTX=NV_NOFTZ_PTX, HAS_GRAD_SCALE=HAS_GRAD_SCALE, inv_grad_scale=inv_grad_scale,
             )  # fmt: skip
             if EPILOGUE == 3:
                 mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
@@ -329,7 +329,7 @@ def zipsr_multitensor_shell_kernel(
                     delta_ovf_ptr=d_ovf_ptr, delta_max_entries=d_max_e, DELTA_MODE=DELTA_MODE,
                     CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, IN_PLACE_DONATED=IN_PLACE_DONATED,
                     SKIP_ZERO_DIRTY_STORE=SKIP_ZERO_DIRTY_STORE,
-                    HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=bm_ptr, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
+                    HAS_DIRTY_BITMAP=HAS_DIRTY_BITMAP, dirty_bitmap_ptr=bm_ptr, NV_NOFTZ_PTX=NV_NOFTZ_PTX, HAS_GRAD_SCALE=HAS_GRAD_SCALE, inv_grad_scale=inv_grad_scale,
                 )  # fmt: skip
                 if EPILOGUE == 3:
                     mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut

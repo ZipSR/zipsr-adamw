@@ -104,7 +104,8 @@ def _zipsr_adamw_tile2d_step_device(
     LUT_CACHE_MOD: tl.constexpr, EPILOGUE: tl.constexpr = 0,
     IS_FIRST_STATIC: tl.constexpr = False, CAPTURED_TENSORS: tl.constexpr = False,
     M_CODEBOOK: tl.constexpr = 0, CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0,
-    NV_NOFTZ_PTX: tl.constexpr = False,
+    NV_NOFTZ_PTX: tl.constexpr = False, HAS_GRAD_SCALE: tl.constexpr = False,
+    inv_grad_scale=1.0,
 ):
     """Process `TILE_ROWS` independent 128-elem blocks in parallel (1 warp per block)."""
     tl.static_assert(EPILOGUE == 0 or EPILOGUE == 3, "tile2d supports EPILOGUE in {0, 3}")
@@ -115,6 +116,8 @@ def _zipsr_adamw_tile2d_step_device(
     m128, m64 = rm & (offs_128[None, :] >= 0), rm & (offs_64[None, :] >= 0)
     w = tl.load(p_ptr + e_o, mask=m128, other=0.0).to(tl.float32)
     g = tl.load(g_ptr + e_o, mask=m128, other=0.0).to(tl.float32)
+    if HAS_GRAD_SCALE:
+        g = g * inv_grad_scale.to(tl.float32)
     if IS_FIRST_STATIC and not CAPTURED_TENSORS:
         mp = tl.zeros([TILE_ROWS, 128], dtype=tl.float32)
         vp = tl.zeros([TILE_ROWS, 128], dtype=tl.float32)
@@ -175,9 +178,7 @@ def _zipsr_adamw_tile2d_step_device(
     inv_ss = nv_div_rn(1.0, tl.maximum(ss, 1e-30), NV_NOFTZ_PTX)
     if M_STOCHASTIC:
         u3 = r3.to(tl.uint32, bitcast=True)
-        sc_u = 1.52587890625e-05
-        um_lo = (u3 & 0xFFFF).to(tl.float32) * sc_u
-        um_hi = ((u3 >> 16) & 0xFFFF).to(tl.float32) * sc_u
+        um_lo, um_hi = (u3 & 0xFFFF).to(tl.float32) * 1.52587890625e-05, ((u3 >> 16) & 0xFFFF).to(tl.float32) * 1.52587890625e-05  # fmt: skip
         um = tl.reshape(tl.join(um_lo, um_hi), (TILE_ROWS, 128))
         if M_CODEBOOK == 1:
             q_m = (
@@ -197,9 +198,7 @@ def _zipsr_adamw_tile2d_step_device(
             if M_CODEBOOK == 1
             else _quant_nf4_rtn_reg_mul(m_store, inv_ms)
         )
-    sc_v = 5.960464477539063e-08
-    uv_lo = (u1 >> 8).to(tl.float32) * sc_v
-    uv_hi = (u2 >> 8).to(tl.float32) * sc_v
+    uv_lo, uv_hi = (u1 >> 8).to(tl.float32) * 5.960464477539063e-08, (u2 >> 8).to(tl.float32) * 5.960464477539063e-08  # fmt: skip
     uv = tl.reshape(tl.join(uv_lo, uv_hi), (TILE_ROWS, 128))
     if USE_L1_LUT:
         q_v = _quant_zipsr_dyn4_l1_nodiv(

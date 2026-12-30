@@ -24,6 +24,7 @@ from .mt_bucket import (
     format_zero3_telemetry,
     new_step_sr_hash,
     scale_grad_fp32,
+    scale_grad_inv_fp32,
     validate_grad_dtype,
 )
 from .version_guards import assert_zero_copy_alias, probe_unverified_deepspeed_alias
@@ -335,7 +336,7 @@ class ZipSRDeepSpeedZero3Bridge:
         if valid_n <= 0:
             return
         validate_grad_dtype(g_raw, allow_bf16_grads=self.allow_bf16_grads, ctx=name)
-        g_sc = scale_grad_fp32(g_raw, valid_n, self._active_combined_scale)
+        g_sc = (scale_grad_inv_fp32 if (opts["use_triton"] and TRITON_ZIPSR_AVAILABLE and p_ds.device.type == "cuda") else scale_grad_fp32)(g_raw, valid_n, self._active_combined_scale)  # fmt: skip
         if classify_zero3_param(name, orig_shape, ds_numel, world, min_numel=self.min_numel) == "fp32_island":
             st = self.get_or_init_fp32_state(name, valid_n, p_ds)
             step_fp32_island_partition(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 import hashlib
+import math
 import struct
 from typing import Any
 
@@ -18,7 +19,7 @@ from ...kernels.triton_v3 import TRITON_ZIPSR_AVAILABLE, launch_zipsr_multitenso
 
 BLOCK_SIZE = 128
 MAX_MT_SCALED_BUCKET_BYTES = 256 * 1024 * 1024
-BucketKey = tuple[int, torch.dtype, torch.dtype, int, bool, float]
+BucketKey = tuple[int, torch.dtype, torch.dtype, int, bool, float, float]
 
 
 def check_allow_bf16_bool(value: Any, *, ctx: str) -> bool:
@@ -42,6 +43,24 @@ def scale_grad_fp32(g_raw: torch.Tensor, valid_n: int, scale: float) -> torch.Te
     if scale == 1.0:
         return g_sl if g_sl.dtype == torch.float32 else g_sl.to(dtype=torch.float32)
     return (g_sl.to(dtype=torch.float64) / scale).to(dtype=torch.float32)
+
+
+def inv_grad_scale_fp32(scale: float) -> float:
+    """Validate `scale > 0` finite and return exact IEEE FP32 scalar `1.0 / scale`."""
+    sc = float(scale)
+    if not math.isfinite(sc) or sc <= 0.0:
+        raise ValueError(f"GUARD-V31Z3-02: invalid grad scale={scale!r}.")
+    inv = struct.unpack("<f", struct.pack("<f", 1.0 / sc))[0]
+    if not math.isfinite(inv) or inv <= 0.0:
+        raise ValueError(f"GUARD-V31Z3-02: invalid inv_grad_scale={inv!r} for scale={scale!r}.")
+    return inv
+
+
+def scale_grad_inv_fp32(g_raw: torch.Tensor, valid_n: int, scale: float) -> torch.Tensor:
+    """FP32 multiply by `float32(1.0 / scale)` matching in-kernel `HAS_GRAD_SCALE` `0-bit`."""
+    g_sl = g_raw[:valid_n]
+    g_f = g_sl if g_sl.dtype == torch.float32 else g_sl.to(dtype=torch.float32)
+    return g_f if scale == 1.0 else (g_f * inv_grad_scale_fp32(scale))
 
 
 def release_mt_bucket_grad_refs(bucket: Mapping[str, Any]) -> None:
@@ -80,6 +99,7 @@ def group_zero3_mt_buckets(
         key: BucketKey = (
             int(cand["step_int"]), p_view.dtype, _cand_g_dtype(cand), w_mode,
             bool(cand.get("use_cautious", False)), float(cand.get("cautious_max_scale", 0.0)),
+            float(cand.get("inv_grad_scale", 1.0)),
         )
         grouped.setdefault(key, []).append({**cand, "weight_mode": w_mode})
     return grouped
@@ -89,8 +109,8 @@ def _materialize_mt_cand(cand: dict[str, Any]) -> dict[str, Any]:
     if "g_local" in cand:
         return cand
     g_raw, valid_n, scale = cand["g_raw"], int(cand["valid_n"]), float(cand.get("scale", 1.0))
-    zc_bf16 = g_raw.dtype == torch.bfloat16 and scale == 1.0
-    g_local = (g_raw[:valid_n] if zc_bf16 else scale_grad_fp32(g_raw, valid_n, scale)).view(-1, BLOCK_SIZE)
+    zc_in_kernel = cand.get("inv_grad_scale", 1.0) != 1.0 or (g_raw.dtype == torch.bfloat16 and scale == 1.0)
+    g_local = (g_raw[:valid_n] if zc_in_kernel else scale_grad_fp32(g_raw, valid_n, scale)).view(-1, BLOCK_SIZE)
     return {**cand, "g_local": g_local}
 
 
@@ -146,7 +166,7 @@ def _launch_one_mt_group(
     items = [_to_mt_item(c) for c in ready]
     topo_key = (
         "zero3_mt", str(items[0]["p_local"].device), key[1], key[2], key[3], key[4], key[5],
-        int(chunk_idx), len(items),
+        key[6], int(chunk_idx), len(items),
     )
     bucket, is_new = build_or_get_mt_bucket(mt_cache, mt_cache_max, topo_key, items)
     if stats is not None:
@@ -161,7 +181,7 @@ def _launch_one_mt_group(
         eps=opts["eps"], eco_ef_gain=0.0, eco_ef_cap=0.0,
         step_counter=key[0], is_first_step=(key[0] == 1),
         weight_mode=key[3], use_cautious=key[4], m_stochastic=False,
-        cautious_max_scale=c_max,
+        cautious_max_scale=c_max, inv_grad_scale=key[6],
     )
     release_mt_bucket_grad_refs(bucket)
     del ready, items
@@ -196,18 +216,19 @@ def dispatch_zero3_mt_candidates(
 
 
 def _cand_seed_and_meta(
-    bridge: Any, meta_name: str, g_raw: torch.Tensor, next_step: int, rank: int, step_hash: Any,
-) -> tuple[int, float, bool, torch.dtype]:
+    bridge: Any, meta_name: str, g_raw: torch.Tensor, next_step: int, rank: int, step_hash: Any, use_triton: bool,
+) -> tuple[int, float, bool, torch.dtype, float]:
     scale = float(bridge._active_combined_scale)
     validate_grad_dtype(g_raw, allow_bf16_grads=bridge.allow_bf16_grads, ctx=meta_name)
-    zc_bf16 = g_raw.dtype == torch.bfloat16 and scale == 1.0
+    inv_gs = inv_grad_scale_fp32(scale) if (use_triton and scale != 1.0) else 1.0
+    zc_in = (g_raw.dtype == torch.bfloat16 and scale == 1.0) or (use_triton and scale != 1.0)
     seed = (
         bridge._derive_sr_seed_fast(meta_name, next_step, step_hash)
         if hasattr(bridge, "_derive_sr_seed_fast")
         else derive_hsdp_sr_seed(bridge.global_seed, next_step, meta_name, (rank,), use_global_block_offset=True)
     )
-    eff_dt = torch.bfloat16 if zc_bf16 else torch.float32
-    return seed, scale, (not zc_bf16 and scale != 1.0), eff_dt
+    eff_dt = g_raw.dtype if (use_triton and scale != 1.0) else (torch.bfloat16 if zc_in else torch.float32)
+    return seed, scale, (not zc_in and scale != 1.0), eff_dt, inv_gs
 
 
 def try_collect_zero3_mt_cand(
@@ -227,11 +248,11 @@ def try_collect_zero3_mt_cand(
     if classify_fn(meta[0], meta[1], meta[2], world, min_numel=bridge.min_numel) == "fp32_island":
         return None
     st = bridge.get_or_init_4bit_state(meta[0], valid_n, p_ds)
-    sm = _cand_seed_and_meta(bridge, meta[0], g_raw, int(st["step"]) + 1, rank, step_hash)
+    sm = _cand_seed_and_meta(bridge, meta[0], g_raw, int(st["step"]) + 1, rank, step_hash, True)
     return {
         "p_local": wrap_view_fn(p_ds, valid_n), "g_raw": g_raw, "scale": sm[1], "g_dtype_eff": sm[3],
         "st": st, "valid_n": valid_n, "step_int": int(st["step"]) + 1, "wd": float(opts["wd"]),
-        "elem_offset": rank * int(p_ds.numel()), "seed_u64": sm[0],
+        "elem_offset": rank * int(p_ds.numel()), "seed_u64": sm[0], "inv_grad_scale": sm[4],
         "use_cautious": bool(opts["use_cautious"]),
         "cautious_max_scale": float(opts.get("cautious_max_scale", 0.0)), "scaled_promoted": sm[2],
     }
@@ -369,6 +390,7 @@ __all__ = [
     "BLOCK_SIZE", "MAX_MT_SCALED_BUCKET_BYTES", "build_param_sr_tail", "check_allow_bf16_bool",
     "collect_zero3_step_split", "count_stale_mt_grad_refs", "derive_sr_seed_from_hash",
     "dispatch_zero3_mt_candidates", "execute_zero3_active_subgroup", "format_zero3_telemetry",
-    "group_zero3_mt_buckets", "new_step_sr_hash", "release_mt_bucket_grad_refs", "scale_grad_fp32",
+    "group_zero3_mt_buckets", "inv_grad_scale_fp32", "new_step_sr_hash",
+    "release_mt_bucket_grad_refs", "scale_grad_fp32", "scale_grad_inv_fp32",
     "try_collect_zero3_mt_cand", "validate_grad_dtype", "vectorized_cautious_all_reduce",
 ]

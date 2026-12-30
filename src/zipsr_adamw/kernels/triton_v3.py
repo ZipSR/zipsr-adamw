@@ -5,6 +5,8 @@ addressing shells live in `zipsr_adamw.kernels.shells`.
 """
 from __future__ import annotations
 
+import math
+import struct
 from typing import Any
 
 import torch
@@ -343,8 +345,13 @@ def launch_zipsr_multitensor_step(
     cautious_max_scale: float | None = None,
     tile_rows: int | None = None,
     elem_offsets: tuple[int, ...] | list[int] | None = None,
+    inv_grad_scale: float = 1.0,
 ) -> None:
     """Launch batched multi-tensor shell in eager mode, or single-tensor `triton_op` if compiling."""
+    inv_gs = float(inv_grad_scale)
+    if not math.isfinite(inv_gs) or inv_gs <= 0.0:
+        raise ValueError(f"inv_grad_scale must be finite and > 0, got {inv_grad_scale!r}.")
+    inv_gs = struct.unpack("<f", struct.pack("<f", inv_gs))[0]
     check_epilogue_supported(epilogue)
     if int(epilogue) == EPILOGUE_MONITOR and _is_compiling():
         epilogue = EPILOGUE_NONE
@@ -362,8 +369,9 @@ def launch_zipsr_multitensor_step(
                 validate_fsdp2_global_offset_layout(e["p"], off, block_size=ADAMW4BIT_BLOCK_SIZE)
     if _is_compiling():
         for idx, entry in enumerate(bucket["entries"]):
+            g_arg = entry["g"] if inv_gs == 1.0 else (entry["g"].to(torch.float32) * inv_gs)
             launch_zipsr_single_step(
-                entry["p"], entry["g"], entry["m_q"], entry["m_scale"],
+                entry["p"], g_arg, entry["m_q"], entry["m_scale"],
                 entry["v_q"], entry["v_scale"], entry.get("kahan"),
                 lr=lr, beta1=beta1, beta2=beta2, inv_bc1=inv_bc1, bc1=bc1,
                 inv_sqrt_bc2=inv_sqrt_bc2, eps=eps, weight_decay=entry["wd"],
@@ -435,5 +443,6 @@ def launch_zipsr_multitensor_step(
             CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
             CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
             TILE_ROWS=eff_tr, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
-            HAS_ELEM_OFFSETS=has_elem_offsets, elem_offsets_ptr=elem_offs_dev, **lkwargs,
+            HAS_ELEM_OFFSETS=has_elem_offsets, elem_offsets_ptr=elem_offs_dev,
+            HAS_GRAD_SCALE=(inv_gs != 1.0), inv_grad_scale=inv_gs, **lkwargs,
         )  # fmt: skip

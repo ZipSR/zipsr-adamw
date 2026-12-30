@@ -44,7 +44,8 @@ def _zipsr_adamw_block_step_device(
     CAUTIOUS_MAX_SCALE: tl.constexpr = 0.0, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
     dirty_bitmap_ptr=None, USE_DELTA_DESC: tl.constexpr = False, delta_desc_ptr=None,
-    NV_NOFTZ_PTX: tl.constexpr = False,
+    NV_NOFTZ_PTX: tl.constexpr = False, HAS_GRAD_SCALE: tl.constexpr = False,
+    inv_grad_scale=1.0,
 ):  # fmt: skip
     """Single canonical block-128 ZipSR-AdamW step core with composable `tl.constexpr EPILOGUE`.
     Returns `(cta_amax_out, mon_sub_ulp_add, mon_caut_add, mon_flip_add, mon_valid_add, mon_rho_add)`.
@@ -62,6 +63,8 @@ def _zipsr_adamw_block_step_device(
     else:
         w = tl.load(p_blk + offs_128).to(tl.float32)
         g = tl.load(g_blk + offs_128).to(tl.float32)
+    if HAS_GRAD_SCALE:
+        g = g * inv_grad_scale.to(tl.float32)
     if (IS_FIRST_STATIC and not CAPTURED_TENSORS) and not ALWAYS_RT_FIRST:
         m_prev = tl.zeros([128], dtype=tl.float32)
         v_prev = tl.zeros([128], dtype=tl.float32)
