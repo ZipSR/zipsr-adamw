@@ -258,3 +258,20 @@ def extract_and_validate_4bit_state(
         st["kahan_i8"] = k_raw
     k_plain = _unw(k_raw, "kahan_i8") if k_raw is not None else None
     return m_q, m_sc, v_q, v_sc, k_plain
+
+
+def scan_zebin_spills(asm: dict[str, Any]) -> tuple[int, list[str]]:
+    """Inspect Intel XPU `ze_info` (dict/str/bytes) or `zebin` bytes for `spill_size > 0`."""
+    import re
+    ze_src = asm.get("ze_info")
+    if isinstance(ze_src, dict):
+        sz = int(ze_src.get("spill_size", 0) or 0)
+        return (sz, [f"zebin_spill_size={sz}"]) if sz > 0 else (0, [])
+    ze_raw = ze_src if isinstance(ze_src, (str, bytes, bytearray)) else asm.get("zebin")
+    ze_txt = ze_raw.decode("latin-1") if isinstance(ze_raw, (bytes, bytearray)) else (ze_raw if isinstance(ze_raw, str) else "")
+    max_sz, issues = 0, []
+    for match in re.finditer(r"spill_size[\"']?\s*[:=]\s*(\d+)", ze_txt):
+        if (sz := int(match.group(1))) > 0:
+            max_sz = max(max_sz, sz)
+            issues.append(f"zebin_spill_size={sz}")
+    return max_sz, issues

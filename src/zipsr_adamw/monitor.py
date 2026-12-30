@@ -5,7 +5,7 @@ import warnings
 from collections.abc import Iterable
 from typing import Any
 import torch
-from .core.primitives import get_device_module
+from .core.primitives import get_device_module, pin_memory_supported
 from .core.runtime_hooks import (
     ParamStepStats,
     StepContext,
@@ -82,7 +82,7 @@ class ZipSRMonitor:
         self._active_slot_idx_1d = torch.zeros((1,), dtype=torch.int64, device=self.device)
         self._active_slot_int: int | None = None
         # Preallocated host staging mirror (pinned only on non-ROCm CUDA devices).
-        use_pin = self.device.type == "cuda" and not _is_rocm_build()
+        use_pin = (self.device.type == "xpu" and pin_memory_supported(self.device)) or (self.device.type == "cuda" and not _is_rocm_build())
         self._host_ring = safe_pin_memory(
             torch.zeros((self.ring_capacity, MONITOR_NUM_METRICS), dtype=torch.float32),
             device=self.device,
@@ -421,7 +421,7 @@ class ZipSRMonitor:
         return rows
     def _copy_to_host(self, *, non_blocking: bool) -> list[dict[str, float]]:
         emitted: list[dict[str, float]] = []
-        if self.device.type == "cuda":
+        if self.device.type in ("cuda", "xpu"):
             mod = get_device_module(self.device)
             if self._pending_event is not None:
                 self._pending_event.synchronize()

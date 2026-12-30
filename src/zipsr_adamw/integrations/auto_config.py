@@ -9,10 +9,11 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
+from ..core.primitives import is_triton_device, is_xpu_available
 from ..runtime.memory_planner import plan_memory
 
 AutoPreset = Literal["balanced", "max_memory", "max_speed", "masterless_bf16"]
-AutoBackend = Literal["auto", "cuda", "rocm", "cpu"]
+AutoBackend = Literal["auto", "cuda", "rocm", "xpu", "cpu"]
 
 _PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
     "balanced": {
@@ -66,15 +67,24 @@ class AutoZipSRPlan:
         return data
 
 
-def _resolve_backend(backend: AutoBackend) -> str:
+def _resolve_backend(
+    backend: AutoBackend,
+    *,
+    cuda_available: bool | None = None,
+    xpu_available: bool | None = None,
+    is_hip: bool | None = None,
+) -> str:
     req = str(backend).strip().lower()
-    if req not in ("auto", "cuda", "rocm", "cpu"):
-        raise ValueError(f"Unsupported backend={backend!r}; expected auto|cuda|rocm|cpu.")
+    if req not in ("auto", "cuda", "rocm", "xpu", "cpu"):
+        raise ValueError(f"Unsupported backend={backend!r}; expected auto|cuda|rocm|xpu|cpu.")
     if req != "auto":
         return req
-    if not torch.cuda.is_available():
-        return "cpu"
-    return "rocm" if getattr(torch.version, "hip", None) is not None else "cuda"
+    has_cuda = torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+    if has_cuda:
+        hip = getattr(torch.version, "hip", None) is not None if is_hip is None else bool(is_hip)
+        return "rocm" if hip else "cuda"
+    has_xpu = is_xpu_available() if xpu_available is None else bool(xpu_available)
+    return "xpu" if has_xpu else "cpu"
 
 
 def _find_protected_params(model: nn.Module, exclude_modules: tuple[str, ...]) -> tuple[str, ...]:
@@ -152,7 +162,7 @@ def _plan_auto_zipsr(
         lr=eff_lr,
         weight_decay=eff_wd,
         recommended_tier=mem_plan.recommended_tier,
-        use_triton=resolved_backend in ("cuda", "rocm"),
+        use_triton=resolved_backend in ("cuda", "rocm") or (resolved_backend == "xpu" and is_triton_device("xpu")),
         protected_params=protected,
         static_weight_bytes=int(mem_plan.static_weight_bytes),
         static_optimizer_state_bytes=int(mem_plan.static_optimizer_state_bytes),
@@ -222,7 +232,7 @@ def auto_zipsr(
             weight_decay=plan.weight_decay,
             mode=plan.mode,
             emb_state_mode=plan.emb_state_mode,
-            pin_memory=plan.backend == "cuda",
+            pin_memory=plan.backend in ("cuda", "xpu"),
             use_triton=use_triton,
             **kwargs,
         )
@@ -230,7 +240,7 @@ def auto_zipsr(
     from ..runtime.builder import build_zipsr_adamw
 
     rules = list(kwargs.pop("lr_rules", ())) + _build_protected_rules(exclude_modules)
-    cast_bf16 = bool(kwargs.pop("cast_2d_to_bf16", plan.backend in ("cuda", "rocm")))
+    cast_bf16 = bool(kwargs.pop("cast_2d_to_bf16", plan.backend in ("cuda", "rocm", "xpu")))
     return build_zipsr_adamw(
         model,
         lr=plan.lr,

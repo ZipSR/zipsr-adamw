@@ -11,7 +11,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from ..controller import ZipsrEmb32StepController
 from ..core.grad_source import resolve_param_grad
-from ..core.primitives import unwrap_local
+from ..core.primitives import is_xpu_available, unwrap_local
 from ..core.runtime_hooks import ParamStepStats, StepContext
 from ..distributed.fsdp2_controller import (
     FSDP2StepInBackwardController,
@@ -342,8 +342,11 @@ def _resolve_sync_device(
         backend = str(dist.get_backend(process_group)).lower()
     except Exception:
         backend = ""
-    if any(tag in backend for tag in ("nccl", "rccl")) and torch.cuda.is_available():
+    low = backend.lower()
+    if any(tag in low for tag in ("nccl", "rccl")) and torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
+    if ("xccl" in low or low == "ccl" or "oneccl" in low or low.startswith("ccl:")) and is_xpu_available():
+        return torch.device("xpu", torch.xpu.current_device())
     for g in grads:
         g_loc = unwrap_local(g)
         if g_loc.device.type != "meta":
@@ -355,6 +358,8 @@ def _resolve_sync_device(
                 return p_loc.device
     if torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
+    if is_xpu_available():
+        return torch.device("xpu", torch.xpu.current_device())
     return torch.device("cpu")
 def _zero_grads_inplace(grads: list[torch.Tensor]) -> None:
     for g in grads:
