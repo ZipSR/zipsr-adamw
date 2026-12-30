@@ -7,7 +7,7 @@
   <a href="https://pepy.tech/project/zipsr-adamw"><img alt="Downloads" src="https://img.shields.io/pepy/dt/zipsr-adamw?color=2f855a"></a>
   <a href="https://github.com/a2o-labs/zipsr-adamw/actions/workflows/ci-cpu.yml"><img alt="CI" src="https://github.com/a2o-labs/zipsr-adamw/actions/workflows/ci-cpu.yml/badge.svg"></a>
   <a href="https://github.com/a2o-labs/zipsr-adamw/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
-  <a href="https://arxiv.org/abs/2612.32866v2"><img alt="arXiv:2612.32866v2" src="https://img.shields.io/badge/arXiv-2612.32866v2-b31b1b.svg"></a>
+  <a href="https://arxiv.org/abs/2612.32866"><img alt="arXiv:2612.32866" src="https://img.shields.io/badge/arXiv-2612.32866-b31b1b.svg"></a>
   <a href="https://colab.research.google.com/github/a2o-labs/zipsr-adamw/blob/main/examples/colab_zipsr_3b_16gb_quickstart.ipynb"><img alt="Open In Colab" src="https://colab.research.google.com/assets/colab-badge.svg"></a>
 </p>
 
@@ -27,7 +27,7 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 | **`DeepSpeed ZeRO-3` (`>= v0.20.2`)** | Verified (`R2 Part B` & `H3b`) | Zero-fork `aliased_fp32_sub_groups` (`fp32_master_bytes=0`, `3.0626–3.0631 B/p`), `ROCm DS_BUILD_OPS=0` zero-JIT; `32B` zero CPU offload on `4×A100 80G` (`63.4561 < 79.25 GiB`) & `MI300X 192G` (`179.6841 < 191.69 GiB`) with `grad_accum_dtype="bf16"` | **`KS-Z3-PERF=TRIGGERED_MEMORY_UNLOCK_ONLY`** (`1.5B` `1.2146×` step overhead; `70B@8×80G` remains `ESTIMATE_PENDING_SILICON`) |
 | **`AMD MI300X` (`gfx942`)** | Verified (`H2a–H2d`, `H3a/H3b`) | `14.25B` (`73.93 GiB` alloc) & `32.76B` (`161.31 GiB` alloc) real-weight calib, `KEEP_CDNA3_DEFAULT_NW1_BPP4`, `H3b` `DS_BUILD_OPS=0` `14B/32B` zero-JIT (`3.0627/3.0626 B/p`), `H2a r3` `9/10` `0-ULP` + conditional waiver | `H3a PLUS-2A`: **`H3A_EARLY_STOP_NO_SPEEDUP`** (Disclosure 2; keeps `H2d` default) |
 | **`NVIDIA B200/5090/A100` & `T4/L4/3090 Ti/A6000`** | Verified (`4/4` Cloud, `038c10153aa3`) | `B200` `FU-W1 sm_100` `10/10` PASS + `0.7477B bf16_sr_noeco` E2E (`80,582.61 tok/s`) + standalone `Split-MXFP8` `0 B` shadow (`1.64×` GEMM); `RTX 5090` `0.4381B bf16_sr` CG (`17,911.77 tok/s`) + `GPU 10/10` `0-bit` vs host CPU `9/10` (Disclosure 1); `T4 sm_75` `18/18` clean PTX; `3090 Ti` `2.0B` `+0.004883 nats` (`FAIL_PHASE2_2B_GATE`); `RX 7800 XT` `Path F2` **`ALG1_NO_REGRESSION_PASS`** (`PLUS-4a` `4/4` ratified) | `21/21` tracked slots filled |
-| **`Miles` RL Plugin (`v0.3.0-miles`)** | Merged (`54afad4bc686`) | `integrations/miles/` lazy PEP 562 plugin (`Δcore=0`), `EPILOGUE=4` `DeltaBuffers` + `Split-MXFP8` RDMA bridge; **`+35.7–40.8 GiB/GPU`** KV-cache savings (**`ESTIMATE_PENDING_SILICON`**) | `` closed at `942e1c987f57` |
+| **`Miles` RL Plugin (`v0.3.0-miles`)** | Merged (`54afad4bc686`) | `integrations/miles/` lazy PEP 562 plugin (`Δcore=0`), `EPILOGUE=4` `DeltaBuffers` + `Split-MXFP8` RDMA bridge; **`+35.7–40.8 GiB/GPU`** KV-cache savings (**`ESTIMATE_PENDING_SILICON`**) | closed at `942e1c987f57` |
 | **`Apple Silicon MLX`** (`zipsr-mlx`) | Verified (`M4 16GB`) | Metal `row_v_int8_m` (`4.40 / 9.23 GiB`, `53.20–72.49 GB/s` BW, `1.40%–1.83%` planner err) | Separate companion repo |
 | **`Ologan + Sleek`** (`BSD-3-Clause`) | External replication | Zero-PyTorch Blackwell CuTe DSL (`ologan-sleek>=0.2.3`); **strictly separate stack**, never pooled into native PyTorch/Triton tables | See [Ecosystem & Independent Verification](#ecosystem--independent-verification) |
 

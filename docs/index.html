@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>zipsr-adamw v0.2.9 — Masterless BF16 + 4-bit Stochastic-Rounded AdamW for PyTorch</title>
+  <title>zipsr-adamw v0.3.0 — Masterless BF16 + 4-bit Stochastic-Rounded AdamW for PyTorch</title>
   <meta name="description" content="Open-source Apache-2.0 masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (3.0625 B/p on 2D matrices) with Triton v3 CUDA/ROCm kernels, 3-domain real-model benchmarks (Qwen3.5-4B, FLUX.1-schnell 11.89B, LeRobot PushT), zipsr-export-delta, zero-VRAM HostAnchorW0/WiSE-FT, and enable_fast_full_ft().">
   <link rel="canonical" href="https://a2o-labs.github.io/zipsr-adamw/">
-  <meta property="og:title" content="zipsr-adamw v0.2.9 — Masterless BF16 + 4-bit SR AdamW">
+  <meta property="og:title" content="zipsr-adamw v0.3.0 — Masterless BF16 + 4-bit SR AdamW">
   <meta property="og:description" content="3.0625 B/p persistent 2D optimizer state. Qwen3.5-4B 73.5->34.7 GiB (497 ms), FLUX.1-schnell 11.89B fits 96GB, PushT ROCm 3.79x smaller opt, zipsr-export-delta & zero-VRAM HostAnchorW0.">
   <meta property="og:url" content="https://a2o-labs.github.io/zipsr-adamw/">
   <meta property="og:type" content="website">
@@ -15,7 +15,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareSourceCode",
     "name": "zipsr-adamw",
-    "version": "0.2.9",
+    "version": "0.3.0",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/a2o-labs/zipsr-adamw",
     "url": "https://a2o-labs.github.io/zipsr-adamw/",
@@ -66,13 +66,13 @@
   <main>
     <header>
       <div class="hero">
-        <img src="./assets/hero-mechanism.svg" alt="ZipSR-AdamW v0.2.9 — Core Architecture and Benchmark" width="840">
+        <img src="./assets/hero-mechanism.svg" alt="ZipSR-AdamW v0.3.0 — Core Architecture and Benchmark" width="840">
       </div>
       <p class="lead">Train 100% full-parameter models without FP32 master weights (<code>3.0625 B/p</code> persistent 2D state), ship small PEFT/ComfyUI/diffusers LoRAs or lossless <code>.zdelta</code> diffs via <code>zipsr-export-delta</code>, and guard small-data runs with zero-VRAM <code>HostAnchorW0</code>. Apache-2.0 licensed; core dependency is <code>torch&gt;=2.4</code> only.</p>
       <nav class="links" aria-label="Primary links">
-        <a href="https://arxiv.org/abs/2612.32866v2">Paper (arXiv:2612.32866v2)</a>
+        <a href="https://arxiv.org/abs/2612.32866">Paper (arXiv:2612.32866)</a>
         <a href="https://github.com/a2o-labs/zipsr-adamw">GitHub</a>
-        <a href="https://pypi.org/project/zipsr-adamw/">PyPI (v0.2.9)</a>
+        <a href="https://pypi.org/project/zipsr-adamw/">PyPI (v0.3.0)</a>
         <a href="./calculator/">VRAM &amp; RL Fleet Calculator</a>
         <a href="https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks">HF Benchmarks</a>
         <a href="./llms.txt">llms.txt</a>
@@ -92,7 +92,7 @@ pip install -U "zipsr-adamw[triton]"
     </section>
 
     <section>
-      <h2>Highlights (v0.2.0 – v0.2.9)</h2>
+      <h2>Highlights (v0.2.0 – v0.3.0)</h2>
       <table>
         <thead>
           <tr><th>Release</th><th>Feature</th><th>Verified Telemetry</th></tr>
@@ -119,6 +119,7 @@ pip install -U "zipsr-adamw[triton]"
           <tr><td><code>v0.2.8.7</code></td><td>Linux Standard Refactor, <code>WeightBranchTable</code>, Dirty-Block Requant &amp; End-to-End <code>cautious_max_scale</code></td><td class="ok"><code>core</code> <code>15,662/16,000</code> (<code>7,432/8,000</code>) · <code>checkpatch</code> <code>608</code> · <code>0</code> mypy (<code>104</code>) · <code>82.5%</code> PR diff-cover</td></tr>
           <tr><td><code>v0.2.8.8</code></td><td>Wave 1 Hardening: Plugin Cautious ABI, Arch Split &amp; PDL Guard, Emb-RowV SR, Batched Dirty Requant, <code>per_tensor</code> Guard, Monitor TailSwitch &amp; Brand SVGs</td><td class="ok"><code>core &lt;= 16,000</code> · <code>checkpatch 604</code> · <code>1280×640</code> PNG · RX 7800 XT ROCm</td></tr>
           <tr><td><code>v0.2.9</code></td><td><code>ZipSRMuon</code>: 3D Polar Express (+ optional <code>smooth_knee_8bit/6bit_1p02</code>), Post-Ortho <code>NorMuon</code>, Fused <code>CWD</code>, <code>0x7FC0</code> Canonical <code>NaN</code> &amp; Hook Refactor</td><td class="ok"><code>core 15,596/16,000</code> · <code>checkpatch 603</code> · <code>0-bit</code> Metal/ROCm/CPU · <code>3.0117 B/2D-p</code></td></tr>
+          <tr><td><code>v0.3.0</code></td><td>Streaming <code>ZipSR-Muon + ASM</code>, Decoupled <code>ZipSR-Dion</code>, <code>Split-MXFP8</code>, Block-128 Elastic DCP, <code>HSDPReplicaHashGuard</code>, Zero-Fork <code>DeepSpeed ZeRO-3</code>, Dual-Tier Non-FTZ CUDA Math &amp; <code>v0.3.0-miles</code> Plugin</td><td class="ok"><code>3.0078 B/2D-p</code> (Muon) · <code>32B</code> on <code>4×A100</code> / <code>MI300X</code> · <code>18/18</code> clean <code>sm_75</code> PTX · 6-layer DAG</td></tr>
         </tbody>
       </table>
     </section>

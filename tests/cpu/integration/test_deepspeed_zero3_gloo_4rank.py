@@ -2,7 +2,7 @@
 """Real CPU `4-rank gloo` simulation asserting `0-ULP` parity vs single-rank ZeRO-3 ZipSR."""
 from __future__ import annotations
 
-import socket
+import os
 import tempfile
 from pathlib import Path
 
@@ -13,16 +13,12 @@ import torch.multiprocessing as mp
 from zipsr_adamw.integrations.deepspeed_zero3 import ZipSRDeepSpeedOptimizer
 
 
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _gloo_zero3_worker(rank: int, port: int, out_dir: str) -> None:
+def _gloo_zero3_worker(rank: int, init_file: str, out_dir: str) -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    torch.set_num_threads(1)
     dist.init_process_group(
         backend="gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{init_file}",
         rank=rank,
         world_size=4,
     )
@@ -49,6 +45,7 @@ def _gloo_zero3_worker(rank: int, port: int, out_dir: str) -> None:
         dist.all_gather(gathered, p_loc)
         if rank == 0:
             torch.save(torch.cat(gathered, dim=0), Path(out_dir) / "w4_p.pt")
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -71,11 +68,11 @@ def test_zero3_4rank_gloo_0ulp_parity_vs_single_rank() -> None:
     )
     assert ref_off == 0
 
-    port = _find_free_port()
     with tempfile.TemporaryDirectory() as td:
+        init_file = str(Path(td) / "gloo_init")
         torch.save(init_p, Path(td) / "init_p.pt")
         torch.save(init_g, Path(td) / "init_g.pt")
-        mp.spawn(_gloo_zero3_worker, args=(port, td), nprocs=4, join=True)
+        mp.spawn(_gloo_zero3_worker, args=(init_file, td), nprocs=4, join=True)
         w4_p = torch.load(Path(td) / "w4_p.pt", map_location="cpu", weights_only=True)
         assert torch.equal(w4_p, ref_p), (
             f"Expected 0-bit parity between W=4 gloo and W=1; max diff={(w4_p.float() - ref_p.float()).abs().max().item()}"

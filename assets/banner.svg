@@ -41,6 +41,6 @@
   <rect class="p-bg" x="162" y="105" width="108" height="22" rx="4" stroke-width="1"/>
   <text class="p-txt" x="216" y="116" text-anchor="middle" dominant-baseline="central" font-family="'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">3.0625 B/p</text>
   <text class="t-meta" x="284" y="116" dominant-baseline="central" font-family="'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
-    v0.2.9  ·  2B BF16 + 2x0.5B 4-bit + 0.0625B Scale  ·  CUDA &amp; ROCm
+    v0.3.0  ·  2B BF16 + 2x0.5B 4-bit + 0.0625B Scale  ·  CUDA &amp; ROCm
   </text>
 </svg>

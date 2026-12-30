@@ -3,7 +3,7 @@
 > Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`3.0625 B/p` 2D default), streaming `3.0078 B/2D-p` `ZipSR-Muon + ASM`, decoupled `ZipSR-Dion`, and `1.5 B/p` zero-shadow `Split-MXFP8` in pure Python + Triton (`torch>=2.4` only, zero C++ extensions, zero `numpy`). First-screen tracks: `FSDP2` (`R2 Part A`) / `DeepSpeed ZeRO-3` (`>= v0.20.2`, `R2 Part B` & `H3b`) / `MI300X` (`H2a-d`, `H3a/b`) / `B200` + `5090` (`038c10153aa3`) / `Miles` (`v0.3.0-miles`, `+35.7-40.8 GiB/GPU` `ESTIMATE_PENDING_SILICON`) / `MLX` (`zipsr-mlx`) / `Ologan+Sleek` (`BSD-3-Clause`, separate stack). Apache-2.0 licensed.
 
 ## Links
-- Paper (arXiv:2612.32866v2): https://arxiv.org/abs/2612.32866v2
+- Paper (arXiv:2612.32866, v3 live): https://arxiv.org/abs/2612.32866
 - GitHub: https://github.com/a2o-labs/zipsr-adamw
 - Docs: https://a2o-labs.github.io/zipsr-adamw/
 - Interactive Calculator: https://a2o-labs.github.io/zipsr-adamw/calculator/
