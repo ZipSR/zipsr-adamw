@@ -46,6 +46,8 @@ class WarmTailConfig:
     capturable: bool = False
     graph_policy: str = "prealloc"
     max_loss_spike_nats: float = DEFAULT_LOSS_SPIKE_CAP_NATS
+    min_effective_grad_norm: float = 0.0
+    lazy_alloc: bool = False
 
     def __post_init__(self) -> None:
         if int(self.min_consecutive_steps) < MIN_ESCALATION_STREAK:
@@ -60,6 +62,8 @@ class WarmTailConfig:
             raise ValueError(f"graph_policy must be in {sorted(VALID_GRAPH_POLICIES)}, got {self.graph_policy!r}")
         if float(self.max_loss_spike_nats) <= 0.0:
             raise ValueError(f"max_loss_spike_nats must be > 0, got {self.max_loss_spike_nats}")
+        if float(self.min_effective_grad_norm) < 0.0:
+            raise ValueError(f"min_effective_grad_norm must be >= 0.0, got {self.min_effective_grad_norm}")
 
 
 @dataclass(frozen=True)
@@ -108,8 +112,15 @@ class WarmTailEscalationLatch:
         self.circuit_broken = False
         self.last_global_snr = float("inf")
 
+    def reset_latch(self) -> None:
+        """Reset latch state for a new training phase or resumed run."""
+        self.state = "base"
+        self.consecutive_below = 0
+        self.circuit_broken = False
+        self.last_global_snr = float("inf")
+
     def _make_decision(self, just_escalated: bool, global_snr: float) -> WarmTailDecision:
-        prealloc = bool(self.cfg.capturable and self.cfg.graph_policy == "prealloc")
+        prealloc = bool(self.cfg.capturable and self.cfg.graph_policy == "prealloc" and not self.cfg.lazy_alloc)
         inv_graph = bool(
             just_escalated and self.cfg.capturable and self.cfg.graph_policy == "invalidate_once"
         )
@@ -131,8 +142,12 @@ class WarmTailEscalationLatch:
         *,
         group: Any | None = None,
         reduce_max_fn: Callable[[float], float] | None = None,
+        effective_grad_norm: float | None = None,
     ) -> WarmTailDecision:
         """Advance the monotonic latch using consensus global `update/ULP` SNR."""
+        min_gn = float(self.cfg.min_effective_grad_norm)
+        if effective_grad_norm is not None and min_gn > 0.0 and float(effective_grad_norm) < min_gn:
+            return self._make_decision(False, self.last_global_snr)
         global_snr = reduce_global_ulp_snr(local_ulp_snr, group=group, reduce_max_fn=reduce_max_fn)
         self.last_global_snr = global_snr
         if self.state in ("escalated", "circuit_broken"):

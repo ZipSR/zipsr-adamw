@@ -205,6 +205,44 @@ def assert_colocate_state_device_homogeneous(optimizer: Any) -> None:
                 raise ValueError(f"Colocate device mismatch in optimizer.state[{key!r}]: {val.device} != {p_dev}.")
 
 
-def probe_sglang_capabilities() -> dict[str, bool]:
-    """Lazily probe optional Miles/SGLang/Ray/NIXL availability without importing them."""
-    return {mod: importlib.util.find_spec(mod) is not None for mod in ("miles", "sglang", "ray", "nixl")}
+def probe_sglang_capabilities(
+    *,
+    bucket_cls: Any | None = None,
+    router_routes: Any | None = None,
+    runner: Any | None = None,
+) -> dict[str, bool]:
+    """Lazily probe Miles/SGLang/Ray/NIXL availability and dynamic runtime capabilities."""
+    caps: dict[str, bool] = {
+        mod: importlib.util.find_spec(mod) is not None for mod in ("miles", "sglang", "ray", "nixl")
+    }
+    caps["flattened_bucket_multi_dtypes"] = bool(
+        getattr(bucket_cls, "supports_multi_dtypes", False)
+    ) if bucket_cls is not None else False
+    if router_routes is None:
+        caps["plugin_weight_update_route"] = False
+    elif isinstance(router_routes, dict):
+        caps["plugin_weight_update_route"] = "/plugin_weight_update" in router_routes
+    else:
+        caps["plugin_weight_update_route"] = any("/plugin_weight_update" in str(r) for r in router_routes)
+    updater = getattr(runner, "weight_updater", None) if runner is not None else None
+    caps["weight_updater_load_rejection"] = bool(
+        updater is not None and hasattr(updater, "load_rejection")
+    )
+    return caps
+
+
+def probe_miles_optimizer_hooks(miles_target: Any | None = None) -> dict[str, bool]:
+    """Reflectively probe optional Miles optimizer hook attributes without importing `miles`."""
+    if miles_target is None:
+        return {
+            "custom_optimizer_path": False,
+            "manages_bf16_stochastic_rounding": False,
+            "supports_colocate_ipc": False,
+        }
+    return {
+        "custom_optimizer_path": hasattr(miles_target, "custom_optimizer_path"),
+        "manages_bf16_stochastic_rounding": bool(
+            getattr(miles_target, "manages_bf16_stochastic_rounding", False)
+        ),
+        "supports_colocate_ipc": bool(getattr(miles_target, "supports_colocate_ipc", False)),
+    }

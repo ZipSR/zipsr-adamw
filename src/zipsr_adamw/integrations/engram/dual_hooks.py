@@ -30,15 +30,23 @@ class EngramStepState:
     inv_map: torch.Tensor | None = None
     inverse_map: torch.Tensor | None = None
     _resolved_vec: torch.Tensor | None = None
+    step_token_seq: int | None = None
+
+    def reset_decode_step(self, seq_len: int | None = None) -> None:
+        """Invalidate cached resolved vector across `prefill -> decode` step transitions."""
+        self._resolved_vec = None
+        self.step_token_seq = None if seq_len is None else int(seq_len)
 
 
 @contextlib.contextmanager
 def engram_step_context(state: EngramStepState) -> Iterator[EngramStepState]:
     """Bind `EngramStepState` across full `forward + backward` lifecycle via `ContextVar`."""
+    state._resolved_vec = None
     tok = _ACTIVE_CTX.set(state)
     try:
         yield state
     finally:
+        state._resolved_vec = None
         _ACTIVE_CTX.reset(tok)
 
 
@@ -130,11 +138,12 @@ def _fetch_compact_rows(table: Any) -> torch.Tensor | None:
 def _resolve_engram_vec(
     ctx: EngramStepState, target_device: torch.device, *, reuse_cache: bool
 ) -> torch.Tensor | None:
-    if reuse_cache and ctx._resolved_vec is not None:
-        return ctx._resolved_vec
     inv = ctx.inverse_map if ctx.inverse_map is not None else ctx.inv_map
     if inv is None:
         return None
+    cur_seq = int(inv.shape[-2]) if inv.ndim >= 2 else int(inv.shape[0])
+    if reuse_cache and ctx._resolved_vec is not None and ctx.step_token_seq == cur_seq:
+        return ctx._resolved_vec
     gpu_rows = _fetch_compact_rows(ctx.engram_table)
     if gpu_rows is None:
         return None
@@ -144,6 +153,7 @@ def _resolve_engram_vec(
     if vec.device != target_device:
         vec = vec.to(device=target_device)
     ctx._resolved_vec = vec
+    ctx.step_token_seq = cur_seq
     return vec
 
 

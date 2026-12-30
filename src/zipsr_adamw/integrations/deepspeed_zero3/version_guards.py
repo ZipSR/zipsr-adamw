@@ -9,6 +9,33 @@ from collections.abc import Mapping
 from typing import Any
 
 MIN_DEEPSPEED_VERSION: tuple[int, int, int] = (0, 20, 2)
+CERTIFIED_MAX_DEEPSPEED_VERSION: tuple[int, int, int] = (0, 20, 9999)
+GINV13_BF16_GRAD_WARN_GA: int = 16
+GINV13_BF16_GRAD_ERROR_GA: int = 32
+
+
+def validate_bf16_grad_swamping_guard(
+    *,
+    allow_bf16_grads: bool,
+    gradient_accumulation_steps: int,
+    ack_bf16_grad_swamping: bool = False,
+) -> None:
+    """Enforce `GINV-13`: warn at `ga>=16` and fail-closed at `ga>=32` under `allow_bf16_grads=True`."""
+    if not allow_bf16_grads:
+        return
+    ga = int(gradient_accumulation_steps)
+    if ga >= GINV13_BF16_GRAD_ERROR_GA and not ack_bf16_grad_swamping:
+        raise ValueError(
+            f"GINV-13: allow_bf16_grads=True with gradient_accumulation_steps={ga} (>= {GINV13_BF16_GRAD_ERROR_GA}) "
+            "risks BF16 gradient swamping; pass ack_bf16_grad_swamping=True to override."
+        )
+    if ga >= GINV13_BF16_GRAD_WARN_GA:
+        warnings.warn(
+            f"GINV-13: allow_bf16_grads=True with gradient_accumulation_steps={ga} (>= {GINV13_BF16_GRAD_WARN_GA}) "
+            "may suffer BF16 gradient swamping.",
+            UserWarning,
+            stacklevel=2,
+        )
 
 
 def parse_deepspeed_version(version_str: str) -> tuple[int, int, int]:
@@ -82,8 +109,11 @@ def validate_zero3_ds_config(
     deepspeed_version: str | None = None,
     step_in_backward: bool = False,
     scaler: Any = None,
+    allow_bf16_grads: bool = False,
+    ack_bf16_grad_swamping: bool = False,
+    z3_optimizer: Any = None,
 ) -> None:
-    """Enforce all 8 fail-closed ZeRO-3 compatibility guards before engine attach."""
+    """Enforce all 8 fail-closed ZeRO-3 compatibility guards + `GINV-13` + `>=0.21` alias probe."""
     if deepspeed_version is not None:
         validate_deepspeed_version(deepspeed_version)
     if _has_enabled_scaler(ds_config, scaler):
@@ -95,6 +125,13 @@ def validate_zero3_ds_config(
         zero_cfg = {}
     _check_zero_opt_flags(zero_cfg)
     _check_forbidden_extensions(ds_config, zero_cfg)
+    validate_bf16_grad_swamping_guard(
+        allow_bf16_grads=bool(allow_bf16_grads),
+        gradient_accumulation_steps=int(ds_config.get("gradient_accumulation_steps", 1) or 1),
+        ack_bf16_grad_swamping=bool(ack_bf16_grad_swamping),
+    )
+    if z3_optimizer is not None and deepspeed_version is not None:
+        probe_unverified_deepspeed_alias(z3_optimizer, deepspeed_version=deepspeed_version)
     stage = int(zero_cfg.get("stage", 0) or 0)
     bf16_cfg = ds_config.get("bf16")
     if isinstance(bf16_cfg, Mapping) and "bf16_master_weights_and_gradients" in bf16_cfg:
@@ -149,10 +186,43 @@ def validate_rocm_no_jit(
     return True
 
 
+def probe_unverified_deepspeed_alias(
+    z3_optimizer: Any,
+    *,
+    deepspeed_version: str | None = None,
+) -> int:
+    """For uncertified `DeepSpeed >= 0.21`, fail-closed probe `data_ptr()` aliasing and `dtype` match."""
+    raw = deepspeed_version if deepspeed_version is not None else getattr(z3_optimizer, "deepspeed_version", None)
+    if raw is None:
+        return 0
+    parsed = parse_deepspeed_version(str(raw))
+    if parsed <= CERTIFIED_MAX_DEEPSPEED_VERSION:
+        return 0
+    import torch
+
+    checked = assert_zero_copy_alias(z3_optimizer)
+    fp32_list = getattr(z3_optimizer, "fp32_partitioned_groups_flat", ())
+    fp16_list = getattr(z3_optimizer, "fp16_partitioned_groups_flat", ())
+    for idx, (p32, p16) in enumerate(zip(fp32_list, fp16_list, strict=True)):
+        if p32 is None or p16 is None or int(p16.numel()) == 0:
+            continue
+        if p32.dtype != p16.dtype or p16.dtype not in (torch.bfloat16, torch.float32):
+            raise RuntimeError(
+                f"KS-Z3-DS021-PROBE: DeepSpeed {raw} subgroup {idx} dtype mismatch "
+                f"(fp32={p32.dtype}, fp16={p16.dtype})."
+            )
+    return checked
+
+
 __all__ = [
+    "CERTIFIED_MAX_DEEPSPEED_VERSION",
+    "GINV13_BF16_GRAD_ERROR_GA",
+    "GINV13_BF16_GRAD_WARN_GA",
     "MIN_DEEPSPEED_VERSION",
     "assert_zero_copy_alias",
     "parse_deepspeed_version",
+    "probe_unverified_deepspeed_alias",
+    "validate_bf16_grad_swamping_guard",
     "validate_deepspeed_version",
     "validate_rocm_no_jit",
     "validate_zero3_ds_config",

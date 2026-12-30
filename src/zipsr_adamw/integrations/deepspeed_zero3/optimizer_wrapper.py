@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
+from ...kernels.triton_v3 import TRITON_ZIPSR_AVAILABLE
 from .mt_bucket import check_allow_bf16_bool
 from .partition_bridge import ZipSRDeepSpeedZero3Bridge, step_zero3_partition
 from .version_guards import validate_zero3_ds_config
 
 _UNSET: Any = object()
+
+
+def _resolve_use_triton(use_triton: bool | Literal["auto"] | None) -> bool:
+    if use_triton is None or (isinstance(use_triton, str) and use_triton.strip().lower() == "auto"):
+        return bool(torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE)
+    if isinstance(use_triton, bool):
+        return use_triton
+    raise ValueError(f"Unsupported use_triton={use_triton!r}; expected bool, None, or 'auto'.")
 
 
 def build_zipsr_ds_config(
@@ -69,7 +78,7 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         self, params: Any = None, *, bridge: ZipSRDeepSpeedZero3Bridge | None = None,
         lr: float = 1e-4, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
         weight_decay: float = 0.0, global_seed: int = 0, use_cautious: bool = False,
-        use_triton: bool = False, allow_bf16_grads: bool = _UNSET,
+        use_triton: bool | Literal["auto"] | None = "auto", allow_bf16_grads: bool = _UNSET,
     ) -> None:
         if isinstance(params, ZipSRDeepSpeedZero3Bridge):
             bridge, params = params, None
@@ -91,7 +100,7 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         self.eps = float(eps)
         self.weight_decay = float(weight_decay)
         self.use_cautious = bool(use_cautious)
-        self.use_triton = bool(use_triton)
+        self.use_triton = _resolve_use_triton(use_triton)
         self.step_num: int = 0
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
@@ -168,7 +177,7 @@ def make_zipsr_ds_optimizer(
     lr: float | None = None,
     weight_decay: float | None = None,
     global_seed: int = 0,
-    use_triton: bool = False,
+    use_triton: bool | Literal["auto"] | None = "auto",
     allow_bf16_grads: bool = False,
 ) -> ZipSRDeepSpeedOptimizer:
     """HF Trainer + Accelerate factory (omits `'optimizer'` in `ds_config.json`)."""

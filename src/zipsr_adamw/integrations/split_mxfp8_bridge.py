@@ -70,12 +70,52 @@ class VLLMSplitMXFP8DeltaAdapter:
         self.engine = engine
         self.transport = transport
         self.sync_count: int = 0
+        self.last_weight_version: int = 0
+        self.ignored_stale_versions: int = 0
 
-    def sync_deltas(self, deltas: Sequence[SplitMXFP8CarryDelta]) -> int:
-        """Scatter all sparse carry-flip deltas and finalize with `engine.finish_weight_update()`."""
+    @staticmethod
+    def _invoke_finish(engine: Any, weight_version: int | None) -> None:
+        if weight_version is None:
+            engine.finish_weight_update()
+            return
+        try:
+            engine.finish_weight_update(weight_version=int(weight_version))
+        except TypeError:
+            engine.finish_weight_update()
+
+    def _finish_engine_with_retry(
+        self, weight_version: int | None, max_retries: int, backoff_s: float
+    ) -> None:
+        import time
+
+        retries = max(0, int(max_retries))
+        for attempt in range(retries + 1):
+            try:
+                self._invoke_finish(self.engine, weight_version)
+                return
+            except Exception:
+                if attempt >= retries:
+                    raise
+                if backoff_s > 0.0:
+                    time.sleep(float(backoff_s) * (2**attempt))
+
+    def sync_deltas(
+        self,
+        deltas: Sequence[SplitMXFP8CarryDelta],
+        *,
+        weight_version: int | None = None,
+        max_retries: int = 2,
+        backoff_s: float = 0.0,
+    ) -> int:
+        """Scatter sparse carry-flip deltas with monotonic `weight_version` idempotency and retry."""
+        if weight_version is not None and int(weight_version) <= self.last_weight_version:
+            self.ignored_stale_versions += 1
+            return self.sync_count
         for delta in deltas:
             transmit_carry_delta(delta, self.transport)
-        self.engine.finish_weight_update()
+        self._finish_engine_with_retry(weight_version, max_retries, backoff_s)
+        if weight_version is not None:
+            self.last_weight_version = int(weight_version)
         self.sync_count += 1
         return self.sync_count
 

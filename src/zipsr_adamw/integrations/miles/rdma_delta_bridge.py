@@ -2,6 +2,7 @@
 """Transport-agnostic `0 B` snapshot RDMA/P2P sparse delta bridge for Miles + SGLang."""
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -173,15 +174,25 @@ class MilesDeltaBridge:
         verify_weights_sha256: bool = True,
         on_finalize_checksum_probe: Callable[[int, str, str], None] | None = None,
         on_logprob_error_bound_probe: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
+        audit_every_n_steps: int = 0,
+        max_commit_retries: int = 2,
+        retry_backoff_s: float = 0.01,
     ) -> None:
         self.transport = transport
         self.verify_weights_sha256 = bool(verify_weights_sha256)
         self.on_finalize_checksum_probe = on_finalize_checksum_probe
         self.on_logprob_error_bound_probe = on_logprob_error_bound_probe
+        self.audit_every_n_steps = max(0, int(audit_every_n_steps))
+        self.max_commit_retries = max(0, int(max_commit_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.last_applied_epoch: int = 0
+        self.last_weight_version: int = 0
         self.invalidated: bool = False
+        self.quarantined: bool = False
         self.bytes_sent_total: int = 0
         self.empty_short_circuits: int = 0
+        self.ignored_stale_versions: int = 0
+        self.commit_retry_count: int = 0
         self._active_epoch: int | None = None
 
     def begin_weight_update(self, sync_epoch: int | None) -> int:
@@ -228,16 +239,76 @@ class MilesDeltaBridge:
         self.bytes_sent_total += nb
         return nb
 
-    def end_weight_update(
+    def _commit_with_backoff(self, epoch: int, digest: str) -> None:
+        for attempt in range(self.max_commit_retries + 1):
+            try:
+                self.transport.commit_epoch(epoch, digest)
+                return
+            except Exception:
+                if attempt >= self.max_commit_retries:
+                    raise
+                self.commit_retry_count += 1
+                if self.retry_backoff_s > 0.0:
+                    time.sleep(self.retry_backoff_s * (2**attempt))
+
+    def audit_rollout_weights_sha256(
+        self,
+        step_num: int,
+        train_weights: Mapping[str, torch.Tensor],
+        rollout_weights: Mapping[str, torch.Tensor],
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Periodic fail-closed rollout checksum patrol; quarantines bridge on mismatch."""
+        if not force and (self.audit_every_n_steps <= 0 or (int(step_num) % self.audit_every_n_steps) != 0):
+            return True
+        exp_sha = compute_canonical_weights_sha256(train_weights)
+        act_sha = compute_canonical_weights_sha256(rollout_weights)
+        if exp_sha != act_sha:
+            self.invalidated = True
+            self.quarantined = True
+            raise RuntimeError(
+                f"Rollout weights_sha256 audit mismatch at step {step_num}: "
+                f"{exp_sha[:16]} != {act_sha[:16]} (worker quarantined)."
+            )
+        return True
+
+    def finish_weight_update(
         self,
         train_weights: Mapping[str, torch.Tensor] | None = None,
         infer_weights: Mapping[str, torch.Tensor] | None = None,
         *,
+        weight_version: int | None = None,
         expected_sha256: str | None = None,
         actual_sha256: str | None = None,
         train_logprobs: torch.Tensor | None = None,
         rollout_logprobs: torch.Tensor | None = None,
     ) -> int:
+        """Alias delegating to idempotent `end_weight_update(weight_version=...)`."""
+        return self.end_weight_update(
+            train_weights, infer_weights, weight_version=weight_version,
+            expected_sha256=expected_sha256, actual_sha256=actual_sha256,
+            train_logprobs=train_logprobs, rollout_logprobs=rollout_logprobs,
+        )
+
+    def end_weight_update(
+        self,
+        train_weights: Mapping[str, torch.Tensor] | None = None,
+        infer_weights: Mapping[str, torch.Tensor] | None = None,
+        *,
+        weight_version: int | None = None,
+        expected_sha256: str | None = None,
+        actual_sha256: str | None = None,
+        train_logprobs: torch.Tensor | None = None,
+        rollout_logprobs: torch.Tensor | None = None,
+    ) -> int:
+        if weight_version is not None and int(weight_version) < self.last_weight_version:
+            self.ignored_stale_versions += 1
+            self._active_epoch = None
+            return self.last_weight_version
+        if weight_version is not None and int(weight_version) == self.last_weight_version and self._active_epoch is None:
+            self.ignored_stale_versions += 1
+            return self.last_weight_version
         if self._active_epoch is None:
             raise RuntimeError("No active weight update epoch to finalize.")
         epoch = self._active_epoch
@@ -255,14 +326,16 @@ class MilesDeltaBridge:
             )
         except Exception:
             self.invalidated = True
+            self.quarantined = True
             self._active_epoch = None
             raise
         if self.on_finalize_checksum_probe is not None and exp_sha is not None and act_sha is not None:
             self.on_finalize_checksum_probe(epoch, exp_sha, act_sha)
         if self.on_logprob_error_bound_probe is not None and train_logprobs is not None and rollout_logprobs is not None:
             self.on_logprob_error_bound_probe(epoch, train_logprobs, rollout_logprobs)
-        self.transport.commit_epoch(epoch, str(exp_sha or ""))
+        self._commit_with_backoff(epoch, str(exp_sha or ""))
         self.last_applied_epoch = epoch
+        self.last_weight_version = max(self.last_weight_version, int(weight_version) if weight_version is not None else epoch)
         self._active_epoch = None
         return epoch
 

@@ -133,6 +133,7 @@ def compute_engram_slots(
     head_primes: Sequence[int] = DEFAULT_HEAD_PRIMES,
     head_offsets: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
+    suppress_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute `(slot_ids [T, H], valid_mask [T, H])` with strict document isolation."""
     tok = token_ids.to(dtype=torch.int64).reshape(-1)
@@ -142,7 +143,14 @@ def compute_engram_slots(
         raise ValueError("token_ids contain out-of-range indices for nfkc_map.")
     offs = default_head_offsets(head_primes) if head_offsets is None else head_offsets.to(dtype=torch.int64)
     pos = compute_doc_positions(int(tok.numel()), cu_seqlens).to(device=tok.device)
-    return _eval_heads_and_mask(nfkc_map.to(device=tok.device, dtype=torch.int64)[tok], head_seeds, head_primes, offs, pos)
+    slots, valid = _eval_heads_and_mask(nfkc_map.to(device=tok.device, dtype=torch.int64)[tok], head_seeds, head_primes, offs, pos)
+    if suppress_mask is not None:
+        sm = suppress_mask.to(device=tok.device, dtype=torch.bool).reshape(-1)
+        if sm.numel() != tok.numel():
+            raise ValueError(f"suppress_mask length {sm.numel()} != token count {tok.numel()}.")
+        valid = valid & (~sm).unsqueeze(1)
+        slots = torch.where(valid, slots, torch.zeros_like(slots))
+    return slots, valid
 
 
 def dedup_engram_slots(
