@@ -9,6 +9,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from ..core.primitives import is_xpu_available
 from ..kernels.epilogue_fp8 import f32_to_e8m0_rceil_ref
 from ..quant import philox4x32
 
@@ -34,6 +35,12 @@ class MXFP8HardwareRoute:
     allow_sm10x_grouped_mxfp8: bool = False
 
 
+def _no_cuda_mxfp8_error(*, xpu_available: bool | None = None) -> RuntimeError:
+    if is_xpu_available() if xpu_available is None else bool(xpu_available):
+        return RuntimeError("Native CUDA Blackwell MXFP8 VEC32 route is unsupported on Intel XPU.")
+    return RuntimeError("Native hardware MXFP8 VEC32 requires Blackwell GPU (sm_10x or sm_12x); no CUDA device.")
+
+
 def probe_mxfp8_hardware_route(
     sm_major: int | None = None,
     sm_minor: int | None = None,
@@ -41,7 +48,7 @@ def probe_mxfp8_hardware_route(
     """Route `sm_10x` (tcgen05+TMEM+grouped) vs `sm_12x` (mma.sync only) vs others (raise)."""
     if sm_major is None:
         if not torch.cuda.is_available():
-            raise RuntimeError("Native hardware MXFP8 VEC32 requires Blackwell GPU (sm_10x or sm_12x); no CUDA device.")
+            raise _no_cuda_mxfp8_error()
         if getattr(torch.version, "hip", None) is not None:
             raise RuntimeError("Native CUDA Blackwell MXFP8 VEC32 route is unsupported on AMD ROCm/HIP.")
         maj, minr = torch.cuda.get_device_capability()

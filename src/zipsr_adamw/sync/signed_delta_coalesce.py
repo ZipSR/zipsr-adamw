@@ -5,6 +5,7 @@ import importlib
 import logging
 from typing import Any
 import torch
+from ..core.primitives import is_accelerator_available, is_accelerator_tensor
 _LOG = logging.getLogger(__name__)
 _MAX_GPU_ENTRIES: int = 64_000_000
 _MOD16_MASK: int = 0xFFFF
@@ -22,8 +23,8 @@ except Exception:  # pragma: no cover - CPU-only environments
     _HAS_TRITON = False
 CoalesceTuple = tuple[torch.Tensor, torch.Tensor, int, int, int, int]
 def triton_signed_coalesce_available() -> bool:
-    """Return True when Triton is importable and a CUDA/ROCm device is active."""
-    return bool(_HAS_TRITON and torch.cuda.is_available())
+    """Return True when Triton is importable and a CUDA/ROCm/XPU device is active."""
+    return bool(_HAS_TRITON and is_accelerator_available())
 def get_last_fallback_reason() -> str | None:
     """Return the fallback reason recorded by the most recent coalesce call."""
     return _LAST_FALLBACK_REASON
@@ -328,7 +329,7 @@ def gpu_coalesce_signed_ulp_u16(
     n = int(all_idx_i32.numel())
     if n == 0:
         return _empty_coalesce_result(all_idx_i32.device)
-    if not all_idx_i32.is_cuda:
+    if not is_accelerator_tensor(all_idx_i32):
         _set_fallback_reason("non_cuda_tensor")
         return _cpu_ref_coalesce(all_idx_i32, all_du_u16)
     if n > _MAX_GPU_ENTRIES:

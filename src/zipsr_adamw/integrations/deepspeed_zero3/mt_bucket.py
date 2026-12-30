@@ -12,7 +12,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from ...core.primitives import derive_hsdp_sr_seed, to_signed_i64
+from ...core.primitives import derive_hsdp_sr_seed, is_triton_device, to_signed_i64
 from ...kernels.backend import WEIGHT_MODE_BF16_SR_NOECO, WEIGHT_MODE_FP32_MASTER
 from ...kernels.dispatch_mt import build_or_get_mt_bucket
 from ...kernels.triton_v3 import TRITON_ZIPSR_AVAILABLE, launch_zipsr_multitensor_step
@@ -243,7 +243,7 @@ def try_collect_zero3_mt_cand(
     rank, world = rank_world_fn(pg, bridge._z3_optimizer)
     p_ds = getattr(p, "ds_tensor", p)
     valid_n = max(0, min(int(p_ds.numel()), meta[2] - rank * int(p_ds.numel())))
-    if p_ds.device.type != "cuda" or valid_n <= 0 or (valid_n % BLOCK_SIZE) != 0:
+    if not is_triton_device(p_ds.device) or valid_n <= 0 or (valid_n % BLOCK_SIZE) != 0:
         return None
     if classify_fn(meta[0], meta[1], meta[2], world, min_numel=bridge.min_numel) == "fp32_island":
         return None

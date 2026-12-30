@@ -12,7 +12,7 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from ..core.primitives import to_signed_i64
+from ..core.primitives import is_xpu_available, to_signed_i64
 from ..core.primitives import unwrap_local as _unwrap_local
 from ..kernels.backend import (
     TRITON_ZIPSR_AVAILABLE,
@@ -132,6 +132,8 @@ def _unwrap_global(t: torch.Tensor) -> torch.Tensor:
 def _sync_accelerator_stream() -> None:
     if torch.cuda.is_available():
         torch.cuda.current_stream().synchronize()
+    elif is_xpu_available():
+        torch.xpu.synchronize()
     elif hasattr(torch, "accelerator") and callable(getattr(torch.accelerator, "is_available", None)):
         try:
             if torch.accelerator.is_available():

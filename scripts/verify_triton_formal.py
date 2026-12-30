@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -23,10 +24,21 @@ EXIT_INCONCLUSIVE = 20
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "zipsr_adamw"
 
+SPIRV_MAGIC_LE = 0x07230203
+SPIRV_MAGIC_BE = 0x03022307
+_SPV_OP_EXECUTION_MODE = 16
+_SPV_OP_DECORATE = 71
+_SPV_OP_MEMBER_DECORATE = 72
+# Official Khronos spirv.core.grammar.json constants:
+# DenormPreserve=4459, DenormFlushToZero=4460, SignedZeroInfNanPreserve=4461, RoundingModeRTE=4462.
+_SPV_EXEC_MODE_DENORM_FLUSH_TO_ZERO = 4460
+_SPV_DECOR_FP_FAST_MATH_MODE = 40
+
 _PLANT_FAULTS: frozenset[str] = frozenset(
     {
         "int32_offset_overflow",
         "ptx_approx_ftz",
+        "spv_denorm_ftz",
         "fsdp2_rank_counter",
         "router_quantized_bypass",
     }
@@ -248,6 +260,59 @@ def _is_llvm_ieee_div_rn_rcp(lines: list[str], idx: int, rcp_rx: re.Pattern[str]
     return rcp_hits == 1
 
 
+def _build_synthetic_spv(
+    *,
+    denorm_ftz: bool = False,
+    exec_mode: int | None = None,
+    fp_fast_math_mask: int = 0,
+    member_fast_math_mask: int = 0,
+) -> bytes:
+    words: list[int] = [SPIRV_MAGIC_LE, 0x00010500, 0, 16, 0]
+    if denorm_ftz:
+        words.extend([(4 << 16) | _SPV_OP_EXECUTION_MODE, 1, _SPV_EXEC_MODE_DENORM_FLUSH_TO_ZERO, 32])
+    if exec_mode is not None:
+        words.extend([(4 << 16) | _SPV_OP_EXECUTION_MODE, 1, int(exec_mode), 32])
+    if fp_fast_math_mask != 0 or fp_fast_math_mask == -1:
+        mask = 0 if fp_fast_math_mask == -1 else int(fp_fast_math_mask)
+        words.extend([(4 << 16) | _SPV_OP_DECORATE, 2, _SPV_DECOR_FP_FAST_MATH_MODE, mask])
+    if member_fast_math_mask != 0:
+        words.extend([(5 << 16) | _SPV_OP_MEMBER_DECORATE, 3, 0, _SPV_DECOR_FP_FAST_MATH_MODE, int(member_fast_math_mask)])
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+def _scan_spv_bytes(data: bytes, label: str) -> list[str]:
+    if len(data) < 20 or (len(data) % 4) != 0:
+        return [f"{label}: invalid SPIR-V byte length {len(data)}"]
+    magic_le = struct.unpack_from("<I", data, 0)[0]
+    if magic_le == SPIRV_MAGIC_LE:
+        endian = "<"
+    elif magic_le == SPIRV_MAGIC_BE:
+        endian = ">"
+    else:
+        return [f"{label}: invalid SPIR-V magic 0x{magic_le:08x}"]
+    words = struct.unpack(f"{endian}{len(data) // 4}I", data)
+    violations: list[str] = []
+    pos = 5
+    while pos < len(words):
+        instr = words[pos]
+        wc = instr >> 16
+        op = instr & 0xFFFF
+        if wc == 0 or pos + wc > len(words):
+            violations.append(f"{label}:word[{pos}]: truncated or zero-length SPIR-V instruction (wc={wc})")
+            break
+        if op == _SPV_OP_EXECUTION_MODE and wc >= 3 and words[pos + 2] == _SPV_EXEC_MODE_DENORM_FLUSH_TO_ZERO:
+            bw = words[pos + 3] if wc >= 4 else 0
+            violations.append(f"{label}:word[{pos}]: OpExecutionMode DenormFlushToZero(4460) width={bw}")
+        elif op == _SPV_OP_DECORATE and wc >= 4 and words[pos + 2] == _SPV_DECOR_FP_FAST_MATH_MODE:
+            if words[pos + 3] != 0:
+                violations.append(f"{label}:word[{pos}]: OpDecorate FPFastMathMode(40) mask=0x{words[pos + 3]:x}")
+        elif op == _SPV_OP_MEMBER_DECORATE and wc >= 5 and words[pos + 3] == _SPV_DECOR_FP_FAST_MATH_MODE:
+            if words[pos + 4] != 0:
+                violations.append(f"{label}:word[{pos}]: OpMemberDecorate FPFastMathMode(40) mask=0x{words[pos + 4]:x}")
+        pos += wc
+    return violations
+
+
 def _audit_ptx_and_numerics(
     asm_dir: Path | None, require_asm: bool, plant_fault: str | None
 ) -> dict[str, Any]:
@@ -271,27 +336,38 @@ def _audit_ptx_and_numerics(
                     violations.append(f"{rel}:{lineno}: forbidden {label}")
     asm_files: list[Path] = []
     if asm_dir is not None and asm_dir.is_dir():
-        for ext in ("*.ptx", "*.amdgcn", "*.ll", "*.llir"):
+        for ext in ("*.ptx", "*.amdgcn", "*.ll", "*.llir", "*.spvasm", "*.ttgir", "*.spv"):
             asm_files.extend(sorted(asm_dir.rglob(ext)))
-    if require_asm and not asm_files and plant_fault != "ptx_approx_ftz":
+    if require_asm and not asm_files and plant_fault not in ("ptx_approx_ftz", "spv_denorm_ftz"):
         return {"check": "audit_ptx_and_numerics", "verdict": "INCONCLUSIVE", "violations": ["no asm files found for --require-asm"]}
     ptx_rx = re.compile(r"\.(approx|ftz)\b")
     amd_rx = re.compile(r"(denormal-fp-math[^\n]*preserve-sign|\bv_rcp_f32(?:_e32|_e64)?\b|\bv_rsq_f32(?:_e32|_e64)?\b)")
     amd_rcp_rx = re.compile(r"\bv_rcp_f32(?:_e32|_e64)?\b")
+    spv_txt_rx = re.compile(r"\b(DenormFlushToZero|FPFastMathMode)\b")
+    ttgir_fm_rx = re.compile(r"fastmath\s*<(?!(?:none|0)>)[^>]+>")
     for af in asm_files:
+        if af.suffix == ".spv":
+            violations.extend(_scan_spv_bytes(af.read_bytes(), af.name))
+            continue
         lines = af.read_text(encoding="utf-8", errors="replace").splitlines()
         for idx, ln in enumerate(lines):
             lineno = idx + 1
             if af.suffix == ".ptx" and ptx_rx.search(ln):
                 violations.append(f"{af.name}:{lineno}: {ln.strip()}")
-            elif af.suffix != ".ptx" and amd_rx.search(ln):
-                if amd_rcp_rx.search(ln) and "preserve-sign" not in ln and "v_rsq_f32" not in ln and _is_llvm_ieee_div_rn_rcp(lines, idx, amd_rcp_rx):
+            elif af.suffix == ".spvasm" and spv_txt_rx.search(ln):
+                violations.append(f"{af.name}:{lineno}: {ln.strip()}")
+            elif af.suffix == ".ttgir" and (spv_txt_rx.search(ln) or ttgir_fm_rx.search(ln)):
+                violations.append(f"{af.name}:{lineno}: {ln.strip()}")
+            elif af.suffix in (".amdgcn", ".ll", ".llir") and (amd_rx.search(ln) or spv_txt_rx.search(ln)):
+                if amd_rcp_rx.search(ln) and "preserve-sign" not in ln and "v_rsq_f32" not in ln and not spv_txt_rx.search(ln) and _is_llvm_ieee_div_rn_rcp(lines, idx, amd_rcp_rx):
                     continue
                 violations.append(f"{af.name}:{lineno}: {ln.strip()}")
     if plant_fault == "ptx_approx_ftz":
         for ln in ("div.approx.f32 %f1, %f2, %f3;", "add.ftz.f32 %f4, %f1, %f2;"):
             if ptx_rx.search(ln):
                 violations.append(f"planted_ptx: {ln}")
+    if plant_fault == "spv_denorm_ftz":
+        violations.extend(_scan_spv_bytes(_build_synthetic_spv(denorm_ftz=True), "planted_spv"))
     return {
         "check": "audit_ptx_and_numerics",
         "verdict": "PASS" if not violations else "FAIL",

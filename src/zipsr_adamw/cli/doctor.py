@@ -12,8 +12,16 @@ from typing import Any
 import torch
 
 from .. import __version__
+from ..core.primitives import is_xpu_available, is_xpu_bf16_supported
 
-_EMPTY_GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+_EMPTY_GPU_ENV_KEYS = (
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "ZE_AFFINITY_MASK",
+    "ONEAPI_DEVICE_SELECTOR",
+)
+_UNSET: Any = object()
 
 
 def _finding(code: str, severity: str, detail: str, remediation: str) -> dict[str, str]:
@@ -59,9 +67,14 @@ def _parse_torch_pair(version_str: str) -> tuple[int, int]:
         return 0, 0
 
 
-def _detect_backend() -> tuple[str, str | None, list[dict[str, str]]]:
-    hip_ver = getattr(torch.version, "hip", None)
-    cuda_ver = getattr(torch.version, "cuda", None)
+def _detect_backend(
+    *,
+    hip_version: Any = _UNSET,
+    cuda_version: Any = _UNSET,
+    xpu_available: bool | None = None,
+) -> tuple[str, str | None, list[dict[str, str]]]:
+    hip_ver = getattr(torch.version, "hip", None) if hip_version is _UNSET else hip_version
+    cuda_ver = getattr(torch.version, "cuda", None) if cuda_version is _UNSET else cuda_version
     if hip_ver is not None:
         return "rocm", str(hip_ver), [
             _finding(
@@ -73,6 +86,16 @@ def _detect_backend() -> tuple[str, str | None, list[dict[str, str]]]:
         ]
     if cuda_ver is not None:
         return "cuda", str(cuda_ver), []
+    if is_xpu_available() if xpu_available is None else bool(xpu_available):
+        xpu_ver = getattr(torch.version, "xpu", None)
+        return "xpu", (str(xpu_ver) if xpu_ver is not None else "xpu"), [
+            _finding(
+                "XPU_BACKEND_DETECTED",
+                "info",
+                "Intel XPU build detected; CUDA/Blackwell and ROCm paths remain guarded.",
+                "Keep conservative XPU Triton profile defaults until live XPU hardware validation.",
+            )
+        ]
     return "cpu", None, []
 
 
@@ -105,6 +128,8 @@ def _collect_environment() -> tuple[dict[str, Any], list[dict[str, str]]]:
         "triton_available": bool(triton_ok),
         "backend_kind": backend_kind,
         "cuda_or_hip_version": accel_ver,
+        "ze_affinity_mask_set": bool(os.environ.get("ZE_AFFINITY_MASK")),
+        "oneapi_device_selector_set": bool(os.environ.get("ONEAPI_DEVICE_SELECTOR")),
         "os_system": platform.system(),
         "machine": platform.machine(),
     }
@@ -158,20 +183,95 @@ def _probe_single_gpu(idx: int, is_hip: bool) -> tuple[dict[str, Any], list[dict
     return dev_rec, findings
 
 
-def _probe_devices(cpu_only: bool) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def _classify_xpu_arch(
+    idx: int, cap: Any, props: Any = None
+) -> tuple[str, str, bool, str, list[dict[str, str]]]:
+    if isinstance(cap, dict):
+        raw = cap.get("arch") or cap.get("architecture") or cap.get("name") or getattr(props, "name", "")
+        cap_str = str(raw or "xpu_unknown")
+    elif isinstance(cap, (tuple, list)) and len(cap) >= 2:
+        cap_str = f"xpu_{int(cap[0])}_{int(cap[1])}"
+    elif isinstance(cap, str) and cap.strip():
+        cap_str = cap.strip()
+    else:
+        cap_str = str(getattr(props, "name", "") or "xpu_unknown")
+    return "xpu_intel", cap_str, False, "unsupported_xpu", [
+        _finding(
+            "XPU_CAPABILITY_GUARD",
+            "info",
+            f"Device {idx} uses Intel XPU ({cap_str}); Blackwell sm_10x/sm_12x checks skipped.",
+            "Keep NV_NOFTZ_PTX disabled and verify SPIR-V non-FTZ invariants.",
+        )
+    ]
+
+
+def _probe_single_xpu(
+    idx: int,
+    *,
+    cap: Any = _UNSET,
+    props: Any = _UNSET,
+    bf16_supported: bool | None = None,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    eff_props = torch.xpu.get_device_properties(idx) if props is _UNSET else props
+    if cap is _UNSET:
+        try:
+            eff_cap = torch.xpu.get_device_capability(idx)
+        except Exception:
+            eff_cap = None
+    else:
+        eff_cap = cap
+    eff_bf16 = is_xpu_bf16_supported(f"xpu:{idx}") if bf16_supported is None else bool(bf16_supported)
+    arch_family, cap_str, cvt_rs, mxfp8_route, findings = _classify_xpu_arch(idx, eff_cap, eff_props)
+    dev_rec = {
+        "index": idx,
+        "arch_family": arch_family,
+        "capability": cap_str,
+        "total_vram_bytes": int(getattr(eff_props, "total_memory", 0)),
+        "bf16_supported": eff_bf16,
+        "cvt_rs_bf16x2_supported": cvt_rs,
+        "mxfp8_route": mxfp8_route,
+        "allow_tf32": False,
+        "cudagraph_capture_ok": None,
+    }
+    return dev_rec, findings
+
+
+def _probe_devices(
+    cpu_only: bool, *, xpu_probe_entries: Sequence[dict[str, Any]] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     if cpu_only or _env_disables_gpu():
         return [], []
-    if not torch.cuda.is_available():
-        return [], []
-    is_hip = getattr(torch.version, "hip", None) is not None
-    count = int(torch.cuda.device_count())
-    devices: list[dict[str, Any]] = []
-    findings: list[dict[str, str]] = []
-    for idx in range(count):
-        rec, dev_findings = _probe_single_gpu(idx, is_hip)
-        devices.append(rec)
-        findings.extend(dev_findings)
-    return devices, findings
+    if xpu_probe_entries is not None:
+        devices: list[dict[str, Any]] = []
+        findings: list[dict[str, str]] = []
+        for idx, entry in enumerate(xpu_probe_entries):
+            rec, dev_findings = _probe_single_xpu(
+                idx,
+                cap=entry.get("cap"),
+                props=entry.get("props"),
+                bf16_supported=entry.get("bf16_supported"),
+            )
+            devices.append(rec)
+            findings.extend(dev_findings)
+        return devices, findings
+    if torch.cuda.is_available():
+        is_hip = getattr(torch.version, "hip", None) is not None
+        count = int(torch.cuda.device_count())
+        devices, findings = [], []
+        for idx in range(count):
+            rec, dev_findings = _probe_single_gpu(idx, is_hip)
+            devices.append(rec)
+            findings.extend(dev_findings)
+        return devices, findings
+    if is_xpu_available():
+        count = int(torch.xpu.device_count())
+        devices, findings = [], []
+        for idx in range(count):
+            rec, dev_findings = _probe_single_xpu(idx)
+            devices.append(rec)
+            findings.extend(dev_findings)
+        return devices, findings
+    return [], []
 
 
 def _run_cpu_smoke_step() -> tuple[bool, list[dict[str, str]]]:

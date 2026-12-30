@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from ...core.moe_lazy_decay import LazyDecaySchedule, LazySlotTracker
-from ...core.primitives import derive_hsdp_sr_seed
+from ...core.primitives import derive_hsdp_sr_seed, get_device_module
 from ...quant import fp32_to_bf16_sr_u16, philox4x32
 from ...runtime.host_dma import HostMemoryBudget, create_device_event, create_device_stream
 from ...runtime.host_dma_arena import SlabSlot
@@ -166,7 +166,7 @@ class DualEngramTable:
             torch.index_select(self.table, 0, ids_cpu, out=staging)
         if dev.type != "cpu":
             stream = h2d_stream if h2d_stream is not None else create_device_stream(dev)
-            with torch.cuda.stream(stream) if dev.type == "cuda" else _null_ctx():
+            with get_device_module(dev).stream(stream) if dev.type in ("cuda", "xpu") else _null_ctx():
                 gpu_buf = staging.to(device=dev, non_blocking=bool(slot.is_pinned))
                 ev = create_device_event(dev)
                 if ev is not None:

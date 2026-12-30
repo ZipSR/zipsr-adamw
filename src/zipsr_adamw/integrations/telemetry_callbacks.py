@@ -144,6 +144,9 @@ class JsonlSink:
         self._fh.close()
 
 
+from ..core.primitives import get_device_module, is_xpu_available
+
+
 def _is_graph_capturing(device: torch.device) -> bool:
     if device.type != "cuda" or not torch.cuda.is_available():
         return False
@@ -151,8 +154,14 @@ def _is_graph_capturing(device: torch.device) -> bool:
     return bool(cap_fn()) if callable(cap_fn) else False
 
 
-def _sample_vram_counters(device: torch.device) -> dict[str, float]:
-    if device.type != "cuda" or not torch.cuda.is_available():
+def _sample_vram_counters(device: torch.device, *, mod: Any = None) -> dict[str, float]:
+    dev_mod = mod
+    if dev_mod is None:
+        if device.type == "cuda" and torch.cuda.is_available():
+            dev_mod = torch.cuda
+        elif device.type == "xpu" and is_xpu_available():
+            dev_mod = get_device_module(device)
+    if dev_mod is None:
         return {
             "zipsr/vram_allocated_bytes": 0.0,
             "zipsr/vram_max_allocated_bytes": 0.0,
@@ -160,10 +169,10 @@ def _sample_vram_counters(device: torch.device) -> dict[str, float]:
             "zipsr/vram_max_reserved_bytes": 0.0,
         }
     return {
-        "zipsr/vram_allocated_bytes": float(torch.cuda.memory_allocated(device)),
-        "zipsr/vram_max_allocated_bytes": float(torch.cuda.max_memory_allocated(device)),
-        "zipsr/vram_reserved_bytes": float(torch.cuda.memory_reserved(device)),
-        "zipsr/vram_max_reserved_bytes": float(torch.cuda.max_memory_reserved(device)),
+        "zipsr/vram_allocated_bytes": float(dev_mod.memory_allocated(device)),
+        "zipsr/vram_max_allocated_bytes": float(dev_mod.max_memory_allocated(device)),
+        "zipsr/vram_reserved_bytes": float(dev_mod.memory_reserved(device)),
+        "zipsr/vram_max_reserved_bytes": float(dev_mod.max_memory_reserved(device)),
     }
 
 

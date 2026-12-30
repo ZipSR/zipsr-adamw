@@ -12,7 +12,7 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from ..core.primitives import derive_hsdp_sr_seed
+from ..core.primitives import derive_hsdp_sr_seed, is_xpu_available
 from ..core.runtime_hooks import get_expert_pager, get_layer_pager, get_logical_shape
 from .bridges import (
     _VALID_BACKENDS,
@@ -147,7 +147,7 @@ class ZipSRWeightSync:
                 cls = _SPynccl
         except ImportError:
             return pg
-        dev: Any = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+        dev: Any = torch.cuda.current_device() if torch.cuda.is_available() else (f"xpu:{torch.xpu.current_device()}" if is_xpu_available() else "cpu")
         try:
             comm = cls(group=pg, device=dev)
         except Exception:

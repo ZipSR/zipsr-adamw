@@ -8,7 +8,7 @@ import warnings
 from dataclasses import replace
 from typing import Any, NamedTuple
 import torch
-from ..core.primitives import is_xla_device, unwrap_local
+from ..core.primitives import is_xla_device, is_xpu_available, unwrap_local
 from ..quant import DYN_SIGNED_LEVELS_TUPLE as DYN_SIGNED_LEVELS_TUPLE
 from ..quant import DYN_SIGNED_MIDS_TUPLE as DYN_SIGNED_MIDS_TUPLE
 from ..quant import FP32_MAX
@@ -29,7 +29,7 @@ from .backend_profile import (
     _parse_positive_int_env as _parse_positive_int_env, _read_triton_env, _validate_tile_rows as _validate_tile_rows,
     build_zipsr_v3_l1_tables, extract_and_validate_4bit_state as extract_and_validate_4bit_state,
     is_triton_pdl_safe, normalize_cautious_max_scale as normalize_cautious_max_scale,
-    resolve_effective_tile_rows as resolve_effective_tile_rows, supports_cvt_rs_bf16x2 as supports_cvt_rs_bf16x2,
+    resolve_effective_tile_rows as resolve_effective_tile_rows, scan_zebin_spills, supports_cvt_rs_bf16x2 as supports_cvt_rs_bf16x2,
     validate_triton_kernel_dtypes as validate_triton_kernel_dtypes, warn_triton_dtype_fallback_once as warn_triton_dtype_fallback_once,
 )
 try:
@@ -81,7 +81,7 @@ def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
 def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     """Resolve and cache hardware-tuned Triton v3 defaults (`ZIPSR_TRITON_{NUM_WARPS,NUM_STAGES,BPP,TILE_ROWS}`)."""
     dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
-    eff_idx = torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else dev.index  # fmt: skip
+    eff_idx = torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else (torch.xpu.current_device() if (dev.type == "xpu" and dev.index is None and is_xpu_available()) else dev.index)  # fmt: skip
     env = _read_triton_env(dev, hip_ver)
     key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, env[0], env[1], env[2], env[3], os.environ.get("ZIPSR_DISABLE_TRITON_PDL"))  # fmt: skip
     if (cached := _BACKEND_PROFILE_CACHE.get(key)) is not None:
@@ -266,7 +266,7 @@ def iter_triton_compiled_kernels(kern: Any) -> list[Any]:
         _walk_mapping(legacy_cache)
     return found
 def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
-    """Return `(spill_count, issues)` inspecting `n_spills`, AMDGCN, and PTX local-memory ops."""
+    """Return `(spill_count, issues)` inspecting `n_spills`, AMDGCN, PTX, and zebin `.ze_info`."""
     import re as _re
     issues: list[str] = []
     meta = getattr(compiled, "metadata", None)
@@ -296,6 +296,10 @@ def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
         if _re.search(r"(?:^|[\s,;])\.local\b|\b(?:st|ld)\.local\b", ptx_body):
             n_spills = max(n_spills, 1)
             issues.append("ptx_local_memory_spill")
+    ze_sz, ze_issues = scan_zebin_spills(asm)
+    if ze_sz > 0:
+        n_spills = max(n_spills, ze_sz)
+        issues.extend(ze_issues)
     return n_spills, issues
 class StepAdvance(NamedTuple):
     """Result of `advance_step_and_validate_lr` (shared zero-eager launcher helper)."""

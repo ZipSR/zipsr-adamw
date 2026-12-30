@@ -10,7 +10,7 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 
-from ..core.primitives import unwrap_local
+from ..core.primitives import is_xpu_available, unwrap_local
 from ..core.state_subclass import ZipSRState4Bit
 
 
@@ -50,9 +50,17 @@ def _broadcast_param_inplace(p: torch.Tensor, *, src_rank: int, group: Any) -> N
 
 
 def _resolve_hash_gather_device(tensors: list[torch.Tensor], backend: str) -> torch.device:
-    if any(tag in backend.lower() for tag in ("nccl", "rccl")):
-        cuda_dev = next((unwrap_local(t).device for t in tensors if unwrap_local(t).device.type == "cuda"), None)
-        return cuda_dev if cuda_dev is not None else torch.device("cuda", torch.cuda.current_device())
+    low = backend.lower()
+    is_cuda_pg = any(tag in low for tag in ("nccl", "rccl"))
+    is_xpu_pg = "xccl" in low or low == "ccl" or "oneccl" in low or low.startswith("ccl:")
+    if is_cuda_pg or is_xpu_pg:
+        accel_dev = next((unwrap_local(t).device for t in tensors if unwrap_local(t).device.type in ("cuda", "xpu")), None)
+        if accel_dev is not None:
+            return accel_dev
+        if is_xpu_pg and is_xpu_available():
+            return torch.device("xpu", torch.xpu.current_device())
+        if is_cuda_pg and torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")
 
 

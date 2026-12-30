@@ -15,10 +15,17 @@ from typing import Any
 import torch
 
 from .. import __version__
+from ..core.primitives import get_device_module, is_triton_device, is_xpu_available
 from ..runtime.host_dma import create_device_event
 
 _MIN_WARMUP_MS = 100.0
-_EMPTY_GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+_EMPTY_GPU_ENV_KEYS = (
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "ZE_AFFINITY_MASK",
+    "ONEAPI_DEVICE_SELECTOR",
+)
 
 
 def _env_disables_gpu() -> bool:
@@ -54,13 +61,44 @@ def _host_rss_peak_bytes() -> int:
     return rss * 1024 if sys.platform != "darwin" else rss
 
 
-def _vram_metrics(device: torch.device) -> dict[str, int | str | None]:
-    if device.type == "cuda" and torch.cuda.is_available():
+def _resolve_bench_device(
+    *,
+    cpu_only: bool,
+    cuda_available: bool | None = None,
+    xpu_available: bool | None = None,
+    env_disabled: bool | None = None,
+) -> tuple[torch.device, bool]:
+    disabled = _env_disables_gpu() if env_disabled is None else bool(env_disabled)
+    if cpu_only or disabled:
+        return torch.device("cpu"), False
+    has_cuda = torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+    if has_cuda:
+        return torch.device("cuda:0"), True
+    has_xpu = is_xpu_available() if xpu_available is None else bool(xpu_available)
+    if has_xpu:
+        dev = torch.device("xpu:0")
+        return dev, is_triton_device(dev)
+    return torch.device("cpu"), False
+
+
+def _vram_metrics(device: torch.device, *, mod: Any = None) -> dict[str, int | str | None]:
+    dev_mod = mod
+    if dev_mod is None:
+        if device.type == "cuda" and torch.cuda.is_available():
+            dev_mod = torch.cuda
+        elif device.type == "xpu" and is_xpu_available():
+            dev_mod = get_device_module(device)
+    if dev_mod is not None:
+        reason = (
+            "not_queried_without_nvml_or_rocmsmi"
+            if device.type == "cuda"
+            else "not_queried_without_xpu_telemetry"
+        )
         return {
-            "peak_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
-            "peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
+            "peak_allocated_bytes": int(dev_mod.max_memory_allocated(device)),
+            "peak_reserved_bytes": int(dev_mod.max_memory_reserved(device)),
             "driver_peak_bytes": None,
-            "driver_peak_null_reason": "not_queried_without_nvml_or_rocmsmi",
+            "driver_peak_null_reason": reason,
             "host_rss_peak_bytes": _host_rss_peak_bytes(),
         }
     return {
@@ -80,30 +118,32 @@ def _time_iterations(
     iters: int,
     l2_flush: bool,
 ) -> list[float]:
+    is_accel = device.type in ("cuda", "xpu")
+    dev_mod = get_device_module(device) if is_accel else None
     flush_buf = (
         torch.empty((8 * 1024 * 1024,), dtype=torch.int32, device=device)
-        if (l2_flush and device.type == "cuda")
+        if (l2_flush and is_accel)
         else None
     )
     t_start = time.perf_counter_ns()
     while (time.perf_counter_ns() - t_start) * 1e-6 < warmup_ms:
         step_fn()
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-        torch.cuda.reset_peak_memory_stats(device)
+    if dev_mod is not None:
+        dev_mod.synchronize(device)
+        dev_mod.reset_peak_memory_stats(device)
 
     samples_ms: list[float] = []
     for _ in range(iters):
-        if flush_buf is not None:
+        if flush_buf is not None and dev_mod is not None:
             flush_buf.zero_()
-            torch.cuda.synchronize(device)
-        if device.type == "cuda":
+            dev_mod.synchronize(device)
+        if dev_mod is not None:
             ev0 = create_device_event(device, enable_timing=True)
             ev1 = create_device_event(device, enable_timing=True)
             ev0.record()
             step_fn()
             ev1.record()
-            torch.cuda.synchronize(device)
+            dev_mod.synchronize(device)
             samples_ms.append(float(ev0.elapsed_time(ev1)))
         else:
             t0 = time.perf_counter_ns()
@@ -194,9 +234,7 @@ def run_bench(
         raise ValueError(f"--warmup-ms must be >= {_MIN_WARMUP_MS:.0f}, got {warmup_ms}.")
     if iters < 1:
         raise ValueError(f"--iters must be >= 1, got {iters}.")
-    use_gpu = (not cpu_only) and (not _env_disables_gpu()) and torch.cuda.is_available()
-    device = torch.device("cuda:0" if use_gpu else "cpu")
-    use_triton = bool(use_gpu)
+    device, use_triton = _resolve_bench_device(cpu_only=cpu_only)
     arm_row = _measure_zipsr_arm(
         size[0],
         size[1],
@@ -217,7 +255,7 @@ def run_bench(
         "capabilities": {
             "device_type": device.type,
             "use_triton": use_triton,
-            "l2_flush_supported": device.type == "cuda",
+            "l2_flush_supported": device.type in ("cuda", "xpu"),
         },
         "size": [int(size[0]), int(size[1])],
         "warmup_ms": float(warmup_ms),

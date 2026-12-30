@@ -106,9 +106,9 @@ def _collect_eligible_paged_ids(model: nn.Module, raw_layers: list[nn.Module], g
     return eligible
 def _restore_paged_param_data(p: nn.Parameter, hw: torch.Tensor) -> None:
     tgt = p.device
-    if tgt.type == "cuda" and torch.cuda.is_available():
+    if (tgt.type == "cuda" and torch.cuda.is_available()) or (tgt.type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available()):
         try:
-            free_b, _tot_b = torch.cuda.mem_get_info(tgt)
+            free_b, _tot_b = get_device_module(tgt).mem_get_info(tgt)
             if int(hw.numel() * hw.element_size()) + 256 * 1024 * 1024 > int(free_b):
                 tgt = torch.device("cpu")
         except Exception:

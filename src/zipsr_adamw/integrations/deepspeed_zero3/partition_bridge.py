@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 import torch
 import torch.distributed as dist
-from ...core.primitives import derive_hsdp_sr_seed
+from ...core.primitives import derive_hsdp_sr_seed, is_triton_device
 from ...core.step_cpu import step_fp32_state_param, step_quant_cpu_or_eager
 from ...core.step_cpu_common import _ideal_step, apply_cautious_block128, resolve_cpu_step_schedule
 from ...kernels.triton_v3 import TRITON_ZIPSR_AVAILABLE, launch_zipsr_single_step
@@ -118,7 +118,7 @@ def step_zero3_partition(
     # Reduce cautious scalar on p_ds.device BEFORE stepping (`P1-Z3-LIVE-04(3)`).
     active = int(precomputed_active) if precomputed_active is not None else (_reduce_cautious_scalar(int((g_view != 0).sum().item()), p_view.device, process_group) if use_cautious else 0)  # fmt: skip
     seed_u64 = derive_hsdp_sr_seed(int(global_seed), int(step_int), param_name, (int(rank),), use_global_block_offset=True)
-    if use_triton and p_view.device.type == "cuda" and TRITON_ZIPSR_AVAILABLE:
+    if use_triton and is_triton_device(p_view.device) and TRITON_ZIPSR_AVAILABLE:
         _step_triton_direct(
             p_view, g_view, st, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd, seed=seed_u64,
             step_int=step_int, global_elem_offset=g_off, use_cautious=use_cautious,

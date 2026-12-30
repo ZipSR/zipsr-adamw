@@ -266,6 +266,8 @@ class DDPTransientFP32GradController:
                 get_device_module(item[0]).current_stream(item[0]).wait_event(item[1])
             elif not isinstance(item, tuple) and torch.cuda.is_available():
                 torch.cuda.current_stream().wait_event(item)
+            elif not isinstance(item, tuple) and hasattr(torch, "xpu") and torch.xpu.is_available():
+                torch.xpu.current_stream().wait_event(item)
         self._pending_events.clear()
     def step_and_release(self, optimizer: torch.optim.Optimizer | None = None, *, max_grad_norm: float | None = None, set_to_none: bool = True) -> dict[str, Any]:
         """Wait for async bucket events, verify sync coverage, apply FP32 grads, and step."""
@@ -478,8 +480,8 @@ def _ls_zdr2_pg_info(pg: Any) -> tuple[int, bool, torch.device]:
     if not (dist.is_available() and dist.is_initialized()):
         return 1, False, torch.device("cpu")
     ws = int(dist.get_world_size(group=pg))
-    is_nccl = str(dist.get_backend(group=pg)).lower() in ("nccl", "rccl")
-    dev = torch.device("cuda", torch.cuda.current_device()) if (is_nccl and torch.cuda.is_available()) else torch.device("cpu")
+    is_accel = str(dist.get_backend(group=pg)).lower() in ("nccl", "rccl", "xccl", "ccl")
+    dev = torch.device("cuda", torch.cuda.current_device()) if (is_accel and torch.cuda.is_available()) else (torch.device("xpu", torch.xpu.current_device()) if (is_accel and hasattr(torch, "xpu") and torch.xpu.is_available()) else torch.device("cpu"))  # fmt: skip
     return ws, ws > 1, dev
 def _ls_zdr2_sr_u16(w_sync_u16: torch.Tensor, delta_f32: torch.Tensor, name: str, sync_seed: int, outer_step: int) -> torch.Tensor:
     from ..core.primitives import bf16_to_mono_u16, derive_hsdp_sr_seed

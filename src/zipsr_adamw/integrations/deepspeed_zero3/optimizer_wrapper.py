@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 import torch
 
+from ...core.primitives import is_xpu_available
 from ...kernels.triton_v3 import TRITON_ZIPSR_AVAILABLE
 from .mt_bucket import check_allow_bf16_bool
 from .partition_bridge import ZipSRDeepSpeedZero3Bridge, step_zero3_partition
@@ -17,7 +18,7 @@ _UNSET: Any = object()
 
 def _resolve_use_triton(use_triton: bool | Literal["auto"] | None) -> bool:
     if use_triton is None or (isinstance(use_triton, str) and use_triton.strip().lower() == "auto"):
-        return bool(torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE)
+        return bool((torch.cuda.is_available() or is_xpu_available()) and TRITON_ZIPSR_AVAILABLE)
     if isinstance(use_triton, bool):
         return use_triton
     raise ValueError(f"Unsupported use_triton={use_triton!r}; expected bool, None, or 'auto'.")
