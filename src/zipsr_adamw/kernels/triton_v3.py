@@ -227,7 +227,8 @@ def launch_zipsr_single_step(
             profile_fn=resolve_backend_profile,
         )
     )  # fmt: skip
-    eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=tile_rows)  # fmt: skip
+    non_tile2d = (g_blk_off != 0) or (not in_place_donated) or bool(skip_zero_dirty_store) or (dirty_bitmap is not None)  # fmt: skip
+    eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=(1 if non_tile2d else tile_rows))  # fmt: skip
     lkwargs["num_warps"] = eff_nw
     eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
     eff_wpe = int(lkwargs["waves_per_eu"]) if "waves_per_eu" in lkwargs else -1
@@ -242,6 +243,8 @@ def launch_zipsr_single_step(
             raise ValueError("EPILOGUE_MONITOR requires contiguous float32 monitor_row/monitor_cnt with numel >= 12 on param device.")  # fmt: skip
         monitor_row, monitor_cnt = m_row, m_cnt
     if is_captured:
+        if non_tile2d:
+            raise ValueError("Capturable single-step launch does not support global_elem_offset, dirty_bitmap, skip_zero_dirty_store, or in_place_donated=False.")  # fmt: skip
         if step_t is None:
             raise ValueError(
                 "Capturable Triton launch with Tensor lr/bias-correction requires 0-D Tensor step_t "
@@ -253,11 +256,7 @@ def launch_zipsr_single_step(
             else torch.full((), float(lr), dtype=torch.float32, device=p_plain.device)
         )
         step_dev = step_t.to(device=p_plain.device, dtype=torch.float32).reshape(())
-        cap_fn = (
-            torch.ops.zipsr_adamw.step_single_captured
-            if _TRITON_OP_MODE in ("triton_op", "custom_op")
-            else _step_single_captured_impl
-        )
+        cap_fn = torch.ops.zipsr_adamw.step_single_captured if _TRITON_OP_MODE in ("triton_op", "custom_op") else _step_single_captured_impl  # fmt: skip
         cap_fn(
             p_plain, g_plain, m_q_plain, m_sc_plain, v_q_plain, v_sc_plain, k_plain,
             lr_scale_t, packed_tbl, sqrt_pair_u64, lr_t, step_dev,
@@ -270,7 +269,7 @@ def launch_zipsr_single_step(
             normalize_cautious_max_scale(cautious_max_scale), eff_tr,
         )  # fmt: skip
         return
-    if int(epilogue) == EPILOGUE_MONITOR or not in_place_donated or skip_zero_dirty_store or dirty_bitmap is not None or g_blk_off != 0:  # fmt: skip
+    if int(epilogue) == EPILOGUE_MONITOR or non_tile2d:
         total_ctas = triton.cdiv(n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp)
         bm_arg = dirty_bitmap if dirty_bitmap is not None else m_sc_plain
         for c_off, c_ctas in iter_rocm_cta_chunks(p_plain.device, total_ctas, int(lkwargs["num_warps"])):  # fmt: skip
