@@ -53,7 +53,7 @@ def test_ast_no_stub_imports_in_this_contract() -> None:
 def test_ast_four_integrations_have_real_contract_coverage() -> None:
     tests_root = _THIS_FILE.parents[1]
     py_files = list((tests_root / "unit").glob("*.py")) + list((tests_root / "contracts").glob("*.py"))
-    targets = ("deepspeed_zero3", "engram", "torchtitan_adapter", "make_trl_zipsr_optimizer")
+    targets = ("deepspeed_zero3", "engram", "torchtitan_adapter", "make_trl_zipsr_optimizer", "miles")
     covered: dict[str, int] = {t: 0 for t in targets}
     for pf in py_files:
         txt = pf.read_text(encoding="utf-8")
@@ -175,3 +175,37 @@ def test_real_torchtitan_and_trl_integration_contracts() -> None:
     opt_trl.step()
     opt_trl.zero_grad()
     assert not torch.equal(m_trl[0].weight.detach(), w1)
+
+
+def test_real_miles_integration_contract() -> None:
+    from zipsr_adamw.integrations.miles import (
+        MilesDeltaBridge,
+        MilesZipSRPlugin,
+        apply_bf16_sparse_delta_inplace,
+        build_miles_zipsr_config,
+    )
+
+    class _DirectLoop:
+        def __init__(self, dst: torch.Tensor) -> None:
+            self.dst = dst
+
+        def send_sparse_packet(self, epoch: int, name: str, packet: Any) -> None:
+            del epoch, name
+            apply_bf16_sparse_delta_inplace(self.dst, packet)
+
+        def commit_epoch(self, epoch: int, manifest_sha256: str) -> None:
+            del epoch, manifest_sha256
+
+    with pytest.raises(ValueError, match="TOP_INCOMPATIBLE"):
+        build_miles_zipsr_config(precision="split_mxfp8", true_on_policy=True)
+    cfg = build_miles_zipsr_config(backend="megatron", precision="bf16", lr=2e-2, use_triton=False)
+    m = nn.Sequential(nn.Linear(128, 128, bias=False, dtype=torch.bfloat16))
+    dst = m[0].weight.detach().clone()
+    m[0].weight.main_grad = torch.randn_like(m[0].weight, dtype=torch.float32) * 0.1  # type: ignore[attr-defined]
+    opt = MilesZipSRPlugin(cfg).build_optimizer("megatron", m, cfg, named_params=[("l0.w", m[0].weight)])
+    opt.step_with_ready_grads()
+    br = MilesDeltaBridge(_DirectLoop(dst))
+    br.begin_weight_update(1)
+    assert br.send_bf16_from_buffers("l0.w", tuple(dst.shape), opt.delta_buffers["l0.w"]) > 0
+    br.end_weight_update(train_weights={"l0.w": m[0].weight.detach()}, infer_weights={"l0.w": dst})
+    assert torch.equal(m[0].weight.detach(), dst)
