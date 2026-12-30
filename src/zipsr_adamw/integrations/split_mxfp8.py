@@ -88,8 +88,19 @@ def _compute_tile_ue8m0(tiled: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return exp_u8, eff
 
 
-def _sr_quant_s4(res: torch.Tensor, base_seed: int, step_counter: int, philox_rounds: int) -> torch.Tensor:
-    offs = torch.arange(res.numel(), dtype=torch.int64, device=res.device)
+def _sr_quant_s4(
+    res: torch.Tensor,
+    base_seed: int,
+    step_counter: int,
+    philox_rounds: int,
+    *,
+    global_elem_offset: int = 0,
+    elem_offsets: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if elem_offsets is not None:
+        offs = elem_offsets.to(device=res.device, dtype=torch.int64).reshape(-1)
+    else:
+        offs = torch.arange(res.numel(), dtype=torch.int64, device=res.device) + int(global_elem_offset)
     r0 = philox4x32(int(base_seed), offs, step_counter=int(step_counter), n_rounds=int(philox_rounds))[0]
     u01 = (r0 & 0xFFFF).to(dtype=torch.float32) * (1.0 / 65536.0)
     fl = torch.floor(res)
@@ -138,24 +149,36 @@ def _expand_s4_2d(tensor: SplitMXFP8Tensor) -> torch.Tensor:
     return _unpack_signed_i4(tensor.s4_residual, pr * pc).view(pr // td, pc // td, td, td).permute(0, 2, 1, 3).reshape(pr, pc)
 
 
+def _tiled_linear_offsets(padded_shape: tuple[int, int], g_off: int, device: torch.device) -> torch.Tensor:
+    pr, pc = padded_shape
+    td = MXFP8_TILE_DIM
+    rows = torch.arange(pr, dtype=torch.int64, device=device).view(pr // td, 1, td, 1)
+    cols = torch.arange(pc, dtype=torch.int64, device=device).view(1, pc // td, 1, td)
+    return (rows * pc + cols + int(g_off)).reshape(-1)
+
+
 def quantize_split_mxfp8(
     weight: torch.Tensor,
     *,
     base_seed: int = 0,
     step_counter: int = 0,
     philox_rounds: int = 7,
+    global_elem_offset: int = 0,
 ) -> SplitMXFP8Tensor:
     """Quantize a 2D weight tensor into isotropic 32x32 `E4M3 + UE8M0 + s4` (`440.0` cap)."""
     if weight.ndim != 2:
         raise ValueError(f"Split-MXFP8 expects a 2D tensor, got shape {tuple(weight.shape)}")
     if not bool(torch.isfinite(weight).all()):
         raise ValueError("Split-MXFP8 requires finite weights; got NaN/Inf.")
+    if int(global_elem_offset) < 0:
+        raise ValueError(f"global_elem_offset must be >= 0, got {int(global_elem_offset)}.")
     tiled, orig_shape, padded_shape = _tile_pad_2d(weight)
     exp_u8, eff = _compute_tile_ue8m0(tiled)
     w_norm = torch.clamp(tiled / eff.unsqueeze(-1).unsqueeze(-1), -MXFP8_E4M3_SAFE_MAX, MXFP8_E4M3_SAFE_MAX)
     e4_t = w_norm.to(dtype=torch.float8_e4m3fn)
     res_scaled = ((w_norm - e4_t.to(dtype=torch.float32)) / _sub_e4m3_ulp_step(e4_t.to(dtype=torch.float32))) * 16.0
-    s4_q = _sr_quant_s4(res_scaled.reshape(-1), base_seed, step_counter, philox_rounds)
+    lin_offs = _tiled_linear_offsets(padded_shape, global_elem_offset, weight.device)
+    s4_q = _sr_quant_s4(res_scaled.reshape(-1), base_seed, step_counter, philox_rounds, elem_offsets=lin_offs)
     return SplitMXFP8Tensor(e4_t.permute(0, 2, 1, 3).reshape(padded_shape).contiguous(), exp_u8.contiguous(), _pack_signed_i4(s4_q), orig_shape, padded_shape)
 
 

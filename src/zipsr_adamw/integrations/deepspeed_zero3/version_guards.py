@@ -2,14 +2,16 @@
 """Version, zero-copy alias, ROCm no-JIT, and 8-check fail-closed guards for ZeRO-3."""
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 MIN_DEEPSPEED_VERSION: tuple[int, int, int] = (0, 20, 2)
+CERTIFIED_PHASE_B_MAX_VERSION: tuple[int, int, int] = (0, 20, 5)
 CERTIFIED_MAX_DEEPSPEED_VERSION: tuple[int, int, int] = (0, 20, 9999)
 GINV13_BF16_GRAD_WARN_GA: int = 16
 GINV13_BF16_GRAD_ERROR_GA: int = 32
@@ -218,13 +220,71 @@ def probe_unverified_deepspeed_alias(
     return checked
 
 
+def _resolve_ds_ver(z3_optimizer: Any, deepspeed_version: str | None) -> str | None:
+    raw = deepspeed_version if deepspeed_version is not None else getattr(z3_optimizer, "deepspeed_version", None)
+    if raw is None:
+        ds_mod = sys.modules.get("deepspeed")
+        raw = getattr(ds_mod, "__version__", None) if ds_mod is not None else None
+    return None if raw is None else str(raw)
+def detect_assert_ints_arity(fn: Any) -> int:
+    """Return `1` (DS `0.20.2-0.20.4`) or `2` (`0.20.5+` adding `ds_process_group`) via reflection."""
+    params = [p for p in inspect.signature(fn).parameters.values() if p.kind != inspect.Parameter.VAR_KEYWORD]
+    return 2 if len(params) >= 2 else 1
+def probe_split_mxfp8_phase_a_hooks(
+    z3_optimizer: Any, params: Sequence[Any], *, deepspeed_version: str | None = None,
+    ag_handle_cls: Any = None, multi_handle_cls: Any = None, status_enum: Any = None,
+) -> dict[str, Any]:
+    """Enforce `0.20.2-0.20.5` certified arity or all 5 `>= 0.21.0` Phase A structural probes."""
+    raw = _resolve_ds_ver(z3_optimizer, deepspeed_version)
+    if raw is None:
+        return {"mode": "no_version_metadata", "assert_ints_arity": 1}
+    parsed = validate_deepspeed_version(raw)
+    ai_fn = getattr(z3_optimizer, "assert_ints_same_as_other_ranks", None)
+    arity = detect_assert_ints_arity(ai_fn) if callable(ai_fn) else (2 if parsed >= (0, 20, 5) else 1)
+    if parsed <= CERTIFIED_MAX_DEEPSPEED_VERSION:
+        return {"mode": "certified_0.20.x", "version": raw, "assert_ints_arity": arity}
+    if not params or not callable(getattr(params[0], "all_gather_coalesced", None)):
+        raise RuntimeError(f"SMX-DS021-PROBE: DeepSpeed {raw} missing param.all_gather_coalesced.")
+    agc_p = inspect.signature(params[0].all_gather_coalesced).parameters
+    if not {"params", "safe_mode", "quantize"}.issubset(agc_p):
+        raise RuntimeError(f"SMX-DS021-PROBE: DeepSpeed {raw} all_gather_coalesced signature drift: {list(agc_p)}.")
+    if ag_handle_cls is None or "handle_dependency" not in inspect.signature(ag_handle_cls.wait).parameters:
+        raise RuntimeError(f"SMX-DS021-PROBE: DeepSpeed {raw} AllGatherCoalescedHandle.wait missing handle_dependency.")
+    if multi_handle_cls is None or not callable(getattr(multi_handle_cls, "wait", None)):
+        raise RuntimeError(f"SMX-DS021-PROBE: DeepSpeed {raw} MultipleAllGatherHandles.wait not callable.")
+    if status_enum is None or not all(hasattr(status_enum, k) for k in ("AVAILABLE", "NOT_AVAILABLE", "INFLIGHT")):
+        raise RuntimeError(f"SMX-DS021-PROBE: DeepSpeed {raw} ZeroParamStatus missing required enum members.")
+    probe_unverified_deepspeed_alias(z3_optimizer, deepspeed_version=raw)
+    return {"mode": "probed_0.21+", "version": raw, "assert_ints_arity": arity}
+def probe_split_mxfp8_phase_b_hooks(z3_optimizer: Any, *, deepspeed_version: str | None = None) -> tuple[bool, str]:
+    """Verify `_prepare_sub_group` & `_reassign_or_swap_out_partitioned_parameters` for Phase B."""
+    raw = _resolve_ds_ver(z3_optimizer, deepspeed_version)
+    if raw is None:
+        return False, "missing_deepspeed_version"
+    parsed = parse_deepspeed_version(raw)
+    if parsed < MIN_DEEPSPEED_VERSION:
+        return False, f"unsupported_version_{raw}"
+    prep = getattr(z3_optimizer, "_prepare_sub_group", None)
+    reas = getattr(z3_optimizer, "_reassign_or_swap_out_partitioned_parameters", None)
+    if not callable(prep) or not callable(reas):
+        return False, "missing_phase_b_hooks"
+    if parsed <= CERTIFIED_PHASE_B_MAX_VERSION:
+        return True, f"certified_{raw}"
+    p_sig, r_sig = list(inspect.signature(prep).parameters), list(inspect.signature(reas).parameters)
+    if len(p_sig) != 1 or len(r_sig) != 1:
+        return False, f"signature_drift_{raw}"
+    return True, f"probed_{raw}"
 __all__ = [
     "CERTIFIED_MAX_DEEPSPEED_VERSION",
+    "CERTIFIED_PHASE_B_MAX_VERSION",
     "GINV13_BF16_GRAD_ERROR_GA",
     "GINV13_BF16_GRAD_WARN_GA",
     "MIN_DEEPSPEED_VERSION",
     "assert_zero_copy_alias",
+    "detect_assert_ints_arity",
     "parse_deepspeed_version",
+    "probe_split_mxfp8_phase_a_hooks",
+    "probe_split_mxfp8_phase_b_hooks",
     "probe_unverified_deepspeed_alias",
     "validate_bf16_grad_swamping_guard",
     "validate_deepspeed_version",
