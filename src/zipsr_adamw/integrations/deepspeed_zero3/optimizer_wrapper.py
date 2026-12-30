@@ -103,6 +103,28 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         self.use_cautious = bool(use_cautious)
         self.use_triton = _resolve_use_triton(use_triton)
         self.step_num: int = 0
+        self._smx_registry: Any = None
+        self._smx_reclaim: Any = None
+        self._smx_update_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+        self._smx_steps_routed: int = 0
+
+    def attach_split_mxfp8_reclaim(
+        self,
+        registry: Any,
+        reclaim: Any,
+        *,
+        update_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> None:
+        """Bind Phase-B reclaimed `smx_2d` subgroup routing (`NOTE-MODA-WAVE2-01`)."""
+        self._smx_registry = registry
+        self._smx_reclaim = reclaim
+        self._smx_update_fn = update_fn
+
+    def _resolve_smx_update_fn(self) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+        if self._smx_update_fn is not None:
+            return self._smx_update_fn
+        lr, wd = self.lr, self.weight_decay
+        return lambda w, g: w * (1.0 - lr * wd) - lr * g
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
         """Execute active ZeRO-3 subgroup step; fail closed if `bridge.attach()` was not called."""
@@ -115,6 +137,17 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        active_sg = self.bridge._active_sg
+        if self._smx_reclaim is not None and self._smx_registry is not None and active_sg in self._smx_reclaim.smx_subgroups:
+            n_upd = self._smx_reclaim.step_reclaimed_subgroup(
+                active_sg,
+                self._smx_registry,
+                update_fn=self._resolve_smx_update_fn(),
+                base_seed=self.bridge.global_seed,
+            )
+            self._smx_steps_routed += int(n_upd)
+            self.step_num = max(self.step_num, max(self._smx_reclaim._step_counts.values(), default=0))
+            return loss
         self.step_num = max(
             self.step_num,
             self.bridge.step_active_subgroup(

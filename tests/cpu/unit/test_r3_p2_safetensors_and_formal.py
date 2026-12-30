@@ -52,7 +52,9 @@ def _run_formal_asm(tmp_path: Path, name: str, asm_text: str) -> subprocess.Comp
     d = tmp_path / name
     d.mkdir()
     (d / f"{name}.amdgcn").write_text(asm_text, encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT / "src")}
+    src_dir = str(_REPO_ROOT / "src")
+    prev_pp = os.environ.get("PYTHONPATH", "")
+    env = {**os.environ, "PYTHONPATH": f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir}
     return subprocess.run(
         [sys.executable, str(_FORMAL_SCRIPT), "--all", "--asm-dir", str(d), "--require-asm"],
         capture_output=True, text=True, env=env, check=False,

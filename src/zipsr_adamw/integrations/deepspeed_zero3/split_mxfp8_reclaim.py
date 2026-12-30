@@ -2,14 +2,20 @@
 """Phase B subgroup isolation & `2.0 B/2D-p` flat buffer reclaim (`EXP-2`, `<= 260 L`)."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from ..split_mxfp8 import _validate_no_e4m3_nan, _validate_no_e8m0_nan
-from .split_mxfp8_gather import SplitMXFP8AllGatherRegistry, is_split_mxfp8_eligible
+from ..split_mxfp8 import (
+    SplitMXFP8Tensor,
+    _validate_no_e4m3_nan,
+    _validate_no_e8m0_nan,
+    dequantize_split_mxfp8,
+    quantize_split_mxfp8,
+)
+from .split_mxfp8_gather import SplitMXFP8AllGatherRegistry, SplitMXFP8Shard, is_split_mxfp8_eligible
 from .version_guards import probe_split_mxfp8_phase_b_hooks
 
 
@@ -82,6 +88,32 @@ def _assert_subgroup_not_available(params: Any, status_enum: Any) -> None:
             raise RuntimeError(f"SMX-PHASEB: param ds_id={p.ds_id} not NOT_AVAILABLE.")
 
 
+def _step_one_smx_shard(
+    sh: SplitMXFP8Shard,
+    g_raw: torch.Tensor,
+    *,
+    update_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    base_seed: int,
+    step_int: int,
+    philox_rounds: int,
+) -> SplitMXFP8Shard:
+    smx = SplitMXFP8Tensor(
+        sh.e4m3_u8.view(torch.float8_e4m3fn), sh.ue8m0_u8,
+        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape,
+    )
+    w_f32 = dequantize_split_mxfp8(smx, dtype=torch.float32)
+    w_next = update_fn(w_f32, g_raw.reshape(sh.orig_shard_shape).to(dtype=torch.float32))
+    g_off = sh.rank * sh.orig_shard_shape[0] * sh.orig_shard_shape[1]
+    q = quantize_split_mxfp8(
+        w_next, base_seed=int(base_seed), step_counter=int(step_int),
+        philox_rounds=int(philox_rounds), global_elem_offset=g_off,
+    )
+    return SplitMXFP8Shard(
+        q.e4m3_data.view(torch.uint8).contiguous(), q.shared_ue8m0.contiguous(),
+        q.s4_residual.contiguous(), sh.orig_shard_shape, sh.full_shape, sh.world_size, sh.rank,
+    )
+
+
 class PhaseBReclaimController:
     """Bypass `_prepare_sub_group` & `_reassign_*` for pure `smx_2d` subgroups to free `2.0 B/p`."""
 
@@ -91,6 +123,7 @@ class PhaseBReclaimController:
         self.smx_subgroups: set[int] = set()
         self.reclaimed_bytes: int = 0
         self.captured_grads: dict[int, list[torch.Tensor | None]] = {}
+        self._step_counts: dict[int, int] = {}
         self._orig_prep: Any = None
         self._orig_reassign: Any = None
         self._orig_flats16: dict[int, torch.Tensor] = {}
@@ -165,6 +198,40 @@ class PhaseBReclaimController:
         self._install_bypass_hooks(z3_opt, status_enum)
         self.reclaimed_bytes, self.phase_active, self.reason = reclaimed, "phase_b", hook_chk[1]
         return {"phase_active": "phase_b", "reason": hook_chk[1], "reclaimed_bytes": reclaimed, "smx_subgroups": sorted(pure)}
+
+    def step_reclaimed_subgroup(
+        self,
+        sub_group_id: int,
+        registry: SplitMXFP8AllGatherRegistry,
+        *,
+        update_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        base_seed: int = 0,
+        step_counter: int | None = None,
+        philox_rounds: int = 7,
+    ) -> int:
+        """Step reclaimed pure `smx_2d` subgroup directly from `captured_grads` (`NOTE-MODA-WAVE2-01`)."""
+        sg = int(sub_group_id)
+        if self._z3_opt is None or sg not in self.smx_subgroups:
+            raise RuntimeError(f"SMX-PHASEB: subgroup {sg} is not an active reclaimed smx_2d subgroup.")
+        grads = self.captured_grads.get(sg)
+        if grads is None:
+            raise RuntimeError(f"SMX-PHASEB: missing captured_grads for reclaimed subgroup {sg}.")
+        step_int = (self._step_counts.get(sg, 0) + 1) if step_counter is None else int(step_counter)
+        updated = 0
+        try:
+            for p, g_raw in zip(self._z3_opt.fp16_groups[sg], grads, strict=True):
+                if g_raw is None:
+                    continue
+                pid = int(p.ds_id)
+                registry.shards[pid] = _step_one_smx_shard(
+                    registry.shards[pid], g_raw, update_fn=update_fn,
+                    base_seed=base_seed, step_int=step_int, philox_rounds=philox_rounds,
+                )
+                updated += 1
+        finally:
+            self.captured_grads.pop(sg, None)
+        self._step_counts[sg] = step_int
+        return updated
 
     def restore(self) -> None:
         if self._z3_opt is None:
