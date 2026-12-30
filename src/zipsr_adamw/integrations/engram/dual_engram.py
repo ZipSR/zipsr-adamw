@@ -95,7 +95,7 @@ class DualEngramTable:
         self, num_slots: int, dim: int = 64, *, optim_mode: str = "lazy_row_v_nomom",
         beta1: float = 0.0, beta2: float = 0.999, slab_bytes: int = DEFAULT_SLAB_BYTES,
         budget: HostMemoryBudget | None = None, enable_pin: bool = False,
-        target_device: torch.device | str = "cpu",
+        target_device: torch.device | str = "cpu", init_std: float = 0.0, init_seed: int = 0,
     ) -> None:
         if optim_mode not in VALID_OPTIM_MODES:
             raise ValueError(f"Unsupported optim_mode={optim_mode!r}; expected {VALID_OPTIM_MODES}.")
@@ -103,10 +103,14 @@ class DualEngramTable:
             raise ValueError("optim_mode='lazy_row_v_nomom' requires beta1 == 0.0 (WBF-ENG-01).")
         if optim_mode == "lazy_row_v_int8_m" and float(beta1) <= 0.0:
             raise ValueError("optim_mode='lazy_row_v_int8_m' requires beta1 > 0.0 (WBF-ENG-01).")
+        if float(init_std) < 0.0:
+            raise ValueError(f"init_std must be >= 0.0, got {init_std}.")
         self.num_slots, self.dim = int(num_slots), int(dim)
         self.optim_mode, self.beta1, self.beta2 = optim_mode, float(beta1), float(beta2)
         self.slab_bytes = int(slab_bytes)
         self.table = torch.zeros((self.num_slots, self.dim), dtype=torch.bfloat16, device="cpu")
+        if float(init_std) > 0.0:
+            self.init_nonzero(seed=init_seed, std=init_std)
         self.tracker = LazySlotTracker(self.num_slots, device="cpu")
         self.schedule = LazyDecaySchedule()
         self.v_row = torch.zeros(self.num_slots, dtype=torch.float32, device="cpu")
@@ -135,6 +139,22 @@ class DualEngramTable:
         if self.slab_bytes > 0:
             for sl in self._slabs:
                 sl.ensure_capacity(self.slab_bytes, device=self._target_device, use_pin=self._enable_pin)
+
+    @torch.no_grad()
+    def init_nonzero(self, *, seed: int = 0, std: float = 0.02, chunk_rows: int = 65_536) -> None:
+        """Chunk-initialize the CPU table to break the `(table==0, gate_w==0)` saddle point (B8)."""
+        if float(std) <= 0.0:
+            raise ValueError(f"init_nonzero requires std > 0.0, got {std}.")
+        if int(chunk_rows) < 1:
+            raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}.")
+        if self.table.device.type != "cpu":
+            raise RuntimeError("DualEngramTable.table must reside on CPU for chunked init_nonzero().")
+        gen = torch.Generator(device="cpu").manual_seed(int(seed) ^ 0x3E7B1C)
+        step_sz = int(chunk_rows)
+        for lo in range(0, self.num_slots, step_sz):
+            hi = min(self.num_slots, lo + step_sz)
+            vals = torch.randn((hi - lo, self.dim), generator=gen, dtype=torch.float32) * float(std)
+            self.table[lo:hi].copy_(vals.to(dtype=torch.bfloat16))
 
     def ledger(self) -> HostRAMLedger:
         return compute_engram_host_ledger(

@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 import ctypes
 import hashlib
+import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,29 @@ _STREAM_CHUNK_BYTES = 8 * 1024 * 1024
 _ACTIVE_CTX: contextvars.ContextVar[EngramStepState | None] = contextvars.ContextVar(
     "engram_step_state", default=None
 )
+_FALLBACK_LOCK = threading.Lock()
+_ACTIVE_FALLBACKS: list[tuple[object, EngramStepState]] = []
+
+
+def _peek_fallback_context() -> EngramStepState | None:
+    with _FALLBACK_LOCK:
+        return _ACTIVE_FALLBACKS[-1][1] if _ACTIVE_FALLBACKS else None
+
+
+def _pop_fallback_context(fb_tok: object) -> None:
+    with _FALLBACK_LOCK:
+        for i in range(len(_ACTIVE_FALLBACKS) - 1, -1, -1):
+            if _ACTIVE_FALLBACKS[i][0] is fb_tok:
+                del _ACTIVE_FALLBACKS[i]
+                break
+
+
+def _active_hook_context() -> EngramStepState | None:
+    ctx = _ACTIVE_CTX.get()
+    if ctx is None and torch.is_grad_enabled():
+        # B9: CUDA autograd worker threads do not inherit the main thread's ContextVar.
+        ctx = _peek_fallback_context()
+    return ctx
 
 
 @dataclass
@@ -40,13 +64,17 @@ class EngramStepState:
 
 @contextlib.contextmanager
 def engram_step_context(state: EngramStepState) -> Iterator[EngramStepState]:
-    """Bind `EngramStepState` across full `forward + backward` lifecycle via `ContextVar`."""
+    """Bind `EngramStepState` across `forward + backward` via `ContextVar` + scoped worker fallback (B9)."""
     state._resolved_vec = None
     tok = _ACTIVE_CTX.set(state)
+    fb_tok = object()
+    with _FALLBACK_LOCK:
+        _ACTIVE_FALLBACKS.append((fb_tok, state))
     try:
         yield state
     finally:
         state._resolved_vec = None
+        _pop_fallback_context(fb_tok)
         _ACTIVE_CTX.reset(tok)
 
 
@@ -55,7 +83,8 @@ def current_engram_context() -> EngramStepState | None:
 
 
 def _sanitize_neg_zero(t: torch.Tensor) -> torch.Tensor:
-    return torch.where(t == 0.0, torch.zeros_like(t), t)
+    # B8: IEEE-754 `t + 0.0` normalizes `-0.0 -> +0.0` bit-for-bit while preserving `dy/dt == 1.0`.
+    return t + 0.0
 
 
 class DualEndEngramGate(nn.Module):
@@ -76,7 +105,7 @@ class DualEndEngramGate(nn.Module):
     def forward(self, hidden: torch.Tensor, engram_vec: torch.Tensor) -> torch.Tensor:
         """Return `hidden + gate_w * (rms(proj_w(engram_vec)) * ctx_alpha)` (`+0.0` at step 0)."""
         gw = _sanitize_neg_zero(self.gate_w.to(dtype=torch.float32))
-        if not bool((gw != 0.0).any().item()):
+        if (not (self.training and torch.is_grad_enabled())) and (not bool((gw != 0.0).any().item())):
             return hidden
         hf = hidden.to(dtype=torch.float32)
         ef = engram_vec.to(dtype=torch.float32)
@@ -142,7 +171,8 @@ def _resolve_engram_vec(
     if inv is None:
         return None
     cur_seq = int(inv.shape[-2]) if inv.ndim >= 2 else int(inv.shape[0])
-    if reuse_cache and ctx._resolved_vec is not None and ctx.step_token_seq == cur_seq:
+    # B9: reuse `_resolved_vec` only under `no_grad` so training/recompute re-gathers cleanly (0 extra H2D).
+    if reuse_cache and ctx._resolved_vec is not None and ctx.step_token_seq == cur_seq and not torch.is_grad_enabled():
         return ctx._resolved_vec
     gpu_rows = _fetch_compact_rows(ctx.engram_table)
     if gpu_rows is None:
@@ -172,7 +202,7 @@ def attach_dual_engram_hooks(
 
     def _make_hook(gate: DualEndEngramGate, *, reuse_cache: bool) -> Any:
         def _hook(_mod: nn.Module, _inp: Any, output: Any) -> Any:
-            ctx = current_engram_context()
+            ctx = _active_hook_context()
             if ctx is None:
                 return output
             is_tup = isinstance(output, tuple)
