@@ -67,7 +67,7 @@ def test_muon_async_zero_item_and_five_point_event_order() -> None:
     rms_t_out: dict[int, torch.Tensor] = {}
     with forbid_tensor_item():
         out = ortho_batch_polar_express(
-            [(p, g)], variant="nanochat_prebaked_1p02", steps=3,
+            [(p, g)], variant="nanochat_prebaked_1p02", steps=5,
             work_dtype=torch.bfloat16, use_normuon=False,
             max_bucket_bytes=1024 * 1024, max_batch=4, rms_tensor_out=rms_t_out,
         )
