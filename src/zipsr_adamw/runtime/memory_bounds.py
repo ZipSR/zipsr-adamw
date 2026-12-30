@@ -14,10 +14,10 @@ AUTOGRAD_REF_OVERHEAD_FRACTION: float = 0.05
 COMM_BUCKET_STATIC_FRACTION: float = 0.04
 COMM_BUCKET_CAP_BYTES: int = 2 * 1024**3
 DRIVER_PAD_ALLOC_FRACTION: float = 0.04
-DRIVER_PAD_FLOOR_BYTES: int = 448 * MIB
+DRIVER_PAD_FLOOR_BYTES: int = 1536 * MIB
 DRIVER_PAD_CAP_BYTES: int = 4 * 1024**3
 DEFAULT_MUON_ORTHO_BUCKET_BYTES: int = 128 * MIB
-MAX_AUTO_MUON_ORTHO_BUCKET_BYTES: int = 2 * 1024**3
+MAX_AUTO_MUON_ORTHO_BUCKET_BYTES: int = 128 * MIB
 MUON_AUTO_VRAM_THRESHOLD_BYTES: int = 24 * 1024**3
 MUON_AUTO_VRAM_FRACTION: float = 0.08
 
@@ -46,7 +46,7 @@ def resolve_max_ortho_bucket_bytes(
     bucket_bytes: int | Literal["auto"] = "auto",
     total_vram_bytes: int | float | None = None,
 ) -> int:
-    """Resolve `ZipSRMuon` ortho bucket (`<=24 GiB -> 128 MiB`, else `min(2 GiB, 0.08*VRAM)`)."""
+    """Resolve `ZipSRMuon` ortho bucket (`"auto"` capped at `128 MiB`; explicit `int` opt-in)."""
     if isinstance(bucket_bytes, str):
         if bucket_bytes.strip().lower() != "auto":
             raise ValueError(f"Unsupported max_ortho_bucket_bytes={bucket_bytes!r}; expected positive int or 'auto'.")

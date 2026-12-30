@@ -306,25 +306,28 @@ def _estimate_muon_ortho_transient_bytes(
     *,
     optimizer: str,
     max_ortho_bucket_bytes: int,
+    bd: dict[str, int] | None = None,
 ) -> int:
     if optimizer != "muon":
         return 0
-    total_2d_bf16 = sum(
+    mats = [
         2 * math.prod(ent.shape)
         for ent, _wb, _sb in per_entry
         if ent.requires_grad and ent.role == "trunk_2d" and not _is_matrix_opt_excluded(ent)
-    )
-    return int(min(total_2d_bf16, max(0, int(max_ortho_bucket_bytes))))
+    ]
+    tot = sum(mats)
+    b_nom = int(min(tot, max(0, int(max_ortho_bucket_bytes))))
+    if bd is not None:
+        bd["muon_ortho_transient"] = b_nom
+    eff_ortho_b = int(min(tot, max(max(mats, default=0), b_nom)))
+    return 8 * eff_ortho_b
 
 def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
     sw, ss, bd, pe = _compute_static_ledger(spec, emb_state_mode=cfg["emb"], **cfg["lkw"])
     ss_rv = _compute_static_ledger(spec, emb_state_mode="row_v_int8_m", **cfg["lkw"])[1]
-    muon_ortho_b = _estimate_muon_ortho_transient_bytes(
-        pe, optimizer=cfg["lkw"]["optimizer"], max_ortho_bucket_bytes=cfg["ortho_bucket"],
+    ns5_scratch_b = _estimate_muon_ortho_transient_bytes(
+        pe, optimizer=cfg["lkw"]["optimizer"], max_ortho_bucket_bytes=cfg["ortho_bucket"], bd=bd,
     )
-    if cfg["lkw"]["optimizer"] == "muon":
-        bd["muon_ortho_transient"] = muon_ortho_b
-    ns5_scratch_b = 3 * muon_ortho_b
     dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + ns5_scratch_b
     bounds = compute_memory_bounds(sw + ss, dyn_b)
     tier_t = _select_tier(
