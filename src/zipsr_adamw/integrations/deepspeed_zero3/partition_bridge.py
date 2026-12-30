@@ -2,6 +2,7 @@
 """Zero-fork ZeRO-3 partition bridge closing `WBF-Z3-01..03`, `P0-Z3-LIVE-02`, and Gap A/B/C."""
 from __future__ import annotations
 import math
+import time
 import warnings
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
@@ -16,13 +17,14 @@ from ...quant import fp32_to_bf16_sr_u16, philox4x32
 from .mt_bucket import (
     build_param_sr_tail,
     check_allow_bf16_bool,
+    collect_zero3_step_split,
+    count_stale_mt_grad_refs,
     derive_sr_seed_from_hash,
-    dispatch_zero3_mt_candidates,
+    execute_zero3_active_subgroup,
+    format_zero3_telemetry,
     new_step_sr_hash,
     scale_grad_fp32,
-    try_collect_zero3_mt_cand,
     validate_grad_dtype,
-    vectorized_cautious_all_reduce,
 )
 from .version_guards import assert_zero_copy_alias, probe_unverified_deepspeed_alias
 BLOCK_SIZE = 128
@@ -106,14 +108,14 @@ def step_zero3_partition(
     param_name: str, rank: int, partition_numel: int, valid_numel: int,
     global_seed: int, step_int: int, lr: float, b1: float = 0.9, b2: float = 0.999,
     eps: float = 1e-8, wd: float = 0.0, use_cautious: bool = False,
-    use_triton: bool = False, process_group: Any = None,
+    use_triton: bool = False, process_group: Any = None, precomputed_active: int | None = None,
 ) -> tuple[int, int]:
     """Step one 4-bit ZeRO-3 shard via explicit `global_elem_offset` (`WBF-Z3-02`)."""
     p_view = wrap_partition_view_2d(p_ds, valid_numel, block_size=BLOCK_SIZE)
     g_view = wrap_partition_view_2d(g_fp32, valid_numel, block_size=BLOCK_SIZE)
     g_off = int(rank) * int(partition_numel)
     # Reduce cautious scalar on p_ds.device BEFORE stepping (`P1-Z3-LIVE-04(3)`).
-    active = _reduce_cautious_scalar(int((g_view != 0).sum().item()), p_view.device, process_group) if use_cautious else 0
+    active = int(precomputed_active) if precomputed_active is not None else (_reduce_cautious_scalar(int((g_view != 0).sum().item()), p_view.device, process_group) if use_cautious else 0)  # fmt: skip
     seed_u64 = derive_hsdp_sr_seed(int(global_seed), int(step_int), param_name, (int(rank),), use_global_block_offset=True)
     if use_triton and p_view.device.type == "cuda" and TRITON_ZIPSR_AVAILABLE:
         _step_triton_direct(
@@ -156,11 +158,11 @@ def step_fp32_island_partition(
     eps: float = 1e-8, wd: float = 0.0, use_cautious: bool = False,
     global_seed: int = 0, process_group: Any = None,
     param_name: str = "", rank: int = 0, partition_numel: int = 0,
-    global_elem_offset: int | None = None,
+    global_elem_offset: int | None = None, precomputed_active: int | None = None,
 ) -> int:
     """Step one FP32-state ZeRO-3 shard (1D/norm/bias/non-aligned `P0-Z3-LIVE-02`, `Z3-5`)."""
     p_sl, g_sl = p_ds[: int(valid_numel)], g_fp32[: int(valid_numel)]
-    active = _reduce_cautious_scalar(int((g_sl != 0).sum().item()), p_sl.device, process_group) if use_cautious else 0
+    active = int(precomputed_active) if precomputed_active is not None else (_reduce_cautious_scalar(int((g_sl != 0).sum().item()), p_sl.device, process_group) if use_cautious else 0)  # fmt: skip
     if p_sl.dtype == torch.bfloat16:
         g_off = int(global_elem_offset) if global_elem_offset is not None else int(rank) * int(partition_numel)
         _step_bf16_island_sr(
@@ -244,7 +246,10 @@ class ZipSRDeepSpeedZero3Bridge:
         self._active_sg: int | None = None
         self._active_combined_scale: float = 1.0
         self.attached, self.step_count, self.bf16_grad_steps, self.mt_buckets_launched = False, 0, 0, 0
-        self.cautious_all_reduces_last_step: int = 0
+        self.cautious_all_reduces_last_step, self.mt_cache_hits, self.mt_cache_misses = 0, 0, 0
+        self.last_opt_ms, self.last_combined_scale, self.last_use_cautious = 0.0, 1.0, False
+        self.last_ds_prepare_sub_group_ms, self.last_ds_post_step_ms, self.last_stale_g_refs = 0.0, 0.0, 0
+        self.last_reduce_scatter_grad_dtype = "unknown"
         self.grad_dtype_observed: set[str] = set()
 
     def _capture_subgroup_param_grads(self, z3_opt: Any, sg: int) -> list[torch.Tensor | None]:
@@ -267,16 +272,22 @@ class ZipSRDeepSpeedZero3Bridge:
         if callable(orig_prep):
             def _wrapped_prepare(sub_group_id: int, *args: Any, **kwargs: Any) -> Any:
                 self._capture_subgroup_param_grads(z3_opt, int(sub_group_id))
-                return orig_prep(sub_group_id, *args, **kwargs)
+                t0 = time.perf_counter()
+                try:
+                    return orig_prep(sub_group_id, *args, **kwargs)
+                finally:
+                    self.last_ds_prepare_sub_group_ms = (time.perf_counter() - t0) * 1000.0
             z3_opt._prepare_sub_group = _wrapped_prepare
         orig_step = getattr(z3_opt, "_optimizer_step", None)
         if callable(orig_step):
             def _wrapped_opt_step(sub_group_id: int, *args: Any, **kwargs: Any) -> Any:
-                self._active_sg = int(sub_group_id)
-                self._active_combined_scale = _resolve_combined_scale(z3_opt)
+                sg = int(sub_group_id)
+                self._active_sg, self._active_combined_scale = sg, _resolve_combined_scale(z3_opt)
                 try:
                     return orig_step(sub_group_id, *args, **kwargs)
                 finally:
+                    self._captured_param_grads.pop(sg, None)
+                    self.captured_fp32_grads.pop(sg, None)
                     self._active_sg, self._active_combined_scale = None, 1.0
             z3_opt._optimizer_step = _wrapped_opt_step
 
@@ -315,7 +326,7 @@ class ZipSRDeepSpeedZero3Bridge:
             st = _alloc_fp32_state(int(valid_numel), p_ds.device, p_ds.dtype)
             self.states[param_name] = st
         return st
-    def _step_one_param(self, p: Any, meta: tuple[str, tuple[int, ...], int], g_raw: torch.Tensor, opts: Mapping[str, Any]) -> None:
+    def _step_one_param(self, p: Any, meta: tuple[str, tuple[int, ...], int], g_raw: torch.Tensor, opts: Mapping[str, Any], *, precomputed_active: int | None = None) -> None:
         name, orig_shape, ds_numel = meta
         pg = self._z3_optimizer._get_param_partition_group(p) if hasattr(self._z3_optimizer, "_get_param_partition_group") else getattr(self._z3_optimizer, "dp_process_group", None)  # fmt: skip
         rank, world = _resolve_rank_world(pg, self._z3_optimizer)
@@ -332,6 +343,7 @@ class ZipSRDeepSpeedZero3Bridge:
                 eps=opts["eps"], wd=(0.0 if (len(orig_shape) < 2 or "norm" in name.lower() or "bias" in name.lower()) else float(opts["wd"])),
                 use_cautious=opts["use_cautious"], global_seed=self.global_seed, process_group=pg,
                 param_name=name, rank=rank, partition_numel=int(p_ds.numel()), global_elem_offset=rank * int(p_ds.numel()),
+                precomputed_active=precomputed_active,
             )
         else:
             st = self.get_or_init_4bit_state(name, valid_n, p_ds)
@@ -340,34 +352,40 @@ class ZipSRDeepSpeedZero3Bridge:
                 valid_numel=valid_n, global_seed=self.global_seed, step_int=int(st["step"]) + 1,
                 lr=opts["lr"], b1=opts["b1"], b2=opts["b2"], eps=opts["eps"], wd=opts["wd"],
                 use_cautious=opts["use_cautious"], use_triton=opts["use_triton"], process_group=pg,
+                precomputed_active=precomputed_active,
             )
         self.step_count = max(self.step_count, int(st["step"]))
 
     def _collect_mt_or_step_pairs(
         self, pairs: list[tuple[Any, Any, torch.Tensor]], opts: Mapping[str, Any]
-    ) -> list[dict[str, Any]]:
-        step_hashes: dict[int, Any] = {}
-        mt_cands: list[dict[str, Any]] = []
-        for p, meta, g_raw in pairs:
-            self.bf16_grad_steps += int(g_raw.dtype == torch.bfloat16)
-            st_cur = self.states.get(meta[0])
-            next_s = (int(st_cur["step"]) + 1) if st_cur is not None else 1
-            sh = step_hashes.setdefault(next_s, new_step_sr_hash(self.global_seed, next_s))
-            cand = try_collect_zero3_mt_cand(self, p, meta, g_raw, opts, classify_fn=classify_zero3_param, rank_world_fn=_resolve_rank_world, wrap_view_fn=wrap_partition_view_2d, step_hash=sh)  # fmt: skip
-            mt_cands.append(cand) if cand is not None else self._step_one_param(p, meta, g_raw, opts)
-        return mt_cands
+    ) -> tuple[list[dict[str, Any]], list[tuple[Any, Any, torch.Tensor]]]:
+        return collect_zero3_step_split(self, pairs, opts, classify_fn=classify_zero3_param, rank_world_fn=_resolve_rank_world, wrap_view_fn=wrap_partition_view_2d)  # fmt: skip
+
+    def last_step_telemetry(self) -> dict[str, Any]:
+        """Return zero-sync read-only telemetry snapshot for `EXP-1` attribution."""
+        return format_zero3_telemetry(self)
+
+    def record_ds_post_step_ms(self, ms: float) -> None:
+        self.last_ds_post_step_ms = float(ms)
+
     def step_active_subgroup(self, *, lr: float, b1: float, b2: float, eps: float, wd: float, use_cautious: bool, use_triton: bool) -> int:
-        """Step every sharded param inside the active Stage3 subgroup (`P0-Z3-LIVE-02`, `OPT-1`, `V31-Z3`)."""
+        """Step every sharded param inside active Stage3 subgroup (`EXP-1`, `V31-Z3`)."""
         if not self.attached or self._z3_optimizer is None or self._active_sg is None:
             raise RuntimeError("ZipSRDeepSpeedOptimizer.step() requires an attached Stage3 active subgroup.")
-        grads = self._captured_param_grads.get(self._active_sg) or self._capture_subgroup_param_grads(self._z3_optimizer, self._active_sg)
-        opts = {"lr": float(lr), "b1": float(b1), "b2": float(b2), "eps": float(eps), "wd": float(wd), "use_cautious": bool(use_cautious), "use_triton": bool(use_triton)}  # fmt: skip
-        pairs = [(p, m, g) for p, m, g in zip(self._z3_optimizer.fp16_groups[self._active_sg], self._param_meta[self._active_sg], grads, strict=True) if g is not None]
-        self.cautious_all_reduces_last_step = vectorized_cautious_all_reduce(self._z3_optimizer, [(p, g) for p, _m, g in pairs])[1] if opts["use_cautious"] else 0
-        nb, mstep = dispatch_zero3_mt_candidates(self._collect_mt_or_step_pairs(pairs, opts), lr=opts["lr"], b1=opts["b1"], b2=opts["b2"], eps=opts["eps"], mt_cache=self._mt_cache)
-        self.mt_buckets_launched += nb
-        self.step_count = max(self.step_count, mstep)
-        return self.step_count
+        t0, sg = time.perf_counter(), self._active_sg
+        grads = self._captured_param_grads.get(sg) or self._capture_subgroup_param_grads(self._z3_optimizer, sg)
+        opts: dict[str, Any] = {"lr": float(lr), "b1": float(b1), "b2": float(b2), "eps": float(eps), "wd": float(wd), "use_cautious": bool(use_cautious), "use_triton": bool(use_triton)}  # fmt: skip
+        pairs = [(p, m, g) for p, m, g in zip(self._z3_optimizer.fp16_groups[sg], self._param_meta[sg], grads, strict=True) if g is not None]
+        try:
+            return execute_zero3_active_subgroup(
+                self, pairs, opts, classify_fn=classify_zero3_param, rank_world_fn=_resolve_rank_world,
+                wrap_view_fn=wrap_partition_view_2d, step_one_fn=self._step_one_param,
+            )
+        finally:
+            self._captured_param_grads.pop(sg, None)
+            self.captured_fp32_grads.pop(sg, None)
+            self.last_combined_scale, self.last_use_cautious = float(self._active_combined_scale), bool(opts["use_cautious"])
+            self.last_stale_g_refs, self.last_opt_ms = count_stale_mt_grad_refs(self._mt_cache), (time.perf_counter() - t0) * 1000.0
 __all__ = [
     "BLOCK_SIZE", "ZipSRDeepSpeedZero3Bridge", "capture_fp32_grad_view",
     "classify_zero3_param", "step_fp32_island_partition", "step_zero3_partition",

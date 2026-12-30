@@ -44,23 +44,54 @@ def scale_grad_fp32(g_raw: torch.Tensor, valid_n: int, scale: float) -> torch.Te
     return (g_sl.to(dtype=torch.float64) / scale).to(dtype=torch.float32)
 
 
+def release_mt_bucket_grad_refs(bucket: Mapping[str, Any]) -> None:
+    """Clear strong references to transient `g_local` tensors after MT launch."""
+    for entry in bucket.get("entries", ()):
+        entry["g"] = None
+
+
+def count_stale_mt_grad_refs(mt_cache: Mapping[Any, Any]) -> int:
+    """Count non-None `entry['g']` references retained across cached MT buckets."""
+    return sum(
+        1 for bkt in mt_cache.values() for ent in bkt.get("entries", ()) if ent.get("g") is not None
+    )
+
+
+def _cand_g_dtype(cand: Mapping[str, Any]) -> torch.dtype:
+    if "g_dtype_eff" in cand:
+        return cand["g_dtype_eff"]
+    if "g_local" in cand:
+        return cand["g_local"].dtype
+    g_raw = cand["g_raw"]
+    return torch.bfloat16 if (g_raw.dtype == torch.bfloat16 and float(cand.get("scale", 1.0)) == 1.0) else torch.float32
+
+
 def group_zero3_mt_buckets(
     candidates: Sequence[dict[str, Any]],
 ) -> dict[BucketKey, list[dict[str, Any]]]:
     """Group eligible 4-bit shards by `(step, p_dtype, g_dtype, weight_mode, use_cautious, cautious_max_scale)`."""
     grouped: dict[BucketKey, list[dict[str, Any]]] = {}
     for cand in candidates:
-        p_view, g_view = cand["p_local"], cand["g_local"]
+        p_view = cand["p_local"]
         valid_n = int(cand.get("valid_n", p_view.numel()))
         if valid_n <= 0 or (valid_n % BLOCK_SIZE) != 0:
             raise ValueError(f"GUARD-V31Z3-02: valid_n={valid_n} must be positive and divisible by {BLOCK_SIZE}.")
         w_mode = int(cand.get("weight_mode", WEIGHT_MODE_BF16_SR_NOECO if p_view.dtype == torch.bfloat16 else WEIGHT_MODE_FP32_MASTER))
         key: BucketKey = (
-            int(cand["step_int"]), p_view.dtype, g_view.dtype, w_mode,
+            int(cand["step_int"]), p_view.dtype, _cand_g_dtype(cand), w_mode,
             bool(cand.get("use_cautious", False)), float(cand.get("cautious_max_scale", 0.0)),
         )
         grouped.setdefault(key, []).append({**cand, "weight_mode": w_mode})
     return grouped
+
+
+def _materialize_mt_cand(cand: dict[str, Any]) -> dict[str, Any]:
+    if "g_local" in cand:
+        return cand
+    g_raw, valid_n, scale = cand["g_raw"], int(cand["valid_n"]), float(cand.get("scale", 1.0))
+    zc_bf16 = g_raw.dtype == torch.bfloat16 and scale == 1.0
+    g_local = (g_raw[:valid_n] if zc_bf16 else scale_grad_fp32(g_raw, valid_n, scale)).view(-1, BLOCK_SIZE)
+    return {**cand, "g_local": g_local}
 
 
 def _to_mt_item(cand: dict[str, Any]) -> dict[str, Any]:
@@ -75,6 +106,14 @@ def _to_mt_item(cand: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _est_scaled_bytes(cand: Mapping[str, Any]) -> int:
+    if not cand.get("scaled_promoted", False):
+        return 0
+    if "g_local" in cand:
+        return int(cand["g_local"].numel() * cand["g_local"].element_size())
+    return int(cand["valid_n"]) * 4
+
+
 def _chunk_scaled_micro_buckets(
     group_cands: list[dict[str, Any]], *, max_bytes: int = MAX_MT_SCALED_BUCKET_BYTES,
 ) -> list[list[dict[str, Any]]]:
@@ -82,7 +121,7 @@ def _chunk_scaled_micro_buckets(
     cur: list[dict[str, Any]] = []
     cur_b = 0
     for c in group_cands:
-        est_b = int(c["g_local"].numel() * c["g_local"].element_size()) if c.get("scaled_promoted", False) else 0
+        est_b = _est_scaled_bytes(c)
         if cur and est_b > 0 and cur_b + est_b > max_bytes:
             chunks.append(cur)
             cur, cur_b = [], 0
@@ -99,10 +138,20 @@ def _launch_one_mt_group(
     opts: Mapping[str, float],
     mt_cache: OrderedDict[Any, Any],
     mt_cache_max: int,
+    *,
+    chunk_idx: int = 0,
+    stats: dict[str, int] | None = None,
 ) -> int:
-    items = [_to_mt_item(c) for c in group_cands]
-    topo_key = ("zero3_mt", str(items[0]["p_local"].device), key[1], key[2], key[3], key[4], key[5], len(items))
-    bucket, _new = build_or_get_mt_bucket(mt_cache, mt_cache_max, topo_key, items)
+    ready = [_materialize_mt_cand(c) for c in group_cands]
+    items = [_to_mt_item(c) for c in ready]
+    topo_key = (
+        "zero3_mt", str(items[0]["p_local"].device), key[1], key[2], key[3], key[4], key[5],
+        int(chunk_idx), len(items),
+    )
+    bucket, is_new = build_or_get_mt_bucket(mt_cache, mt_cache_max, topo_key, items)
+    if stats is not None:
+        stats["hits"] += int(not is_new)
+        stats["misses"] += int(is_new)
     bc1 = 1.0 - (opts["b1"] ** key[0])
     bc2 = 1.0 - (opts["b2"] ** key[0])
     c_max = key[5] if key[5] > 0.0 else None
@@ -114,6 +163,8 @@ def _launch_one_mt_group(
         weight_mode=key[3], use_cautious=key[4], m_stochastic=False,
         cautious_max_scale=c_max,
     )
+    release_mt_bucket_grad_refs(bucket)
+    del ready, items
     for c in group_cands:
         c["st"]["step"] = key[0]
     return key[0]
@@ -122,32 +173,41 @@ def _launch_one_mt_group(
 def dispatch_zero3_mt_candidates(
     candidates: Sequence[dict[str, Any]], *, lr: float, b1: float, b2: float, eps: float,
     mt_cache: OrderedDict[Any, Any], mt_cache_max: int = 32,
+    stats: dict[str, int] | None = None,
 ) -> tuple[int, int]:
-    """Launch homogeneous cross-offset MT micro-buckets (`<=256 MiB`); returns `(n_buckets, max_step)`."""
+    """Stream homogeneous cross-offset MT micro-buckets (`<=256 MiB`); returns `(n_buckets, max_step)`."""
     if not candidates or not TRITON_ZIPSR_AVAILABLE:
         return 0, 0
-    opts = {"lr": float(lr), "b1": float(b1), "b2": float(b2), "eps": float(eps)}
-    grouped, max_step, launched = group_zero3_mt_buckets(candidates), 0, 0
-    for key, group_cands in grouped.items():
-        for chunk in _chunk_scaled_micro_buckets(group_cands):
-            max_step = max(max_step, _launch_one_mt_group(key, chunk, opts, mt_cache, mt_cache_max))
-            launched += 1
-    return launched, max_step
+    plan = [
+        (k, ch)
+        for k, gc in group_zero3_mt_buckets(candidates).items()
+        for ch in _chunk_scaled_micro_buckets(gc)
+    ]
+    max_step = 0
+    for c_idx, (key, chunk) in enumerate(plan):
+        max_step = max(
+            max_step,
+            _launch_one_mt_group(
+                key, chunk, {"lr": float(lr), "b1": float(b1), "b2": float(b2), "eps": float(eps)},
+                mt_cache, max(int(mt_cache_max), len(plan) * 2), chunk_idx=c_idx, stats=stats,
+            ),
+        )
+    return len(plan), max_step
 
 
-def _cand_seed_and_grad(
-    bridge: Any, meta_name: str, g_raw: torch.Tensor, valid_n: int, next_step: int, rank: int, step_hash: Any,
-) -> tuple[torch.Tensor, int, bool]:
+def _cand_seed_and_meta(
+    bridge: Any, meta_name: str, g_raw: torch.Tensor, next_step: int, rank: int, step_hash: Any,
+) -> tuple[int, float, bool, torch.dtype]:
     scale = float(bridge._active_combined_scale)
     validate_grad_dtype(g_raw, allow_bf16_grads=bridge.allow_bf16_grads, ctx=meta_name)
     zc_bf16 = g_raw.dtype == torch.bfloat16 and scale == 1.0
-    g_local = (g_raw[:valid_n] if zc_bf16 else scale_grad_fp32(g_raw, valid_n, scale)).view(-1, BLOCK_SIZE)  # fmt: skip
     seed = (
         bridge._derive_sr_seed_fast(meta_name, next_step, step_hash)
         if hasattr(bridge, "_derive_sr_seed_fast")
         else derive_hsdp_sr_seed(bridge.global_seed, next_step, meta_name, (rank,), use_global_block_offset=True)
     )
-    return g_local, seed, (not zc_bf16 and scale != 1.0)
+    eff_dt = torch.bfloat16 if zc_bf16 else torch.float32
+    return seed, scale, (not zc_bf16 and scale != 1.0), eff_dt
 
 
 def try_collect_zero3_mt_cand(
@@ -155,12 +215,11 @@ def try_collect_zero3_mt_cand(
     opts: Mapping[str, Any], *, classify_fn: Any, rank_world_fn: Any, wrap_view_fn: Any,
     step_hash: Any = None,
 ) -> dict[str, Any] | None:
-    """Return homogeneous MT bucket entry if eligible (supports `scale!=1.0` via FP64->FP32 & cautious)."""
+    """Return lightweight MT bucket entry (zero pre-bucket grad copy; streamed at dispatch)."""
     if not (opts["use_triton"] and TRITON_ZIPSR_AVAILABLE):
         return None
-    z3_opt = bridge._z3_optimizer
-    pg = z3_opt._get_param_partition_group(p) if hasattr(z3_opt, "_get_param_partition_group") else getattr(z3_opt, "dp_process_group", None)  # fmt: skip
-    rank, world = rank_world_fn(pg, z3_opt)
+    pg = bridge._z3_optimizer._get_param_partition_group(p) if hasattr(bridge._z3_optimizer, "_get_param_partition_group") else getattr(bridge._z3_optimizer, "dp_process_group", None)  # fmt: skip
+    rank, world = rank_world_fn(pg, bridge._z3_optimizer)
     p_ds = getattr(p, "ds_tensor", p)
     valid_n = max(0, min(int(p_ds.numel()), meta[2] - rank * int(p_ds.numel())))
     if p_ds.device.type != "cuda" or valid_n <= 0 or (valid_n % BLOCK_SIZE) != 0:
@@ -168,12 +227,13 @@ def try_collect_zero3_mt_cand(
     if classify_fn(meta[0], meta[1], meta[2], world, min_numel=bridge.min_numel) == "fp32_island":
         return None
     st = bridge.get_or_init_4bit_state(meta[0], valid_n, p_ds)
-    g_local, seed_u64, promoted = _cand_seed_and_grad(bridge, meta[0], g_raw, valid_n, int(st["step"]) + 1, rank, step_hash)
+    sm = _cand_seed_and_meta(bridge, meta[0], g_raw, int(st["step"]) + 1, rank, step_hash)
     return {
-        "p_local": wrap_view_fn(p_ds, valid_n), "g_local": g_local, "st": st, "valid_n": valid_n,
-        "step_int": int(st["step"]) + 1, "wd": float(opts["wd"]), "elem_offset": rank * int(p_ds.numel()),
-        "seed_u64": seed_u64, "use_cautious": bool(opts["use_cautious"]),
-        "cautious_max_scale": float(opts.get("cautious_max_scale", 0.0)), "scaled_promoted": promoted,
+        "p_local": wrap_view_fn(p_ds, valid_n), "g_raw": g_raw, "scale": sm[1], "g_dtype_eff": sm[3],
+        "st": st, "valid_n": valid_n, "step_int": int(st["step"]) + 1, "wd": float(opts["wd"]),
+        "elem_offset": rank * int(p_ds.numel()), "seed_u64": sm[0],
+        "use_cautious": bool(opts["use_cautious"]),
+        "cautious_max_scale": float(opts.get("cautious_max_scale", 0.0)), "scaled_promoted": sm[2],
     }
 
 
@@ -226,9 +286,89 @@ def vectorized_cautious_all_reduce(
     return reduced, ar_calls
 
 
+def format_zero3_telemetry(bridge: Any) -> dict[str, Any]:
+    """Return zero-sync read-only telemetry snapshot for `EXP-1` attribution."""
+    return {
+        "opt_ms": bridge.last_opt_ms,
+        "combined_scale": bridge.last_combined_scale,
+        "use_cautious": bridge.last_use_cautious,
+        "mt_cache_hits": bridge.mt_cache_hits,
+        "mt_cache_misses": bridge.mt_cache_misses,
+        "ds_prepare_sub_group_ms": bridge.last_ds_prepare_sub_group_ms,
+        "ds_post_step_ms": bridge.last_ds_post_step_ms,
+        "cautious_ar_calls_last_step": bridge.cautious_all_reduces_last_step,
+        "stale_g_refs_after_step": bridge.last_stale_g_refs,
+        "reduce_scatter_grad_dtype": bridge.last_reduce_scatter_grad_dtype,
+    }
+
+
+def collect_zero3_step_split(
+    bridge: Any,
+    pairs: list[tuple[Any, Any, torch.Tensor]],
+    opts: Mapping[str, Any],
+    *,
+    classify_fn: Any,
+    rank_world_fn: Any,
+    wrap_view_fn: Any,
+) -> tuple[list[dict[str, Any]], list[tuple[Any, Any, torch.Tensor]]]:
+    """Split subgroup params into zero-alloc MT candidates and non-MT fallback pairs."""
+    step_hashes: dict[int, Any] = {}
+    mt_cands: list[dict[str, Any]] = []
+    non_mt: list[tuple[Any, Any, torch.Tensor]] = []
+    for p, meta, g_raw in pairs:
+        bridge.bf16_grad_steps += int(g_raw.dtype == torch.bfloat16)
+        st_cur = bridge.states.get(meta[0])
+        nxt = (int(st_cur["step"]) + 1) if st_cur is not None else 1
+        sh = step_hashes.setdefault(nxt, new_step_sr_hash(bridge.global_seed, nxt))
+        cand = try_collect_zero3_mt_cand(
+            bridge, p, meta, g_raw, opts,
+            classify_fn=classify_fn, rank_world_fn=rank_world_fn, wrap_view_fn=wrap_view_fn, step_hash=sh,
+        )
+        mt_cands.append(cand) if cand is not None else non_mt.append((p, meta, g_raw))
+    return mt_cands, non_mt
+
+
+def execute_zero3_active_subgroup(
+    bridge: Any,
+    pairs: list[tuple[Any, Any, torch.Tensor]],
+    opts: Mapping[str, Any],
+    *,
+    classify_fn: Any,
+    rank_world_fn: Any,
+    wrap_view_fn: Any,
+    step_one_fn: Any,
+) -> int:
+    """Split subgroup params, run cautious AR once on non-MT only, and stream MT micro-buckets."""
+    mt_cands, non_mt = collect_zero3_step_split(
+        bridge, pairs, opts, classify_fn=classify_fn, rank_world_fn=rank_world_fn, wrap_view_fn=wrap_view_fn,
+    )
+    reduced, ar_calls = (
+        vectorized_cautious_all_reduce(bridge._z3_optimizer, [(it[0], it[2]) for it in non_mt])
+        if (opts["use_cautious"] and non_mt)
+        else ({}, 0)
+    )
+    for item in non_mt:
+        step_one_fn(item[0], item[1], item[2], opts, precomputed_active=reduced.get(id(item[0]), 0))
+    st_mt = {"hits": 0, "misses": 0}
+    nb_mstep = dispatch_zero3_mt_candidates(
+        mt_cands, lr=opts["lr"], b1=opts["b1"], b2=opts["b2"], eps=opts["eps"],
+        mt_cache=bridge._mt_cache, stats=st_mt,
+    )
+    bridge.cautious_all_reduces_last_step = ar_calls
+    bridge.mt_buckets_launched += nb_mstep[0]
+    bridge.mt_cache_hits += st_mt["hits"]
+    bridge.mt_cache_misses += st_mt["misses"]
+    bridge.step_count = max(bridge.step_count, nb_mstep[1])
+    bridge.last_reduce_scatter_grad_dtype = (
+        "bf16" if any(t[2].dtype == torch.bfloat16 for t in pairs) else ("fp32" if pairs else "none")
+    )
+    return bridge.step_count
+
+
 __all__ = [
     "BLOCK_SIZE", "MAX_MT_SCALED_BUCKET_BYTES", "build_param_sr_tail", "check_allow_bf16_bool",
-    "derive_sr_seed_from_hash", "dispatch_zero3_mt_candidates", "group_zero3_mt_buckets",
-    "new_step_sr_hash", "scale_grad_fp32", "try_collect_zero3_mt_cand", "validate_grad_dtype",
-    "vectorized_cautious_all_reduce",
+    "collect_zero3_step_split", "count_stale_mt_grad_refs", "derive_sr_seed_from_hash",
+    "dispatch_zero3_mt_candidates", "execute_zero3_active_subgroup", "format_zero3_telemetry",
+    "group_zero3_mt_buckets", "new_step_sr_hash", "release_mt_bucket_grad_refs", "scale_grad_fp32",
+    "try_collect_zero3_mt_cand", "validate_grad_dtype", "vectorized_cautious_all_reduce",
 ]
