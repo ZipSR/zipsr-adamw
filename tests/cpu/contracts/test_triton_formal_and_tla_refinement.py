@@ -19,7 +19,8 @@ TLA_TRACE_SCRIPT = REPO_ROOT / "scripts" / "verify_tla_trace_refinement.py"
 
 def _solver_env() -> dict[str, str]:
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    prev = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{prev}" if prev else str(REPO_ROOT / "src")
     return env
 
 

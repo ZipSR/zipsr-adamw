@@ -276,15 +276,17 @@ def _select_tier(
     gradient_checkpointing: bool,
     step_in_backward: bool,
     grad_accum: int = 1,
+    extra_dyn_bytes: int = 0,
 ) -> tuple[str, dict[str, Any], int, str]:
     if usable_vram is None:
         return "resident", {}, 0, "unbounded_vram"
-    dyn_res = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=gradient_checkpointing, step_in_backward=step_in_backward, grad_accum=grad_accum)
+    extra_b = max(0, int(extra_dyn_bytes))
+    dyn_res = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=gradient_checkpointing, step_in_backward=step_in_backward, grad_accum=grad_accum) + extra_b
     if compute_memory_bounds(static_w + static_s, dyn_res).safe_reserved_upper_bound_bytes <= usable_vram:
         return "resident", {}, 0, "fits_resident"
     if spec.vocab_size >= 32768 and compute_memory_bounds(static_w + static_s_rowv, dyn_res).safe_reserved_upper_bound_bytes <= usable_vram:
         return "resident_emb_rowv", {"emb_state_mode": "row_v_int8_m"}, 0, "fits_with_emb_rowv"
-    dyn_lean = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=True, step_in_backward=True, grad_accum=1)
+    dyn_lean = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=True, step_in_backward=True, grad_accum=1) + extra_b
     ok_moe, k_hot, host_moe = _solve_moe_hot_slots(per_entry, usable_vram, usable_host, dyn_lean)
     if ok_moe:
         return "moe_expert_pager", {"hot_expert_slots_per_layer": k_hot, "gradient_checkpointing": True, "step_in_backward": True}, 0, f"fits_moe_expert_pager(k_hot={k_hot},host_moe={host_moe})"
@@ -322,11 +324,12 @@ def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
     )
     if cfg["lkw"]["optimizer"] == "muon":
         bd["muon_ortho_transient"] = muon_ortho_b
-    dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + muon_ortho_b
+    ns5_scratch_b = 3 * muon_ortho_b
+    dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + ns5_scratch_b
     bounds = compute_memory_bounds(sw + ss, dyn_b)
     tier_t = _select_tier(
         spec, pe, static_w=sw, static_s=ss, static_s_rowv=ss_rv,
-        usable_vram=cfg["vram"], usable_host=cfg["host"], **cfg["dyn"],
+        usable_vram=cfg["vram"], usable_host=cfg["host"], extra_dyn_bytes=ns5_scratch_b, **cfg["dyn"],
     )
     return MemoryPlan(
         label=spec.label, optimizer=cfg["lkw"]["optimizer"], mode=cfg["lkw"]["mode"], emb_state_mode=cfg["emb"],
@@ -355,7 +358,7 @@ def plan_memory(
     grad_accum: int = 1,
     min_numel: int = ADAMW4BIT_MIN_NUMEL,
     expert_chunked_3d: bool = False,
-    muon_momentum_mode: str = "int8_block128",
+    muon_momentum_mode: str = "fp32",
     muon_scale_dtype: str = "e8m0",
     use_normuon: bool = False,
     normuon_dtype: str = "float32",

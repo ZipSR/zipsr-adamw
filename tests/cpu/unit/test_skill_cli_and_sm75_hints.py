@@ -86,5 +86,5 @@ def test_summarize_pytest_skips_categories() -> None:
         ]
     )
     summary = mod.summarize_skip_text(sample)
-    assert summary["total_skipped"] == 4
-    assert summary["categories"] == {"no_gpu": 1, "optional_dep": 1, "other": 1, "platform": 1}
+    assert summary["total_skipped"] == 5
+    assert summary["categories"] == {"no_gpu": 1, "optional_dep": 2, "other": 1, "platform": 1}

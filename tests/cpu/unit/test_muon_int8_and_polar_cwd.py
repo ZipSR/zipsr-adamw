@@ -1236,13 +1236,23 @@ def test_slice_guard_and_muon_writeback_fail_closed() -> None:
 def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
     if not TRITON_ZIPSR_AVAILABLE:
         pytest.skip("triton not installed")
+    import inspect
     import triton
     import triton.backends as tb
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
+
+    def _make_ast_source(fn: object, signature: dict[str, str], constexprs: dict[str, object]) -> object:
+        raw_fn = getattr(fn, "fn", fn)
+        merged = dict(constexprs)
+        for name, param in inspect.signature(raw_fn).parameters.items():
+            if name not in signature and name not in merged and param.default is not inspect.Parameter.empty:
+                merged[name] = param.default
+        return ASTSource(fn=fn, signature=signature, constexprs=merged)
+
     compile_targets: list[object] = []
     if "amd" in tb.backends:
-        compile_targets.append(GPUTarget("hip", "gfx1101", 32))
+        compile_targets.extend([GPUTarget("hip", "gfx1101", 32), GPUTarget("hip", "gfx942", 64)])
     if "nvidia" in tb.backends:
         for cc in (80, 100, 120):
             try:
@@ -1269,7 +1279,7 @@ def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
                 "delta_val_ptr": "*u16", "delta_cursor_ptr": "*i32", "delta_ovf_ptr": "*i32",
                 "delta_max_entries": "i64", "delta_cnt_b_ptr": "*u8", "delta_e_base": "i32",
             }
-            src = ASTSource(
+            src = _make_ast_source(
                 fn=_muon_bf16_sr_writeback_kernel,
                 signature=sig,
                 constexprs={

@@ -14,6 +14,7 @@ AUTOGRAD_REF_OVERHEAD_FRACTION: float = 0.05
 COMM_BUCKET_STATIC_FRACTION: float = 0.04
 COMM_BUCKET_CAP_BYTES: int = 2 * 1024**3
 DRIVER_PAD_ALLOC_FRACTION: float = 0.04
+DRIVER_PAD_FLOOR_BYTES: int = 448 * MIB
 DRIVER_PAD_CAP_BYTES: int = 4 * 1024**3
 DEFAULT_MUON_ORTHO_BUCKET_BYTES: int = 128 * MIB
 MAX_AUTO_MUON_ORTHO_BUCKET_BYTES: int = 2 * 1024**3
@@ -98,7 +99,7 @@ def compute_memory_bounds(
     alloc_with_ag = theoretical_b + autograd_b
     frag_pad_b = int(math.ceil(float(alloc_with_ag) * (frag - 1.0)))
     comm_b = min(COMM_BUCKET_CAP_BYTES, int(math.ceil(float(st) * COMM_BUCKET_STATIC_FRACTION))) if include_comm_buckets else 0
-    drv_b = min(DRIVER_PAD_CAP_BYTES, int(math.ceil(float(alloc_with_ag) * DRIVER_PAD_ALLOC_FRACTION))) if include_driver_pad else 0
+    drv_b = min(DRIVER_PAD_CAP_BYTES, max(DRIVER_PAD_FLOOR_BYTES, int(math.ceil(float(alloc_with_ag) * DRIVER_PAD_ALLOC_FRACTION)))) if (include_driver_pad and theoretical_b > 0) else 0
     return MemoryBounds(
         theoretical_alloc_bytes=theoretical_b,
         safe_reserved_upper_bound_bytes=alloc_with_ag + frag_pad_b + comm_b + drv_b,
@@ -125,7 +126,7 @@ def estimate_dynamic_bytes_raw(
 __all__ = [
     "AUTOGRAD_REF_OVERHEAD_FRACTION", "COMM_BUCKET_CAP_BYTES", "COMM_BUCKET_STATIC_FRACTION",
     "DEFAULT_MUON_ORTHO_BUCKET_BYTES", "DRIVER_PAD_ALLOC_FRACTION", "DRIVER_PAD_CAP_BYTES",
-    "FRAGMENTATION_FACTOR", "GIB", "MAX_AUTO_MUON_ORTHO_BUCKET_BYTES",
+    "DRIVER_PAD_FLOOR_BYTES", "FRAGMENTATION_FACTOR", "GIB", "MAX_AUTO_MUON_ORTHO_BUCKET_BYTES",
     "MUON_AUTO_VRAM_FRACTION", "MUON_AUTO_VRAM_THRESHOLD_BYTES", "MemoryBounds",
     "compute_memory_bounds", "estimate_dynamic_bytes_raw", "probe_groups_total_vram_bytes",
     "resolve_max_ortho_bucket_bytes",

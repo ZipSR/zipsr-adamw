@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import warnings
 from collections.abc import Mapping
 from typing import Any
@@ -193,6 +194,9 @@ def probe_unverified_deepspeed_alias(
 ) -> int:
     """For uncertified `DeepSpeed >= 0.21`, fail-closed probe `data_ptr()` aliasing and `dtype` match."""
     raw = deepspeed_version if deepspeed_version is not None else getattr(z3_optimizer, "deepspeed_version", None)
+    if raw is None:
+        ds_mod = sys.modules.get("deepspeed")
+        raw = getattr(ds_mod, "__version__", None) if ds_mod is not None else None
     if raw is None:
         return 0
     parsed = parse_deepspeed_version(str(raw))
