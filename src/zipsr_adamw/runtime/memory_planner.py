@@ -3,7 +3,7 @@
 from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 import torch
 import torch.nn as nn
 from ..core.grouping_policy import (
@@ -17,6 +17,10 @@ from ..grouping import (
 )
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
 from .host_dma import HostMemoryBudget
+from .memory_bounds import (
+    GIB as _GIB, compute_memory_bounds, estimate_dynamic_bytes_raw,
+    resolve_max_ortho_bucket_bytes,
+)
 from .memory_spec import (
     MemoryPlan, ModelMemorySpec, TensorMemoryEntry, _ceil_div, _dtype_itemsize,
     _normalize_spec, spec_from_hf_config, spec_from_module,
@@ -25,9 +29,6 @@ _MATRIX_OPT_EXTRA_EXCLUDED: tuple[str, ...] = (
     "lora_a", "lora_b", "lora", "a_log", "d_skip", "dt_bias", "router", "shared_expert_gate",
     "lm_head", "embed_out", "emb", "embed", "embedding", "embeddings", "tok_emb", "pos_emb",
 )
-
-_GIB = float(1024**3)
-_DEFAULT_MUON_ORTHO_BUCKET_BYTES: int = 128 * 1024 * 1024  # mirrors integrations/muon_ortho.DEFAULT_MAX_BUCKET_BYTES
 def _norm_opt_name(optimizer: str) -> str:
     key = str(optimizer or "zipsr_adamw").strip().lower()
     if key in ("zipsr_adamw", "adamw", "zipsr"):
@@ -69,7 +70,6 @@ def _entry_adamw_state_bytes(
     n_blk = n // ADAMW4BIT_BLOCK_SIZE
     return 136 * n_blk + (n if has_kahan else 0), "trunk_4bit"
 
-
 def _is_matrix_opt_excluded(ent: TensorMemoryEntry) -> bool:
     if len(ent.shape) != 2:
         return True
@@ -83,7 +83,6 @@ def _is_matrix_opt_excluded(ent: TensorMemoryEntry) -> bool:
     if _name_matches_exempt_cautious(low, DEFAULT_EXEMPT_CAUTIOUS_PATTERNS):
         return True
     return _name_matches_patterns(low, _MATRIX_OPT_EXTRA_EXCLUDED)
-
 
 def _entry_opt_state_bytes(
     ent: TensorMemoryEntry,
@@ -123,7 +122,6 @@ def _entry_opt_state_bytes(
         w_itemsize=w_itemsize, expert_chunked_3d=expert_chunked_3d,
     )
 
-
 def _compute_static_ledger(
     spec: ModelMemorySpec,
     *,
@@ -160,11 +158,9 @@ def _compute_static_ledger(
         per_entry.append((ent, wb, sb))
     return w_total, s_total, bd, per_entry
 
-
 def _clamp_budget_bytes(budget_gb: float, total_memory_bytes: int | float) -> float:
     phys_gib = float(total_memory_bytes) / _GIB
     return min(float(budget_gb), phys_gib) if phys_gib > 0.0 else float(budget_gb)
-
 
 def _cap_budget_to_physical_vram(model_or_spec: Any, budget_gb: float | None) -> float | None:
     if budget_gb is None:
@@ -183,7 +179,6 @@ def _cap_budget_to_physical_vram(model_or_spec: Any, budget_gb: float | None) ->
     except Exception:
         return eff
 
-
 def _estimate_dynamic_bytes(
     spec: ModelMemorySpec,
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
@@ -193,18 +188,12 @@ def _estimate_dynamic_bytes(
     gradient_checkpointing: bool,
     step_in_backward: bool,
     grad_accum: int = 1,
-    chunk_tokens: int = 512,
-    vocab_tile: int = 4096,
 ) -> int:
     grad_b = max((wb for ent, wb, _ in per_entry if ent.requires_grad), default=0) if (step_in_backward and int(grad_accum) == 1) else sum(wb for ent, wb, _ in per_entry if ent.requires_grad)
-    toks = max(1, int(batch_size) * int(seq_len))
-    h = max(1, spec.hidden_size)
-    nl = max(1, spec.num_layers)
-    act_mult = 2 if gradient_checkpointing else 10
-    act_b = toks * h * nl * act_mult * 2
-    ce_tile_b = min(toks, int(chunk_tokens)) * min(max(1, spec.vocab_size), int(vocab_tile)) * 8 if spec.vocab_size > 0 else 0
-    return int(grad_b + act_b + ce_tile_b)
-
+    return estimate_dynamic_bytes_raw(
+        spec.hidden_size, spec.num_layers, spec.vocab_size, grad_b,
+        batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=gradient_checkpointing,
+    )
 
 def _group_moe_layer_bytes(
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
@@ -219,7 +208,6 @@ def _group_moe_layer_bytes(
         else:
             non_moe_b += wb + sb
     return moe_layers, non_moe_b
-
 
 def _solve_moe_hot_slots(
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
@@ -241,7 +229,6 @@ def _solve_moe_hot_slots(
     k_hot = min(max(ec for ec, _ in moe_layers.values()), int((usable_vram - base_req) // max(1.0, per_slot)))
     return True, max(0, k_hot), host_all_moe
 
-
 def _layer_pager_footprint(
     spec: ModelMemorySpec,
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
@@ -257,7 +244,6 @@ def _layer_pager_footprint(
         else:
             non_layer_b += res_entry_b
     return non_layer_b, max(stage_b, default=0), max(1, sum(res_b) // n_l)
-
 
 def _try_layer_pager_tier(
     spec: ModelMemorySpec,
@@ -275,7 +261,6 @@ def _try_layer_pager_tier(
         res_cnt = min(spec.num_layers - 1, max(0, (usable_vram - base_lp) // avg_lb))
         return "layer_pager", {"resident_layer_count": int(res_cnt), "gradient_checkpointing": True, "step_in_backward": (not persist_grads), "activation_offload": True}, 0, f"fits_layer_pager(resident_layers={res_cnt})"
     return "infeasible", {}, max(1, base_lp - usable_vram), "OOM_HOST_OR_VRAM_FAIL_CLOSED"
-
 
 def _select_tier(
     spec: ModelMemorySpec,
@@ -295,9 +280,9 @@ def _select_tier(
     if usable_vram is None:
         return "resident", {}, 0, "unbounded_vram"
     dyn_res = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=gradient_checkpointing, step_in_backward=step_in_backward, grad_accum=grad_accum)
-    if static_w + static_s + dyn_res <= usable_vram:
+    if compute_memory_bounds(static_w + static_s, dyn_res).safe_reserved_upper_bound_bytes <= usable_vram:
         return "resident", {}, 0, "fits_resident"
-    if spec.vocab_size >= 32768 and static_w + static_s_rowv + dyn_res <= usable_vram:
+    if spec.vocab_size >= 32768 and compute_memory_bounds(static_w + static_s_rowv, dyn_res).safe_reserved_upper_bound_bytes <= usable_vram:
         return "resident_emb_rowv", {"emb_state_mode": "row_v_int8_m"}, 0, "fits_with_emb_rowv"
     dyn_lean = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=True, step_in_backward=True, grad_accum=1)
     ok_moe, k_hot, host_moe = _solve_moe_hot_slots(per_entry, usable_vram, usable_host, dyn_lean)
@@ -307,14 +292,12 @@ def _select_tier(
         return "infeasible", {}, max(1, (static_w + static_s + dyn_lean) - usable_vram), "OOM_HOST_OR_VRAM_FAIL_CLOSED"
     return _try_layer_pager_tier(spec, per_entry, usable_vram, dyn_lean, step_in_backward=step_in_backward, grad_accum=grad_accum)
 
-
 def _resolve_host_limit(host_ram_budget_gb: float | None, check_host_ram: bool) -> int | None:
     if host_ram_budget_gb is not None:
         return max(0, int(float(host_ram_budget_gb) * _GIB * 0.80))
     if check_host_ram:
         return HostMemoryBudget().hard_limit_bytes
     return None
-
 
 def _estimate_muon_ortho_transient_bytes(
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
@@ -331,7 +314,6 @@ def _estimate_muon_ortho_transient_bytes(
     )
     return int(min(total_2d_bf16, max(0, int(max_ortho_bucket_bytes))))
 
-
 def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
     sw, ss, bd, pe = _compute_static_ledger(spec, emb_state_mode=cfg["emb"], **cfg["lkw"])
     ss_rv = _compute_static_ledger(spec, emb_state_mode="row_v_int8_m", **cfg["lkw"])[1]
@@ -341,6 +323,7 @@ def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
     if cfg["lkw"]["optimizer"] == "muon":
         bd["muon_ortho_transient"] = muon_ortho_b
     dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + muon_ortho_b
+    bounds = compute_memory_bounds(sw + ss, dyn_b)
     tier_t = _select_tier(
         spec, pe, static_w=sw, static_s=ss, static_s_rowv=ss_rv,
         usable_vram=cfg["vram"], usable_host=cfg["host"], **cfg["dyn"],
@@ -352,8 +335,9 @@ def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
         estimated_total_peak_bytes=int(sw + ss + dyn_b), usable_vram_bytes=cfg["vram"],
         usable_host_bytes=cfg["host"], recommended_tier=tier_t[0], recommended_kwargs=tier_t[1],
         shortfall_bytes=int(tier_t[2]), reason=tier_t[3], breakdown=bd, transient_q_cache_bytes=0,
+        theoretical_alloc_gib=bounds.theoretical_alloc_gib,
+        safe_reserved_upper_bound_gib=bounds.safe_reserved_upper_bound_gib,
     )
-
 
 def plan_memory(
     model_or_spec: nn.Module | ModelMemorySpec | Mapping[str, Any] | Any,
@@ -377,7 +361,7 @@ def plan_memory(
     normuon_dtype: str = "float32",
     dion_rank: int | None = None,
     dion_rank_fraction: float = 0.125,
-    max_ortho_bucket_bytes: int = _DEFAULT_MUON_ORTHO_BUCKET_BYTES,
+    max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
     profile: str = "default",
     check_host_ram: bool = False,
     promote_embeddings: bool | None = None,
@@ -393,10 +377,11 @@ def plan_memory(
         "dion_rank": dion_rank, "dion_rank_fraction": float(dion_rank_fraction),
     }
     eff_budget_gb = _cap_budget_to_physical_vram(model_or_spec, vram_budget_gb)
+    eff_vram_b = None if eff_budget_gb is None else int(eff_budget_gb * _GIB)
+    resolved_bucket = resolve_max_ortho_bucket_bytes(max_ortho_bucket_bytes, total_vram_bytes=eff_vram_b)
     u_vram = None if eff_budget_gb is None else max(0, int(eff_budget_gb * _GIB * (1.0 - float(vram_reserve_fraction))))
     u_host = _resolve_host_limit(host_ram_budget_gb, check_host_ram)
     dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward, "grad_accum": max(1, int(grad_accum))}
-    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "host": u_host, "dyn": dyn_cfg, "ortho_bucket": int(max_ortho_bucket_bytes)})
-
+    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "host": u_host, "dyn": dyn_cfg, "ortho_bucket": resolved_bucket})
 
 __all__ = ["MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory", "spec_from_hf_config", "spec_from_module"]

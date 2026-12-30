@@ -180,7 +180,7 @@ def test_tier_waterfall_cli_and_auto_plan_pop(tmp_path: Path, capsys: pytest.Cap
     }
     p_fp32 = plan_memory(dense_cfg, emb_state_mode="fp32")
     p_rv = plan_memory(dense_cfg, emb_state_mode="row_v_int8_m")
-    mid_gb = ((p_rv.static_persistent_bytes + p_rv.estimated_dynamic_peak_bytes) + (p_fp32.static_persistent_bytes + p_fp32.estimated_dynamic_peak_bytes)) / (2.0 * 1024**3 * 0.88)
+    mid_gb = (p_rv.safe_reserved_upper_bound_gib + p_fp32.safe_reserved_upper_bound_gib) / (2.0 * 0.88)
     assert plan_memory(dense_cfg, emb_state_mode="fp32", vram_budget_gb=mid_gb).recommended_tier == "resident_emb_rowv"
 
     # Explicit ModelMemorySpec path & layer_pager fallback

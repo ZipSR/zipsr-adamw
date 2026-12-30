@@ -525,7 +525,9 @@ def _apply_vram_budget_defaults(
         anchor_decay = 0.01
         anchor_kwargs = {"anchor_decay": 0.01, "pull_every": 16, "storage_dtype": ("nf4_block128" if eff_budget_gb <= 24.0 else "bf16")}
     res_cnt = _select_resident_layers(model, eff_budget_gb, str(eff_kw["mode"]), n_trunk, n_emb, str(eff_kw.get("emb_state_mode", "row_v_int8_m")) == "row_v_int8_m", grad_accum=max(1, int(eff_kw.get("grad_accum", 1))))
-    m_base = (n_trunk * _estimate_bytes_per_param(str(eff_kw["mode"])) + n_emb * 3.03) / float(1024**3)
+    from .memory_bounds import compute_memory_bounds
+    m_base_bytes = int(n_trunk * _estimate_bytes_per_param(str(eff_kw["mode"])) + n_emb * 3.03)
+    m_base = compute_memory_bounds(m_base_bytes, 0).safe_reserved_upper_bound_gib
     return anchor_decay, anchor_kwargs, res_cnt, (eff_gc or eff_budget_gb <= 24.0 or m_base > 0.65 * eff_budget_gb), (eff_offload or eff_budget_gb <= 16.0 or (res_cnt is not None and eff_budget_gb <= 24.0)), True
 def _consume_auto_plan(
     model: nn.Module, preset: str, eff_kw: dict[str, Any], eff_budget_gb: float | None,
@@ -547,7 +549,11 @@ def _consume_auto_plan(
         promote_embeddings=bool(eff_kw.get("promote_embeddings", True) and eff_kw.get("promote_dtypes", True)),
     )
     if mp.recommended_tier == "infeasible":
-        raise MemoryError(f"auto_plan refused infeasible configuration ({mp.reason}): shortfall_bytes={mp.shortfall_bytes}")
+        raise MemoryError(
+            f"auto_plan refused infeasible configuration ({mp.reason}): "
+            f"safe_reserved_upper_bound_gib={mp.safe_reserved_upper_bound_gib:.3f}, "
+            f"shortfall_bytes={mp.shortfall_bytes}"
+        )
     if mp.recommended_tier == "resident_emb_rowv":
         eff_kw.setdefault("emb_state_mode", "row_v_int8_m")
         return mp, None, eff_gc, eff_offload, eff_sib

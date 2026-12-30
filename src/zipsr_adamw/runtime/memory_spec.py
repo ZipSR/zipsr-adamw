@@ -69,6 +69,8 @@ class MemoryPlan:
     reason: str = ""
     breakdown: dict[str, int] = field(default_factory=dict)
     transient_q_cache_bytes: int = 0
+    theoretical_alloc_gib: float = 0.0
+    safe_reserved_upper_bound_gib: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

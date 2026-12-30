@@ -7,10 +7,11 @@ Implements `arXiv:2505.16932v5` (standard two-enum Polar Express plus optional p
 from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 import torch
 import torch.distributed as dist
 
+from ..runtime.memory_bounds import resolve_max_ortho_bucket_bytes
 from .muon_ortho_tight import (
     pe_loop_tight_gram0,
     resolve_polar_express_coeffs_strict,
@@ -50,7 +51,7 @@ POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
     ),
 }
 _NS5_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
-DEFAULT_MAX_BUCKET_BYTES: int = 128 * 1024 * 1024
+DEFAULT_MAX_BUCKET_BYTES: int | Literal["auto"] = "auto"
 DEFAULT_MAX_BUCKET_BATCH: int = 16
 def validate_ortho_dtype(work_dtype: torch.dtype | str) -> torch.dtype:
     """Resolve and enforce BF16/FP32-only Polar Express work dtype (hard-forbid FP16)."""
@@ -179,13 +180,14 @@ def build_ortho_buckets(
     variant: str,
     steps: int,
     work_dtype: torch.dtype,
-    max_bucket_bytes: int = DEFAULT_MAX_BUCKET_BYTES,
+    max_bucket_bytes: int | Literal["auto"] = DEFAULT_MAX_BUCKET_BYTES,
     max_batch: int = DEFAULT_MAX_BUCKET_BATCH,
 ) -> list[list[OrthoBucketItem]]:
     """Deterministically group tensors by global shape `(g_rows, g_cols, dtype, device, placement)`.
     Never keys on local shard shape, preventing FSDP2 non-divisible `Shard(0)` deadlocks.
     """
     eff_max_batch = max(1, min(int(max_batch), DEFAULT_MAX_BUCKET_BATCH))
+    eff_lim = resolve_max_ortho_bucket_bytes(max_bucket_bytes)
     grouped: dict[tuple[Any, ...], list[OrthoBucketItem]] = defaultdict(list)
     for p, upd_local in items:
         bkey = (
@@ -196,7 +198,7 @@ def build_ortho_buckets(
     chunks: list[list[OrthoBucketItem]] = []
     elem_bytes = 2 if work_dtype == torch.bfloat16 else 4
     for bkey in sorted(grouped):
-        cap = max(1, min(eff_max_batch, max(1, int(max_bucket_bytes)) // max(1, bkey[0] * bkey[1] * elem_bytes)))  # fmt: skip
+        cap = max(1, min(eff_max_batch, max(1, eff_lim) // max(1, bkey[0] * bkey[1] * elem_bytes)))  # fmt: skip
         chunks.extend(grouped[bkey][i : i + cap] for i in range(0, len(grouped[bkey]), cap))
     return chunks
 def _spec_bucket_key(spec: tuple[Any, ...], work_dtype: torch.dtype, ortho_method: str, variant: str) -> tuple[Any, ...]:
@@ -212,14 +214,14 @@ def _chunk_grouped_buckets(grouped: dict[tuple[Any, ...], list[Any]], elem_bytes
     return chunks
 def build_ortho_spec_buckets(
     specs: list[tuple[Any, ...]], *, ortho_method: str, variant: str,
-    work_dtype: torch.dtype, max_bucket_bytes: int = DEFAULT_MAX_BUCKET_BYTES,
+    work_dtype: torch.dtype, max_bucket_bytes: int | Literal["auto"] = DEFAULT_MAX_BUCKET_BYTES,
     max_batch: int = DEFAULT_MAX_BUCKET_BATCH,
 ) -> list[list[tuple[Any, ...]]]:
     """Group zero-allocation active param specs into streaming global-shape ortho buckets."""
     grouped: dict[tuple[Any, ...], list[tuple[Any, ...]]] = defaultdict(list)
     for spec in specs:
         grouped[_spec_bucket_key(spec, work_dtype, ortho_method, variant)].append(spec)
-    return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, max_bucket_bytes, max_batch)
+    return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, resolve_max_ortho_bucket_bytes(max_bucket_bytes), max_batch)
 def prepare_muon_bucket_entry(opt: Any, spec: tuple[Any, ...]) -> tuple[Any, ...] | None:
     """Prepare one active parameter's BF16 update buffer; release `.grad` only if opted in."""
     from ..core.grad_source import resolve_param_grad

@@ -132,8 +132,12 @@ def test_plan_memory_json_preserves_legacy_17_keys(
     }
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-    expected_legacy = set(plan_memory(cfg, vram_budget_gb=12.0).to_dict().keys())
+    expected_all = set(plan_memory(cfg, vram_budget_gb=12.0).to_dict().keys())
+    added_bounds_keys = {"theoretical_alloc_gib", "safe_reserved_upper_bound_gib"}
+    assert added_bounds_keys <= expected_all
+    expected_legacy = expected_all - added_bounds_keys
     assert len(expected_legacy) == 17
+    assert len(expected_all) == 19
 
     rc = plan_main(["--config", str(cfg_path), "--vram-budget-gb", "12", "--json"])
     assert rc == 0

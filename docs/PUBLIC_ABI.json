@@ -810,7 +810,7 @@
           "name": "ortho_work_dtype"
         },
         {
-          "default_canonical": "134217728",
+          "default_canonical": "'auto'",
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "max_ortho_bucket_bytes"
@@ -1464,7 +1464,7 @@
           "name": "ortho_work_dtype"
         },
         {
-          "default_canonical": "134217728",
+          "default_canonical": "'auto'",
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "max_ortho_bucket_bytes"

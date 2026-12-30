@@ -24,6 +24,7 @@ from ..grouping import (
     DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
 )
 from ..kernels.epilogue_delta_ema import DELTA_MODE_MONO_TRIT_1ULP, DeltaBuffers
+from ..runtime.memory_bounds import probe_groups_total_vram_bytes, resolve_max_ortho_bucket_bytes
 from .muon_int8_triton import (
     MUON_INT8_BLOCK_SIZE,
     _muon_bf16_sr_writeback_ref,
@@ -79,7 +80,6 @@ from .muon_ops import (
 from .muon_asm import AsmNormState, build_asm_meta, validate_asm_meta
 from .muon_ortho import (
     DEFAULT_MAX_BUCKET_BATCH,
-    DEFAULT_MAX_BUCKET_BYTES,
     apply_normuon_post_ortho_local,
     build_ortho_spec_buckets,
     ortho_batch_polar_express,
@@ -130,7 +130,7 @@ class MuonWithZipSRAux(Optimizer):
         use_normuon: bool = False, normuon_beta2: float = 0.95, normuon_eps: float = 1e-10,
         normuon_dtype: Literal["float32", "bfloat16"] = "float32", cwd_2d_only: bool = False,
         ortho_work_dtype: Literal["bfloat16", "float32"] = "bfloat16",
-        max_ortho_bucket_bytes: int = DEFAULT_MAX_BUCKET_BYTES,
+        max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
         max_ortho_batch: int = DEFAULT_MAX_BUCKET_BATCH,
         ortho_precond: Literal["none", "aurora_diag"] = "none",
     ) -> None:
@@ -149,7 +149,8 @@ class MuonWithZipSRAux(Optimizer):
         self.use_normuon, self.normuon_beta2, self.normuon_eps = bool(use_normuon), float(normuon_beta2), float(normuon_eps)
         self.normuon_dtype = torch.float32 if normuon_dtype == "float32" else torch.bfloat16
         self.normuon_dtype_name, self.cwd_2d_only, self.ortho_work_dtype = str(normuon_dtype), bool(cwd_2d_only), eff_ortho_dt
-        self.max_ortho_bucket_bytes, self.max_ortho_batch = int(max_ortho_bucket_bytes), int(max_ortho_batch)
+        self.max_ortho_bucket_bytes = resolve_max_ortho_bucket_bytes(max_ortho_bucket_bytes, total_vram_bytes=probe_groups_total_vram_bytes(muon_groups))
+        self.max_ortho_batch = int(max_ortho_batch)
         self.ortho_precond = str(ortho_precond)
         self.lazy_expert_step = False
         self.lazy_muon_mode = "inactive_wd_only"
@@ -157,8 +158,7 @@ class MuonWithZipSRAux(Optimizer):
         self._delta_attachments: dict[int, tuple[DeltaBuffers, int]] = {}
         self._asm = AsmNormState()
         self._global_seed, self._philox_rounds = int(global_seed), int(philox_rounds)
-        self._aux_lr = float(aux_lr)
-        self._aux_wd = float(weight_decay if aux_weight_decay is None else aux_weight_decay)
+        self._aux_lr, self._aux_wd = float(aux_lr), float(weight_decay if aux_weight_decay is None else aux_weight_decay)
         self._betas, self._eps, self._mode = (float(betas[0]), float(betas[1])), float(eps), mode
         self._use_cautious, self._cautious_2d_only, self._emb_state_fp32 = bool(use_cautious), bool(cautious_2d_only), bool(emb_state_fp32)
         self._use_triton, self._promote_dtypes, self._exempt_patterns = bool(use_triton), bool(promote_dtypes), tuple(exempt_patterns)
@@ -166,8 +166,7 @@ class MuonWithZipSRAux(Optimizer):
         raw_free_grad = self._extra_aux_kwargs.pop("free_grad_in_step", False)
         if not isinstance(raw_free_grad, bool):
             raise TypeError(f"free_grad_in_step must be bool, got {type(raw_free_grad).__name__}")
-        self.free_grad_in_step: bool = raw_free_grad
-        self.use_main_grad: bool = validate_use_main_grad(self._extra_aux_kwargs.get("use_main_grad", False))
+        self.free_grad_in_step, self.use_main_grad = raw_free_grad, validate_use_main_grad(self._extra_aux_kwargs.get("use_main_grad", False))
         self.muon_state: dict[torch.Tensor, dict[str, Any]] = {}
         self.external_muon: Any | None = muon_optimizer if muon_optimizer is not None else (muon_optimizer_factory(muon_groups) if muon_optimizer_factory is not None else None)
         self._state_override: defaultdict[torch.Tensor, Any] | None = None
