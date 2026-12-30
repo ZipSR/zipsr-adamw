@@ -7,8 +7,11 @@ from typing import Any
 
 import torch
 
+from .mt_bucket import check_allow_bf16_bool
 from .partition_bridge import ZipSRDeepSpeedZero3Bridge, step_zero3_partition
 from .version_guards import validate_zero3_ds_config
+
+_UNSET: Any = object()
 
 
 def build_zipsr_ds_config(
@@ -63,28 +66,26 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
     preserve_grad_accum_dtype: bool = True
 
     def __init__(
-        self,
-        params: Any = None,
-        *,
-        bridge: ZipSRDeepSpeedZero3Bridge | None = None,
-        lr: float = 1e-4,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = 0.0,
-        global_seed: int = 0,
-        use_cautious: bool = False,
-        use_triton: bool = False,
+        self, params: Any = None, *, bridge: ZipSRDeepSpeedZero3Bridge | None = None,
+        lr: float = 1e-4, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
+        weight_decay: float = 0.0, global_seed: int = 0, use_cautious: bool = False,
+        use_triton: bool = False, allow_bf16_grads: bool = _UNSET,
     ) -> None:
         if isinstance(params, ZipSRDeepSpeedZero3Bridge):
             bridge, params = params, None
+        if allow_bf16_grads is _UNSET:
+            eff_bf16 = bridge.allow_bf16_grads if bridge is not None else False
+        else:
+            eff_bf16 = check_allow_bf16_bool(allow_bf16_grads, ctx="ZipSRDeepSpeedOptimizer")
+            if bridge is not None and bridge.allow_bf16_grads != eff_bf16:
+                raise ValueError(f"allow_bf16_grads mismatch: bridge={bridge.allow_bf16_grads} vs optimizer={eff_bf16}.")
         defaults = {
-            "lr": float(lr),
-            "betas": (float(betas[0]), float(betas[1])),
-            "eps": float(eps),
-            "weight_decay": float(weight_decay),
+            "lr": float(lr), "betas": (float(betas[0]), float(betas[1])),
+            "eps": float(eps), "weight_decay": float(weight_decay),
         }
         super().__init__(_normalize_opt_groups(params), defaults)
-        self.bridge = bridge if bridge is not None else ZipSRDeepSpeedZero3Bridge(global_seed=global_seed)
+        self.bridge = bridge if bridge is not None else ZipSRDeepSpeedZero3Bridge(global_seed=global_seed, allow_bf16_grads=eff_bf16)
+        self.allow_bf16_grads: bool = eff_bf16
         self.lr = float(lr)
         self.betas = (float(betas[0]), float(betas[1]))
         self.eps = float(eps)
@@ -168,12 +169,14 @@ def make_zipsr_ds_optimizer(
     weight_decay: float | None = None,
     global_seed: int = 0,
     use_triton: bool = False,
+    allow_bf16_grads: bool = False,
 ) -> ZipSRDeepSpeedOptimizer:
     """HF Trainer + Accelerate factory (omits `'optimizer'` in `ds_config.json`)."""
+    eff_bf16 = check_allow_bf16_bool(allow_bf16_grads, ctx="make_zipsr_ds_optimizer")
     eff_lr = float(lr if lr is not None else getattr(training_args, "learning_rate", 1e-4))
     eff_wd = float(weight_decay if weight_decay is not None else getattr(training_args, "weight_decay", 0.0))
     params = model.parameters() if hasattr(model, "parameters") else None
-    return ZipSRDeepSpeedOptimizer(params, lr=eff_lr, weight_decay=eff_wd, global_seed=global_seed, use_triton=use_triton)
+    return ZipSRDeepSpeedOptimizer(params, lr=eff_lr, weight_decay=eff_wd, global_seed=global_seed, use_triton=use_triton, allow_bf16_grads=eff_bf16)
 
 
 def route_llamafactory_zipsr_ds(

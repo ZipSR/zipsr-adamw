@@ -512,14 +512,14 @@ class ZipSRAdamW(Optimizer):
         self, p_local: torch.Tensor, g_local: torch.Tensor, st: dict[str, Any], *,
         lr: float | torch.Tensor, b1: float, b2: float, eps: float, wd: float, base_seed: int,
         capturable: bool, use_cautious: bool, lr_scale: torch.Tensor | None = None,
-        group: dict[str, Any] | None = None,
+        group: dict[str, Any] | None = None, global_elem_offset: int = 0,
     ) -> None:  # fmt: skip
         step_quant_cpu_or_eager(
             p_local, g_local, st, lr=lr, b1=b1, b2=b2, eps=eps, wd=wd, base_seed=base_seed,
             capturable=capturable, use_cautious=use_cautious, state_format=self.state_format,
             block_size=self.block_size, m_nf4_sr=self.m_nf4_sr, m_codebook=self.m_codebook,
             lr_scale=lr_scale, cautious_max_scale=self.cautious_max_scale,
-            **self._policy_kw(p_local, group),
+            global_elem_offset=global_elem_offset, **self._policy_kw(p_local, group),
         )  # fmt: skip
     def _flush_fp32_foreach_bucket(self, items: list[dict[str, Any]]) -> None:
         flush_fp32_foreach_bucket(items, philox_rounds=self.philox_rounds)

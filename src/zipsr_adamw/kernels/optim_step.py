@@ -121,12 +121,13 @@ def run_switch_mode(opt: Any, mode: str, *, is_capturing_fn: Any = None) -> dict
 def _dispatch_quant_step(
     opt: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor,
     st: dict[str, Any], group: dict[str, Any], global_p_idx: int, ep_kw: dict[str, Any],
+    *, global_elem_offset: int = 0,
 ) -> None:
     hit = maybe_dispatch_any_epilogue(opt, p, p_local, g_local, st, **ep_kw) or try_launch_triton_single(
         opt, p, p_local, g_local, st,
         triton_available=TRITON_ZIPSR_AVAILABLE, is_triton_device_fn=is_triton_device,
         validate_dtypes_fn=validate_triton_kernel_dtypes, launch_single_fn=launch_zipsr_single_step,
-        param_id=global_p_idx, **ep_kw,
+        param_id=global_p_idx, global_elem_offset=global_elem_offset, **ep_kw,
     )
     if not hit:
         if opt.triton_maxnreg is not None:
@@ -135,7 +136,7 @@ def _dispatch_quant_step(
             p_local, g_local, st, lr=ep_kw["lr"], b1=ep_kw["b1"], b2=ep_kw["b2"],
             eps=ep_kw["eps"], wd=ep_kw["wd"], base_seed=ep_kw["base_seed"],
             capturable=ep_kw["capturable"], use_cautious=ep_kw["use_cautious"],
-            lr_scale=ep_kw["lr_scale"], group=group,
+            lr_scale=ep_kw["lr_scale"], group=group, global_elem_offset=global_elem_offset,
         )
     record_optimizer_step_stats(opt.monitor, step=active_monitor_step(opt), st=st, lr_scale=ep_kw["lr_scale"])
 
@@ -176,7 +177,9 @@ def _run_validated_one_param(
         "eff_mode": opt._effective_weight_mode(p_local, group),
         "use_cautious": opt._should_apply_cautious(p, group), "lr_scale": lr_scale,
     }
-    _dispatch_quant_step(opt, p, p_local, g_local, st, group, global_p_idx, ep_kw)
+    offs = group.get("param_elem_offsets")
+    g_off = int(offs[p_idx]) if (offs is not None and p_idx < len(offs)) else 0
+    _dispatch_quant_step(opt, p, p_local, g_local, st, group, global_p_idx, ep_kw, global_elem_offset=g_off)
 
 
 def run_step_one_param(

@@ -157,6 +157,7 @@ def try_launch_triton_single(
     validate_dtypes_fn: Any,
     launch_single_fn: Any,
     param_id: int = 0,
+    global_elem_offset: int = 0,
 ) -> bool:
     """Attempt plugin or built-in single-tensor Triton v3 dispatch; False triggers eager fallback."""
     if getattr(optimizer, "_plugin_mode", None) == "none":
@@ -252,6 +253,7 @@ def try_launch_triton_single(
         m_codebook=m_cb,
         maxnreg=optimizer.triton_maxnreg,
         waves_per_eu=optimizer.triton_waves_per_eu,
+        global_elem_offset=int(global_elem_offset),
         **kkw,
         **extra,
     )

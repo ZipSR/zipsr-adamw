@@ -208,8 +208,10 @@ def zipsr_multitensor_shell_kernel(
     TILE_ROWS: tl.constexpr = 1, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
     dirty_bitmap_ptrs_ptr=None, HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
+    HAS_ELEM_OFFSETS: tl.constexpr = False, elem_offsets_ptr=None,
 ):  # fmt: skip
-    """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4` and `TILE_ROWS`)."""
+    """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4`, `TILE_ROWS`, `HAS_ELEM_OFFSETS`)."""
+    tl.static_assert(not (HAS_ELEM_OFFSETS and (TILE_ROWS is not None and TILE_ROWS > 1)), "HAS_ELEM_OFFSETS requires TILE_ROWS == 1")  # fmt: skip
     tl.static_assert((TILE_ROWS is None or TILE_ROWS == 1) or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
     tl.static_assert((TILE_ROWS is None or TILE_ROWS == 1) or (BLOCKS_PER_PROGRAM % TILE_ROWS == 0), "BLOCKS_PER_PROGRAM must be divisible by TILE_ROWS")  # fmt: skip
     tl.static_assert(
@@ -301,10 +303,15 @@ def zipsr_multitensor_shell_kernel(
                 else:
                     bm_ptr = m_scale_ptr.to(tl.pointer_type(tl.uint32))
                 elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
+                if HAS_ELEM_OFFSETS:
+                    g_blk_off_64 = tl.load(elem_offsets_ptr + t_idx).to(tl.int64) // 128
+                    rng_byte_base = (blk_id_64 + g_blk_off_64) * 64
+                else:
+                    rng_byte_base = byte_base
                 _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                     p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
                     m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
-                    packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, byte_base, blk_id_64,
+                    packed_tbl_ptr, sqrt_pair_u64_ptr, elem_base, rng_byte_base, blk_id_64,
                     lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f,
                     eps_f, decay_f, eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt,
                     seed_u64, c2_scalar, c3_scalar, offs_128, offs_64, dummy_mask, dummy_vf,

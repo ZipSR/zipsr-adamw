@@ -343,6 +343,7 @@ def launch_zipsr_multitensor_step(
     capturable: bool = False,
     cautious_max_scale: float | None = None,
     tile_rows: int | None = None,
+    elem_offsets: tuple[int, ...] | list[int] | None = None,
 ) -> None:
     """Launch batched multi-tensor shell in eager mode, or single-tensor `triton_op` if compiling."""
     check_epilogue_supported(epilogue)
@@ -352,8 +353,16 @@ def launch_zipsr_multitensor_step(
         raise NotImplementedError(
             "Use kernels.epilogue_delta_ema.launch_zipsr_multitensor_delta_epilogue_step for EPILOGUE_DIRTY_XOR_DELTA (4)."
         )
+    if elem_offsets is not None and len(elem_offsets) != len(bucket["entries"]):
+        raise ValueError(f"elem_offsets length {len(elem_offsets)} != n_tensors {len(bucket['entries'])}.")
+    eff_offs = [int(elem_offsets[i]) if elem_offsets is not None else int(e.get("elem_offset", 0)) for i, e in enumerate(bucket["entries"])]
+    has_elem_offsets = any(o != 0 for o in eff_offs)
+    if has_elem_offsets:
+        for e, off in zip(bucket["entries"], eff_offs, strict=True):
+            if off != 0:
+                validate_fsdp2_global_offset_layout(e["p"], off, block_size=ADAMW4BIT_BLOCK_SIZE)
     if _is_compiling():
-        for entry in bucket["entries"]:
+        for idx, entry in enumerate(bucket["entries"]):
             launch_zipsr_single_step(
                 entry["p"], entry["g"], entry["m_q"], entry["m_scale"],
                 entry["v_q"], entry["v_scale"], entry.get("kahan"),
@@ -367,6 +376,7 @@ def launch_zipsr_multitensor_step(
                 num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg,
                 waves_per_eu=waves_per_eu, epilogue=EPILOGUE_NONE, m_codebook=m_codebook,
                 cautious_max_scale=cautious_max_scale, tile_rows=tile_rows,
+                global_elem_offset=eff_offs[idx],
             )  # fmt: skip
         return
     if not TRITON_ZIPSR_AVAILABLE:
@@ -385,8 +395,10 @@ def launch_zipsr_multitensor_step(
             profile_fn=resolve_backend_profile,
         )
     )  # fmt: skip
-    eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=tile_rows)  # fmt: skip
+    req_tr = 1 if has_elem_offsets else tile_rows
+    eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=req_tr)  # fmt: skip
     lkwargs["num_warps"] = eff_nw
+    elem_offs_dev = (torch.tensor(eff_offs, dtype=torch.int64, device=device) if elem_offsets is not None else bucket["elem_offsets"]) if has_elem_offsets else bucket["n_blks"]  # fmt: skip
     if int(epilogue) == EPILOGUE_MONITOR and (monitor_row is None or monitor_cnt is None):
         raise ValueError("EPILOGUE_MONITOR requires non-None monitor_row and monitor_cnt buffers.")
     if "blocks_per_program" in bucket and eff_bpp != int(bucket["blocks_per_program"]):
@@ -423,5 +435,6 @@ def launch_zipsr_multitensor_step(
             LUT_CACHE_MOD=eff_cache_mod, EPILOGUE=int(epilogue), M_CODEBOOK=m_cb_id,
             CAPTURED_SCALARS=is_cap, UNIFORM_CTAS_PER_TENSOR=int(bucket.get("uniform_ctas_per_tensor", 0)),
             CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
-            TILE_ROWS=eff_tr, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lkwargs,
+            TILE_ROWS=eff_tr, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
+            HAS_ELEM_OFFSETS=has_elem_offsets, elem_offsets_ptr=elem_offs_dev, **lkwargs,
         )  # fmt: skip

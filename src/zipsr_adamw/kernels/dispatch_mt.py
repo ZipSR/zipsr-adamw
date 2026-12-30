@@ -9,7 +9,8 @@ from ..core.runtime_hooks import (
     active_monitor_step,
     record_optimizer_step_stats,
 )
-from ..quant import FP32_MAX
+from ..core.primitives import validate_fsdp2_global_offset_layout
+from ..quant import ADAMW4BIT_BLOCK_SIZE, FP32_MAX
 from .backend import is_triton_pdl_safe, resolve_backend_profile
 from .plugin_api import (
     ZipSRFlatArenaKernelBackend,
@@ -48,6 +49,7 @@ def build_or_get_mt_bucket(
             int(it["n_blk"]),
             int(it["seed_i64"]),
             float(it["wd"]),
+            int(it.get("elem_offset", 0)),
         )
         for it in items
     )
@@ -87,6 +89,12 @@ def build_or_get_mt_bucket(
         ctas_list.append(cn)
         cur += cn
     uniform_ctas = ctas_list[0] if (ctas_list and all(c == ctas_list[0] for c in ctas_list)) else 0
+    elem_offs = [int(it.get("elem_offset", 0)) for it in items]
+    has_elem_offsets = any(o != 0 for o in elem_offs)
+    if has_elem_offsets:
+        for it, off in zip(items, elem_offs, strict=True):
+            if off != 0:
+                validate_fsdp2_global_offset_layout(it["p_local"], off, block_size=ADAMW4BIT_BLOCK_SIZE)
     entries = [
         {
             "p": it["p_local"],
@@ -98,6 +106,7 @@ def build_or_get_mt_bucket(
             "kahan": it["kahan"],
             "wd": float(it["wd"]),
             "seed": int(it["seed_i64"]),
+            "elem_offset": int(it.get("elem_offset", 0)),
         }
         for it in items
     ]
@@ -111,6 +120,7 @@ def build_or_get_mt_bucket(
         "uniform_ctas_per_tensor": uniform_ctas,
         "p_is_bf16": items[0]["p_local"].dtype == torch.bfloat16,
         "g_is_bf16": items[0]["g_local"].dtype == torch.bfloat16,
+        "has_elem_offsets": has_elem_offsets,
         "entries": entries,
         "p_ptrs": torch.tensor(
             [it["p_local"].data_ptr() for it in items], dtype=torch.int64, device=dev
@@ -138,6 +148,8 @@ def build_or_get_mt_bucket(
         "seeds": torch.tensor([int(it["seed_i64"]) for it in items], dtype=torch.int64, device=dev),
         "wds": torch.tensor([float(it["wd"]) for it in items], dtype=torch.float32, device=dev),
     }
+    if has_elem_offsets:
+        bucket["elem_offsets"] = torch.tensor(elem_offs, dtype=torch.int64, device=dev)
     if is_cap:
         bucket["step_ptrs"] = torch.tensor(
             [it["step_t"].data_ptr() for it in items], dtype=torch.int64, device=dev
