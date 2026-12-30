@@ -32,6 +32,44 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+try:
+    import triton
+    from zipsr_adamw.kernels.backend import tl
+    from zipsr_adamw.kernels.nv_noftz_math import nv_ceil, nv_div_rn, nv_floor, nv_sqrt_rn
+
+    @triton.jit
+    def _c1_ops_kernel(
+        x_ptr,
+        div_ptr,
+        sqrt_ptr,
+        flr_ptr,
+        ceil_ptr,
+        n,
+        BLOCK: tl.constexpr = 32,
+        NV_NOFTZ_PTX: tl.constexpr = False,
+    ):
+        offs = tl.arange(0, BLOCK)
+        m = offs < n
+        x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        d = nv_div_rn(x, 1.0, NV_NOFTZ_PTX)
+        x_nn = tl.where(x < 0.0, 0.0, x)
+        sq = nv_sqrt_rn(x_nn, NV_NOFTZ_PTX)
+        fl = nv_floor(x, NV_NOFTZ_PTX)
+        ce = nv_ceil(x, NV_NOFTZ_PTX)
+        tl.store(div_ptr + offs, d, mask=m)
+        tl.store(sqrt_ptr + offs, sq, mask=m)
+        tl.store(flr_ptr + offs, fl, mask=m)
+        tl.store(ceil_ptr + offs, ce, mask=m)
+
+except ImportError:
+    triton = None
+    tl = None
+    nv_ceil = None
+    nv_div_rn = None
+    nv_floor = None
+    nv_sqrt_rn = None
+    _c1_ops_kernel = None
+
 REAL_PLANT_FAULTS: tuple[str, ...] = (
     "int32_offset_overflow",
     "ptx_approx_ftz",
@@ -442,33 +480,10 @@ def _configure_tier(requested: str, *, is_hip: bool = False) -> tuple[str, bool]
 
 
 def _run_c1_subnormal_probe(dev: torch.device) -> dict[str, Any]:
-    import triton
-    from zipsr_adamw.kernels.backend import cuda_noftz_launch_kw, needs_nv_noftz_ptx, tl
-    from zipsr_adamw.kernels.nv_noftz_math import nv_ceil, nv_div_rn, nv_floor, nv_sqrt_rn
+    from zipsr_adamw.kernels.backend import cuda_noftz_launch_kw, needs_nv_noftz_ptx
 
-    @triton.jit
-    def _c1_ops_kernel(
-        x_ptr,
-        div_ptr,
-        sqrt_ptr,
-        flr_ptr,
-        ceil_ptr,
-        n,
-        BLOCK: tl.constexpr = 32,
-        NV_NOFTZ_PTX: tl.constexpr = False,
-    ):
-        offs = tl.arange(0, BLOCK)
-        m = offs < n
-        x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
-        d = nv_div_rn(x, 1.0, NV_NOFTZ_PTX)
-        x_nn = tl.where(x < 0.0, 0.0, x)
-        sq = nv_sqrt_rn(x_nn, NV_NOFTZ_PTX)
-        fl = nv_floor(x, NV_NOFTZ_PTX)
-        ce = nv_ceil(x, NV_NOFTZ_PTX)
-        tl.store(div_ptr + offs, d, mask=m)
-        tl.store(sqrt_ptr + offs, sq, mask=m)
-        tl.store(flr_ptr + offs, fl, mask=m)
-        tl.store(ceil_ptr + offs, ce, mask=m)
+    if _c1_ops_kernel is None:
+        raise RuntimeError("Triton is required to run _run_c1_subnormal_probe.")
 
     bits_list = [
         0x00400000,  # UE8M0 exp==0 -> 2^-127 (subnormal)
