@@ -22,6 +22,10 @@ from .plugin_api import (
 def _mt_shared():
     from . import dispatch as _d
     return _d
+def _ptr_to_i64(ptr: int) -> int:
+    """Fold unsigned 64-bit device pointers (e.g., Level-Zero USM >= 2^63) to two's-complement int64."""
+    p = int(ptr)
+    return p - (1 << 64) if p >= (1 << 63) else p
 def build_or_get_mt_bucket(
     mt_cache: OrderedDict[Any, Any],
     mt_cache_max_entries: int,
@@ -54,6 +58,7 @@ def build_or_get_mt_bucket(
     )
     seed_vals = tuple(int(it["seed_i64"]) for it in items)
     g_ptr_vals = tuple(int(it["g_local"].data_ptr()) for it in items)
+    g_ptr_i64 = tuple(_ptr_to_i64(p) for p in g_ptr_vals)
     is_cap, capturing = (
         bool(items[0].get("capturable", False)),
         _mt_shared()._is_cuda_capturing(dev),
@@ -71,7 +76,7 @@ def build_or_get_mt_bucket(
                 raise RuntimeError(
                     "MT grad pointer changed during CUDA Graph capture; reuse static grad buffers."
                 )
-            cached["g_ptrs"].copy_(torch.tensor(g_ptr_vals, dtype=torch.int64, device="cpu"))
+            cached["g_ptrs"].copy_(torch.tensor(g_ptr_i64, dtype=torch.int64, device="cpu"))
             cached["last_g_sig"] = g_ptr_vals
         if cached.get("last_seeds") != seed_vals:
             if capturing:
@@ -129,23 +134,23 @@ def build_or_get_mt_bucket(
         "has_elem_offsets": has_elem_offsets,
         "entries": entries,
         "p_ptrs": torch.tensor(
-            [it["p_local"].data_ptr() for it in items], dtype=torch.int64, device=dev
+            [_ptr_to_i64(it["p_local"].data_ptr()) for it in items], dtype=torch.int64, device=dev
         ),
-        "g_ptrs": torch.tensor(g_ptr_vals, dtype=torch.int64, device=dev),
+        "g_ptrs": torch.tensor(g_ptr_i64, dtype=torch.int64, device=dev),
         "mq_ptrs": torch.tensor(
-            [it["m_q"].data_ptr() for it in items], dtype=torch.int64, device=dev
+            [_ptr_to_i64(it["m_q"].data_ptr()) for it in items], dtype=torch.int64, device=dev
         ),
         "ms_ptrs": torch.tensor(
-            [it["m_scale"].data_ptr() for it in items], dtype=torch.int64, device=dev
+            [_ptr_to_i64(it["m_scale"].data_ptr()) for it in items], dtype=torch.int64, device=dev
         ),
         "vq_ptrs": torch.tensor(
-            [it["v_q"].data_ptr() for it in items], dtype=torch.int64, device=dev
+            [_ptr_to_i64(it["v_q"].data_ptr()) for it in items], dtype=torch.int64, device=dev
         ),
         "vs_ptrs": torch.tensor(
-            [it["v_scale"].data_ptr() for it in items], dtype=torch.int64, device=dev
+            [_ptr_to_i64(it["v_scale"].data_ptr()) for it in items], dtype=torch.int64, device=dev
         ),
         "kahan_ptrs": torch.tensor(
-            [it["kahan"].data_ptr() if it["kahan"] is not None else 0 for it in items],
+            [_ptr_to_i64(it["kahan"].data_ptr()) if it["kahan"] is not None else 0 for it in items],
             dtype=torch.int64,
             device=dev,
         ),
@@ -158,7 +163,7 @@ def build_or_get_mt_bucket(
         bucket["elem_offsets"] = torch.tensor(elem_offs, dtype=torch.int64, device=dev)
     if is_cap:
         bucket["step_ptrs"] = torch.tensor(
-            [it["step_t"].data_ptr() for it in items], dtype=torch.int64, device=dev
+            [_ptr_to_i64(it["step_t"].data_ptr()) for it in items], dtype=torch.int64, device=dev
         )
         bucket["cap_scalars"] = torch.zeros(5, dtype=torch.float32, device=dev)
     mt_cache[topo_key] = bucket

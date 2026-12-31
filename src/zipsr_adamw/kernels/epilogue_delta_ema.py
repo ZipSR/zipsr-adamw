@@ -74,17 +74,21 @@ class DeltaBuffers:
             self.cnt_b_u8.zero_()
     def read_count_and_overflow(self) -> tuple[int, bool]:
         return int(self.cursor_i32.item()), int(self.overflow_i32.item()) != 0
+def _ptr_to_i64(ptr: int) -> int:
+    """Fold unsigned 64-bit device pointers (e.g., Level-Zero USM >= 2^63) to two's-complement int64."""
+    p = int(ptr)
+    return p - (1 << 64) if p >= (1 << 63) else p
 def pack_delta_descriptor(
     delta_buffers: DeltaBuffers,
     dirty_bitmap: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pack the 6 `EPILOGUE=4` pointers/cap into one cached device `int64[6]` descriptor."""
-    bm_ptr = int(dirty_bitmap.data_ptr()) if dirty_bitmap is not None else 0
+    bm_ptr = _ptr_to_i64(dirty_bitmap.data_ptr()) if dirty_bitmap is not None else 0
     key = (
-        int(delta_buffers.idx_i32.data_ptr()),
-        int(delta_buffers.val_u16.data_ptr()),
-        int(delta_buffers.cursor_i32.data_ptr()),
-        int(delta_buffers.overflow_i32.data_ptr()),
+        _ptr_to_i64(delta_buffers.idx_i32.data_ptr()),
+        _ptr_to_i64(delta_buffers.val_u16.data_ptr()),
+        _ptr_to_i64(delta_buffers.cursor_i32.data_ptr()),
+        _ptr_to_i64(delta_buffers.overflow_i32.data_ptr()),
         int(delta_buffers.max_entries),
         bm_ptr,
     )
