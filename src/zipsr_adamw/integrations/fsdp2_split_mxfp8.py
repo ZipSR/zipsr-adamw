@@ -8,8 +8,8 @@ the unidirectional dependency DAG (`A2O-E02 = 0`, `Δcore = 0`). Local shard per
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Callable, Collection, Mapping, Sequence
+from typing import Any, Literal
 
 import torch
 
@@ -19,7 +19,13 @@ from .deepspeed_zero3.split_mxfp8_gather import (
     dequantize_e4m3_ue8m0,
     is_split_mxfp8_eligible,
 )
-from .split_mxfp8 import SplitMXFP8Tensor, dequantize_split_mxfp8, quantize_split_mxfp8
+from .masterless_2p5bp import QUALIFICATION_STATUS, enforce_masterless_2p5bp_workload_guard
+from .split_mxfp8 import (
+    MXFP8_S4_SCALE_DEFAULT,
+    SplitMXFP8Tensor,
+    dequantize_split_mxfp8,
+    quantize_split_mxfp8,
+)
 
 
 class FSDP2SplitMXFP8Layer:
@@ -37,14 +43,22 @@ class FSDP2SplitMXFP8Layer:
         registry: SplitMXFP8AllGatherRegistry | None = None,
         ds_id: int | None = None,
         num_layers: int | None = None,
+        sensitivity_policy: str = "legacy",
+        bf16_floor_names: Collection[str] | None = None,
+        s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
     ) -> None:
-        if not is_split_mxfp8_eligible(name, full_shape, world_size, num_layers=num_layers):
+        if not is_split_mxfp8_eligible(
+            name, full_shape, world_size, num_layers=num_layers,
+            sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
+        ):
             raise ValueError(f"FSDP2 Split-MXFP8 rejected ineligible layer {name!r} shape={full_shape} W={world_size}.")
         self.name = str(name)
         self.full_shape = (int(full_shape[0]), int(full_shape[1]))
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.base_seed = int(base_seed)
+        self.s4_scale = float(s4_scale)
+        self.qualification_status: str = QUALIFICATION_STATUS
         r_loc = self.full_shape[0] // self.world_size
         self.local_shape = (r_loc, self.full_shape[1])
         self.global_elem_offset = self.rank * r_loc * self.full_shape[1]
@@ -53,7 +67,7 @@ class FSDP2SplitMXFP8Layer:
         self.s4_bytes_on_wire = 0
         q = quantize_split_mxfp8(
             local_weight.reshape(self.local_shape), base_seed=self.base_seed,
-            step_counter=0, global_elem_offset=self.global_elem_offset,
+            step_counter=0, global_elem_offset=self.global_elem_offset, s4_scale=self.s4_scale,
         )
         self.shard = SplitMXFP8Shard(
             q.e4m3_data.view(torch.uint8).contiguous(), q.shared_ue8m0.contiguous(),
@@ -95,7 +109,7 @@ class FSDP2SplitMXFP8Layer:
     def dequantize_local_with_s4(self, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         smx = SplitMXFP8Tensor(
             self.shard.e4m3_u8.view(torch.float8_e4m3fn), self.shard.ue8m0_u8,
-            self.shard.s4_packed_u8, self.local_shape, self.local_shape,
+            self.shard.s4_packed_u8, self.local_shape, self.local_shape, s4_scale=self.s4_scale,
         )
         return dequantize_split_mxfp8(smx, dtype=dtype)
 
@@ -108,7 +122,7 @@ class FSDP2SplitMXFP8Layer:
         self.step_count += 1
         q = quantize_split_mxfp8(
             w_next, base_seed=self.base_seed, step_counter=self.step_count,
-            global_elem_offset=self.global_elem_offset,
+            global_elem_offset=self.global_elem_offset, s4_scale=self.s4_scale,
         )
         self.shard = SplitMXFP8Shard(
             q.e4m3_data.view(torch.uint8).contiguous(), q.shared_ue8m0.contiguous(),
@@ -119,19 +133,36 @@ class FSDP2SplitMXFP8Layer:
 def pack_fsdp2_split_mxfp8_model(
     named_2d_weights: Sequence[tuple[str, torch.Tensor]], *, world_size: int, rank: int,
     base_seed: int = 0, num_layers: int | None = None,
+    workload: Literal["sft_rlvr", "pretrain"] = "sft_rlvr",
+    allow_experimental_pretrain: bool = False,
+    sensitivity_policy: str = "legacy",
+    bf16_floor_names: Collection[str] | None = None,
+    bf16_floor_meta: Mapping[str, Any] | None = None,
+    s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
 ) -> tuple[dict[str, FSDP2SplitMXFP8Layer], SplitMXFP8AllGatherRegistry]:
-    """Wrap all eligible 2D layers in a shared `SplitMXFP8AllGatherRegistry`."""
+    """Wrap eligible 2D layers under `[GUARD-W2-FIX-04]` `pretrain` fail-closed guard."""
+    enforce_masterless_2p5bp_workload_guard(
+        workload=workload,
+        allow_experimental_pretrain=allow_experimental_pretrain,
+        entrypoint="pack_fsdp2_split_mxfp8_model",
+    )
     reg = SplitMXFP8AllGatherRegistry()
+    reg.bf16_floor_meta = dict(bf16_floor_meta) if bf16_floor_meta is not None else None
     wrapped: dict[str, FSDP2SplitMXFP8Layer] = {}
     for idx, (name, w_full) in enumerate(named_2d_weights):
         fsh = (int(w_full.shape[0]), int(w_full.shape[1]))
-        if not is_split_mxfp8_eligible(name, fsh, world_size, num_layers=num_layers):
+        if not is_split_mxfp8_eligible(
+            name, fsh, world_size, num_layers=num_layers,
+            sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
+        ):
             continue
         r_loc = fsh[0] // world_size
         w_loc = w_full[rank * r_loc : (rank + 1) * r_loc]
         wrapped[name] = FSDP2SplitMXFP8Layer(
             name, w_loc, full_shape=fsh, world_size=world_size, rank=rank,
             base_seed=base_seed + idx, registry=reg, ds_id=idx, num_layers=num_layers,
+            sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
+            s4_scale=s4_scale,
         )
     return wrapped, reg
 
@@ -152,6 +183,7 @@ def fsdp2_layer_summary(layer: FSDP2SplitMXFP8Layer) -> dict[str, Any]:
         "persistent_bpp": layer.persistent_bytes_per_param(),
         "wire_bpp": layer.wire_bytes_per_param(),
         "s4_bytes_on_wire": layer.s4_bytes_on_wire,
+        "qualification_status": layer.qualification_status,
     }
 
 
