@@ -2,6 +2,7 @@
 """Unified host-RAM budget, 4KB-aligned pinned slab arena, and async DMA engine (`R2`)."""
 from __future__ import annotations
 import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -202,6 +203,37 @@ def safe_pin_memory(
     except (RuntimeError, TypeError):
         return t
 _set_active_pin_provider(safe_pin_memory)
+class _LeaseRefGuard:
+    """Ref-counted weakref finalizer releasing a `LeaseToken` once all owning views expire."""
+
+    __slots__ = ("_budget", "_token", "_refs", "_lock")
+
+    def __init__(self, budget: HostMemoryBudget, token: LeaseToken, refs: int) -> None:
+        self._budget, self._token, self._refs, self._lock = budget, token, refs, threading.Lock()
+
+    def release_one(self) -> None:
+        with self._lock:
+            self._refs -= 1
+            if self._refs <= 0:
+                self._budget.release(self._token)
+
+
+def _attach_lease_finalizer(
+    budget: HostMemoryBudget | None,
+    token: LeaseToken | None,
+    raw: torch.Tensor,
+    aligned: torch.Tensor,
+) -> None:
+    if budget is None or token is None:
+        return
+    if aligned is raw:
+        weakref.finalize(raw, budget.release, token)
+        return
+    guard = _LeaseRefGuard(budget, token, 2)
+    weakref.finalize(raw, guard.release_one)
+    weakref.finalize(aligned, guard.release_one)
+
+
 def allocate_aligned_host_tensor(
     src: torch.Tensor,
     *,
@@ -231,6 +263,7 @@ def allocate_aligned_host_tensor(
     off = (align_bytes - (int(raw.data_ptr()) % align_bytes)) % align_bytes
     aligned = raw[off : off + nbytes].view(eff_dtype).view(src_cpu.shape)
     aligned.copy_(src_cpu)
+    _attach_lease_finalizer(budget, token, raw, aligned)
     return aligned, raw
 __all__ = [
     "HostMemoryBudget",

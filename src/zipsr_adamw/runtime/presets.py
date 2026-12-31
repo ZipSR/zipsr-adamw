@@ -37,28 +37,13 @@ from .host_dma import create_device_event
 PackingBackend = Literal["flash_varlen", "flex_attention", "sdpa", "none"]
 LMHeadBackend = Literal["zipsr", "liger", "standard"]
 _VALID_LM_HEAD_BACKENDS: frozenset[str] = frozenset({"zipsr", "liger", "standard"})
-_VALID_PACKING_OPTIONS: frozenset[str] = frozenset(
-    {"auto", "flash_varlen", "flex_attention", "sdpa", "none"}
-)
+_VALID_PACKING_OPTIONS: frozenset[str] = frozenset({"auto", "flash_varlen", "flex_attention", "sdpa", "none"})
 _DEFAULT_EMA_KWARGS: dict[str, Any] = {"mode": "ema", "decay": 0.999, "update_every": 10}
 VLA_CONTINUOUS_TOKENS: tuple[str, ...] = (
-    "action_head",
-    "action_in_proj",
-    "action_out_proj",
-    "state_proj",
-    "time_mlp_in",
-    "time_mlp_out",
-    "action_time_mlp_in",
-    "action_time_mlp_out",
-    "unet",
-    "diffusion",
-    "conv1d",
+    "action_head", "action_in_proj", "action_out_proj", "state_proj", "time_mlp_in", "time_mlp_out",
+    "action_time_mlp_in", "action_time_mlp_out", "unet", "diffusion", "conv1d",
 )
-PRESET_ALIASES: dict[str, str] = {
-    "rlvr": "llm_rlvr",
-    "low_forget": "sft_low_forget",
-    "agent_posttrain": "moe_agent_posttrain",
-}
+PRESET_ALIASES: dict[str, str] = {"rlvr": "llm_rlvr", "low_forget": "sft_low_forget", "agent_posttrain": "moe_agent_posttrain"}
 PRESET_CONFIGS: dict[str, dict[str, Any]] = {
     "vla_finetune": {
         "mode": "bf16_int8_kahan",
@@ -240,7 +225,11 @@ def _build_preset_kwargs(cfg: dict[str, Any], overrides: dict[str, Any]) -> dict
 def _attach_preset_extras(model: nn.Module, bundle: ZipSRBundle, cfg: dict[str, Any], target_encoder: nn.Module | None, enable_ema: bool | None, ema_kwargs: dict[str, Any] | None, target_ema_kwargs: dict[str, Any] | None, enable_anchor: bool | None, anchor_kwargs: dict[str, Any] | None) -> None:
     ema_base = cfg.get("ema_config")
     want_ema = enable_ema if enable_ema is not None else (bool(cfg.get("enable_ema_default")) or (ema_kwargs is not None))
-    bundle.ema = HostPolyakEMA(model, **{**(ema_base or {}), **(ema_kwargs or {})}) if (want_ema and (ema_base is not None or ema_kwargs is not None)) else None
+    if want_ema and (ema_base is not None or ema_kwargs is not None):
+        bundle.ema = HostPolyakEMA(model, **{**(ema_base or {}), **(ema_kwargs or {})})
+        bundle.optimizer.register_plugin(bundle.ema)
+    else:
+        bundle.ema = None
     bundle.target_ema_handle = attach_target_encoder_ema_epilogue(model, target_encoder, bundle.optimizer, **{**(cfg.get("target_ema_config") or {"tau": 0.996, "target_mode": "bf16_sr"}), **(target_ema_kwargs or {})}) if target_encoder is not None else None
     want_anchor = enable_anchor if enable_anchor is not None else (bool(cfg.get("enable_anchor_default", False)) or (anchor_kwargs is not None))
     if want_anchor:
@@ -441,6 +430,9 @@ def _dedup_param_count(model: nn.Module) -> int:
         total += int(p.numel())
     return total
 def _resolve_ft_anchor_ema(pcfg: dict[str, Any], anchor_decay: float | None, anchor_kwargs: dict[str, Any] | None, use_ema: bool, ema_kwargs: dict[str, Any] | None) -> tuple[bool, bool | None, dict[str, Any], dict[str, Any] | None]:
+    if anchor_decay is not None and anchor_kwargs is not None and "anchor_decay" in anchor_kwargs:
+        if float(anchor_kwargs["anchor_decay"]) != float(anchor_decay):
+            raise ValueError(f"Conflicting anchor_decay={anchor_decay} vs anchor_kwargs['anchor_decay']={anchor_kwargs['anchor_decay']}.")
     m_anc = {**(pcfg.get("anchor_config") or {}), **(anchor_kwargs or {})}
     if anchor_decay is None and anchor_kwargs is None:
         want_anc, anc_arg = bool(pcfg.get("enable_anchor_default", False)), None
@@ -449,7 +441,7 @@ def _resolve_ft_anchor_ema(pcfg: dict[str, Any], anchor_decay: float | None, anc
     else:
         want_anc, anc_arg = True, True
         if anchor_decay is not None and float(anchor_decay) > 0.0:
-            m_anc.setdefault("anchor_decay", float(anchor_decay))
+            m_anc["anchor_decay"] = float(anchor_decay)
     m_ema = {**_DEFAULT_EMA_KWARGS, **(ema_kwargs or {})} if (use_ema or ema_kwargs is not None) else None
     return want_anc, anc_arg, m_anc, m_ema
 def _model_param_split_counts(model: nn.Module, vocab_threshold: int = 32768) -> tuple[int, int, bool]:
@@ -514,6 +506,7 @@ def _setup_resident_fast_ft(model: nn.Module, preset: str, lr: float, step_in_ba
         bundle.optimizer.register_plugin(NonFiniteGradGuard(step_in_backward_mode=nonfinite_guard))  # type: ignore[arg-type]
     if m_ema is not None and ema_obj is None:
         ema_obj = HostPolyakEMA(model, **m_ema)
+        bundle.optimizer.register_plugin(ema_obj)
     est = float(_dedup_param_count(model)) * _estimate_bytes_per_param(str(getattr(bundle.optimizer, "mode", kwargs.get("mode", "bf16_sr_noeco")))) / float(1024**3)
     return bundle.optimizer, bundle.controller, anc_obj, ema_obj, est
 def _apply_vram_budget_defaults(
@@ -547,6 +540,8 @@ def _consume_auto_plan(
         batch_size=int(p_kw.get("plan_batch_size", 1)), seq_len=int(p_kw.get("plan_seq_len", 512)),
         gradient_checkpointing=eff_gc, step_in_backward=(eff_sib and ga == 1), grad_accum=ga,
         promote_embeddings=bool(eff_kw.get("promote_embeddings", True) and eff_kw.get("promote_dtypes", True)),
+        cast_2d_to_bf16=bool(eff_kw.get("cast_2d_to_bf16", True)),
+        promote_dtypes=bool(eff_kw.get("promote_dtypes", True)),
     )
     if mp.recommended_tier == "infeasible":
         raise MemoryError(

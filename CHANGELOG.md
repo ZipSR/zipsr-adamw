@@ -3,6 +3,20 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - Unreleased
+
+### Acknowledgments
+- Public thanks to the **Ologan team** for their thorough external code review and detailed issue reports across core optimizer, kernels, distributed synchronization, runtime/CLI, and packaging paths. Previously published `v0.3.0` and `v0.3.1` releases remain available on PyPI (not yanked); users are encouraged to upgrade to `v0.3.2`.
+
+### Added
+- **Headroom-aware `ZipSR-Muon` auto-bucketing (`EXT-GAP-1`):** extended `resolve_max_ortho_bucket_bytes` (`runtime/memory_bounds.py`) to size `"auto"` buckets from conservative VRAM headroom (`128 MiB` under `< 16 GiB` headroom, `256 MiB` under `16–32 GiB`, `512 MiB` under `32–64 GiB`, up to `1 GiB` above `64 GiB`, while staying safely locked at `128 MiB` when only `total_vram_bytes` is provided) and wired `memory_planner.py` to deduct the full `128 MiB`-baseline `safe_reserved_upper_bound_bytes` while preserving the `8×` `Pod A r3` MI300X transient multiplier.
+- **Release snapshot governance checker (`EXT-GAP-4`):** added pure-stdlib `scripts/check_release_snapshot_sync.py` (with `--live-metrics-json` and `--measure-loc` support) to enforce `llms.txt == docs/llms.txt` byte parity, version sync, live LOC/test/mypy counts, and zero stale `v0.3.0` snapshot markers, wired into `.github/workflows/ci-package-and-triton.yml`.
+
+### Changed & Fixed
+- **`zipsr-convert` regrouping, path safety, and Kahan BF16 warning (`RUNTIME-01`, `RUNTIME-05`, `[F-P2-04(b)(c)]`):** defaulted `from-adamw --model-state` to ZipSR-aligned regrouping (with `--preserve-groups` opt-out and multi-group / embedding-module alignment matching `ZipSRAdamW(model)` and `build_zipsr_adamw(model)`), emitted an explicit `UserWarning` on `export-hf --kahan-opt --dtype bf16` (sub-half-ULP ties-to-even truncation; recommend `--dtype fp32`), and routed all `convert.py` / `convert_io.py` file IO through `sync.checkpoint_io._validate_safe_path`.
+- **Runtime presets, host DMA budget, unfreeze boundaries, and memory planner accuracy (`RUNTIME-02`, `RUNTIME-03`, `RUNTIME-04`, `RUNTIME-12`, `RUNTIME-15/16`):** fixed `enable_fast_full_ft(..., anchor_decay=...)` to override preset defaults (raising `ValueError` on conflicting `anchor_kwargs["anchor_decay"]`), bound `allocate_aligned_host_tensor` budget leases to ref-counted `weakref.finalize` cleanup across both `raw` and `aligned` views, tightened `unfreeze_module_for_zipsr` prefix matching to dot boundaries (`layers.1` no longer unfreezes `layers.10`), registered `HostPolyakEMA` as an optimizer plugin across resident preset paths to match paged paths, and aligned `plan_memory` effective weight itemsize and Kahan state accounting with `cast_2d_to_bf16` and `promote_dtypes`.
+- **Packaging, fuzzing, and documentation hardening (`INFRA-03`, `INFRA-07`, `INFRA-12`, `INFRA-15`):** added mixed-precision `build_zipsr_adamw` BF16-cast guidance in `README.md` (keeping `build_zipsr_adamw` ABI unchanged), added detached-from-source-tree installed-wheel tests (`-o pythonpath=`) and `data/skill/SKILL.md` assertions in `ci-package-and-triton.yml`, narrowed `fuzz/fuzz_schema.py` exception handlers to `(ValueError, TypeError, KeyError)` with pre-parse JSON depth bounds, synthetic non-empty `state` payloads, and `--require-atheris` enforcement in `.github/workflows/cifuzz.yml`.
+
 ## [0.3.1] - 2026-12-31
 
 ### Added

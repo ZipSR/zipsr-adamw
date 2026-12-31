@@ -96,13 +96,13 @@ def _emit_grouping_logs(summary: dict[str, Any], mode: str, fp32_warn_threshold:
         top_w = ", ".join(f"{it['pattern']} ({it['params']} params, {it['fraction'] * 100.0:.2f}%)" for it in summary["top_fp32_patterns"])
         warnings.warn(f"ZipSR FP32-state trainable parameters are {summary['fp32_state_fraction'] * 100.0:.2f}% ({summary['fp32_state_params']}/{summary['total_trainable_params']}), exceeding fp32_warn_threshold={float(fp32_warn_threshold) * 100.0:.1f}%. Top FP32 patterns: {top_w or 'none'}.", UserWarning, stacklevel=3)
 def _collect_unfreeze_targets(model: nn.Module, module_or_prefix: nn.Module | str | Iterable[nn.Parameter], existing_ids: set[int]) -> list[tuple[str, nn.Parameter]]:
-    is_str = isinstance(module_or_prefix, str)
-    target_ids = set() if is_str else {id(p) for p in (module_or_prefix.parameters() if isinstance(module_or_prefix, nn.Module) else module_or_prefix)}
+    prefix = module_or_prefix.rstrip(".") if isinstance(module_or_prefix, str) else ""
+    target_ids = set() if isinstance(module_or_prefix, str) else {id(p) for p in (module_or_prefix.parameters() if isinstance(module_or_prefix, nn.Module) else module_or_prefix)}
     matched: list[tuple[str, nn.Parameter]] = []
     seen: set[int] = set()
     for name, p in model.named_parameters(remove_duplicate=False):
         pid = id(p)
-        hit = (name == module_or_prefix or name.startswith(module_or_prefix)) if isinstance(module_or_prefix, str) else (pid in target_ids)
+        hit = (bool(prefix) and (name == prefix or name.startswith(prefix + "."))) if isinstance(module_or_prefix, str) else (pid in target_ids)
         if hit and pid not in seen:
             seen.add(pid)
             if not p.requires_grad:

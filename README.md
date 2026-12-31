@@ -48,6 +48,8 @@ from zipsr_adamw import build_zipsr_adamw
 optimizer = build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4, weight_decay=0.1).optimizer
 ```
 
+> **Mixed-precision note:** `build_zipsr_adamw(...)` casts eligible 2D trunk weights to `BF16` in place by default while keeping promoted embeddings and norms in `FP32`. Run forward passes under `torch.amp.autocast(..., dtype=torch.bfloat16)` or pass `cast_2d_to_bf16=False` to avoid mixed-dtype `Linear` errors on FP32 models.
+
 Common one-liners (all verified against [`docs/PUBLIC_ABI.json`](docs/PUBLIC_ABI.json)):
 
 - **Consumer-GPU Full-FT (`16 GiB`):** `bundle = enable_fast_full_ft(model, vram_budget_gb=16.0, lr=1e-5)`

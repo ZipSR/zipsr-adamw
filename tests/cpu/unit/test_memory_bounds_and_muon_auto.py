@@ -60,13 +60,19 @@ def test_memory_plan_fields_keep_public_abi_compatible() -> None:
 
 def test_muon_auto_bucket_policy_and_planner_ledger() -> None:
     assert DRIVER_PAD_FLOOR_BYTES == 1536 * MIB
-    assert MAX_AUTO_MUON_ORTHO_BUCKET_BYTES == 128 * MIB
+    assert MAX_AUTO_MUON_ORTHO_BUCKET_BYTES == 1024 * MIB
     assert resolve_max_ortho_bucket_bytes("auto", None) == DEFAULT_MUON_ORTHO_BUCKET_BYTES
+    # Without headroom (`free_vram_bytes` / `static_estimate_bytes`), `"auto"` safely locks at 128 MiB.
     assert resolve_max_ortho_bucket_bytes("auto", 16 * GIB) == 128 * MIB
     assert resolve_max_ortho_bucket_bytes("auto", 24 * GIB) == 128 * MIB
     assert resolve_max_ortho_bucket_bytes("auto", 48 * GIB) == 128 * MIB
     assert resolve_max_ortho_bucket_bytes("auto", 80 * GIB) == 128 * MIB
     assert resolve_max_ortho_bucket_bytes("auto", 192 * GIB) == 128 * MIB
+    # With explicit headroom, `"auto"` unlocks smoothly up to 1 GiB.
+    assert resolve_max_ortho_bucket_bytes("auto", 192 * GIB, free_vram_bytes=12 * GIB) == 128 * MIB
+    assert resolve_max_ortho_bucket_bytes("auto", 192 * GIB, free_vram_bytes=18 * GIB) == 256 * MIB
+    assert resolve_max_ortho_bucket_bytes("auto", 80 * GIB, free_vram_bytes=40 * GIB) == 512 * MIB
+    assert resolve_max_ortho_bucket_bytes("auto", 192 * GIB, free_vram_bytes=115 * GIB) == 1024 * MIB
     assert resolve_max_ortho_bucket_bytes(256 * MIB, 192 * GIB) == 256 * MIB
     assert resolve_max_ortho_bucket_bytes(2 * 1024**3, 192 * GIB) == 2 * 1024**3
 
@@ -84,7 +90,7 @@ def test_muon_auto_bucket_policy_and_planner_ledger() -> None:
     p80 = plan_memory(spec, optimizer="muon", vram_budget_gb=80.0)
     p80_2g = plan_memory(spec, optimizer="muon", vram_budget_gb=80.0, max_ortho_bucket_bytes=2 * 1024**3)
     assert p24.breakdown["muon_ortho_transient"] == 128 * MIB
-    assert p80.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p80.breakdown["muon_ortho_transient"] in (512 * MIB, 1024 * MIB)
     assert p80_2g.breakdown["muon_ortho_transient"] == 2 * 1024**3
 
     model = nn.Sequential(nn.Linear(64, 64, bias=False))
@@ -134,7 +140,7 @@ def test_memory_bounds_mi300x_poda_r3_four_arms_zero_underestimation() -> None:
     p32_auto = plan_memory(s32, max_ortho_bucket_bytes="auto", **kw)
     p32_2g = plan_memory(s32, max_ortho_bucket_bytes=2 * 1024**3, **kw)
 
-    assert p14_auto.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p14_auto.breakdown["muon_ortho_transient"] == 1024 * MIB
     assert p14_2g.breakdown["muon_ortho_transient"] == 2 * 1024**3
     assert p32_auto.breakdown["muon_ortho_transient"] == 128 * MIB
     assert p32_2g.breakdown["muon_ortho_transient"] == 2 * 1024**3
@@ -147,13 +153,28 @@ def test_memory_bounds_mi300x_poda_r3_four_arms_zero_underestimation() -> None:
     assert p32_2g.safe_reserved_upper_bound_gib >= 189.9897
     assert p32_2g.safe_reserved_upper_bound_gib > 191.69
 
-    # Verify cap>=1 single-matrix floor (270 MiB > 128 MiB auto bucket) drives 8x eff_ortho_b.
+    # Verify cap>=1 single-matrix floor (270 MiB > 128 MiB tight auto bucket) drives 8x eff_ortho_b.
     p_adamw_32 = plan_memory(s32, optimizer="zipsr_adamw", vram_budget_gb=191.69, batch_size=1, seq_len=512, gradient_checkpointing=True)
     assert p32_auto.estimated_dynamic_peak_bytes > p_adamw_32.estimated_dynamic_peak_bytes
     single_270m = 5120 * 27648 * 2
     assert single_270m > 128 * MIB
-    p_one = plan_memory(
-        ModelMemorySpec(entries=(TensorMemoryEntry("w", (5120, 27648), "bfloat16", "trunk_2d", layer_idx=0),), num_layers=1, hidden_size=5120, vocab_size=32),
+    one_spec = ModelMemorySpec(
+        entries=(TensorMemoryEntry("w", (5120, 27648), "bfloat16", "trunk_2d", layer_idx=0),),
+        num_layers=1, hidden_size=5120, vocab_size=32,
+    )
+    p_one_tight = plan_memory(
+        one_spec,
+        optimizer="muon",
+        max_ortho_bucket_bytes="auto",
+        vram_budget_gb=4.0,
+        batch_size=1,
+        seq_len=512,
+        gradient_checkpointing=True,
+    )
+    assert p_one_tight.breakdown["muon_ortho_transient"] == 128 * MIB
+    assert p_one_tight.estimated_dynamic_peak_bytes >= 8 * single_270m
+    p_one_wide = plan_memory(
+        one_spec,
         optimizer="muon",
         max_ortho_bucket_bytes="auto",
         vram_budget_gb=191.69,
@@ -161,5 +182,5 @@ def test_memory_bounds_mi300x_poda_r3_four_arms_zero_underestimation() -> None:
         seq_len=512,
         gradient_checkpointing=True,
     )
-    assert p_one.breakdown["muon_ortho_transient"] == 128 * MIB
-    assert p_one.estimated_dynamic_peak_bytes >= 8 * single_270m
+    assert p_one_wide.breakdown["muon_ortho_transient"] == single_270m
+    assert p_one_wide.estimated_dynamic_peak_bytes >= 8 * single_270m
