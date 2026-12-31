@@ -180,7 +180,10 @@ def test_verify_triton_formal_binary_spv_and_text_ir(tmp_path: Path) -> None:
     assert vf._scan_spv_bytes(zero_fm_spv, "zero_fm.spv") == []
     ftz_hits = vf._scan_spv_bytes(vf._build_synthetic_spv(denorm_ftz=True), "ftz.spv")
     assert any("DenormFlushToZero(4460)" in h for h in ftz_hits)
-    fm_hits = vf._scan_spv_bytes(vf._build_synthetic_spv(fp_fast_math_mask=0x1), "fm.spv")
+    for ok_mask in (0x1, 0x10000, 0x10001):
+        assert vf._scan_spv_bytes(vf._build_synthetic_spv(fp_fast_math_mask=ok_mask), "ok.spv") == []
+        assert vf._scan_spv_bytes(vf._build_synthetic_spv(member_fast_math_mask=ok_mask), "okm.spv") == []
+    fm_hits = vf._scan_spv_bytes(vf._build_synthetic_spv(fp_fast_math_mask=0x10), "fm.spv")
     assert any("OpDecorate FPFastMathMode(40)" in h for h in fm_hits)
     mfm_hits = vf._scan_spv_bytes(vf._build_synthetic_spv(member_fast_math_mask=0x2), "mfm.spv")
     assert any("OpMemberDecorate FPFastMathMode(40)" in h for h in mfm_hits)

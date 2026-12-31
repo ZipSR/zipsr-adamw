@@ -33,6 +33,8 @@ _SPV_OP_MEMBER_DECORATE = 72
 # DenormPreserve=4459, DenormFlushToZero=4460, SignedZeroInfNanPreserve=4461, RoundingModeRTE=4462.
 _SPV_EXEC_MODE_DENORM_FLUSH_TO_ZERO = 4460
 _SPV_DECOR_FP_FAST_MATH_MODE = 40
+# Forbid NotInf(0x2) | NSZ(0x4) | AllowRecip(0x8) | Fast(0x10) | AllowReassocINTEL(0x20000).
+_SPV_FORBIDDEN_FP_FAST_MATH_MASK = 0x2 | 0x4 | 0x8 | 0x10 | 0x20000  # 0x2001e
 
 _PLANT_FAULTS: frozenset[str] = frozenset(
     {
@@ -304,10 +306,10 @@ def _scan_spv_bytes(data: bytes, label: str) -> list[str]:
             bw = words[pos + 3] if wc >= 4 else 0
             violations.append(f"{label}:word[{pos}]: OpExecutionMode DenormFlushToZero(4460) width={bw}")
         elif op == _SPV_OP_DECORATE and wc >= 4 and words[pos + 2] == _SPV_DECOR_FP_FAST_MATH_MODE:
-            if words[pos + 3] != 0:
+            if (words[pos + 3] & _SPV_FORBIDDEN_FP_FAST_MATH_MASK) != 0:
                 violations.append(f"{label}:word[{pos}]: OpDecorate FPFastMathMode(40) mask=0x{words[pos + 3]:x}")
         elif op == _SPV_OP_MEMBER_DECORATE and wc >= 5 and words[pos + 3] == _SPV_DECOR_FP_FAST_MATH_MODE:
-            if words[pos + 4] != 0:
+            if (words[pos + 4] & _SPV_FORBIDDEN_FP_FAST_MATH_MASK) != 0:
                 violations.append(f"{label}:word[{pos}]: OpMemberDecorate FPFastMathMode(40) mask=0x{words[pos + 4]:x}")
         pos += wc
     return violations

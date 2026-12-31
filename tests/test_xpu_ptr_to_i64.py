@@ -139,3 +139,24 @@ def test_pack_delta_descriptor_high_bit_ptrs() -> None:
     desc_nobm = epilogue_delta_ema.pack_delta_descriptor(bufs, None)
     assert int(desc_nobm[4].item()) == 12345
     assert int(desc_nobm[5].item()) == 0
+
+
+def test_spv_fp_fast_math_mode_mask_refinement() -> None:
+    import importlib.util
+    from pathlib import Path
+
+    vf_path = Path(__file__).resolve().parents[1] / "scripts" / "verify_triton_formal.py"
+    spec = importlib.util.spec_from_file_location("vf_spv_mask_test", str(vf_path))
+    assert spec is not None and spec.loader is not None
+    vf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vf)
+
+    assert vf._SPV_FORBIDDEN_FP_FAST_MATH_MASK == 0x2001E
+    for ok_mask in (0x1, 0x10000, 0x10001):
+        assert vf._scan_spv_bytes(vf._build_synthetic_spv(fp_fast_math_mask=ok_mask), "ok.spv") == []
+        assert vf._scan_spv_bytes(vf._build_synthetic_spv(member_fast_math_mask=ok_mask), "okm.spv") == []
+    for bad_mask in (0x2, 0x4, 0x8, 0x10, 0x20000, 0x10010):
+        assert vf._scan_spv_bytes(vf._build_synthetic_spv(fp_fast_math_mask=bad_mask), "bad.spv")
+        assert vf._scan_spv_bytes(vf._build_synthetic_spv(member_fast_math_mask=bad_mask), "badm.spv")
+    ftz = vf._scan_spv_bytes(vf._build_synthetic_spv(denorm_ftz=True), "ftz.spv")
+    assert any("4460" in h for h in ftz)
