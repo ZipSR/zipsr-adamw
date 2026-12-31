@@ -20,7 +20,7 @@
     "codeRepository": "https://github.com/a2o-labs/zipsr-adamw",
     "url": "https://a2o-labs.github.io/zipsr-adamw/",
     "programmingLanguage": "Python",
-    "runtimePlatform": "PyTorch >= 2.4 (CUDA, ROCm, CPU)",
+    "runtimePlatform": "PyTorch >= 2.4 (CUDA, ROCm, Intel XPU, CPU)",
     "author": { "@type": "Organization", "name": "A2O Labs" },
     "description": "Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer with Triton v3 CUDA/ROCm kernels, single-pass MXFP8 epilogue, row-FP32 RLVR vocab state, multimodal DiT/VLA presets, zipsr-export-delta, HostAnchorW0, and enable_fast_full_ft()."
   }
@@ -120,6 +120,7 @@ pip install -U "zipsr-adamw[triton]"
           <tr><td><code>v0.2.8.8</code></td><td>Wave 1 Hardening: Plugin Cautious ABI, Arch Split &amp; PDL Guard, Emb-RowV SR, Batched Dirty Requant, <code>per_tensor</code> Guard, Monitor TailSwitch &amp; Brand SVGs</td><td class="ok"><code>core &lt;= 16,000</code> · <code>checkpatch 604</code> · <code>1280×640</code> PNG · RX 7800 XT ROCm</td></tr>
           <tr><td><code>v0.2.9</code></td><td><code>ZipSRMuon</code>: 3D Polar Express (+ optional <code>smooth_knee_8bit/6bit_1p02</code>), Post-Ortho <code>NorMuon</code>, Fused <code>CWD</code>, <code>0x7FC0</code> Canonical <code>NaN</code> &amp; Hook Refactor</td><td class="ok"><code>core 15,596/16,000</code> · <code>checkpatch 603</code> · <code>0-bit</code> Metal/ROCm/CPU · <code>3.0117 B/2D-p</code></td></tr>
           <tr><td><code>v0.3.0</code></td><td>Streaming <code>ZipSR-Muon + ASM</code>, Decoupled <code>ZipSR-Dion</code>, <code>Split-MXFP8</code>, Block-128 Elastic DCP, <code>HSDPReplicaHashGuard</code>, Zero-Fork <code>DeepSpeed ZeRO-3</code>, Dual-Tier Non-FTZ CUDA Math &amp; <code>v0.3.0-miles</code> Plugin</td><td class="ok"><code>3.0078 B/2D-p</code> (Muon) · <code>32B</code> on <code>4×A100</code> / <code>MI300X</code> · <code>18/18</code> clean <code>sm_75</code> PTX · 6-layer DAG</td></tr>
+          <tr><td><code>v0.3.1</code></td><td>Intel XPU (<code>2× Max 1100 PVC</code>) Fourth-Silicon Support, <code>zipsr skill</code> CLI, <code>max_ortho_bucket_bytes='auto'</code>, <code>EXP-1/2</code> &amp; <code>Pod C r8</code> Disclosures</td><td class="ok"><code>Qwen2.5-7B/14B</code> on XPU (<code>0</code> spills) · <code>vLLM/OpenRLHF/VeRL</code> guards · <code>Triton 3.9.0</code></td></tr>
         </tbody>
       </table>
     </section>

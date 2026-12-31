@@ -12,16 +12,16 @@ metadata:
 
 # ZipSR-AdamW Agent Skill
 
-Use this skill to operate `zipsr-adamw` safely across CPU, NVIDIA CUDA, AMD ROCm, and Apple Silicon / MLX weight bridges without adding hard dependencies or leaking host paths/credentials.
+Use this skill to operate `zipsr-adamw` safely across CPU, NVIDIA CUDA, AMD ROCm, Intel XPU (`docs/intel_xpu.md`), and Apple Silicon / MLX weight bridges without adding hard dependencies or leaking host paths/credentials.
 
 ## 4-Step Task Router
 
 | Step | Command / API | Purpose | Reference |
 |---|---|---|---|
-| 1. Diagnose | `zipsr doctor --json` (or `--cpu-only --json`) | Probe backend, PyTorch/Triton, ROCm guards, and CPU smoke step without initializing GPUs in CPU-only mode. | `references/cli_json_schema.md` |
-| 2. Plan Memory | `zipsr plan-memory --config config.json --json` | Zero-load static weight + optimizer byte ledger and tier recommendation (`resident`, `resident_emb_rowv`, `layer_pager`, `infeasible`). | `references/cli_json_schema.md` |
+| 1. Diagnose | `zipsr doctor --json` (or `--cpu-only --json`) | Probe backend (CUDA/ROCm/Intel XPU), PyTorch/Triton, guards, and CPU smoke step without initializing GPUs in CPU-only mode. | `references/cli_json_schema.md` |
+| 2. Plan Memory | `zipsr plan-memory --config config.json --json` | Zero-load static weight + optimizer byte ledger (`19` keys) and tier recommendation (`resident`, `resident_emb_rowv`, `layer_pager`, `infeasible`). | `references/cli_json_schema.md` |
 | 3. Integrate | `auto_zipsr(model, ...)` / `make_trl_zipsr_optimizer(model, args)` / `ZipSRTorchTitanContainer` / `ZipSRDeepSpeedOptimizer` | Protect `embed`/`norm`/`lm_head` in FP32, enforce `.train`, dual activation-checkpointing names, BF16 GradScaler guards, zero-fork `DeepSpeed >= 0.20.2` ZeRO-3 (`DS_BUILD_OPS=0` on ROCm), and zero-sync telemetry. | `references/framework_guards.md` |
-| 4. Benchmark & Bridge | `zipsr bench --json --markdown` & `zipsr convert bridge-weights ...` | Anti-distortion microbenchmark (`>= 100 ms` warmup, explicit `l2_flush`, 4-metric VRAM) and CVE-2026-65920-sandboxed streaming weight conversion. | `references/tri_silicon_bridge.md` |
+| 4. Benchmark, Bridge & Skill Export | `zipsr bench --json --markdown`, `zipsr convert bridge-weights ...`, `zipsr skill --print / --export DIR` | Anti-distortion microbenchmark (`>= 100 ms` warmup, explicit `l2_flush`, 4-metric VRAM), CVE-2026-65920-sandboxed streaming weight conversion, and wheel-bundled skill export. | `references/tri_silicon_bridge.md` |
 
 ## Positioning & RL Weight-Sync Scope
 
@@ -37,6 +37,9 @@ Use this skill to operate `zipsr-adamw` safely across CPU, NVIDIA CUDA, AMD ROCm
 | `TRITON_MISSING` | `warn` | Optional Triton absent; eager fallback remains active. On Linux `x86_64` CUDA install `zipsr-adamw[triton]`; keep bundled Triton on ROCm. |
 | `TE_HIP_GUARD` | `info` | ROCm/HIP build detected; CUDA Blackwell/TE paths stay guarded. |
 | `ROCM_CAPABILITY_GUARD` | `info` | AMD `gfx*` architecture detected; never misclassify as `sm_10x`/`sm_12x`. |
+| `XPU_BACKEND_DETECTED` | `info` | Intel XPU build detected; CUDA/Blackwell and ROCm paths remain guarded. |
+| `XPU_CAPABILITY_GUARD` | `info` | Intel XPU device detected; Blackwell `sm_10x`/`sm_12x` checks skipped. |
+| `SM75_THROUGHPUT_NOTE` | `info` | Turing `sm_75` (T4) lacks hardware BF16 Tensor Cores and uses PCIe paging. |
 | `CUDA_GRAPH_UNSAFE` | `warn` | Avoid host-sync ops or Python allocations during graph capture. |
 | `GRADSCALER_BF16_CONFLICT` | `fail` | Disable `GradScaler` / `fp16` with masterless BF16 ZipSR. |
 | `SMOKE_STEP_FAIL` | `fail` | Lightweight CPU `ZipSRAdamW` smoke step raised or produced non-finite weights. |

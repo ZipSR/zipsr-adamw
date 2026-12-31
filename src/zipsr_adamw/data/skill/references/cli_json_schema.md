@@ -20,7 +20,7 @@ All `zipsr` JSON-emitting subcommands (`doctor`, `bench`, `plan-memory`, `conver
 
 ## `zipsr-plan-memory --json` Backward Compatibility
 
-Preserves all `17` `MemoryPlan.to_dict()` keys alongside the flat common envelope keys (`schema_version`, `command`, `zipsr_version`, `ok`, `status`, `findings`, `capabilities`).
+Preserves all `19` `MemoryPlan.to_dict()` keys (including `theoretical_alloc_gib` and `safe_reserved_upper_bound_gib`) alongside the flat common envelope keys (`schema_version`, `command`, `zipsr_version`, `ok`, `status`, `findings`, `capabilities`).
 
 ## `zipsr-bench --json` Anti-Distortion & 4-Metric VRAM Fields
 

@@ -109,6 +109,8 @@ def test_pyproject_pep639_dependencies_and_sdist_only_skill(tmp_path: Path) -> N
             names = tf.getnames()
             assert any(n.endswith("/skills/zipsr-adamw/SKILL.md") for n in names)
             assert any(n.endswith("/llms.txt") for n in names)
+            assert not any("/tests/" in n for n in names)
+            assert not any("/assets/" in n for n in names)
         with zipfile.ZipFile(wheels[0]) as zf:
             wnames = zf.namelist()
             assert not any("skills/" in n for n in wnames)
@@ -164,7 +166,7 @@ def _check_ast_security(path: Path) -> list[str]:
 def test_stdlib_ast_security_gate_on_cli_integrations_and_checkpoint_io() -> None:
     targets = [
         *sorted((SRC_ROOT / "cli").glob("*.py")),
-        *sorted((SRC_ROOT / "integrations").glob("*.py")),
+        *sorted(p for p in (SRC_ROOT / "integrations").rglob("*.py") if "__pycache__" not in p.parts),
         SRC_ROOT / "sync" / "checkpoint_io.py",
     ]
     violations: list[str] = []

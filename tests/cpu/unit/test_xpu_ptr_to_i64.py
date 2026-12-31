@@ -145,7 +145,7 @@ def test_spv_fp_fast_math_mode_mask_refinement() -> None:
     import importlib.util
     from pathlib import Path
 
-    vf_path = Path(__file__).resolve().parents[1] / "scripts" / "verify_triton_formal.py"
+    vf_path = Path(__file__).resolve().parents[3] / "scripts" / "verify_triton_formal.py"
     spec = importlib.util.spec_from_file_location("vf_spv_mask_test", str(vf_path))
     assert spec is not None and spec.loader is not None
     vf = importlib.util.module_from_spec(spec)
@@ -160,3 +160,25 @@ def test_spv_fp_fast_math_mode_mask_refinement() -> None:
         assert vf._scan_spv_bytes(vf._build_synthetic_spv(member_fast_math_mask=bad_mask), "badm.spv")
     ftz = vf._scan_spv_bytes(vf._build_synthetic_spv(denorm_ftz=True), "ftz.spv")
     assert any("4460" in h for h in ftz)
+
+
+def test_verify_triton_formal_targets_include_subpackages() -> None:
+    import importlib.util
+    from pathlib import Path
+
+    vf_path = Path(__file__).resolve().parents[3] / "scripts" / "verify_triton_formal.py"
+    spec = importlib.util.spec_from_file_location("vf_targets_test", str(vf_path))
+    assert spec is not None and spec.loader is not None
+    vf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vf)
+
+    names = {p.name for p in vf._iter_triton_source_targets()}
+    for required in (
+        "block_step.py",
+        "tile2d_step.py",
+        "quant_helpers.py",
+        "bridges_buckets.py",
+        "dirty_requant_triton.py",
+        "signed_delta_coalesce.py",
+    ):
+        assert required in names, f"Missing {required} in verify_triton_formal targets"

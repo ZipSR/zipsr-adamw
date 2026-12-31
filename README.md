@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="ZipSR-AdamW v0.3.0 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
+  <img alt="ZipSR-AdamW v0.3.1 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
 </p>
 
 <p align="center">
@@ -13,13 +13,13 @@
 
 # ZipSR-AdamW
 
-**Masterless low-bit optimizers in pure Python + Triton (`torch>=2.4`, zero C++ build, zero `numpy`) across CUDA, Blackwell, ROCm, and Apple Silicon.**
+**Masterless low-bit optimizers in pure Python + Triton (`torch>=2.4`, zero C++ build, zero `numpy`) across CUDA, Blackwell, ROCm, Intel XPU, and Apple Silicon.**
 Default `ZipSR-AdamW` cuts 2D persistent memory to **`3.0625 B/p`** (`4×` smaller than FP32 master AdamW). `v0.3.0` adds streaming **`3.008 B/2D-p` `ZipSR-Muon + ASM`**, decoupled **`ZipSR-Dion`**, **`1.5 B/p` zero-shadow `Split-MXFP8`**, dual-tier non-FTZ CUDA math, Block-128 elastic DCP (`N → N-k`), and `HSDPReplicaHashGuard` drift patrol.
 Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Metal) · [zipsr-silicon](https://github.com/a2o-labs/zipsr-silicon) (FPGA / ASIC RTL).
 
 [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Intel XPU](docs/intel_xpu.md) · [FAQ](docs/FAQ.md) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
 
-### At a Glance (`v0.3.0`)
+### At a Glance (`v0.3.1`)
 
 | Stack / Target | Status | Headline Capability / Footprint | Key Evidence / Pending Gate |
 | :--- | :--- | :--- | :--- |
@@ -38,8 +38,8 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 ## Quickstart
 
 ```bash
-pip install zipsr-adamw==0.3.0 # Core (PyTorch >= 2.4, zero C++ / numpy)
-pip install "zipsr-adamw[triton]==0.3.0" # Linux x86_64 CUDA only (keep bundled Triton on ROCm & aarch64)
+pip install zipsr-adamw==0.3.1 # Core (PyTorch >= 2.4, zero C++ / numpy)
+pip install "zipsr-adamw[triton]==0.3.1" # Linux x86_64 CUDA only (keep bundled Triton on ROCm & aarch64)
 ```
 
 ```python

@@ -1,6 +1,6 @@
 # Intel XPU (`Data Center GPU Max 1100 PVC`) Setup & Benchmarks
 
-Fourth-silicon native verification guide for `zipsr-adamw` on **2× Intel Data Center GPU Max 1100 PVC** (`48.0 GiB` HBM2e/GPU, `1228.8 GB/s` theoretical peak/GPU, `XL24` Xe Link). All numbers below come verbatim from the sealed `Pod E r11` run (`zipsr_sha=2898b82ab1ff`, `seed=42`, `SHA16SUMS=22cdbcb9fb3b981e`, phoenixNAP `PHX d3.g2.c1.xlarge` @ `USD 2.49/hr`, ratified by `Ruling #72`).
+Fourth-silicon native verification guide for `zipsr-adamw` on **2× Intel Data Center GPU Max 1100 PVC** (`48.0 GiB` HBM2e/GPU, `1228.8 GB/s` theoretical peak/GPU, `XL24` Xe Link). All numbers below come verbatim from the sealed `Pod E r11` run (`zipsr_sha=2898b82ab1ff`, `seed=42`, `SHA16SUMS=22cdbcb9fb3b981e`, phoenixNAP `PHX d3.g2.c1.xlarge` @ `USD 2.49/hr`).
 
 ---
 
@@ -43,7 +43,7 @@ Use upstream native `torch.xpu` (`torch 2.14.1+xpu`) + `triton-xpu 3.8.0` + `one
 
 ---
 
-## 3. Mandatory Disclosures (`GUARD-FOURTH-SILICON-DISCLOSURE-01..03`)
+## 3. Mandatory Disclosures
 
 1. **Unit-conversion erratum (`USD / 1M tok`):**
    In the sealed `0444` artifact `stage3_endorse2/endorse2_report.json` (kept unmodified), the raw field `usd_per_1m_tok = 3895.0052` omitted dividing by `3600` seconds/hour (`tok_per_s_per_usd` uses `USD/hr`). The correct costs are **`USD 1.0819 / 1M tok`** for `Qwen2.5-14B` (`3895.0052 / 3600 = 1.0819`) and **`USD 0.4068 / 1M tok`** for `Qwen2.5-7B`. **Do not cite `3895.0052` as a training cost.**

@@ -222,10 +222,21 @@ def _z3_proofs(z3_bin: str | None) -> tuple[list[dict[str, Any]], bool]:
     return results, saw_inconclusive
 
 
-def _audit_int64_offsets(plant_fault: str | None) -> dict[str, Any]:
-    targets = sorted((SRC_ROOT / "kernels").glob("*.py")) + [
-        SRC_ROOT / "integrations" / "muon_int8_triton.py"
+def _iter_triton_source_targets() -> list[Path]:
+    kernel_py = sorted(
+        p for p in (SRC_ROOT / "kernels").rglob("*.py") if "__pycache__" not in p.parts
+    )
+    extras = [
+        SRC_ROOT / "integrations" / "muon_int8_triton.py",
+        SRC_ROOT / "sync" / "bridges_buckets.py",
+        SRC_ROOT / "sync" / "dirty_requant_triton.py",
+        SRC_ROOT / "sync" / "signed_delta_coalesce.py",
     ]
+    return kernel_py + [p for p in extras if p.is_file()]
+
+
+def _audit_int64_offsets(plant_fault: str | None) -> dict[str, Any]:
+    targets = _iter_triton_source_targets()
     violations: list[str] = []
     for path in targets:
         text = path.read_text(encoding="utf-8")
@@ -318,9 +329,7 @@ def _scan_spv_bytes(data: bytes, label: str) -> list[str]:
 def _audit_ptx_and_numerics(
     asm_dir: Path | None, require_asm: bool, plant_fault: str | None
 ) -> dict[str, Any]:
-    targets = sorted((SRC_ROOT / "kernels").glob("*.py")) + [
-        SRC_ROOT / "integrations" / "muon_int8_triton.py"
-    ]
+    targets = _iter_triton_source_targets()
     violations: list[str] = []
     banned_src = (
         ("tl.math.exp2", re.compile(r"\btl\.math\.exp2\b")),
