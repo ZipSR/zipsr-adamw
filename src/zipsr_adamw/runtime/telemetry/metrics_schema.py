@@ -40,5 +40,6 @@ for _alias_key, _slot_key in RLVR_MONITOR_SLOT_ALIASES.items():
 def compute_canary_logit_hash(logits: torch.Tensor) -> int:
     """Return a deterministic 64-bit bit-pattern digest for reload canary logit drift checks."""
     import hashlib
-    raw = logits.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    from ...sync.safetensors_stream import tensor_raw_bytes_view
+    raw = tensor_raw_bytes_view(logits)
     return int.from_bytes(hashlib.blake2b(raw, digest_size=8, person=b"zipsr-canary").digest(), "little")

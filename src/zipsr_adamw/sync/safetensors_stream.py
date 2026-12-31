@@ -44,6 +44,15 @@ def resolve_st_dtype(
     if st_dt is None:
         raise ValueError(f"Unsupported SafeTensors dtype {dtype} for tensor {key!r}.")
     return st_dt
+def tensor_raw_bytes_view(tensor: torch.Tensor) -> memoryview:
+    """Return a zero-numpy read-only byte `memoryview` over contiguous CPU storage."""
+    cpu_t = tensor.detach().contiguous().reshape(-1).cpu()
+    nbytes = tensor_nbytes(cpu_t)
+    if nbytes == 0:
+        return memoryview(b"")
+    arr = (ctypes.c_ubyte * nbytes).from_address(int(cpu_t.data_ptr()))
+    arr._keepalive = cpu_t  # type: ignore[attr-defined]
+    return memoryview(arr).cast("B").toreadonly()
 def _feed_tensor_chunks(tensor: torch.Tensor, consumer: Callable[[memoryview], None]) -> int:
     cpu_t = tensor.detach().contiguous().cpu()
     nbytes = tensor_nbytes(cpu_t)
@@ -215,5 +224,5 @@ __all__ = [
     "atomic_stream_write", "canonical_tensor_bytes", "compute_canonical_weights_sha256",
     "guard_safetensors_path", "hash_single_tensor_stream", "pad_len",
     "read_safetensors_stream", "resolve_st_dtype", "stream_tensor_to_file",
-    "tensor_nbytes", "validate_safetensors_header", "write_safetensors_stream",
+    "tensor_nbytes", "tensor_raw_bytes_view", "validate_safetensors_header", "write_safetensors_stream",
 ]

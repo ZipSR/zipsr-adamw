@@ -346,6 +346,16 @@ def flush_odd_dim_fp32_summary(optimizer: Any) -> None:
         warnings.warn(msg, UserWarning, stacklevel=3)
     elif mode == "summary":
         logging.getLogger("zipsr_adamw").debug(msg)
+def _valid_fp32_scalar_lr(optimizer: Any, lr: float | torch.Tensor) -> bool:
+    if isinstance(lr, torch.Tensor):
+        return True
+    lr_f = float(lr)
+    if math.isfinite(lr_f) and 0.0 <= lr_f < FP32_MAX:
+        return True
+    if not getattr(optimizer, "_warned_invalid_fp32_lr", False):
+        optimizer._warned_invalid_fp32_lr = True
+        warnings.warn(f"Skipping FP32-state parameter update for invalid lr={lr_f!r}.", RuntimeWarning, stacklevel=4)
+    return False
 def enqueue_fp32_step_item(
     optimizer: Any, fp32_foreach_buckets: dict[Any, list[dict[str, Any]]],
     fp32_fallback_items: list[dict[str, Any]], p: torch.Tensor, p_local: torch.Tensor,
@@ -353,6 +363,8 @@ def enqueue_fp32_step_item(
     global_idx: int, *, lr: float | torch.Tensor, b1: float, b2: float, eps: float, wd: float,
 ) -> None:  # fmt: skip
     """Route an FP32-state parameter into `_foreach_*` buckets or fallback list."""
+    if not _valid_fp32_scalar_lr(optimizer, lr):
+        return
     use_cautious = resolve_fp32_island_cautious(optimizer, p, p_local, group)
     eff_mode = optimizer._effective_weight_mode(p_local, group)
     can_foreach = (

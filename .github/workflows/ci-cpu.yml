@@ -168,3 +168,38 @@ jobs:
           assert data.get("state_bpp_actual", 0) > 0, data
           print("quickstart_cpu OK", data["state_bpp_actual"])
           '
+
+  zero-numpy-smoke:
+    name: zero-numpy-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+      PYTHONHASHSEED: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install CPU PyTorch and package without numpy
+        run: |
+          uv venv .venv-nonp
+          uv pip install --python .venv-nonp/bin/python --index-url https://download.pytorch.org/whl/cpu "torch"
+          uv pip install --python .venv-nonp/bin/python "pytest>=8.0"
+          uv pip install --python .venv-nonp/bin/python --no-deps -e .
+
+      - name: Enforce zero-numpy byte-view regression gate
+        run: |
+          .venv-nonp/bin/python -c 'import importlib.util; assert importlib.util.find_spec("numpy") is None, "numpy must be absent"'
+          .venv-nonp/bin/pytest tests/cpu/unit/test_zero_numpy_byte_views.py -v

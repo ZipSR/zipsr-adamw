@@ -430,10 +430,11 @@ def _append_tensor_raw(
     entries: dict[str, dict[str, Any]],
     offset: int,
 ) -> int:
+    from .safetensors_stream import tensor_raw_bytes_view
     t = tensor.detach().cpu().contiguous()
     nbytes = int(t.numel() * t.element_size())
     if nbytes > 0:
-        fh.write(t.view(-1).view(torch.uint8).numpy().tobytes())
+        fh.write(tensor_raw_bytes_view(t))
     entries[key] = {
         "dtype": _ST_DTYPE_NAMES[t.dtype],
         "shape": [int(d) for d in t.shape],

@@ -102,6 +102,33 @@ jobs:
               "${VENV}/bin/zipsr-convert" --help >/dev/null
               "${VENV}/bin/zipsr-export-delta" --help >/dev/null
               "${VENV}/bin/zipsr" skill --print >/dev/null
+              "${VENV}/bin/python" -I -B - <<'PY_NONP'
+          import importlib.util
+          import pathlib
+          import tempfile
+          import torch
+          from zipsr_adamw.distributed.hsdp_resync import compute_tensor_bit_hash_u64
+          from zipsr_adamw.runtime.telemetry.metrics_schema import compute_canary_logit_hash
+          from zipsr_adamw.sync.checkpoint_io import _append_tensor_raw
+          from zipsr_adamw.sync.dirty_requant_layouts import run_layout_index_probe
+          from zipsr_adamw.sync.safetensors_stream import write_safetensors_stream
+
+          assert importlib.util.find_spec("numpy") is None, "numpy must not be installed in clean smoke venv"
+          for t in (torch.tensor(1.5, dtype=torch.float32), torch.empty(0, dtype=torch.float32), torch.ones(4, dtype=torch.bfloat16)):
+              assert isinstance(compute_tensor_bit_hash_u64(t), int)
+          assert isinstance(compute_canary_logit_hash(torch.tensor([1.0, 2.0], dtype=torch.bfloat16)), int)
+          with tempfile.TemporaryDirectory() as td:
+              out = pathlib.Path(td) / "smoke.safetensors"
+              write_safetensors_stream(out, ["w"], {"w": torch.ones(2, 2, dtype=torch.bfloat16)})
+              assert out.stat().st_size > 0
+              raw_out = pathlib.Path(td) / "raw.bin"
+              entries = {}
+              with raw_out.open("wb") as fh:
+                  assert _append_tensor_raw(fh, "w", torch.ones(4, dtype=torch.float32), entries, 0) == 16
+          pr = run_layout_index_probe((16, 4), "row_major", lambda x: x)
+          assert pr.ok, pr
+          print("ZERO_NUMPY_SMOKE_OK")
+          PY_NONP
             )
           done
 

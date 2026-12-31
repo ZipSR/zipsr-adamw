@@ -39,7 +39,11 @@ from .dispatch import (
     should_use_emb_rowv,
     try_launch_triton_single,
 )
-from .mt_dispatch.mt_flush import enqueue_mt_if_eligible, flush_mt_buckets
+from .mt_dispatch.mt_flush import (
+    enqueue_mt_if_eligible,
+    flush_mt_buckets,
+    resolve_param_elem_offset,
+)
 from .triton_v3 import (
     TRITON_ZIPSR_AVAILABLE,
     _is_compiling,
@@ -177,8 +181,9 @@ def _run_validated_one_param(
         "eff_mode": opt._effective_weight_mode(p_local, group),
         "use_cautious": opt._should_apply_cautious(p, group), "lr_scale": lr_scale,
     }
-    offs = group.get("param_elem_offsets")
-    g_off = int(offs[p_idx]) if (offs is not None and p_idx < len(offs)) else 0
+    g_off = resolve_param_elem_offset(
+        group, p_idx, p_local, block_size=opt.block_size, capturable=capturable
+    )
     _dispatch_quant_step(opt, p, p_local, g_local, st, group, global_p_idx, ep_kw, global_elem_offset=g_off)
 
 

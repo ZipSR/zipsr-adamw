@@ -51,7 +51,7 @@ optimizer = build_zipsr_adamw(model, profile="llm_pretrain", lr=3e-4, weight_dec
 Common one-liners (all verified against [`docs/PUBLIC_ABI.json`](docs/PUBLIC_ABI.json)):
 
 - **Consumer-GPU Full-FT (`16 GiB`):** `bundle = enable_fast_full_ft(model, vram_budget_gb=16.0, lr=1e-5)`
-- **Streaming `ZipSR-Muon + ASM`:** `opt = ZipSRMuon(model, lr=0.02); opt.configure_asm("asm_const", theta_peak=0.006)`
+- **Streaming `ZipSR-Muon + ASM`:** `opt = ZipSRMuon(model, muon_lr=0.02); opt.configure_asm("asm_const", theta_peak=0.006)`
 - **Modality Profiles:** `llm_pretrain`, `llm_sft`, `vla_continuous`, `rlvr_colocated`, `moe_sparse` (plus typed `PrecisionConfig`, `KernelConfig`, `MoEConfig`; legacy kwargs remain supported until `v0.4`, PRNG default stays `philox_rounds=7`).
 - **Platform Note:** On AMD ROCm, keep the `pytorch-triton-rocm` wheel bundled with PyTorch. On Intel XPU (`torch>=2.10+xpu`, native `triton-xpu 3.8.0` — `IPEX` is archived after `2.8`), install `python3.10-dev` (avoids silent eager fallback, **`197.9×`** slower) and driver-matched `intel-ocloc` (`25.18.33578.95`), set `oneCCL` (`CCL_ZE_IPC_EXCHANGE=drmfd`), and pass `muon_momentum_mode="int8_block128"`, `muon_weight_mode="bf16_sr"` for fused Muon kernels; see [`docs/intel_xpu.md`](docs/intel_xpu.md).
 - **Blackwell `Split-MXFP8` Dispatch:** Strict three-way capability split — `cc[0] == 10` (`sm_100`/`sm_103`: `tcgen05` / `TMEM` + SM10x MXFP8 grouped GEMM), `cc[0] == 12` (`sm_120`, e.g. RTX 5090 / RTX 6000D: dense `mma.sync` / `cuBLASLt VEC32_UE8M0` only, explicitly rejecting `tcgen05` and SM100-only `torchao` MXFP8 grouped GEMM), and `cc[0] < 10` (fail-closed); never gate SM10x-only kernels on `major >= 10`.

@@ -4,7 +4,11 @@ from __future__ import annotations
 import math
 from typing import Any
 import torch
-from ...core.primitives import to_signed_i64, unwrap_local
+from ...core.primitives import (
+    to_signed_i64,
+    unwrap_local,
+    validate_fsdp2_global_offset_layout,
+)
 from ...core.runtime_hooks import (
     active_monitor_step,
     record_optimizer_step_stats,
@@ -21,6 +25,27 @@ from ..dispatch_mt import (
     _mt_shared,
     _try_dispatch_plugin_mt,
 )
+
+def resolve_param_elem_offset(
+    group: dict[str, Any],
+    local_idx: int,
+    p_local: torch.Tensor,
+    *,
+    block_size: int,
+    capturable: bool,
+) -> int:
+    """Read and validate per-parameter FSDP2 global element offset (rejects negative/unaligned/capturable)."""
+    offs = group.get("param_elem_offsets")
+    if offs is None or local_idx >= len(offs):
+        return 0
+    g_off = int(offs[local_idx])
+    if g_off == 0:
+        return 0
+    if capturable:
+        raise ValueError("capturable=True does not support non-zero param_elem_offsets.")
+    validate_fsdp2_global_offset_layout(p_local, g_off, block_size=block_size)
+    return g_off
+
 
 def flush_mt_buckets(
     optimizer: Any,
@@ -88,6 +113,9 @@ def flush_mt_buckets(
                     first["lr_f"],
                     {"step_counter": first["step_next"], "is_first_step": first["is_first"]},
                 )
+            elem_off = int(first.get("elem_offset", 0))
+            if is_cap and elem_off != 0:
+                raise ValueError("capturable=True does not support non-zero param_elem_offsets.")
             launch_single_fn(
                 first["p_local"],
                 first["g_local"],
@@ -112,6 +140,7 @@ def flush_mt_buckets(
                 m_codebook=m_cb,
                 maxnreg=optimizer.triton_maxnreg,
                 waves_per_eu=optimizer.triton_waves_per_eu,
+                global_elem_offset=elem_off,
                 **kkw,
                 **cap_kw,
                 **mon_kw,
@@ -273,6 +302,9 @@ def enqueue_mt_if_eligible(
             None,
         )
     m_q, m_scale, v_q, v_scale = extract_q_state(st, optimizer.state_format)
+    g_off = resolve_param_elem_offset(
+        group, local_idx, p_local, block_size=optimizer.block_size, capturable=capturable
+    )
     base_seed = optimizer._derive_seed(p, group, local_idx, global_idx, 0)
     mkey = (
         str(p_local.device),
@@ -320,6 +352,7 @@ def enqueue_mt_if_eligible(
             "step_next": step_next,
             "group_key": id(group),
             "global_idx": int(global_idx),
+            "elem_offset": g_off,
         }
     )
     return True
