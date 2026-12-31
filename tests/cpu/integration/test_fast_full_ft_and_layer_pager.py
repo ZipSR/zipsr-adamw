@@ -729,3 +729,41 @@ def test_layer_pager_hf_gradient_checkpointing_layer_reentrant() -> None:
     finally:
         bundle.detach()
 
+
+def test_sft_low_forget_resident_defaults_4bit_vs_budgeted_rowv() -> None:
+    class _BigVocabTiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(32768, 8)
+            self.layers = nn.ModuleList([nn.Linear(8, 8, bias=False)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.layers[0](self.embed_tokens(x))
+
+    m_res = _BigVocabTiny().to(torch.bfloat16)
+    b_res = enable_fast_full_ft(m_res, preset="sft_low_forget", use_liger=False, pin_memory=False)
+    try:
+        assert getattr(b_res.optimizer, "emb_state_mode", None) == "4bit"
+        emb_modes = {
+            pg.get("emb_state_mode")
+            for pg in b_res.optimizer.param_groups
+            if pg.get("is_embedding") or pg.get("zipsr_emb")
+        }
+        assert emb_modes == {"4bit"}
+    finally:
+        b_res.detach()
+
+    m_bud = _BigVocabTiny().to(torch.bfloat16)
+    b_bud = enable_fast_full_ft(m_bud, preset="sft_low_forget", vram_budget_gb=16.0, use_liger=False, pin_memory=False)
+    try:
+        assert getattr(b_bud.optimizer, "emb_state_mode", None) == "row_v_int8_m"
+    finally:
+        b_bud.detach()
+
+    m_rlvr = _BigVocabTiny().to(torch.bfloat16)
+    b_rlvr = enable_fast_full_ft(m_rlvr, preset="llm_rlvr", use_liger=False, pin_memory=False)
+    try:
+        assert getattr(b_rlvr.optimizer, "emb_state_mode", None) == "row_v_int8_m"
+    finally:
+        b_rlvr.detach()
+

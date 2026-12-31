@@ -164,7 +164,7 @@ PRESET_CONFIGS: dict[str, dict[str, Any]] = {
         "mode": "bf16_int8_kahan",
         "use_cautious": False,
         "cautious_2d_only": True,
-        "emb_state_mode": "row_v_int8_m",
+        "emb_state_mode": "4bit",
         "weight_decay": 0.0,
         "lr": 1e-5,
         "conv_fp32_max_numel": 65536,
@@ -572,7 +572,11 @@ def enable_fast_full_ft(
     auto_emb_rowv: bool = True, auto_chunked_ce: bool = True,
     nonfinite_guard: Literal["off", "per_tensor", "zdr2_rollback"] = "per_tensor", **kwargs: Any,
 ) -> FastFullFTBundle:
-    """Configure a model for masterless fast full-parameter fine-tuning."""
+    """Configure a model for masterless fast full-parameter fine-tuning.
+
+    When ``use_liger=False`` and VRAM is abundant, pass ``auto_chunked_ce=False`` to
+    avoid pure-PyTorch ``chunked_ce`` step-time overhead (Colab A100 Job #3b finding).
+    """
     if lm_head_backend not in _VALID_LM_HEAD_BACKENDS or nonfinite_guard not in ("off", "per_tensor", "zdr2_rollback"):
         raise ValueError(f"Invalid lm_head_backend={lm_head_backend!r} or nonfinite_guard={nonfinite_guard!r}.")
     if anchor_decay is not None and float(anchor_decay) < 0.0:
@@ -585,7 +589,15 @@ def enable_fast_full_ft(
     if eff_budget_gb is not None and eff_budget_gb <= 16.0:
         eff_kw.setdefault("use_transient_fp32_grad", False)
     n_trunk, n_emb, has_large_v = _model_param_split_counts(model)
-    if auto_emb_rowv and has_large_v and "emb_state_mode" not in eff_kw:
+    if (
+        auto_emb_rowv
+        and has_large_v
+        and "emb_state_mode" not in eff_kw
+        and (
+            eff_budget_gb is not None
+            or PRESET_CONFIGS[resolve_domain_preset(preset)].get("emb_state_mode") == "row_v_int8_m"
+        )
+    ):
         eff_kw["emb_state_mode"] = "row_v_int8_m"
     eff_gc, eff_offload, eff_sib = bool(gradient_checkpointing), bool(activation_offload), bool(step_in_backward)
     mem_plan, res_cnt, eff_gc, eff_offload, eff_sib = _consume_auto_plan(model, preset, eff_kw, eff_budget_gb, eff_gc, eff_offload, eff_sib)

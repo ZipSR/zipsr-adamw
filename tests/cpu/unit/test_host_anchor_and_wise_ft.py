@@ -28,7 +28,7 @@ def test_sft_low_forget_preset_and_anchor_zero_vram() -> None:
     cfg = PRESET_CONFIGS["sft_low_forget"]
     assert cfg["mode"] == "bf16_int8_kahan"
     assert cfg["use_cautious"] is False
-    assert cfg["emb_state_mode"] == "row_v_int8_m"
+    assert cfg["emb_state_mode"] == "4bit"
     assert cfg["weight_decay"] == 0.0
     assert cfg["lr"] == pytest.approx(1e-5)
     assert cfg["anchor_config"]["anchor_decay"] == pytest.approx(0.01)
