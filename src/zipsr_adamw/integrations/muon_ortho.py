@@ -13,9 +13,10 @@ import torch.distributed as dist
 
 from ..runtime.memory_bounds import resolve_max_ortho_bucket_bytes
 from .muon_ortho_tight import (
-    pe_loop_tight_gram0,
+    pe_loop_reuse_gram0,
     resolve_polar_express_coeffs_strict,
     schatten4_prenorm_and_gram0,
+    streaming_frobenius_norm,
     validate_ortho_steps_contract,
 )
 # Strict two-enum Polar Express coefficients (arXiv:2505.16932v5).
@@ -53,7 +54,24 @@ POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
 }
 _NS5_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
 DEFAULT_MAX_BUCKET_BYTES: int | Literal["auto"] = "auto"
-DEFAULT_MAX_BUCKET_BATCH: int = 16
+DEFAULT_MAX_BUCKET_BATCH: int = 64
+def probe_groups_free_vram_bytes(groups: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> int | None:
+    """Best-effort live free VRAM query via `mem_get_info` (`cuda`/`xpu`); `None` on CPU."""
+    for grp in groups:
+        for p in grp.get("params", ()) if isinstance(grp, dict) else ():
+            dev = getattr(p, "device", None)
+            if dev is None or dev.type not in ("cuda", "xpu"):
+                continue
+            mod = getattr(torch, "xpu" if dev.type == "xpu" else "cuda", None)
+            info_fn = getattr(mod, "mem_get_info", None)
+            if not callable(info_fn):
+                continue
+            try:
+                free_b = info_fn(dev)[0]
+                return int(free_b)
+            except Exception:
+                continue
+    return None
 def validate_ortho_dtype(work_dtype: torch.dtype | str) -> torch.dtype:
     """Resolve and enforce BF16/FP32-only Polar Express work dtype (hard-forbid FP16)."""
     if isinstance(work_dtype, str):
@@ -91,13 +109,9 @@ def _get_coeffs(
         return resolve_polar_express_coeffs_strict(variant, n, POLAR_EXPRESS_COEFFS)
     return (_NS5_COEFFS,) * n
 def _pe_loop(
-    x: torch.Tensor, coeffs: tuple[tuple[float, float, float], ...], w_dt: torch.dtype
+    x: torch.Tensor, coeffs: tuple[tuple[float, float, float], ...], w_dt: torch.dtype, *, syrk_mode: str | None = None
 ) -> torch.Tensor:
-    for ak, bk, ck in coeffs:
-        gram = torch.bmm(x, x.transpose(1, 2))
-        b_mat = (bk * gram.to(torch.float32) + ck * torch.bmm(gram, gram).to(torch.float32)).to(dtype=w_dt)  # fmt: skip
-        x = (ak * x.to(torch.float32) + torch.bmm(b_mat, x).to(torch.float32)).to(dtype=w_dt)
-    return x
+    return pe_loop_reuse_gram0(x, None, coeffs, w_dt, syrk_mode=syrk_mode)
 _AURORA_ZERO_EPS: float = 1e-8
 _AURORA_DAMP_MAX: float = 4.0
 def _aurora_diag_stage2_f32(x_mid_f32: torch.Tensor, active_mask: torch.Tensor, *, tall: bool) -> torch.Tensor:
@@ -116,6 +130,26 @@ def _aurora_diag_step1_f32(m32: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     r0 = torch.sqrt(m32.square().sum(dim=-1, keepdim=True))
     active_mask = r0 > _AURORA_ZERO_EPS
     return m32 * torch.where(active_mask, 1.0 / torch.clamp(r0, min=_AURORA_ZERO_EPS), 0.0), active_mask
+def _run_pe_reuse_core(
+    x_view: torch.Tensor, w_dt: torch.dtype, coeffs: tuple[tuple[float, float, float], ...], *,
+    ortho_method: str, active_mask: torch.Tensor | None, tall: bool,
+    use_frob: bool, eps: float, in_place_input: bool,
+) -> torch.Tensor:
+    g_shape = (int(x_view.shape[0]), int(x_view.shape[1]), int(x_view.shape[1]))
+    buf_x = x_view if (in_place_input and active_mask is None and not tall and x_view.dtype == w_dt and x_view.is_contiguous()) else torch.empty(x_view.shape, dtype=w_dt, device=x_view.device)
+    buf_g = torch.empty(g_shape, dtype=w_dt, device=x_view.device)
+    if use_frob:
+        inv_frob = (1.0 / (streaming_frobenius_norm(x_view) + float(eps))).to(dtype=w_dt)
+        buf_x.copy_(x_view)
+        x0, gram0 = buf_x.mul_(inv_frob), None
+    else:
+        x0, gram0 = schatten4_prenorm_and_gram0(x_view, w_dt, is_pe=(ortho_method == "polar_express"), buf_x=buf_x, buf_g=buf_g)
+    if active_mask is not None and len(coeffs) > 1:
+        # [BG-STA-STAGE2-OPNORM]: NO second Frobenius norm before coeffs[s1:].
+        s1 = min(2, max(1, len(coeffs) - 1))
+        mid = _aurora_diag_stage2_f32(pe_loop_reuse_gram0(x0, gram0, coeffs[:s1], w_dt, buf_g=buf_g).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt)
+        return pe_loop_reuse_gram0(mid, None, coeffs[s1:], w_dt, buf_g=buf_g)
+    return pe_loop_reuse_gram0(x0, gram0, coeffs, w_dt, buf_g=buf_g)
 def batched_polar_express_3d(
     mats: torch.Tensor,
     *,
@@ -126,6 +160,7 @@ def batched_polar_express_3d(
     ortho_precond: str = "none",
     norm_mode: str | None = None,
     eps: float = 1e-7,
+    in_place_input: bool = False,
 ) -> torch.Tensor:
     """3D batched Polar Express or NS-5 orthogonalization over `[B, R, C]` via `torch.bmm`."""
     if mats.ndim != 3 or mats.dtype == torch.float16:
@@ -134,27 +169,13 @@ def batched_polar_express_3d(
         raise ValueError(f"Unsupported ortho_precond={ortho_precond!r}; expected 'none' or 'aurora_diag'.")
     if norm_mode not in (None, "frobenius", "schatten4"):
         raise ValueError(f"Unsupported norm_mode={norm_mode!r}; expected None, 'frobenius', or 'schatten4'.")
-    w_dt, coeffs = validate_ortho_dtype(work_dtype), _get_coeffs(ortho_method, variant, steps)
-    m32, active_mask = (
-        _aurora_diag_step1_f32(mats.to(dtype=torch.float32))
-        if ortho_precond == "aurora_diag"
-        else (mats.to(dtype=torch.float32), None)
-    )
+    x_in, active_mask = _aurora_diag_step1_f32(mats.to(dtype=torch.float32)) if ortho_precond == "aurora_diag" else (mats, None)
     tall = int(mats.shape[1]) > int(mats.shape[2])
-    x32 = m32.transpose(1, 2) if tall else m32
-    if (norm_mode or ("schatten4" if ortho_method == "polar_express" else "frobenius")) == "frobenius":
-        x0 = (x32 / (x32.norm(dim=(-2, -1), keepdim=True) + float(eps))).to(dtype=w_dt)
-        if active_mask is not None and len(coeffs) > 1:
-            x = _pe_loop(_aurora_diag_stage2_f32(_pe_loop(x0, coeffs[: min(2, max(1, len(coeffs) - 1))], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[min(2, max(1, len(coeffs) - 1)) :], w_dt)
-        else:
-            x = _pe_loop(x0, coeffs, w_dt)
-    else:
-        x0, gram0 = schatten4_prenorm_and_gram0(x32, w_dt, is_pe=(ortho_method == "polar_express"))
-        if active_mask is not None and len(coeffs) > 1:
-            # [BG-STA-STAGE2-OPNORM]: NO second Frobenius norm before coeffs[s1:].
-            x = _pe_loop(_aurora_diag_stage2_f32(pe_loop_tight_gram0(x0, gram0, coeffs[: min(2, max(1, len(coeffs) - 1))], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[min(2, max(1, len(coeffs) - 1)) :], w_dt)
-        else:
-            x = pe_loop_tight_gram0(x0, gram0, coeffs, w_dt)
+    use_frob = (norm_mode or ("schatten4" if ortho_method == "polar_express" else "frobenius")) == "frobenius"
+    x = _run_pe_reuse_core(
+        x_in.transpose(1, 2) if tall else x_in, validate_ortho_dtype(work_dtype), _get_coeffs(ortho_method, variant, steps),
+        ortho_method=ortho_method, active_mask=active_mask, tall=tall, use_frob=use_frob, eps=eps, in_place_input=in_place_input,
+    )
     return (x.transpose(1, 2) if tall else x).to(dtype=mats.dtype).contiguous()
 def polar_express_2d(
     mat: torch.Tensor,
@@ -198,12 +219,13 @@ def build_ortho_buckets(
     work_dtype: torch.dtype,
     max_bucket_bytes: int | Literal["auto"] = DEFAULT_MAX_BUCKET_BYTES,
     max_batch: int = DEFAULT_MAX_BUCKET_BATCH,
+    free_vram_bytes: int | float | None = None,
 ) -> list[list[OrthoBucketItem]]:
     """Deterministically group tensors by global shape `(g_rows, g_cols, dtype, device, placement)`.
     Never keys on local shard shape, preventing FSDP2 non-divisible `Shard(0)` deadlocks.
     """
     eff_max_batch = max(1, min(int(max_batch), DEFAULT_MAX_BUCKET_BATCH))
-    eff_lim = resolve_max_ortho_bucket_bytes(max_bucket_bytes)
+    eff_lim = resolve_max_ortho_bucket_bytes(max_bucket_bytes, free_vram_bytes=free_vram_bytes)
     grouped: dict[tuple[Any, ...], list[OrthoBucketItem]] = defaultdict(list)
     for p, upd_local in items:
         bkey = (
@@ -231,14 +253,29 @@ def _chunk_grouped_buckets(grouped: dict[tuple[Any, ...], list[Any]], elem_bytes
 def build_ortho_spec_buckets(
     specs: list[tuple[Any, ...]], *, ortho_method: str, variant: str,
     work_dtype: torch.dtype, max_bucket_bytes: int | Literal["auto"] = DEFAULT_MAX_BUCKET_BYTES,
-    max_batch: int = DEFAULT_MAX_BUCKET_BATCH,
+    max_batch: int = DEFAULT_MAX_BUCKET_BATCH, free_vram_bytes: int | float | None = None,
 ) -> list[list[tuple[Any, ...]]]:
     """Group zero-allocation active param specs into streaming global-shape ortho buckets."""
     grouped: dict[tuple[Any, ...], list[tuple[Any, ...]]] = defaultdict(list)
     for spec in specs:
         grouped[_spec_bucket_key(spec, work_dtype, ortho_method, variant)].append(spec)
-    return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, resolve_max_ortho_bucket_bytes(max_bucket_bytes), max_batch)
-def prepare_muon_bucket_entry(opt: Any, spec: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    eff_lim = resolve_max_ortho_bucket_bytes(max_bucket_bytes, free_vram_bytes=free_vram_bytes)
+    return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, eff_lim, max_batch)
+def alloc_chunk_prepare_buf(opt: Any, chunk: list[tuple[Any, ...]]) -> torch.Tensor | None:
+    """Preallocate contiguous `[N, R, C]` BF16 `buf_x` for unsharded `int8_block128` PE chunks."""
+    if not chunk or opt.ortho_method != "polar_express" or opt.muon_momentum_mode != "int8_block128":
+        return None
+    if opt.ortho_work_dtype != torch.bfloat16 or opt.muon_adjust_lr_mode == "rms_matched":
+        return None
+    p0 = chunk[0][3]
+    if any(hasattr(sp[2], "device_mesh") and hasattr(sp[2], "placements") and any(type(pl).__name__ == "Shard" for pl in sp[2].placements) for sp in chunk):
+        return None
+    if any(sp[3].shape != p0.shape or sp[3].device != p0.device for sp in chunk):
+        return None
+    return torch.empty((len(chunk), int(p0.shape[0]), int(p0.shape[1])), dtype=torch.bfloat16, device=p0.device)
+def prepare_muon_bucket_entry(
+    opt: Any, spec: tuple[Any, ...], *, out_buf: torch.Tensor | None = None
+) -> tuple[Any, ...] | None:
     """Prepare one active parameter's BF16 update buffer; release `.grad` only if opted in."""
     from ..core.grad_source import resolve_param_grad
     from ..core.primitives import unwrap_local
@@ -246,8 +283,10 @@ def prepare_muon_bucket_entry(opt: Any, spec: tuple[Any, ...]) -> tuple[Any, ...
     grad = resolve_param_grad(p, use_main_grad=opt.use_main_grad)
     if grad is None:
         return None
-    fn = opt._prepare_int8_momentum if opt.muon_momentum_mode == "int8_block128" else opt._prepare_fp32_momentum
-    upd_in, step_num = fn(p, unwrap_local(grad.detach()), spec[6], spec[7])
+    if opt.muon_momentum_mode == "int8_block128":
+        upd_in, step_num = opt._prepare_int8_momentum(p, unwrap_local(grad.detach()), spec[6], spec[7], out_buf=out_buf)
+    else:
+        upd_in, step_num = opt._prepare_fp32_momentum(p, unwrap_local(grad.detach()), spec[6], spec[7])
     del grad
     if opt.free_grad_in_step and not opt.use_main_grad:
         p.grad = None
@@ -368,12 +407,24 @@ def ortho_batch_polar_express(
     ortho_precond: str = "none",
     rms_out: dict[int, float] | None = None,
     rms_tensor_out: dict[int, torch.Tensor] | None = None,
+    prestacked_x: torch.Tensor | None = None,
+    free_vram_bytes: int | float | None = None,
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
     """Run global-shape bucketed 3D Polar Express across plain and sharded DTensor params."""
     out: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+    if prestacked_x is not None and len(pair_items) == int(prestacked_x.shape[0]):
+        batched = batched_polar_express_3d(
+            prestacked_x, ortho_method="polar_express", variant=variant,
+            steps=steps, work_dtype=work_dtype, ortho_precond=ortho_precond, in_place_input=True,
+        )
+        for (param, _upd), o_mat in zip(pair_items, batched.unbind(0), strict=True):
+            _record_rms(param, o_mat, rms_out, rms_tensor_out)
+            out[id(param)] = (o_mat.contiguous(), None)
+        return out
     for chunk in build_ortho_buckets(
         pair_items, ortho_method="polar_express", variant=variant, steps=steps,
         work_dtype=work_dtype, max_bucket_bytes=max_bucket_bytes, max_batch=max_batch,
+        free_vram_bytes=free_vram_bytes,
     ):  # fmt: skip
         sharded = any(
             hasattr(it.param, "device_mesh") and hasattr(it.param, "placements")

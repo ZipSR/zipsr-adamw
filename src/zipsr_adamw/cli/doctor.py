@@ -335,11 +335,38 @@ def _check_xpu_runtime_toolchain(
             "XPU Triton runtime toolchain PASS (Python.h, C compiler, ocloc 25.18).",
             "Native Triton-XPU compilation prerequisites are satisfied.",
         )]
-    return info, [_finding(
+    gen_native = os.environ.get("TRITON_XPU_GEN_NATIVE_CODE", "").strip() == "1"
+    out: list[dict[str, str]] = []
+    if not info.get("python_h_ok"):
+        out.append(_finding(
+            "XPU_PYTHON_H_MISSING", "warn",
+            "Python.h header missing; triton-xpu silently falls back to eager (197.9x slowdown risk).",
+            "Install python3.10-dev (or matching python3-dev).",
+        ))
+    if not info.get("c_compiler_ok"):
+        out.append(_finding(
+            "XPU_CC_MISSING", "warn",
+            "C compiler (cc/gcc) missing; Triton-XPU cannot compile launcher stubs.",
+            "Install build-essential or set CC to a valid host C compiler.",
+        ))
+    if not info.get("ocloc_ok"):
+        out.append(_finding(
+            "XPU_OCLOC_MISSING", "fail" if gen_native else "warn",
+            "intel-ocloc (25.18 series) missing or driver-mismatched.",
+            "Install driver-matched intel-ocloc 25.18 series for .zebin native codegen.",
+        ))
+    if info.get("driver_init_checked") and not info.get("driver_init_ok"):
+        out.append(_finding(
+            "XPU_TRITON_DRIVER_INIT_FAIL", "warn",
+            f"Triton-XPU driver initialization failed ({info.get('driver_init_error') or 'unavailable'}).",
+            "Verify Level-Zero runtime, oneAPI libraries, and triton-xpu >= 3.9.1.",
+        ))
+    out.append(_finding(
         "XPU_TRITON_MISSING_TOOLCHAIN", "warn",
         f"Missing XPU Triton toolchain items: {', '.join(info['missing'])}; missing Python.h causes silent eager fallback (197.9x slowdown risk).",
-        "Install python3.10-dev, cc/gcc, and driver-matched intel-ocloc (25.18 series); set ZIPSR_XPU_TRITON_STRICT=1 to fail fast.",
-    )]
+        "Install python3.10-dev, cc/gcc, and driver-matched intel-ocloc (25.18 series); set ZIPSR_XPU_TRITON_STRICT=1 or ZIPSR_TRITON_FAIL_FAST=1 to fail fast.",
+    ))
+    return info, out
 
 
 def _build_doctor_report(

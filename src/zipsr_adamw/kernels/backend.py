@@ -12,7 +12,7 @@ import warnings
 from dataclasses import replace
 from typing import Any, NamedTuple
 import torch
-from ..core.primitives import is_xla_device, is_xpu_available, unwrap_local
+from ..core.primitives import get_xpu_triton_probe_error, is_xla_device, is_xpu_available, unwrap_local
 from ..quant import DYN_SIGNED_LEVELS_TUPLE as DYN_SIGNED_LEVELS_TUPLE
 from ..quant import DYN_SIGNED_MIDS_TUPLE as DYN_SIGNED_MIDS_TUPLE
 from ..quant import FP32_MAX
@@ -28,10 +28,10 @@ from ..quant import quantize_m_sr_codes as quantize_m_sr_codes
 from ..quant import validate_m_codebook as validate_m_codebook
 from ..quant import validate_m_codebook_meta as validate_m_codebook_meta
 from .backend_profile import (
-    BackendProfile, _ALLOWED_GRAD_DTYPES as _ALLOWED_GRAD_DTYPES, _ALLOWED_PARAM_DTYPES as _ALLOWED_PARAM_DTYPES,
+    BackendProfile, PVC_TUNING_ARMS as PVC_TUNING_ARMS, _ALLOWED_GRAD_DTYPES as _ALLOWED_GRAD_DTYPES, _ALLOWED_PARAM_DTYPES as _ALLOWED_PARAM_DTYPES,
     _L1_TABLE_CACHE as _L1_TABLE_CACHE, _detect_hip_family, _is_compiling as _is_compiling,
     _parse_positive_int_env as _parse_positive_int_env, _read_triton_env, _validate_tile_rows as _validate_tile_rows,
-    build_zipsr_v3_l1_tables, extract_and_validate_4bit_state as extract_and_validate_4bit_state,
+    _validate_xpu_grf_mode, build_zipsr_v3_l1_tables, extract_and_validate_4bit_state as extract_and_validate_4bit_state,
     is_triton_pdl_safe, normalize_cautious_max_scale as normalize_cautious_max_scale,
     resolve_effective_tile_rows as resolve_effective_tile_rows, scan_zebin_spills, supports_cvt_rs_bf16x2 as supports_cvt_rs_bf16x2,
     validate_triton_kernel_dtypes as validate_triton_kernel_dtypes, warn_triton_dtype_fallback_once as warn_triton_dtype_fallback_once,
@@ -60,7 +60,7 @@ except ImportError:
 DEFAULT_BLOCKS_PER_PROGRAM: int = 8
 _WARNED_MAXNREG_DEVICES: set[str] = set()
 _BACKEND_PROFILE_CACHE: dict[
-    tuple[str, int | None, str | None, int | None, int | None, int | None, int | None, str | None],
+    tuple[str, int | None, str | None, int | None, int | None, int | None, int | None, str | None, str | None],
     BackendProfile,
 ] = {}
 def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
@@ -87,11 +87,12 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
     eff_idx = torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else (torch.xpu.current_device() if (dev.type == "xpu" and dev.index is None and is_xpu_available()) else dev.index)  # fmt: skip
     env = _read_triton_env(dev, hip_ver)
-    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, env[0], env[1], env[2], env[3], os.environ.get("ZIPSR_DISABLE_TRITON_PDL"))  # fmt: skip
+    grf_env = _validate_xpu_grf_mode(os.environ.get("ZIPSR_XPU_GRF_MODE"))
+    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, env[0], env[1], env[2], env[3], os.environ.get("ZIPSR_DISABLE_TRITON_PDL"), grf_env)  # fmt: skip
     if (cached := _BACKEND_PROFILE_CACHE.get(key)) is not None:
         return cached
     if dev.type == "xpu":
-        prof = BackendProfile("xpu", 4, 1, 4, 4, True, ".ca", -1, None, False)
+        prof = BackendProfile("xpu", 4, 1, 4, 4, True, ".ca", -1, None, False, grf_mode=grf_env)
     elif dev.type == "cuda" and hip_ver is not None:
         fam = _detect_hip_family(dev)
         prof = BackendProfile(fam, 2 if fam in ("cdna4", "cdna2") else 1, 1, 8 if fam == "rdna34" else 4, 4, True, ".ca", -1, 2, False)  # fmt: skip
@@ -99,8 +100,8 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         prof = _resolve_cuda_profile(dev)
     else:
         prof = BackendProfile("cpu", 1, 1, 4, 4, False, "", -1, None, False)
-    if any(x is not None for x in env):
-        prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3])  # fmt: skip
+    if any(x is not None for x in env) or (dev.type == "xpu" and grf_env is not None):
+        prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3], grf_mode=grf_env if dev.type == "xpu" else prof.grf_mode)  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
 def validate_dirty_bitmap(
@@ -179,79 +180,94 @@ def triton_launch_kwargs(
     available: bool | None = None,
     launch_pdl: bool = False,
     has_gdc_pair: bool = False,
+    grf_mode: str | None = None,
+    debug: bool = False,
 ) -> dict[str, Any]:
     """Build backend-safe Triton kernel launch kwargs (`CUDA`, `ROCm`, `XPU`)."""
-    dev = torch.device(device)
-    hip_ver = getattr(torch.version, "hip", None)
+    if debug:
+        raise ValueError("debug=True is forbidden by formal Triton guards.")
+    dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
     is_hip = dev.type == "cuda" and hip_ver is not None
     profile = resolve_backend_profile(dev)
-    eff_warps = profile.num_warps if num_warps is None else max(1, int(num_warps))
-    eff_stages = profile.num_stages if num_stages is None else max(1, int(num_stages))
     kwargs: dict[str, Any] = {
-        "num_warps": eff_warps,
-        "num_stages": eff_stages,
+        "num_warps": profile.num_warps if num_warps is None else max(1, int(num_warps)),
+        "num_stages": profile.num_stages if num_stages is None else max(1, int(num_stages)),
     }
     if is_hip:
         eff_wpe = profile.waves_per_eu if waves_per_eu is None else int(waves_per_eu)
-        if (
-            eff_wpe is not None
-            and eff_wpe > 0
-            and _supports_hip_launch_kwarg(kernel_fn, "waves_per_eu", available=available)
-        ):
+        if eff_wpe is not None and eff_wpe > 0 and _supports_hip_launch_kwarg(kernel_fn, "waves_per_eu", available=available):
             kwargs["waves_per_eu"] = eff_wpe
-    if maxnreg is not None:
-        if int(maxnreg) <= 0:
-            pass
-        elif profile.allow_maxnreg and _supports_maxnreg(kernel_fn, available=available):
+    if maxnreg is not None and int(maxnreg) > 0:
+        if profile.allow_maxnreg and _supports_maxnreg(kernel_fn, available=available):
             kwargs["maxnreg"] = int(maxnreg)
         else:
-            reason = (
-                f"HIP/ROCm ({hip_ver})"
-                if is_hip
-                else f"device={dev.type!r} / unsupported Triton signature"
-            )
-            tag = f"{dev.type}:{hip_ver}"
-            if tag not in _WARNED_MAXNREG_DEVICES:
-                _WARNED_MAXNREG_DEVICES.add(tag)
-                warnings.warn(
-                    f"Ignoring triton_maxnreg={maxnreg} on {reason}; proceeding without maxnreg.",
-                    UserWarning,
-                    stacklevel=2,
-                )
+            _warn_ignored_maxnreg(dev, hip_ver, is_hip, maxnreg)
+    _apply_backend_opt_kwargs(kwargs, dev, is_hip, int(kwargs["num_stages"]), launch_pdl, has_gdc_pair, grf_mode, profile.grf_mode, available)
+    return kwargs
+def _warn_ignored_maxnreg(dev: torch.device, hip_ver: Any, is_hip: bool, maxnreg: int) -> None:
+    tag = f"{dev.type}:{hip_ver}"
+    if tag not in _WARNED_MAXNREG_DEVICES:
+        _WARNED_MAXNREG_DEVICES.add(tag)
+        reason = f"HIP/ROCm ({hip_ver})" if is_hip else f"device={dev.type!r} / unsupported Triton signature"
+        warnings.warn(f"Ignoring triton_maxnreg={maxnreg} on {reason}; proceeding without maxnreg.", UserWarning, stacklevel=3)
+def _apply_backend_opt_kwargs(
+    kwargs: dict[str, Any], dev: torch.device, is_hip: bool, eff_stages: int,
+    launch_pdl: bool, has_gdc_pair: bool, grf_mode: str | None, prof_grf: str | None, available: bool | None,
+) -> None:
     if launch_pdl and not is_hip and dev.type == "cuda" and is_triton_pdl_safe(dev, num_stages=eff_stages, has_gdc_pair=has_gdc_pair) and _supports_cuda_launch_kwarg("launch_pdl", available=available):  # fmt: skip
         kwargs["launch_pdl"] = True
     if should_disable_reflect_ftz(dev, available=available):
         kwargs["enable_reflect_ftz"] = False
     if dev.type == "cuda" and not is_hip and _supports_cuda_launch_kwarg("enable_fp_fusion", available=available):
         kwargs["enable_fp_fusion"] = False
-    return kwargs
+    eff_grf = _validate_xpu_grf_mode(grf_mode) if grf_mode is not None else prof_grf
+    if dev.type == "xpu" and eff_grf is not None and _supports_xpu_launch_kwarg("grf_mode", available=available):
+        kwargs["grf_mode"] = eff_grf
+def _supports_xpu_launch_kwarg(name: str, *, available: bool | None = None) -> bool:
+    if not (TRITON_ZIPSR_AVAILABLE if available is None else bool(available)):
+        return False
+    try:
+        from triton.backends.intel.compiler import XPUOptions
+        return name in getattr(XPUOptions, "__dataclass_fields__", {}) or hasattr(XPUOptions, name)
+    except Exception:
+        return False
 def supports_cuda_fp_fusion(*, available: bool | None = None) -> bool:
     """True iff CUDA Triton exposes `CUDAOptions.enable_fp_fusion` (INFRA-09; Tier-4 sm_120 INFRA-16)."""
     return _supports_cuda_launch_kwarg("enable_fp_fusion", available=available)
 _WARNED_XPU_EAGER_FALLBACK: bool = False
-def probe_xpu_triton_runtime(*, timeout_s: float = 2.0) -> dict[str, Any]:
-    """Pure-stdlib probe for Intel XPU Triton toolchain (`Python.h`, `cc`, `ocloc` `25.18`)."""
+def _probe_ocloc_25_18(timeout_s: float) -> tuple[str | None, str | None, bool]:
+    ocloc = shutil.which("ocloc")
+    if not ocloc:
+        return None, None, False
+    try:
+        raw = subprocess.run([ocloc, "--version"], capture_output=True, text=True, timeout=min(2.0, max(0.1, float(timeout_s))), check=False)
+        txt = f"{raw.stdout} {raw.stderr}".strip()
+        hit = re.search(r"\b25\.18(?:\.\d+)*\b", txt)
+        return (ocloc, hit.group(0), True) if hit else (ocloc, next(iter(txt.splitlines()), None), False)
+    except Exception:
+        return ocloc, None, False
+def probe_xpu_triton_runtime(*, timeout_s: float = 2.0, probe_driver: bool | None = None) -> dict[str, Any]:
+    """Pure-stdlib probe for Intel XPU Triton toolchain (`Python.h`, `cc`, `ocloc` `25.18`, driver init)."""
     py_h = os.path.join(sysconfig.get_path("include") or "", "Python.h") if sysconfig.get_path("include") else ""
     cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
-    ocloc: str | None = shutil.which("ocloc")
-    ocloc_ver: str | None = None
-    ocloc_ok = False
-    if ocloc:
-        try:
-            raw = subprocess.run([ocloc, "--version"], capture_output=True, text=True, timeout=min(2.0, max(0.1, float(timeout_s))), check=False)
-            hit = re.search(r"\b25\.18(?:\.\d+)*\b", f"{raw.stdout} {raw.stderr}".strip())
-            ocloc_ver, ocloc_ok = (hit.group(0), True) if hit else (next(iter(f"{raw.stdout} {raw.stderr}".strip().splitlines()), None), False)
-        except Exception:
-            ocloc_ver, ocloc_ok = None, False
-    py_h_ok = bool(py_h and os.path.isfile(py_h))
-    missing = [*([] if py_h_ok else ["Python.h"]), *([] if cc else ["c_compiler"]), *([] if ocloc_ok else ["ocloc_25.18"])]
-    return {"python_h_ok": py_h_ok, "python_h_path": py_h or None, "c_compiler": cc, "c_compiler_ok": bool(cc), "ocloc_path": ocloc, "ocloc_version": ocloc_ver, "ocloc_ok": ocloc_ok, "missing": missing, "ready": not missing}
-def handle_xpu_triton_fallback(exc: BaseException, *, strict_xpu_triton: bool | None = None, probe_fn: Any = None) -> dict[str, Any]:
-    """Warn once (or fail fast under `ZIPSR_XPU_TRITON_STRICT=1`) before XPU eager fallback."""
+    ocloc, ocloc_ver, ocloc_ok = _probe_ocloc_25_18(timeout_s)
+    py_h_ok, check_drv = bool(py_h and os.path.isfile(py_h)), (is_xpu_available() if probe_driver is None else bool(probe_driver))
+    from ..core.primitives import _triton_xpu_probe_ok
+    drv_ok = bool(_triton_xpu_probe_ok()) if check_drv else False
+    missing = [*([] if py_h_ok else ["Python.h"]), *([] if cc else ["c_compiler"]), *([] if ocloc_ok else ["ocloc_25.18"]), *([] if (not check_drv or drv_ok) else ["triton_xpu_driver"])]
+    return {"python_h_ok": py_h_ok, "python_h_path": py_h or None, "c_compiler": cc, "c_compiler_ok": bool(cc), "ocloc_path": ocloc, "ocloc_version": ocloc_ver, "ocloc_ok": ocloc_ok, "driver_init_checked": check_drv, "driver_init_ok": drv_ok, "driver_init_error": get_xpu_triton_probe_error() if check_drv else None, "missing": missing, "ready": not missing}
+def handle_xpu_triton_fallback(
+    exc: BaseException, *, strict_xpu_triton: bool | None = None,
+    require_triton: bool = False, probe_fn: Any = None,
+) -> dict[str, Any]:
+    """Warn once (or fail fast under strict/fail-fast/require_triton) before XPU eager fallback."""
     global _WARNED_XPU_EAGER_FALLBACK
     info = probe_xpu_triton_runtime() if probe_fn is None else probe_fn()
-    msg = (f"Triton-XPU failed ({type(exc).__name__}); falling back to PyTorch eager (197.9× slower risk on 1.0 B step; install python3.10-dev for Python.h, cc/gcc, and intel-ocloc 25.18 series). Missing: {', '.join(info['missing']) or 'none'}.")
-    if (os.environ.get("ZIPSR_XPU_TRITON_STRICT", "").strip() == "1") if strict_xpu_triton is None else bool(strict_xpu_triton):
+    latched = get_xpu_triton_probe_error()
+    err_tag = f", probe={latched}" if latched else ""
+    msg = (f"ERR_XPU_TRITON_EAGER_FALLBACK: Triton-XPU failed ({type(exc).__name__}{err_tag}); falling back to PyTorch eager (197.9× slower risk on 1.0 B step; install python3.10-dev for Python.h, cc/gcc, and intel-ocloc 25.18 series). Missing: {', '.join(info['missing']) or 'none'}.")
+    env_strict = os.environ.get("ZIPSR_XPU_TRITON_STRICT", "").strip() == "1" or os.environ.get("ZIPSR_TRITON_FAIL_FAST", "").strip() == "1"
+    if bool(require_triton) or (env_strict if strict_xpu_triton is None else bool(strict_xpu_triton)):
         raise RuntimeError(msg) from exc
     if not _WARNED_XPU_EAGER_FALLBACK:
         _WARNED_XPU_EAGER_FALLBACK = True

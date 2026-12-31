@@ -42,13 +42,9 @@ _SPV_FORBIDDEN_FP_FAST_MATH_EXT_MASK = _SPV_FORBIDDEN_FP_FAST_MATH_MASK | 0x4000
 
 _PLANT_FAULTS: frozenset[str] = frozenset(
     {
-        "int32_offset_overflow",
-        "scalar_bare_to",
-        "ptx_approx_ftz",
-        "spv_denorm_ftz",
-        "spv_decorate_id",
-        "fsdp2_rank_counter",
-        "router_quantized_bypass",
+        "int32_offset_overflow", "scalar_bare_to", "ptx_approx_ftz",
+        "spv_denorm_ftz", "spv_decorate_id", "fsdp2_rank_counter",
+        "router_quantized_bypass", "ttir_assert", "debug_true",
     }
 )
 _SCALAR_KERNEL_ARGS: frozenset[str] = frozenset(
@@ -240,6 +236,7 @@ def _iter_triton_source_targets() -> list[Path]:
     )
     extras = [
         SRC_ROOT / "integrations" / "muon_int8_triton.py",
+        SRC_ROOT / "integrations" / "muon_syrk_triton.py",
         SRC_ROOT / "sync" / "bridges_buckets.py",
         SRC_ROOT / "sync" / "dirty_requant_triton.py",
         SRC_ROOT / "sync" / "signed_delta_coalesce.py",
@@ -397,7 +394,7 @@ def _audit_ptx_and_numerics(
                     violations.append(f"{rel}:{lineno}: forbidden {label}")
     asm_files: list[Path] = []
     if asm_dir is not None and asm_dir.is_dir():
-        for ext in ("*.ptx", "*.amdgcn", "*.ll", "*.llir", "*.spvasm", "*.ttgir", "*.spv"):
+        for ext in ("*.ptx", "*.amdgcn", "*.ll", "*.llir", "*.spvasm", "*.ttgir", "*.ttir", "*.spv"):
             asm_files.extend(sorted(asm_dir.rglob(ext)))
     if require_asm and not asm_files and plant_fault not in ("ptx_approx_ftz", "spv_denorm_ftz", "spv_decorate_id"):
         return {"check": "audit_ptx_and_numerics", "verdict": "INCONCLUSIVE", "violations": ["no asm files found for --require-asm"]}
@@ -547,25 +544,39 @@ def _audit_fp32_routing(plant_fault: str | None) -> dict[str, Any]:
     return {"check": "audit_fp32_routing", "verdict": "PASS" if not violations else "FAIL", "violations": violations}
 
 
+def _audit_ttir_and_debug_flags(asm_dir: Path | None, plant_fault: str | None) -> dict[str, Any]:
+    from zipsr_adamw.integrations.muon_syrk_triton import scan_ir_no_assert_or_debug, scan_source_no_debug_true
+    violations: list[str] = []
+    for path in _iter_triton_source_targets():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(scan_source_no_debug_true(path.read_text(encoding="utf-8"), rel))
+    if asm_dir is not None and asm_dir.is_dir():
+        for af in sorted([*asm_dir.rglob("*.ttir"), *asm_dir.rglob("*.ttgir"), *asm_dir.rglob("*.spvasm")]):
+            violations.extend(scan_ir_no_assert_or_debug(af.read_text(encoding="utf-8", errors="replace"), af.name))
+    if plant_fault == "ttir_assert":
+        violations.extend(scan_ir_no_assert_or_debug("tt.assert %cond, \"bad\" : i1\n", "planted_ttir"))
+    if plant_fault == "debug_true":
+        violations.extend(scan_source_no_debug_true("kern[(1,)](x, debug=True)\n", "planted_src"))
+    return {"check": "audit_ttir_and_debug_flags", "verdict": "PASS" if not violations else "FAIL", "violations": violations}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify ZipSR-AdamW Triton formal invariants.")
-    parser.add_argument("--all", action="store_true", help="Run all 6 Z3 proofs and 4 audits.")
-    parser.add_argument("--asm-dir", type=Path, default=None, help="Optional PTX/AMDGCN/LLIR dir.")
+    parser.add_argument("--all", action="store_true", help="Run all 8 Z3 proofs and 5 audits.")
+    parser.add_argument("--asm-dir", type=Path, default=None, help="Optional PTX/AMDGCN/LLIR/TTIR dir.")
     parser.add_argument("--require-asm", action="store_true", help="Return 20 if no asm found.")
     parser.add_argument("--plant-fault", choices=sorted(_PLANT_FAULTS), default=None)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
-
     if str(SRC_ROOT.parent) not in sys.path:
         sys.path.insert(0, str(SRC_ROOT.parent))
-
-    z3_bin = _find_z3_bin()
-    z3_res, z3_inc = _z3_proofs(z3_bin)
+    z3_res, z3_inc = _z3_proofs(_find_z3_bin())
     audits = [
         _audit_int64_offsets(args.plant_fault),
         _audit_ptx_and_numerics(args.asm_dir, bool(args.require_asm), args.plant_fault),
         _audit_fsdp2_global_offset(args.plant_fault),
         _audit_fp32_routing(args.plant_fault),
+        _audit_ttir_and_debug_flags(args.asm_dir, args.plant_fault),
     ]
     all_checks = z3_res + audits
     any_fail = any(c["verdict"] == "FAIL" for c in all_checks)

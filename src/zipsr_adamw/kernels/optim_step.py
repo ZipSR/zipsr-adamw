@@ -11,6 +11,7 @@ from ..core.config import resolve_fp32_island_cautious
 from ..core.grad_source import resolve_param_grad
 from ..core.primitives import (
     get_device_module,
+    get_xpu_triton_probe_error,
     is_accelerator_tensor,
     is_dtensor as _is_dtensor,
     is_triton_device,
@@ -44,6 +45,7 @@ from .mt_dispatch.mt_flush import (
     flush_mt_buckets,
     resolve_param_elem_offset,
 )
+from .backend import handle_xpu_triton_fallback
 from .triton_v3 import (
     TRITON_ZIPSR_AVAILABLE,
     _is_compiling,
@@ -134,6 +136,11 @@ def _dispatch_quant_step(
         param_id=global_p_idx, global_elem_offset=global_elem_offset, **ep_kw,
     )
     if not hit:
+        if p_local.device.type == "xpu" and bool(getattr(opt, "use_triton", False)):
+            handle_xpu_triton_fallback(
+                RuntimeError(get_xpu_triton_probe_error() or "triton_xpu_unavailable"),
+                require_triton=bool(getattr(opt, "require_triton", False)),
+            )
         if opt.triton_maxnreg is not None:
             triton_launch_kwargs(p_local.device, num_warps=opt.triton_num_warps, num_stages=opt.triton_num_stages, maxnreg=opt.triton_maxnreg)
         opt._step_quant_cpu_or_eager(

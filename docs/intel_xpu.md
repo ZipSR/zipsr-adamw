@@ -13,7 +13,8 @@ Use upstream native `torch.xpu` (`torch 2.14.1+xpu`) + `triton-xpu 3.8.0` + `one
 2. **Install `intel-ocloc` matching the Level-Zero driver (`25.18.33578.95`):**
    Required to compile real native `.zebin` ELF binaries and run non-vacuous zero-spill audits when `TRITON_XPU_GEN_NATIVE_CODE=1`.
    - **Runtime probe & fail-fast (`v0.3.2`):** Run `zipsr doctor --check-xpu` (or `zipsr_adamw.kernels.backend.probe_xpu_triton_runtime()`) to verify `python_h_ok`, `c_compiler_ok`, `ocloc_version` (`25.18` series), and `ready` without `IPEX` or network access.
-   - Set `ZIPSR_XPU_TRITON_STRICT=1` (or pass `strict_xpu_triton=True` to `handle_xpu_triton_fallback`) to raise `RuntimeError` immediately instead of warning once and falling back to eager (`197.9×` slower risk).
+   - Set `ZIPSR_XPU_TRITON_STRICT=1`, `ZIPSR_TRITON_FAIL_FAST=1`, or pass `strict_xpu_triton=True` / `require_triton=True` to `handle_xpu_triton_fallback` to raise `RuntimeError("ERR_XPU_TRITON_EAGER_FALLBACK")` immediately instead of emitting a one-shot `RuntimeWarning` and falling back to eager (`197.9×` slower risk).
+   - Structured `zipsr doctor --check-xpu --json` codes: `XPU_PYTHON_H_MISSING`, `XPU_CC_MISSING`, `XPU_OCLOC_MISSING` (escalated to `fail` when `TRITON_XPU_GEN_NATIVE_CODE=1`), and `XPU_TRITON_DRIVER_INIT_FAIL`, paired with boolean fields `python_h_ok`, `c_compiler_ok`, `ocloc_ok`, and `driver_init_ok`.
 3. **Dual-GPU `oneCCL` (`xccl`) environment variables:**
    - `CCL_ROOT=<venv_prefix>`
    - Prepend `$VENV/lib:$VENV/lib/ccl` to `LD_LIBRARY_PATH`
@@ -55,3 +56,29 @@ Use upstream native `torch.xpu` (`torch 2.14.1+xpu`) + `triton-xpu 3.8.0` + `one
    `126.3096 GB/s` represents **`10.2791%`** of the `1228.8 GB/s` theoretical HBM2e peak per Max 1100 GPU (tracked as tuning headroom for `v0.3.2`). On `Cert-2` finite-step cross-silicon checks (`seed=42`, zero cross-silicon `0-ULP` claim):
    - `10` steps: max abs diff `0.02734375` vs `cpu_bf16_sr`, `0.02053157` vs `cpu_fp32`.
    - `50` steps: max abs diff `0.07299805` vs `cpu_bf16_sr`, `0.0643722` vs `cpu_fp32`.
+
+---
+
+## 4. `v0.3.2` PVC `A0–A5` HBM2e Ablation Matrix (`10.28%` -> `>= 35%–50%` Target)
+
+All tuning knobs are exposed via `kernels/backend.py`, `kernels/backend_profile.py` (`PVC_TUNING_ARMS`), `tile2d_step.py`, `muon_int8_triton.py`, `muon_graph_ops.py`, and `muon_syrk_triton.py` (`ZIPSR_MUON_SYRK_MODE in {"auto", "syrk", "matmul"}`):
+
+| Arm | `triton-xpu` / Env | `TILE_ROWS` | `bpp` | `num_warps` | `XPUOptions.grf_mode` | `debug` / Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`A0`** | `3.8.0` baseline | `1` | `4` | `4` | default | `False`; measured `126.31 GB/s` (`10.28%` of `1228.8 GB/s`) |
+| **`A1`** | `>= 3.9.1` (removes `XPULauncher` closure wall) + `foreach` | `1` | `4` | `4` | default | `False`; merges AdamW/Muon launches |
+| **`A2`** | `>= 3.9.1` (`ZIPSR_TRITON_{TILE_ROWS,BPP,NUM_WARPS}`) | `4` or `8` | `8, 16, 32` | `8` or `16` | default | `False`; `1024–4096` elem/WG to saturate `56` Xe-cores |
+| **`A3`** | `TRITON_XPU_GEN_NATIVE_CODE=1` + `ZIPSR_XPU_GRF_MODE` | `8` | `32` | `16` | `'128'` vs `'256'` | `False`; prefer `'128'` when `scan_zebin_spills()` reports `0` spills |
+| **`A4`** | `TRITON_INTEL_DISABLE_ANNOTATE_CACHE_CONTROL=0` | `8` | `32` | `16` | `'128'` | `False`; `verify_triton_formal.py` enforces zero `tt.assert` / debug barriers (`14.5%` penalty guard) |
+| **`A5`** | `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1` / `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` | `8` | `32` | `16` | `'128'` | `False`; 1 GPU/process + `CCL_ZE_IPC_EXCHANGE=drmfd` |
+
+## 5. `Qwen2.5-14B@2×PVC` Four-Lever Memory Recipe (`47.1904 GiB -> <= 43.0 GiB` Target)
+
+Co-report all four VRAM metrics (`peak_allocated_gib`, `peak_reserved_gib`, `driver_used_gib`, `host_rss_peak_gib`):
+
+- **L1 (Allocator anti-fragmentation):** `PYTORCH_XPU_ALLOC_CONF="max_split_size_mb:128,garbage_collection_threshold:0.80,roundup_power2_divisions:16"` — **do NOT enable `expandable_segments:True`** (projected `-4.5` to `-6.5 GiB` fragmentation drop).
+- **L2 (Chunked CE logits cap):** Use existing `losses/chunked_ce.py` with `chunk_size=1024` (already natively supported; zero `losses/` edits needed), capping the `152,064`-vocab logits spike from `2.3–4.6 GiB` down to `~0.58 GiB` (projected `-1.5` to `-2.5 GiB`).
+- **L3 (Embedding state + resharding):** `emb_state_mode="row_v_int8_m"` + `reshard_after_forward=True` + `step_in_backward` (projected `-1.0` to `-2.0 GiB`).
+- **L4 (Post-warmup single cache trim):** Single `torch.xpu.empty_cache()` after warmup step `1` (zero steady-state calls; projected `-0.5` to `-1.0 GiB` `driver_used_gib`).
+
+Symmetric `SYRK` note: `integrations/muon_syrk_triton.py` uses `decode_upper_tile` (`Apache-2.0`, ported from `zipsr-mlx@574271cf7735`) with `_ptr_to_i64` varlen descriptors for Level-Zero USM pointers `>= 2^63`. Live `P-XPU` bandwidth and `14B` VRAM targets remain pending hardware validation (see `KS-ALG2-PVC-BW` / `KS-ALG2-PVC-14B-MEM`).
