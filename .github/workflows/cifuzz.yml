@@ -42,4 +42,4 @@ jobs:
           python -m pip install --no-deps -e .
 
       - name: Run bounded atheris fuzz harness on zipsr_meta and load_state_dict
-        run: python -B fuzz/fuzz_schema.py -max_total_time=120 -runs=50000
+        run: python -B fuzz/fuzz_schema.py --require-atheris -max_total_time=120 -runs=50000

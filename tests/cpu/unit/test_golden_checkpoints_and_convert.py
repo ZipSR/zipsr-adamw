@@ -853,7 +853,7 @@ def test_mid_run_adamw_to_zipsr_20step_continuity(tmp_path: Path) -> None:
         loss.backward()
         opt_a.step()
         opt_a.zero_grad()
-    # Convert step-10 AdamW -> ZipSR (fp32_master isolates quant state continuity cleanly; also checks bf16_sr_noeco).
+    # Convert step-10 AdamW -> ZipSR (default --regroup-zipsr aligns directly with ZipSRAdamW(model)).
     assert (
         convert_main(
             [
@@ -885,22 +885,34 @@ def test_mid_run_adamw_to_zipsr_20step_continuity(tmp_path: Path) -> None:
         use_triton=False,
         use_l1_lut=False,
     )
-    # Remap converted flat pids onto ZipSRAdamW's grouped parameter IDs via model param names.
-    a_params = list(base_model.named_parameters())
-    pid_by_name = {nm: pid for pid, (nm, _) in enumerate(a_params)}
-    name_to_state = {nm: z_sd["state"][pid_by_name[nm]] for nm, _ in a_params}
-    remapped_state: dict[int, dict[str, object]] = {}
-    for g in opt_z.param_groups:
-        for p, nm in zip(g["params"], g["param_names"], strict=True):
-            # ZipSR load_state_dict indexes by position inside param_groups; build mapping below.
-            remapped_state[id(p)] = name_to_state[nm]
-    live_sd = opt_z.state_dict()
-    pos_state: dict[int, dict[str, object]] = {}
-    for g_live, g_saved in zip(opt_z.param_groups, live_sd["param_groups"], strict=True):
-        for p, pid_saved in zip(g_live["params"], g_saved["params"], strict=True):
-            pos_state[pid_saved] = remapped_state[id(p)]
-    live_sd["state"] = pos_state
-    opt_z.load_state_dict(live_sd, strict_meta=True)
+    # Direct load_state_dict succeeds without manual remapping under default regrouping.
+    assert len(z_sd["param_groups"]) == len(opt_z.param_groups)
+    opt_z.load_state_dict(z_sd, strict_meta=True)
+    # Also verify --preserve-groups keeps the original 1-group layout and fails closed on direct load.
+    ckpt_z_pres = tmp_path / "s10_zipsr_preserve.pt"
+    assert (
+        convert_main(
+            [
+                "from-adamw",
+                "--in",
+                str(ckpt_opt),
+                "--out",
+                str(ckpt_z_pres),
+                "--model-state",
+                str(ckpt_m),
+                "--mode",
+                "fp32_master",
+                "--no-l1-lut",
+                "--preserve-groups",
+                "--verify",
+            ]
+        )
+        == 0
+    )
+    z_pres = torch.load(ckpt_z_pres, map_location="cpu", weights_only=False)
+    assert len(z_pres["param_groups"]) == 1
+    with pytest.raises(ValueError, match="param groups"):
+        opt_z.load_state_dict(z_pres, strict_meta=True)
     losses_z: list[float] = []
     for step_idx in range(10, 30):
         x, y = batches[step_idx]

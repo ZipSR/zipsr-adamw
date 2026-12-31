@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from . import convert_io as _io
@@ -18,6 +19,8 @@ from .convert_io import (
     _fold_kahan_residual,
     _infer_param_metadata,
     _match_model_names_to_flat_order,
+    _safe_path,
+    _split_state_dict_named_params,
     _tensor_nbytes,
     _CLI_DEFAULT_BLOCK_SIZE,
     _CLI_DEFAULT_MIN_NUMEL,
@@ -30,7 +33,6 @@ from .convert_io import (
     _extract_step_int,
     _load_obj,
     _parse_size_bytes,
-    _reject_symlink,
     _save_obj,
 )
 if TYPE_CHECKING:
@@ -111,23 +113,39 @@ def _remap_single_group(grp: dict[str, Any], name_to_old: dict[str, Any], out_st
         next_pid += 1
     return {**{k: v for k, v in grp.items() if k != "params"}, "params": new_pids}, next_pid
 def _regroup_bucket_entries(hp_key: tuple[Any, ...], entries: list[tuple[Any, str, torch.Tensor]], out_state: dict[Any, dict[str, Any]], remapped: dict[int, dict[str, Any]], next_pid: int, args: argparse.Namespace) -> tuple[list[dict[str, Any]], int]:
-    q_g, f_g, _, _ = split_zipsr_named_params([(nm, t) for _, nm, t in entries], lr=hp_key[1], weight_decay=hp_key[2], betas=(hp_key[3][0], hp_key[3][1]), eps=hp_key[4], emb_state_fp32=bool(args.emb_state_fp32), exempt_cautious_patterns=DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, block_size=int(args.block_size))
+    q_g, f_g = _split_state_dict_named_params([(nm, t) for _, nm, t in entries], lr=hp_key[0], weight_decay=hp_key[1], betas=(hp_key[2][0], hp_key[2][1]), eps=hp_key[3], emb_state_fp32=bool(args.emb_state_fp32), block_size=int(args.block_size))
     name_to_old, groups = {nm: pid for pid, nm, _ in entries}, []
     for grp in q_g + f_g:
         entry, next_pid = _remap_single_group(grp, name_to_old, out_state, remapped, next_pid)
         groups.append(entry)
     return groups, next_pid
+def _fold_1d_zero_wd_buckets(
+    raw_by_hp: dict[tuple[Any, ...], list[tuple[Any, str, torch.Tensor]]],
+    order: dict[str, int],
+) -> dict[tuple[Any, ...], list[tuple[Any, str, torch.Tensor]]]:
+    by_base: dict[tuple[Any, ...], list[float]] = {}
+    for k in raw_by_hp:
+        if k[1] != 0.0:
+            by_base.setdefault((k[0], k[2], k[3]), []).append(k[1])
+    merged: dict[tuple[Any, ...], list[tuple[Any, str, torch.Tensor]]] = {}
+    for k, entries in raw_by_hp.items():
+        nz = by_base.get((k[0], k[2], k[3]), [])
+        dst = (k[0], nz[0], k[2], k[3]) if (k[1] == 0.0 and len(nz) == 1 and all(t.ndim <= 1 or nm.endswith(".bias") for _, nm, t in entries)) else k
+        merged.setdefault(dst, []).extend(entries)
+    for entries in merged.values():
+        entries.sort(key=lambda e: order.get(e[1], 1 << 30))
+    return merged
 def _group_entries_by_hp(pinfo: dict[Any, dict[str, Any]], model_sd: dict[str, torch.Tensor], args_eps: float | None) -> dict[tuple[Any, ...], list[tuple[Any, str, torch.Tensor]]]:
-    by_src: dict[tuple[Any, ...], list[tuple[Any, str, torch.Tensor]]] = {}
+    by_hp: dict[tuple[Any, ...], list[tuple[Any, str, torch.Tensor]]] = {}
     for pid, meta in pinfo.items():
         nm = str(meta.get("name") or "")
         if not nm or nm not in model_sd:
             continue
         t_raw = model_sd[nm]
         t_ref = t_raw.detach().requires_grad_(True) if t_raw.is_floating_point() else t_raw
-        hp_key = (int(meta.get("src_group_idx", 0)), float(meta.get("lr", 1e-3)), float(meta.get("weight_decay", 0.1)), tuple(meta.get("betas") or (0.9, 0.999)), float(args_eps if args_eps is not None else meta.get("eps", 1e-8)))
-        by_src.setdefault(hp_key, []).append((pid, nm, t_ref))
-    return by_src
+        hp_key = (float(meta.get("lr", 1e-3)), float(meta.get("weight_decay", 0.1)), tuple(meta.get("betas") or (0.9, 0.999)), float(args_eps if args_eps is not None else meta.get("eps", 1e-8)))
+        by_hp.setdefault(hp_key, []).append((pid, nm, t_ref))
+    return _fold_1d_zero_wd_buckets(by_hp, {k: i for i, k in enumerate(model_sd)})
 def _regroup_converted_state(pinfo: dict[Any, dict[str, Any]], model_sd: dict[str, torch.Tensor], out_state: dict[Any, dict[str, Any]], args: argparse.Namespace) -> tuple[list[dict[str, Any]], dict[Any, dict[str, Any]]]:
     if not (by_src := _group_entries_by_hp(pinfo, model_sd, args.eps)):
         return [], out_state
@@ -174,6 +192,9 @@ def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
     _ensure_torch()
     if args.mode not in SUPPORTED_MODES:
         raise ValueError(f"Unsupported --mode={args.mode!r}; expected one of {SUPPORTED_MODES}")
+    if getattr(args, "regroup_zipsr", None) is True and bool(getattr(args, "preserve_groups", False)):
+        raise ValueError("Cannot combine --regroup-zipsr and --preserve-groups.")
+    _safe_path(args.out, "output")
     allow_u = bool(getattr(args, "allow_unsafe_pickle", False))
     src_sd = _load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_u)
     if not isinstance(src_sd, dict) or "state" not in src_sd:
@@ -181,7 +202,7 @@ def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
     model_sd = _unwrap_model_dict(_load_obj(args.model_state, fmt="auto", allow_unsafe_pickle=allow_u)) if args.model_state else None
     pinfo = _infer_param_metadata(src_sd, model_sd, emb_state_fp32=bool(args.emb_state_fp32), block_size=int(args.block_size))
     out_state, in_b, out_b, max_m, max_v = _convert_all_adamw_states(src_sd["state"], pinfo, args, source)
-    out_groups, out_state = _regroup_converted_state(pinfo, model_sd, out_state, args) if (args.regroup_zipsr and model_sd is not None) else ([], out_state)
+    out_groups, out_state = _regroup_converted_state(pinfo, model_sd, out_state, args) if (model_sd is not None and not bool(getattr(args, "preserve_groups", False))) else ([], out_state)
     out_groups = out_groups or _stamp_fallback_groups(src_sd.get("param_groups") or [], pinfo, bool(args.model_state))
     summary: dict[str, Any] = {"command": f"from-{source}", "n_states": len(out_state), "in_bytes": in_b, "out_bytes": out_b, "ratio": round(out_b / max(1, in_b), 4), "max_m_rel_err": round(max_m, 6), "max_v_rel_err": round(max_v, 6), "mode": args.mode, "state_format": args.state_format, "streaming": bool(args.streaming), "dry_run": bool(args.dry_run)}
     if not args.dry_run:
@@ -248,6 +269,7 @@ def _dequantize_all_to_adamw(src_state: dict[Any, Any], zmeta: dict[str, Any], f
             gc.collect()
     return out_state, kahan_map
 def _to_adamw_cmd(args: argparse.Namespace) -> int:
+    _safe_path(args.out, "output")
     allow_u = bool(getattr(args, "allow_unsafe_pickle", False))
     src_sd = _load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_u)
     if not isinstance(src_sd, dict) or "state" not in src_sd:
@@ -320,7 +342,8 @@ def _fold_ema_into_hf(
         raise ValueError(f"export-hf --ema {ema_path!r} matched 0 tensors in model state_dict (expected 'shadows', 'shadows_fp32', or nested {{'ema': {{'shadows': ...}}}}).")
     return folded
 def _fold_kahan_into_hf(
-    deduped: dict[str, torch.Tensor], tied_to_owner: dict[str, str], kahan_path: str, allow_unsafe: bool
+    deduped: dict[str, torch.Tensor], tied_to_owner: dict[str, str], kahan_path: str, allow_unsafe: bool,
+    *, out_dtype: str | None = None,
 ) -> int:
     kopt = _load_obj(kahan_path, fmt="auto", allow_unsafe_pickle=allow_unsafe)
     kstate = kopt.get("state") if isinstance(kopt, dict) else None
@@ -339,6 +362,13 @@ def _fold_kahan_into_hf(
                 folded += 1
     if folded == 0:
         raise ValueError(f"export-hf --kahan-opt {kahan_path!r} matched 0 tensors in model state_dict.")
+    if out_dtype == "bf16":
+        warnings.warn(
+            "export-hf --kahan-opt with --dtype bf16 rounds sub-half-ULP Kahan residuals back to BF16 "
+            "(ties-to-even), making folding a no-op for bf16 weights; pass --dtype fp32 to retain residual precision.",
+            UserWarning,
+            stacklevel=2,
+        )
     return folded
 def _verify_hf_shards(out_dir: Path, weight_map: dict[str, str], loader: Any) -> None:
     loaded_keys: list[str] = []
@@ -349,14 +379,14 @@ def _verify_hf_shards(out_dir: Path, weight_map: dict[str, str], loader: Any) ->
                 raise RuntimeError(f"Non-finite exported tensor {k} in {fname}")
     _assert_no_zipsr_keys(loaded_keys)
 def _atomic_save_one_safetensor(out_dir: Path, fname: str, shard: dict[str, torch.Tensor], save_fn: Any) -> None:
-    _reject_symlink(out_dir / fname, "output")
-    fd_s, tmp_s = tempfile.mkstemp(prefix=f".{fname}.tmp.", dir=str(out_dir))
+    target = _safe_path(out_dir / fname, "output")
+    fd_s, tmp_s = tempfile.mkstemp(prefix=f".{fname}.tmp.", dir=str(target.parent))
     os.close(fd_s)
     try:
         save_fn(shard, tmp_s, metadata={"format": "pt"})
         with open(tmp_s, "rb") as fh_s:
             os.fsync(fh_s.fileno())
-        os.replace(tmp_s, out_dir / fname)
+        os.replace(tmp_s, target)
     except Exception:
         if os.path.exists(tmp_s):
             os.unlink(tmp_s)
@@ -391,6 +421,7 @@ def _write_pt_shards(
         _verify_hf_shards(out_dir, wmap, lambda p: _load_obj(p, fmt="pt"))
     return verify
 def _write_hf_export_shards(out_dir: Path, shards: list[dict[str, torch.Tensor]], total_size: int, export_fmt: str, verify: bool) -> bool:
+    out_dir = _safe_path(out_dir, "output")
     out_dir.mkdir(parents=True, exist_ok=True)
     if export_fmt == "safetensors":
         return _write_safetensors_shards(out_dir, shards, total_size, verify)
@@ -398,6 +429,7 @@ def _write_hf_export_shards(out_dir: Path, shards: list[dict[str, torch.Tensor]]
         return _write_pt_shards(out_dir, shards, total_size, verify)
     raise ValueError(f"Unsupported --export-format={export_fmt!r}")
 def _export_hf_cmd(args: argparse.Namespace) -> int:
+    _safe_path(args.out, "output")
     allow_u = bool(getattr(args, "allow_unsafe_pickle", False))
     raw = _unwrap_model_dict(_load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_u))
     if raw is None:
@@ -406,7 +438,7 @@ def _export_hf_cmd(args: argparse.Namespace) -> int:
     deduped, dropped_tied = _dedup_tied_weights(clean, args.tie_word_embeddings)
     tied_map = dict(pair.split("==", 1) for pair in dropped_tied if "==" in pair)
     ema_f = _fold_ema_into_hf(deduped, tied_map, args.ema, allow_u) if args.ema else 0
-    kahan_f = _fold_kahan_into_hf(deduped, tied_map, args.kahan_opt, allow_u) if args.kahan_opt else 0
+    kahan_f = _fold_kahan_into_hf(deduped, tied_map, args.kahan_opt, allow_u, out_dtype=str(args.dtype)) if args.kahan_opt else 0
     casted = {k: v.to(dtype=torch.bfloat16 if args.dtype == "bf16" else torch.float32).contiguous() for k, v in deduped.items()}
     shards = _shard_tensors(casted, _parse_size_bytes(args.max_shard_size))
     total_size = sum(int(t.numel() * t.element_size()) for t in casted.values())
@@ -431,7 +463,13 @@ def _add_target_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--regroup-zipsr",
         action="store_true",
-        help="Regroup converted param_groups using split_zipsr_named_params (requires --model-state).",
+        default=None,
+        help="Regroup converted param_groups using ZipSR grouping rules (default when --model-state is set).",
+    )
+    p.add_argument(
+        "--preserve-groups",
+        action="store_true",
+        help="Preserve source optimizer param_groups instead of regrouping into ZipSR groups.",
     )
     p.add_argument("--expert-chunked-3d", action="store_true")
     p.add_argument("--block-size", type=int, default=_CLI_DEFAULT_BLOCK_SIZE)

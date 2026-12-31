@@ -18,21 +18,13 @@ if TYPE_CHECKING:
     from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, split_zipsr_named_params
     from ..optim import SUPPORTED_MODES, ZIPSR_STATE_SCHEMA_VERSION
     from ..quant import DYN4_LEVELS_TUPLE, FP32_MAX, GUARDED_ABSMAX_EPS, NF4_LEVELS_TUPLE, _bracket_lo_15, bf16_half_ulp_f32, dequantize_table_block128, make_codebook_tensor, pack_uint4, quantize_nf4_block128
+    from ..sync.checkpoint_io import _validate_safe_path
 else:
-    torch: Any = None
-    dist: Any = None
-    _unwrap_local: Any = None
-    ZipSRState4Bit: Any = None
-    DEFAULT_EXEMPT_CAUTIOUS_PATTERNS: Any = None
-    split_zipsr_named_params: Any = None
-    SUPPORTED_MODES: Any = None
-    ZIPSR_STATE_SCHEMA_VERSION: Any = None
-    ADAMW4BIT_BLOCK_SIZE: Any = 128
-    ADAMW4BIT_MIN_NUMEL: Any = 4096
-    DEFAULT_PHILOX_ROUNDS: Any = 7
+    torch = dist = _unwrap_local = ZipSRState4Bit = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS = None
+    split_zipsr_named_params = SUPPORTED_MODES = ZIPSR_STATE_SCHEMA_VERSION = _validate_safe_path = None
+    ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL, DEFAULT_PHILOX_ROUNDS = 128, 4096, 7
     DYN4_LEVELS_TUPLE = FP32_MAX = GUARDED_ABSMAX_EPS = NF4_LEVELS_TUPLE = None
-    _bracket_lo_15 = bf16_half_ulp_f32 = dequantize_table_block128 = None
-    make_codebook_tensor = pack_uint4 = quantize_nf4_block128 = None
+    _bracket_lo_15 = bf16_half_ulp_f32 = dequantize_table_block128 = make_codebook_tensor = pack_uint4 = quantize_nf4_block128 = None
 _CLI_SUPPORTED_MODES: tuple[str, ...] = ("fp32_master", "bf16_sr_noeco", "bf16_int8_kahan", "bf16_rtn_eco050")
 _CLI_DEFAULT_BLOCK_SIZE: int = 128
 _CLI_DEFAULT_MIN_NUMEL: int = 4096
@@ -48,21 +40,13 @@ def _ensure_torch() -> None:
     import torch.distributed as _dist
     from ..core.primitives import unwrap_local as _unwrap_local
     from ..core.state_subclass import ZipSRState4Bit as _ZipSRState4Bit
-    from ..grouping import (
-        DEFAULT_EXEMPT_CAUTIOUS_PATTERNS as _DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
-    )
-    from ..grouping import split_zipsr_named_params as _split_zipsr_named_params
-    from ..optim import SUPPORTED_MODES as _SUPPORTED_MODES
-    from ..optim import ZIPSR_STATE_SCHEMA_VERSION as _ZIPSR_STATE_SCHEMA_VERSION
+    from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS as _DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, split_zipsr_named_params as _split_zipsr_named_params
+    from ..optim import SUPPORTED_MODES as _SUPPORTED_MODES, ZIPSR_STATE_SCHEMA_VERSION as _ZIPSR_STATE_SCHEMA_VERSION
     from ..quant import (
-        ADAMW4BIT_BLOCK_SIZE as _ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL as _ADAMW4BIT_MIN_NUMEL,
-        DEFAULT_PHILOX_ROUNDS as _DEFAULT_PHILOX_ROUNDS, DYN4_LEVELS_TUPLE as _DYN4_LEVELS_TUPLE,
-        FP32_MAX as _FP32_MAX, GUARDED_ABSMAX_EPS as _GUARDED_ABSMAX_EPS, NF4_LEVELS_TUPLE as _NF4_LEVELS_TUPLE,
-        _bracket_lo_15 as _b_lo_15, bf16_half_ulp_f32 as _bf16_half_ulp_f32,
-        dequantize_table_block128 as _dequantize_table_block128, make_codebook_tensor as _make_codebook_tensor,
-        pack_uint4 as _pack_uint4, quantize_nf4_block128 as _quantize_nf4_block128,
+        ADAMW4BIT_BLOCK_SIZE as _ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL as _ADAMW4BIT_MIN_NUMEL, DEFAULT_PHILOX_ROUNDS as _DEFAULT_PHILOX_ROUNDS, DYN4_LEVELS_TUPLE as _DYN4_LEVELS_TUPLE, FP32_MAX as _FP32_MAX, GUARDED_ABSMAX_EPS as _GUARDED_ABSMAX_EPS, NF4_LEVELS_TUPLE as _NF4_LEVELS_TUPLE, _bracket_lo_15 as _b_lo_15, bf16_half_ulp_f32 as _bf16_half_ulp_f32, dequantize_table_block128 as _dequantize_table_block128, make_codebook_tensor as _make_codebook_tensor, pack_uint4 as _pack_uint4, quantize_nf4_block128 as _quantize_nf4_block128,
     )
-    _loaded = {"torch": _torch, "dist": _dist, "_unwrap_local": _unwrap_local, "ZipSRState4Bit": _ZipSRState4Bit, "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS": _DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, "split_zipsr_named_params": _split_zipsr_named_params, "SUPPORTED_MODES": _SUPPORTED_MODES, "ZIPSR_STATE_SCHEMA_VERSION": _ZIPSR_STATE_SCHEMA_VERSION, "ADAMW4BIT_BLOCK_SIZE": _ADAMW4BIT_BLOCK_SIZE, "ADAMW4BIT_MIN_NUMEL": _ADAMW4BIT_MIN_NUMEL, "DEFAULT_PHILOX_ROUNDS": _DEFAULT_PHILOX_ROUNDS, "DYN4_LEVELS_TUPLE": _DYN4_LEVELS_TUPLE, "FP32_MAX": _FP32_MAX, "GUARDED_ABSMAX_EPS": _GUARDED_ABSMAX_EPS, "NF4_LEVELS_TUPLE": _NF4_LEVELS_TUPLE, "_bracket_lo_15": _b_lo_15, "bf16_half_ulp_f32": _bf16_half_ulp_f32, "dequantize_table_block128": _dequantize_table_block128, "make_codebook_tensor": _make_codebook_tensor, "pack_uint4": _pack_uint4, "quantize_nf4_block128": _quantize_nf4_block128}
+    from ..sync.checkpoint_io import _validate_safe_path as _sync_validate_safe_path
+    _loaded = {"torch": _torch, "dist": _dist, "_unwrap_local": _unwrap_local, "ZipSRState4Bit": _ZipSRState4Bit, "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS": _DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, "split_zipsr_named_params": _split_zipsr_named_params, "SUPPORTED_MODES": _SUPPORTED_MODES, "ZIPSR_STATE_SCHEMA_VERSION": _ZIPSR_STATE_SCHEMA_VERSION, "ADAMW4BIT_BLOCK_SIZE": _ADAMW4BIT_BLOCK_SIZE, "ADAMW4BIT_MIN_NUMEL": _ADAMW4BIT_MIN_NUMEL, "DEFAULT_PHILOX_ROUNDS": _DEFAULT_PHILOX_ROUNDS, "DYN4_LEVELS_TUPLE": _DYN4_LEVELS_TUPLE, "FP32_MAX": _FP32_MAX, "GUARDED_ABSMAX_EPS": _GUARDED_ABSMAX_EPS, "NF4_LEVELS_TUPLE": _NF4_LEVELS_TUPLE, "_bracket_lo_15": _b_lo_15, "bf16_half_ulp_f32": _bf16_half_ulp_f32, "dequantize_table_block128": _dequantize_table_block128, "make_codebook_tensor": _make_codebook_tensor, "pack_uint4": _pack_uint4, "quantize_nf4_block128": _quantize_nf4_block128, "_validate_safe_path": _sync_validate_safe_path}
     _LAZY_TORCH_EXPORTS.update(_loaded)
     globals().update(_loaded)
     _TORCH_LOADED = True
@@ -72,8 +56,11 @@ def _ensure_torch_into(ns: dict[str, Any]) -> None:
 def _reject_symlink(path: Path, role: str) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink {role} path: {path}")
+def _safe_path(path: str | Path, role: str) -> Path:
+    _ensure_torch()
+    return _validate_safe_path(Path(path), role)
 def _atomic_write_text(path: Path, text: str) -> None:
-    _reject_symlink(path, "output")
+    path = _safe_path(path, "output")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
     try:
@@ -88,7 +75,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 def _atomic_torch_save(obj: Any, path: Path) -> None:
     _ensure_torch()
-    _reject_symlink(path, "output")
+    path = _safe_path(path, "output")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
     try:
@@ -173,7 +160,7 @@ def _load_dcp_dir(p: Path) -> Any:
     rebuilt = _unflatten_dcp_dict(sd_template)
     sc_path = p / "zipsr_convert_meta.json"
     if sc_path.is_file():
-        _reject_symlink(sc_path, "sidecar")
+        sc_path = _safe_path(sc_path, "sidecar")
         sc = json.loads(sc_path.read_text(encoding="utf-8"))
         if isinstance(sc, dict):
             return _merge_dcp_sidecar(rebuilt, sc)
@@ -194,8 +181,7 @@ def _load_pt_safe(p: Path, allow_unsafe_pickle: bool) -> Any:
         raise RuntimeError(f"Refused unsafe pickle load for {p} under weights_only=True: {exc}. Pass --allow-unsafe-pickle only for trusted checkpoints.") from exc
 def _load_obj(path: str | Path, *, fmt: str = "auto", allow_unsafe_pickle: bool = False) -> Any:
     _ensure_torch()
-    p = Path(path)
-    _reject_symlink(p, "input")
+    p = _safe_path(path, "input")
     use_fmt = ("dcp" if p.is_dir() else "pt") if fmt == "auto" else fmt
     return _load_dcp_dir(p) if use_fmt == "dcp" else _load_pt_safe(p, allow_unsafe_pickle)
 def _match_state_leaf(rest: str) -> str | None:
@@ -249,8 +235,7 @@ def _flatten_for_dcp(obj: Any, prefix: str = "") -> dict[str, Any]:
     return out
 def _save_obj(obj: Any, path: str | Path, *, fmt: str = "pt") -> None:
     _ensure_torch()
-    p = Path(path)
-    _reject_symlink(p, "output")
+    p = _safe_path(path, "output")
     if fmt == "dcp":
         import torch.distributed.checkpoint as dcp
         p.mkdir(parents=True, exist_ok=True)
@@ -421,43 +406,42 @@ def _state_entry_shape_hint(
         return None, int(mq.numel() * 2)
     return None, None
 def _find_matching_cand(
-    cand_params: list[tuple[str, torch.Tensor]],
-    cursor: int,
-    sh_hint: tuple[int, ...] | None,
-    numel_hint: int | None,
+    cand_params: list[tuple[str, torch.Tensor]], used: set[int],
+    sh_hint: tuple[int, ...] | None, numel_hint: int | None,
 ) -> int | None:
-    for j in range(cursor, len(cand_params)):
-        mt = cand_params[j][1]
-        if sh_hint is not None and tuple(int(d) for d in mt.shape) == sh_hint:
-            return j
-        if sh_hint is None and numel_hint is not None and int(mt.numel()) == numel_hint:
+    for j, (_nm, mt) in enumerate(cand_params):
+        if j in used:
+            continue
+        if (sh_hint is not None and tuple(int(d) for d in mt.shape) == sh_hint) or (sh_hint is None and numel_hint is not None and int(mt.numel()) == numel_hint):
             return j
     return None
+def _flat_order_shapes_align(
+    cand_params: list[tuple[str, torch.Tensor]], flat_order: list[tuple[Any, str]],
+    opt_state: dict[Any, Any], meta_shapes: dict[Any, Any],
+) -> bool:
+    for (pid, _), (_nm, mt) in zip(flat_order, cand_params, strict=True):
+        sh, numel = _state_entry_shape_hint(opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid)))
+        if (sh is not None and tuple(int(d) for d in mt.shape) != sh) or (sh is None and numel is not None and int(mt.numel()) != numel):
+            return False
+    return True
 def _match_model_names_to_flat_order(
-    opt_sd: dict[str, Any],
-    model_sd: dict[str, torch.Tensor],
-    flat_order: list[tuple[Any, str]],
+    opt_sd: dict[str, Any], model_sd: dict[str, torch.Tensor], flat_order: list[tuple[Any, str]],
 ) -> dict[Any, str]:
     """Match optimizer pids to model_sd parameter names, skipping buffers & tied aliases."""
     cand_params = _filter_dedup_model_params(model_sd)
-    if len(cand_params) == len(flat_order):
+    opt_state, meta_shapes = (opt_sd.get("state") or {}), ((opt_sd.get("zipsr_meta") or {}).get("param_shapes") or {})
+    if len(cand_params) == len(flat_order) and _flat_order_shapes_align(cand_params, flat_order, opt_state, meta_shapes):
         return {pid: nm for (pid, _), (nm, _t) in zip(flat_order, cand_params, strict=True)}
-    if len(model_sd) == len(flat_order):
+    if len(model_sd) == len(flat_order) and _flat_order_shapes_align(list(model_sd.items()), flat_order, opt_state, meta_shapes):
         return {pid: nm for (pid, _), (nm, _t) in zip(flat_order, model_sd.items(), strict=True)}
-    opt_state = opt_sd.get("state") or {}
-    meta_shapes = (opt_sd.get("zipsr_meta") or {}).get("param_shapes") or {}
     matched: dict[Any, str] = {}
-    cursor = 0
+    used: set[int] = set()
     for pid, _ in flat_order:
-        sh_hint, numel_hint = _state_entry_shape_hint(
-            opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid))
-        )
-        if sh_hint is None and numel_hint is None:
-            continue
-        found = _find_matching_cand(cand_params, cursor, sh_hint, numel_hint)
+        sh_hint, numel_hint = _state_entry_shape_hint(opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid)))
+        found = None if (sh_hint is None and numel_hint is None) else _find_matching_cand(cand_params, used, sh_hint, numel_hint)
         if found is not None:
             matched[pid] = cand_params[found][0]
-            cursor = found + 1
+            used.add(found)
     return matched
 def _seed_param_info(g: dict[str, Any], g_idx: int, name: str) -> dict[str, Any]:
     betas = tuple(float(b) for b in (g.get("betas") or (0.9, 0.999)))
@@ -481,6 +465,20 @@ def _apply_split_group_flags(
             for pid in pid_by_name.get(nm, ()):
                 for k in keys:
                     info[pid][k] = bool(grp[k])
+def _split_state_dict_named_params(
+    named_items: list[tuple[str, torch.Tensor]], *, lr: float, weight_decay: float = 0.1,
+    betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
+    emb_state_fp32: bool = False, block_size: int = 128,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split `(name, tensor)` pairs matching `split_zipsr_param_groups` without a live module tree."""
+    from dataclasses import replace
+    from ..core.grouping_policy import _DEFAULT_PROFILE
+    prof = replace(_DEFAULT_PROFILE, direct_embed_param_tokens=(*_DEFAULT_PROFILE.direct_embed_param_tokens, "embed", "emb"))
+    q_g, f_g, _, _ = split_zipsr_named_params(
+        named_items, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps,
+        emb_state_fp32=emb_state_fp32, block_size=block_size, profile=prof,
+    )
+    return q_g, f_g
 def _infer_param_metadata(
     opt_sd: dict[str, Any],
     model_sd: dict[str, torch.Tensor] | None,
@@ -511,9 +509,8 @@ def _infer_param_metadata(
             named_split.append((nm, t_raw.detach().requires_grad_(True) if t_raw.is_floating_point() else t_raw))
             pid_by_name.setdefault(nm, []).append(pid)
     if named_split:
-        q_g, f_g, _, _ = split_zipsr_named_params(
-            named_split, lr=1e-3, emb_state_fp32=emb_state_fp32,
-            exempt_cautious_patterns=DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, block_size=block_size,
+        q_g, f_g = _split_state_dict_named_params(
+            named_split, lr=1e-3, emb_state_fp32=emb_state_fp32, block_size=block_size,
         )
         _apply_split_group_flags(info, pid_by_name, q_g + f_g)
     return info

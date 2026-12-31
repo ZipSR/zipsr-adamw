@@ -17,9 +17,12 @@ DRIVER_PAD_ALLOC_FRACTION: float = 0.04
 DRIVER_PAD_FLOOR_BYTES: int = 1536 * MIB
 DRIVER_PAD_CAP_BYTES: int = 4 * 1024**3
 DEFAULT_MUON_ORTHO_BUCKET_BYTES: int = 128 * MIB
-MAX_AUTO_MUON_ORTHO_BUCKET_BYTES: int = 128 * MIB
+MAX_AUTO_MUON_ORTHO_BUCKET_BYTES: int = 1024 * MIB
 MUON_AUTO_VRAM_THRESHOLD_BYTES: int = 24 * 1024**3
 MUON_AUTO_VRAM_FRACTION: float = 0.08
+MUON_AUTO_HEADROOM_TIER1_BYTES: int = 16 * 1024**3
+MUON_AUTO_HEADROOM_TIER2_BYTES: int = 32 * 1024**3
+MUON_AUTO_HEADROOM_TIER3_BYTES: int = 64 * 1024**3
 
 
 @dataclass(frozen=True)
@@ -42,21 +45,48 @@ class MemoryBounds:
         return float(self.safe_reserved_upper_bound_bytes) / GIB
 
 
+def _validate_nonneg_bytes(val: int | float | None, name: str) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise TypeError(f"{name} must be a non-negative number, not bool.")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {val!r}.")
+    return int(fval)
+
+
+def _resolve_headroom_bucket_bytes(headroom: int) -> int:
+    if headroom < MUON_AUTO_HEADROOM_TIER1_BYTES:
+        return DEFAULT_MUON_ORTHO_BUCKET_BYTES
+    if headroom < MUON_AUTO_HEADROOM_TIER2_BYTES:
+        return 256 * MIB
+    if headroom < MUON_AUTO_HEADROOM_TIER3_BYTES:
+        return 512 * MIB
+    scaled = int(MUON_AUTO_VRAM_FRACTION * float(headroom))
+    aligned = (scaled // DEFAULT_MUON_ORTHO_BUCKET_BYTES) * DEFAULT_MUON_ORTHO_BUCKET_BYTES
+    return min(MAX_AUTO_MUON_ORTHO_BUCKET_BYTES, max(512 * MIB, aligned))
+
+
 def resolve_max_ortho_bucket_bytes(
     bucket_bytes: int | Literal["auto"] = "auto",
     total_vram_bytes: int | float | None = None,
+    *,
+    free_vram_bytes: int | float | None = None,
+    static_estimate_bytes: int | float | None = None,
 ) -> int:
-    """Resolve `ZipSRMuon` ortho bucket (`"auto"` capped at `128 MiB`; explicit `int` opt-in)."""
+    """Resolve headroom-aware `ZipSRMuon` ortho bucket (`"auto"` up to `1 GiB`; explicit `int` opt-in)."""
     if isinstance(bucket_bytes, str):
         if bucket_bytes.strip().lower() != "auto":
             raise ValueError(f"Unsupported max_ortho_bucket_bytes={bucket_bytes!r}; expected positive int or 'auto'.")
-        if total_vram_bytes is None:
-            return DEFAULT_MUON_ORTHO_BUCKET_BYTES
-        vram = int(float(total_vram_bytes))
-        if vram <= MUON_AUTO_VRAM_THRESHOLD_BYTES:
-            return DEFAULT_MUON_ORTHO_BUCKET_BYTES
-        scaled = int(MUON_AUTO_VRAM_FRACTION * float(vram))
-        return min(MAX_AUTO_MUON_ORTHO_BUCKET_BYTES, max(DEFAULT_MUON_ORTHO_BUCKET_BYTES, scaled))
+        total_b = _validate_nonneg_bytes(total_vram_bytes, "total_vram_bytes")
+        free_b = _validate_nonneg_bytes(free_vram_bytes, "free_vram_bytes")
+        static_b = _validate_nonneg_bytes(static_estimate_bytes, "static_estimate_bytes")
+        if free_b is not None:
+            return _resolve_headroom_bucket_bytes(free_b)
+        if total_b is not None and static_b is not None:
+            return _resolve_headroom_bucket_bytes(max(0, total_b - static_b))
+        return DEFAULT_MUON_ORTHO_BUCKET_BYTES
     if isinstance(bucket_bytes, bool):
         raise TypeError("max_ortho_bucket_bytes must be a positive int or 'auto', not bool.")
     val = int(bucket_bytes)

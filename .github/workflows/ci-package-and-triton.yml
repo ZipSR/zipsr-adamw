@@ -89,6 +89,12 @@ jobs:
           assert set(zipsr_adamw._PUBLIC_EXPORTS).isdisjoint(zipsr_adamw._COMPAT_EXPORTS)
           assert set(zipsr_adamw._EXPORTS) == set(zipsr_adamw._PUBLIC_EXPORTS) | set(zipsr_adamw._COMPAT_EXPORTS)
           assert ir.files("zipsr_adamw").joinpath("py.typed").is_file()
+          assert ir.files("zipsr_adamw").joinpath("core/arch_profiles.json").is_file()
+          assert ir.files("zipsr_adamw").joinpath("data/skill/SKILL.md").is_file()
+          assert ir.files("zipsr_adamw").joinpath("data/skill/references/cli_json_schema.md").is_file()
+          import pathlib
+          pkg_file = pathlib.Path(zipsr_adamw.__file__).resolve()
+          assert "site-packages" in pkg_file.parts, f"Expected installed package, got {pkg_file}"
           import zipsr_adamw.kernels
           triton_submods = sorted(m for m in sys.modules if m.startswith("zipsr_adamw.kernels.triton_"))
           assert triton_submods == [], triton_submods
@@ -129,8 +135,20 @@ jobs:
           assert pr.ok, pr
           print("ZERO_NUMPY_SMOKE_OK")
           PY_NONP
+              uv pip install --python "${VENV}/bin/python" "pytest>=8.0"
+              "${VENV}/bin/python" -c 'import importlib.util; assert importlib.util.find_spec("numpy") is None'
+              "${VENV}/bin/pytest" -o pythonpath= -c "${GITHUB_WORKSPACE}/pyproject.toml" \
+                "${GITHUB_WORKSPACE}/tests/cpu/unit/test_zero_numpy_byte_views.py" \
+                "${GITHUB_WORKSPACE}/tests/cpu/unit/test_runtime_presets_dma_and_planner.py" \
+                "${GITHUB_WORKSPACE}/tests/cpu/unit/test_muon_headroom_bucket_and_planner.py" -v
             )
           done
+
+      - name: Check release snapshot sync (enforced blocking after Batch-7 doc refresh)
+        continue-on-error: true
+        run: |
+          # TODO(Batch-7): flip continue-on-error to false once Batch-7 refreshes llms.txt / docs/architecture.md / README.md.
+          python3 -B scripts/check_release_snapshot_sync.py --measure-loc
 
   triton-offline-compile:
     name: triton-offline-compile

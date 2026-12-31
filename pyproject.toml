@@ -113,6 +113,7 @@ include = ["zipsr_adamw*"]
 zipsr_adamw = ["py.typed", "core/arch_profiles.json", "data/skill/*.md", "data/skill/references/*.md"]
 
 [tool.pytest.ini_options]
+# Local development convenience; CI wheel/sdist tests override via `-o pythonpath=` in RUNNER_TEMP.
 pythonpath = [".", "src"]
 testpaths = ["tests/cpu"]
 addopts = "-q --strict-markers"

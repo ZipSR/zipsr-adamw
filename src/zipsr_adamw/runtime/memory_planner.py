@@ -7,8 +7,8 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 from ..core.grouping_policy import (
-    is_moe_router_2d_param, is_moe_router_param_name, is_ssm_fp32_param_name,
-    normalize_emb_state_mode,
+    is_modality_fp32_param_name, is_moe_router_2d_param, is_moe_router_param_name,
+    is_norm_param_name, is_ssm_fp32_param_name, normalize_emb_state_mode,
 )
 from ..core.step_moe_cpu import moe_expert_state_geometry
 from ..grouping import (
@@ -18,8 +18,8 @@ from ..grouping import (
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
 from .host_dma import HostMemoryBudget
 from .memory_bounds import (
-    GIB as _GIB, compute_memory_bounds, estimate_dynamic_bytes_raw,
-    resolve_max_ortho_bucket_bytes,
+    DEFAULT_MUON_ORTHO_BUCKET_BYTES, GIB as _GIB, compute_memory_bounds,
+    estimate_dynamic_bytes_raw, resolve_max_ortho_bucket_bytes,
 )
 from .memory_spec import (
     MemoryPlan, ModelMemorySpec, TensorMemoryEntry, _ceil_div, _dtype_itemsize,
@@ -38,6 +38,59 @@ def _norm_opt_name(optimizer: str) -> str:
     if key in ("dion", "zipsr_dion", "zipsr_dion_with_aux"):
         return "dion"
     raise ValueError(f"Unsupported optimizer={optimizer!r}; expected zipsr_adamw|muon|dion.")
+def _is_promoted_fp32_island(ent: TensorMemoryEntry, low: str) -> bool:
+    if (
+        is_norm_param_name(low)
+        or "norm" in low
+        or is_ssm_fp32_param_name(low)
+        or is_moe_router_param_name(low)
+        or is_modality_fp32_param_name(low)
+    ):
+        return True
+    return len(ent.shape) >= 2 and is_moe_router_2d_param(low, torch.empty(ent.shape, device="meta"))
+
+
+def _is_lm_head_name(low: str) -> bool:
+    return "lm_head" in low or "embed_out" in low
+
+
+def _is_bf16_cast_eligible(ent: TensorMemoryEntry, low: str) -> bool:
+    if not ent.requires_grad or len(ent.shape) < 2:
+        return False
+    if ent.role not in ("trunk_2d", "moe_3d") and not (ent.role == "emb" and _is_lm_head_name(low)):
+        return False
+    if _name_matches_patterns(low, ("lora_a", "lora_b")) or _is_promoted_fp32_island(ent, low):
+        return False
+    if _is_conv_param_name(low, torch.empty(ent.shape, device="meta")) and math.prod(ent.shape) < 65536:
+        return False
+    return True
+
+
+def _effective_weight_dtype(
+    ent: TensorMemoryEntry,
+    *,
+    mode: str,
+    cast_2d_to_bf16: bool,
+    promote_dtypes: bool | None,
+    promote_embeddings: bool | None,
+) -> tuple[int, str]:
+    raw_dt = ent.dtype
+    raw_sz = _dtype_itemsize(raw_dt)
+    low_dt = raw_dt.lower()
+    if not any(tok in low_dt for tok in ("bf", "fp", "float", "half")):
+        return raw_sz, raw_dt
+    low = ent.name.lower()
+    want_promote = bool(promote_dtypes) if promote_dtypes is not None else bool(promote_embeddings)
+    if want_promote:
+        if ent.role == "emb" and not _is_lm_head_name(low) and promote_embeddings is not False:
+            return 4, "float32"
+        if _is_promoted_fp32_island(ent, low):
+            return 4, "float32"
+    if mode != "fp32_master" and cast_2d_to_bf16 and raw_sz == 4 and _is_bf16_cast_eligible(ent, low):
+        return 2, "bfloat16"
+    return raw_sz, raw_dt
+
+
 def _entry_adamw_state_bytes(
     ent: TensorMemoryEntry,
     *,
@@ -45,13 +98,13 @@ def _entry_adamw_state_bytes(
     emb_state_mode: str,
     min_numel: int,
     w_itemsize: int,
+    eff_dtype: str,
     expert_chunked_3d: bool,
 ) -> tuple[int, str]:
     n = math.prod(ent.shape) if ent.shape else 0
     if n == 0 or not ent.requires_grad:
         return 0, "frozen"
-    is_bf16 = w_itemsize == 2 and "bf" in ent.dtype.lower() or (w_itemsize == 2 and "bfloat" in ent.dtype.lower())
-    has_kahan = mode == "bf16_int8_kahan" and is_bf16
+    has_kahan = mode == "bf16_int8_kahan" and w_itemsize == 2 and ("bf" in eff_dtype.lower() or "bfloat" in eff_dtype.lower())
     if ent.role == "emb" and emb_state_mode == "row_v_int8_m" and len(ent.shape) >= 2:
         v_dim = ent.shape[0]
         d_dim = n // v_dim
@@ -92,6 +145,7 @@ def _entry_opt_state_bytes(
     emb_state_mode: str,
     min_numel: int,
     w_itemsize: int,
+    eff_dtype: str,
     expert_chunked_3d: bool,
     muon_momentum_mode: str,
     muon_scale_dtype: str,
@@ -119,7 +173,7 @@ def _entry_opt_state_bytes(
         return 2 * rows * r_eff + 2 * cols * r_eff + rows * cols + e8_b, "dion_2d"
     return _entry_adamw_state_bytes(
         ent, mode=mode, emb_state_mode=emb_state_mode, min_numel=min_numel,
-        w_itemsize=w_itemsize, expert_chunked_3d=expert_chunked_3d,
+        w_itemsize=w_itemsize, eff_dtype=eff_dtype, expert_chunked_3d=expert_chunked_3d,
     )
 
 def _compute_static_ledger(
@@ -136,18 +190,23 @@ def _compute_static_ledger(
     normuon_dtype: str,
     dion_rank: int | None,
     dion_rank_fraction: float,
+    cast_2d_to_bf16: bool = False,
+    promote_dtypes: bool | None = None,
+    promote_embeddings: bool | None = None,
 ) -> tuple[int, int, dict[str, int], list[tuple[TensorMemoryEntry, int, int]]]:
     w_total = 0
     s_total = 0
     bd: dict[str, int] = {}
     per_entry: list[tuple[TensorMemoryEntry, int, int]] = []
     for ent in spec.entries:
-        n = math.prod(ent.shape) if ent.shape else 0
-        wi = _dtype_itemsize(ent.dtype)
-        wb = n * wi
+        dt_info = _effective_weight_dtype(
+            ent, mode=mode, cast_2d_to_bf16=cast_2d_to_bf16,
+            promote_dtypes=promote_dtypes, promote_embeddings=promote_embeddings,
+        )
+        wb = (math.prod(ent.shape) if ent.shape else 0) * dt_info[0]
         sb, bucket = _entry_opt_state_bytes(
             ent, optimizer=optimizer, mode=mode, emb_state_mode=emb_state_mode, min_numel=min_numel,
-            w_itemsize=wi, expert_chunked_3d=expert_chunked_3d,
+            w_itemsize=dt_info[0], eff_dtype=dt_info[1], expert_chunked_3d=expert_chunked_3d,
             muon_momentum_mode=muon_momentum_mode, muon_scale_dtype=muon_scale_dtype,
             use_normuon=use_normuon, normuon_dtype=normuon_dtype, dion_rank=dion_rank, dion_rank_fraction=dion_rank_fraction,
         )
@@ -322,11 +381,34 @@ def _estimate_muon_ortho_transient_bytes(
     eff_ortho_b = int(min(tot, max(max(mats, default=0), b_nom)))
     return 8 * eff_ortho_b
 
+def _resolve_plan_ortho_bucket(
+    spec: ModelMemorySpec,
+    pe: Sequence[tuple[TensorMemoryEntry, int, int]],
+    sw: int,
+    ss: int,
+    cfg: dict[str, Any],
+) -> int:
+    req: Any = cfg["ortho_bucket_req"]
+    if cfg["lkw"]["optimizer"] != "muon" or not (isinstance(req, str) and req.strip().lower() == "auto"):
+        return resolve_max_ortho_bucket_bytes(req, total_vram_bytes=cfg["total_vram_b"])
+    # Deduct the full 128 MiB baseline conservative safe_reserved_upper_bound_bytes
+    # while preserving the empirically calibrated 8x transient ortho multiplier.
+    base_ns5 = _estimate_muon_ortho_transient_bytes(
+        pe, optimizer="muon", max_ortho_bucket_bytes=DEFAULT_MUON_ORTHO_BUCKET_BYTES, bd=None,
+    )
+    base_dyn = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + base_ns5
+    base_safe_b = compute_memory_bounds(sw + ss, base_dyn).safe_reserved_upper_bound_bytes
+    return resolve_max_ortho_bucket_bytes(
+        "auto", total_vram_bytes=cfg["total_vram_b"], static_estimate_bytes=base_safe_b,
+    )
+
+
 def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
     sw, ss, bd, pe = _compute_static_ledger(spec, emb_state_mode=cfg["emb"], **cfg["lkw"])
     ss_rv = _compute_static_ledger(spec, emb_state_mode="row_v_int8_m", **cfg["lkw"])[1]
+    ortho_bkt = _resolve_plan_ortho_bucket(spec, pe, sw, ss, cfg)
     ns5_scratch_b = _estimate_muon_ortho_transient_bytes(
-        pe, optimizer=cfg["lkw"]["optimizer"], max_ortho_bucket_bytes=cfg["ortho_bucket"], bd=bd,
+        pe, optimizer=cfg["lkw"]["optimizer"], max_ortho_bucket_bytes=ortho_bkt, bd=bd,
     )
     dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + ns5_scratch_b
     bounds = compute_memory_bounds(sw + ss, dyn_b)
@@ -371,6 +453,8 @@ def plan_memory(
     profile: str = "default",
     check_host_ram: bool = False,
     promote_embeddings: bool | None = None,
+    cast_2d_to_bf16: bool = False,
+    promote_dtypes: bool | None = None,
 ) -> MemoryPlan:
     """Compute exact 0-byte persistent static memory ledger and deterministic execution tier."""
     eff_emb, _ = normalize_emb_state_mode(emb_state_mode)
@@ -381,13 +465,15 @@ def plan_memory(
         "muon_momentum_mode": muon_momentum_mode, "muon_scale_dtype": muon_scale_dtype,
         "use_normuon": bool(use_normuon), "normuon_dtype": normuon_dtype,
         "dion_rank": dion_rank, "dion_rank_fraction": float(dion_rank_fraction),
+        "cast_2d_to_bf16": bool(cast_2d_to_bf16),
+        "promote_dtypes": promote_dtypes,
+        "promote_embeddings": promote_embeddings,
     }
     eff_budget_gb = _cap_budget_to_physical_vram(model_or_spec, vram_budget_gb)
     eff_vram_b = None if eff_budget_gb is None else int(eff_budget_gb * _GIB)
-    resolved_bucket = resolve_max_ortho_bucket_bytes(max_ortho_bucket_bytes, total_vram_bytes=eff_vram_b)
     u_vram = None if eff_budget_gb is None else max(0, int(eff_budget_gb * _GIB * (1.0 - float(vram_reserve_fraction))))
     u_host = _resolve_host_limit(host_ram_budget_gb, check_host_ram)
     dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward, "grad_accum": max(1, int(grad_accum))}
-    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "host": u_host, "dyn": dyn_cfg, "ortho_bucket": resolved_bucket})
+    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "total_vram_b": eff_vram_b, "host": u_host, "dyn": dyn_cfg, "ortho_bucket_req": max_ortho_bucket_bytes})
 
 __all__ = ["MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory", "spec_from_hf_config", "spec_from_module"]
