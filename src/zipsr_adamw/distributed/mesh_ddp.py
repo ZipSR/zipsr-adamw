@@ -483,17 +483,16 @@ def _ls_zdr2_pg_info(pg: Any) -> tuple[int, bool, torch.device]:
     is_accel = str(dist.get_backend(group=pg)).lower() in ("nccl", "rccl", "xccl", "ccl")
     dev = torch.device("cuda", torch.cuda.current_device()) if (is_accel and torch.cuda.is_available()) else (torch.device("xpu", torch.xpu.current_device()) if (is_accel and hasattr(torch, "xpu") and torch.xpu.is_available()) else torch.device("cpu"))  # fmt: skip
     return ws, ws > 1, dev
-def _ls_zdr2_sr_u16(w_sync_u16: torch.Tensor, delta_f32: torch.Tensor, name: str, sync_seed: int, outer_step: int) -> torch.Tensor:
-    from ..core.primitives import bf16_to_mono_u16, derive_hsdp_sr_seed
+def _ls_zdr2_sr_bf16(w_sync_f32: torch.Tensor, delta_f32: torch.Tensor, name: str, sync_seed: int, outer_step: int) -> torch.Tensor:
+    from ..core.primitives import derive_hsdp_sr_seed
+    from ..core.quant_codecs import fp32_to_bf16_sr_u16
     from ..quant import philox4x32
+    w_ideal = (w_sync_f32.reshape(-1) + delta_f32.reshape(-1)).to(torch.float32)
+    r16 = philox4x32(derive_hsdp_sr_seed(int(sync_seed), int(outer_step), name, ()), torch.arange(int(w_ideal.numel()), dtype=torch.int64, device=w_ideal.device), step_counter=int(outer_step))[0] & 0xFFFF
+    return fp32_to_bf16_sr_u16(w_ideal, r16).reshape(w_sync_f32.shape).contiguous()
+def _decode_du_to_f32_delta(old_ord: torch.Tensor, w_sync_f32: torch.Tensor, du_i16: torch.Tensor) -> torch.Tensor:
     from ..sync.delta_math import mono_u16_to_bf16_u16
-    ord_f32 = torch.clamp(bf16_to_mono_u16(w_sync_u16.view(-1)).to(torch.float32) + delta_f32.reshape(-1), min=0.0, max=65535.0)
-    base_ord = torch.floor(ord_f32)
-    seed = derive_hsdp_sr_seed(int(sync_seed), int(outer_step), name, ())
-    offs = torch.arange(int(ord_f32.numel()), dtype=torch.int64, device=ord_f32.device)
-    r16 = (philox4x32(seed, offs, step_counter=int(outer_step))[0] & 0xFFFF).to(torch.float32) / 65536.0
-    rounded = torch.clamp(base_ord + (r16 < (ord_f32 - base_ord)).to(torch.float32), min=0.0, max=65535.0).to(torch.int32)
-    return mono_u16_to_bf16_u16(rounded).view(w_sync_u16.shape)
+    return mono_u16_to_bf16_u16((old_ord + du_i16.to(torch.int32)) & 0xFFFF).view(torch.int16).view(torch.bfloat16).to(torch.float32) - w_sync_f32
 class LocalStepsZDR2Wrapper:
     """Bandwidth-compressed DiLoCo-style local-steps outer sync via exact ZDR2 ULP deltas."""
     def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, *, local_steps: int = 16, outer_lr: float = 0.7, outer_momentum: float = 0.9, min_ulp: int = 1, sparse_threshold: float = 0.15, process_group: Any | None = None, sync_seed: int = 0) -> None:
@@ -523,12 +522,12 @@ class LocalStepsZDR2Wrapper:
         buf = mean_du_f32.clone() if buf is None else buf.mul(self.outer_momentum).add_(mean_du_f32)
         self._outer_buf[name] = buf
         return (mean_du_f32 + buf * self.outer_momentum) * self.outer_lr
-    def _gather_sparse_ulp(self, idx_l: torch.Tensor, val_l: torch.Tensor, n_el: int, ws: int, cdev: torch.device) -> torch.Tensor:
+    def _gather_sparse_dw_f32(self, idx_l: torch.Tensor, val_l: torch.Tensor, old_ord: torch.Tensor, w_sync_f32: torch.Tensor, ws: int, cdev: torch.device) -> torch.Tensor:
         cnts = [torch.zeros(1, dtype=torch.int64, device=cdev) for _ in range(ws)]
         dist.all_gather(cnts, torch.tensor([int(idx_l.numel())], dtype=torch.int64, device=cdev), group=self.process_group)
-        max_n, acc = max(int(c.item()) for c in cnts), torch.zeros(n_el, dtype=torch.int64)
+        max_n, acc = max(int(c.item()) for c in cnts), torch.zeros_like(w_sync_f32)
         if max_n == 0:
-            return acc.to(torch.float32) / float(ws)
+            return acc
         def _ag(src: torch.Tensor, dt: torch.dtype, mult: int) -> list[torch.Tensor]:
             pad = torch.zeros(max_n * mult, dtype=dt, device=cdev)
             if src.numel() > 0:
@@ -539,29 +538,31 @@ class LocalStepsZDR2Wrapper:
             return bufs
         for c_t, gi, gv in zip(cnts, _ag(idx_l, torch.int32, 1), _ag(val_l, torch.uint8, 2), strict=True):
             if (rn := int(c_t.item())) > 0:
-                acc.index_add_(0, gi[:rn].cpu().to(torch.int64), gv[: rn * 2].cpu().view(torch.int16).to(torch.int64))
-        return acc.to(torch.float32) / float(ws)
-    def _reduce_bf16_ulp(self, du_i16: torch.Tensor, nz: torch.Tensor, ws: int, dist_on: bool, cdev: torch.device) -> tuple[torch.Tensor, bool]:
+                acc.index_add_(0, gi[:rn].cpu().to(torch.int64), _decode_du_to_f32_delta(old_ord.index_select(0, gi[:rn].cpu().to(torch.int64)), w_sync_f32.index_select(0, gi[:rn].cpu().to(torch.int64)), gv[: rn * 2].cpu().view(torch.int16)))
+        return acc / float(ws)
+    def _reduce_bf16_dw_f32(self, old_ord: torch.Tensor, w_sync_f32: torch.Tensor, du_i16: torch.Tensor, nz: torch.Tensor, ws: int, dist_on: bool, cdev: torch.device) -> tuple[torch.Tensor, bool]:
         dens_t = torch.tensor([float(nz.numel()) / float(max(1, int(du_i16.numel())))], dtype=torch.float32, device=cdev)
         if dist_on:
             dist.all_reduce(dens_t, op=dist.ReduceOp.MAX, group=self.process_group)
         use_sp = float(dens_t.item()) <= self.sparse_threshold
         if not dist_on:
-            return du_i16.to(torch.float32), use_sp
+            return _decode_du_to_f32_delta(old_ord, w_sync_f32, du_i16), use_sp
         if use_sp:
-            return self._gather_sparse_ulp(nz, du_i16.index_select(0, nz), int(du_i16.numel()), ws, cdev), True
-        du_sum = du_i16.to(device=cdev, dtype=torch.int64)
-        dist.all_reduce(du_sum, op=dist.ReduceOp.SUM, group=self.process_group)
-        return du_sum.cpu().to(torch.float32) / float(ws), False
+            return self._gather_sparse_dw_f32(nz, du_i16.index_select(0, nz), old_ord, w_sync_f32, ws, cdev), True
+        src_u8 = du_i16.contiguous().view(torch.uint8).to(device=cdev)
+        bufs = [torch.empty_like(src_u8) for _ in range(ws)]
+        dist.all_gather(bufs, src_u8, group=self.process_group)
+        return torch.stack([_decode_du_to_f32_delta(old_ord, w_sync_f32, b.cpu().view(torch.int16)) for b in bufs], dim=0).mean(dim=0), False
     def _sync_bf16_param(self, name: str, p: nn.Parameter, ws: int, dist_on: bool, cdev: torch.device) -> tuple[int, bool]:
         from ..core.primitives import bf16_to_mono_u16
         w_sync, p_loc = self._w_sync[name], unwrap_local(p)
-        old_u16 = w_sync.view(-1).view(torch.uint16)
-        du_i16 = ((bf16_to_mono_u16(p_loc.detach().cpu().contiguous().view(-1).view(torch.uint16)) - bf16_to_mono_u16(old_u16)) & 0xFFFF).to(torch.uint16).view(torch.int16)
+        old_ord = bf16_to_mono_u16(w_sync.view(-1).view(torch.uint16))
+        w_sync_f32 = w_sync.view(-1).to(torch.float32)
+        du_i16 = ((bf16_to_mono_u16(p_loc.detach().cpu().contiguous().view(-1).view(torch.uint16)) - old_ord) & 0xFFFF).to(torch.uint16).view(torch.int16)
         du_i16 = torch.where(du_i16.to(torch.int32).abs() >= self.min_ulp, du_i16, torch.zeros_like(du_i16)) if self.min_ulp > 1 else du_i16
         nz = torch.nonzero(du_i16 != 0, as_tuple=False).flatten()
-        mean_du, used_sp = self._reduce_bf16_ulp(du_i16, nz, ws, dist_on, cdev)
-        w_new = _ls_zdr2_sr_u16(old_u16.reshape(w_sync.shape), self._update_outer_buf(name, mean_du), name, self.sync_seed, self._outer_step).view(torch.bfloat16).contiguous()
+        mean_dw, used_sp = self._reduce_bf16_dw_f32(old_ord, w_sync_f32, du_i16, nz, ws, dist_on, cdev)
+        w_new = _ls_zdr2_sr_bf16(w_sync_f32.reshape(w_sync.shape), self._update_outer_buf(name, mean_dw), name, self.sync_seed, self._outer_step)
         self._w_sync[name] = w_new
         p_loc.copy_(w_new.to(device=p_loc.device))
         return int(nz.numel()), used_sp
