@@ -384,9 +384,27 @@ class WeightBranchTable:
         return sum(
             p.indices_i32.numel() * 4 + p.values_u16.numel() * 2 for r in recs for p in r.patches
         )
+    def cache_salt_for(self, tag: str = "main", *, layout_sig_u64: int = 0) -> str:
+        """Return deterministic vLLM/SGLang prefix `cache_salt` bound to `(tag, head_ver, layout)`."""
+        return format_vllm_cache_salt(tag, self.branch_head(tag), layout_sig_u64)
+
+
+def format_vllm_cache_salt(branch_tag: str, head_ver: int, layout_sig_u64: int) -> str:
+    """Format request-level `cache_salt` isolating prefix KV caches across branches/versions."""
+    clean = str(branch_tag).strip()
+    if not clean or any(c.isspace() or c == ":" for c in clean):
+        raise ValueError(f"branch_tag must be a non-empty token without ':' or whitespace, got {branch_tag!r}.")
+    if isinstance(head_ver, bool) or int(head_ver) < 0:
+        raise ValueError(f"head_ver must be a non-negative int, got {head_ver!r}.")
+    if isinstance(layout_sig_u64, bool) or int(layout_sig_u64) < 0 or int(layout_sig_u64) >= (1 << 64):
+        raise ValueError(f"layout_sig_u64 must be an unsigned 64-bit int, got {layout_sig_u64!r}.")
+    return f"zipsr:v1:{clean}:v{int(head_ver)}:{int(layout_sig_u64):016x}"
+
+
 __all__ = [
     "BranchRef",
     "SignedCoalesceTelemetry",
     "WeightBranchTable",
     "coalesce_signed_deltas_with_telemetry",
+    "format_vllm_cache_salt",
 ]

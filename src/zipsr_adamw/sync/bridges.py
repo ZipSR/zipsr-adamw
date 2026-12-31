@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
-from typing import Any
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Protocol
 
 import torch
 import torch.nn as nn
+
+from .branch_table import format_vllm_cache_salt
+from .safetensors_stream import compute_canonical_weights_sha256
 
 from .delta_math import (
     _MOD16_MASK,
@@ -124,6 +127,7 @@ def build_vllm_sparse_patch_payload(
     expected_shard_counts: Mapping[str, int] | None = None,
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Build vLLM `SparseNCCLWeightTransferEngine` payload: `{name: (idx_i32, values_bf16)}`."""
+    _reject_removed_vllm_kernels(model, engine)
     ok, reason = check_sparse_plannable(
         moe_backend, is_moe=is_moe, layout=layout, use_load_plan=use_load_plan, model=model, engine=engine
     )
@@ -202,8 +206,11 @@ def apply_vllm_sparse_patch(
     header_sig: Mapping[str, Any] | None = None,
     target_w13_layout_tag: str = "canonical_gate_up",
     allow_repack_reload: bool = False,
+    weight_version: int | None = None,
+    post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
 ) -> int:
     """Single-GPU / test helper applying `(indices_i32, values_bf16)` OVERWRITE patches."""
+    _reject_removed_vllm_kernels(model, engine)
     assert_vllm_static_buffer_pool_safe(engine, model, context="apply_vllm_sparse_patch")
     for tgt in target_params.values():
         if int(getattr(tgt, "offload_group_size", 0) or 0) > 0 or getattr(tgt, "_static_buffer_pool", None) is not None:
@@ -231,6 +238,7 @@ def apply_vllm_sparse_patch(
             idx64 = idx_i32.to(device=tgt.device, dtype=torch.int64)
             tgt.view(-1).index_copy_(0, idx64, vals_bf16.to(device=tgt.device, dtype=torch.bfloat16))
             applied += int(idx64.numel())
+    notify_post_inplace_sync(post_inplace_sync_hooks, weight_version, target_params)
     return applied
 def encode_sglang_sparse_named_tensors(
     patches: Iterable[SparseTensorDelta],
@@ -298,6 +306,8 @@ def sglang_zipsr_sparse_weight_loader(
     header_sig: Mapping[str, Any] | None = None,
     target_w13_layout_tag: str = "canonical_gate_up",
     allow_repack_reload: bool = False,
+    weight_version: int | None = None,
+    post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
 ) -> int:
     """Zero-fork SGLang `--custom-weight-loader` accepting tensor pairs, dense tensors, or deltas."""
     if header_sig is not None:
@@ -326,6 +336,7 @@ def sglang_zipsr_sparse_weight_loader(
             apply_xor_delta_inplace(tgt, payload)
         else:
             tgt.copy_(payload.to(device=tgt.device, dtype=tgt.dtype))
+    notify_post_inplace_sync(post_inplace_sync_hooks, weight_version, targets)
     return len(plan)
 def _resolve_sglang_direct_item(name: str, item: Any, targets: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, SparseTensorDelta | torch.Tensor]:
     tgt = targets.get(name)
@@ -368,11 +379,217 @@ def _append_sglang_pairs(plan: list[tuple[torch.Tensor, SparseTensorDelta | torc
         _validate_sparse_pair(p_idx[base], vals_u16, name=base, expected_val_dtype=torch.uint16)
         _validate_index_bounds(p_idx[base], tgt.numel(), base)
         plan.append((tgt, SparseTensorDelta(base, p_idx[base], vals_u16, p_val[base][1])))
+_REMOVED_VLLM_V036_KERNELS: frozenset[str] = frozenset({"gptq_gemm", "exllamalinearkernel", "exllama_linear_kernel"})
+
+
+def _norm_kernel_token(val: Any) -> str:
+    return str(val).strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def is_removed_vllm_quant_kernel(obj: Any) -> bool:
+    """Return True if `obj` references removed vLLM v0.36.0+ `gptq_gemm` / `ExllamaLinearKernel`."""
+    if obj is None:
+        return False
+    if isinstance(obj, str):
+        tok = _norm_kernel_token(obj)
+        return any(rem in tok for rem in _REMOVED_VLLM_V036_KERNELS)
+    cname = _norm_kernel_token(type(obj).__name__)
+    if any(rem in cname for rem in _REMOVED_VLLM_V036_KERNELS):
+        return True
+    for attr in ("quant_kernel", "linear_kernel", "quant_method", "linear_method", "kernel_name"):
+        sub = getattr(obj, attr, None)
+        if sub is not None and sub is not obj and is_removed_vllm_quant_kernel(sub):
+            return True
+    return False
+
+
+def _reject_removed_vllm_kernels(model: Any, engine: Any) -> None:
+    if is_removed_vllm_quant_kernel(model) or is_removed_vllm_quant_kernel(engine):
+        raise AnchorFullSyncRequired("removed_vllm_v036_quant_kernel")
+    if model is not None and callable(getattr(model, "modules", None)):
+        for mod in model.modules():
+            if is_removed_vllm_quant_kernel(mod):
+                raise AnchorFullSyncRequired(f"removed_vllm_v036_quant_kernel:{type(mod).__name__}")
+
+
+class WeightChecksumProvider(Protocol):
+    """Pluggable full-tensor weight checksum provider (256-bit minimum, never 64KB sampled)."""
+
+    algorithm: str
+    digest_bits: int
+    is_sampled: bool
+
+    def compute_digest(self, weights: Mapping[str, torch.Tensor]) -> str: ...
+
+
+class FullTensorSHA256ChecksumProvider:
+    """Default zero-NumPy full-tensor canonical SHA-256 weight checksum provider."""
+
+    algorithm: str = "sha256_full_tensor"
+    digest_bits: int = 256
+    is_sampled: bool = False
+
+    def compute_digest(self, weights: Mapping[str, torch.Tensor]) -> str:
+        return compute_canonical_weights_sha256(weights)
+
+
+class DeviceBlake3ChecksumProvider:
+    """Device-native 32-byte BLAKE3-256 checksum adapter (zero full-tensor D2H copy)."""
+
+    algorithm: str = "blake3_256_device"
+    digest_bits: int = 256
+    is_sampled: bool = False
+
+    def __init__(self, blake3_fn: Callable[[Mapping[str, torch.Tensor]], bytes | bytearray | str]) -> None:
+        if not callable(blake3_fn):
+            raise TypeError("blake3_fn must be callable.")
+        self._blake3_fn = blake3_fn
+
+    def compute_digest(self, weights: Mapping[str, torch.Tensor]) -> str:
+        raw = self._blake3_fn(weights)
+        if isinstance(raw, (bytes, bytearray)):
+            if len(raw) != 32:
+                raise ValueError(f"BLAKE3-256 device digest must be 32 bytes, got {len(raw)}.")
+            return raw.hex()
+        hex_str = str(raw).strip().lower()
+        if len(hex_str) != 64:
+            raise ValueError(f"BLAKE3-256 hex digest must be 64 chars (32 bytes), got {len(hex_str)}.")
+        return hex_str
+
+
+def resolve_weight_checksum_provider(
+    engine: Any = None, *, provider: WeightChecksumProvider | None = None
+) -> WeightChecksumProvider:
+    """Resolve full-tensor checksum provider; reject sampled / <256-bit hashes; detect native BLAKE3-256."""
+    if provider is not None:
+        if bool(getattr(provider, "is_sampled", False)) or int(getattr(provider, "digest_bits", 256)) < 256:
+            raise ValueError("Refusing sampled or <256-bit weight checksum provider; full-tensor >=256-bit required.")
+        return provider
+    if engine is not None:
+        for attr in ("compute_weights_blake3_256", "blake3_256_weights"):
+            fn = getattr(engine, attr, None)
+            if callable(fn):
+                return DeviceBlake3ChecksumProvider(fn)
+    return FullTensorSHA256ChecksumProvider()
+
+
+def verify_weights_checksum(
+    train_weights: Mapping[str, torch.Tensor],
+    rollout_weights: Mapping[str, torch.Tensor],
+    *,
+    provider: WeightChecksumProvider | None = None,
+    engine: Any = None,
+) -> tuple[str, str]:
+    """Verify full-tensor parity across train/rollout weights; fail closed on any 1-byte tamper."""
+    prov = resolve_weight_checksum_provider(engine, provider=provider)
+    exp_hex, act_hex = prov.compute_digest(train_weights), prov.compute_digest(rollout_weights)
+    if exp_hex != act_hex:
+        raise AnchorFullSyncRequired(f"weight_checksum_mismatch:{prov.algorithm}:{exp_hex[:16]}!={act_hex[:16]}")
+    return exp_hex, act_hex
+
+
+def notify_post_inplace_sync(
+    hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None,
+    weight_version: int | None,
+    synced_weights: Mapping[str, torch.Tensor],
+) -> None:
+    """Invoke post-in-place-sync callbacks so derived packed caches refresh even when `data_ptr()` is unchanged."""
+    if not hooks:
+        return
+    ver = 0 if weight_version is None else int(weight_version)
+    for hook in hooks:
+        hook(ver, synced_weights)
+
+
+class DerivedPackedWeightCache:
+    """Derived packed-weight cache keyed strictly by `(weight_version, data_ptr)` (never `data_ptr` alone)."""
+
+    def __init__(self, pack_fn: Callable[[torch.Tensor], Any]) -> None:
+        self._pack_fn = pack_fn
+        self._entries: dict[str, tuple[int, int, Any]] = {}
+        self.repack_count: int = 0
+        self.current_version: int = 0
+
+    def get_packed(self, name: str, weight: torch.Tensor, *, weight_version: int | None = None) -> Any:
+        ver = self.current_version if weight_version is None else int(weight_version)
+        ptr = int(weight.data_ptr())
+        hit = self._entries.get(name)
+        if hit is not None and hit[0] == ver and hit[1] == ptr:
+            return hit[2]
+        packed = self._pack_fn(weight)
+        self._entries[name] = (ver, ptr, packed)
+        self.repack_count += 1
+        return packed
+
+    def on_inplace_sync(self, weight_version: int, synced_weights: Mapping[str, torch.Tensor]) -> None:
+        ver = int(weight_version)
+        self.current_version = max(self.current_version, ver)
+        for name, weight in synced_weights.items():
+            if name in self._entries:
+                self._entries[name] = (ver, int(weight.data_ptr()), self._pack_fn(weight))
+                self.repack_count += 1
+
+
+class SGLangImmutableVersionSession:
+    """Per-request frozen `(branch_tag, head_ver)` session preventing mid-request streaming UAF."""
+
+    __slots__ = ("_branch_tag", "_head_ver", "_layout_sig_u64", "_cache_salt", "_closed", "_frozen")
+    _branch_tag: str
+    _head_ver: int
+    _layout_sig_u64: int
+    _cache_salt: str
+    _closed: bool
+    _frozen: bool
+
+    def __init__(self, branch_tag: str, head_ver: int, *, layout_sig_u64: int = 0) -> None:
+        salt = format_vllm_cache_salt(branch_tag, head_ver, layout_sig_u64)
+        object.__setattr__(self, "_branch_tag", str(branch_tag).strip())
+        object.__setattr__(self, "_head_ver", int(head_ver))
+        object.__setattr__(self, "_layout_sig_u64", int(layout_sig_u64))
+        object.__setattr__(self, "_cache_salt", salt)
+        object.__setattr__(self, "_closed", False)
+        object.__setattr__(self, "_frozen", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_frozen", False):
+            raise RuntimeError(f"SGLangImmutableVersionSession is immutable during request lifetime; cannot set {name!r}.")
+        object.__setattr__(self, name, value)
+
+    @property
+    def branch_tag(self) -> str:
+        return str(self._branch_tag)
+
+    @property
+    def head_ver(self) -> int:
+        return int(self._head_ver)
+
+    @property
+    def cache_salt(self) -> str:
+        return str(self._cache_salt)
+
+    def assert_version(self, branch_tag: str, head_ver: int) -> None:
+        if str(branch_tag).strip() != self._branch_tag or int(head_ver) != self._head_ver:
+            raise RuntimeError(
+                f"Cannot mutate SGLang request version mid-session: pinned ({self._branch_tag!r}, {self._head_ver}), "
+                f"got ({branch_tag!r}, {head_ver}); open a new request."
+            )
+
+    @staticmethod
+    def require_flexkv_safe(*, flexkv_enabled: bool = False, namespace_isolated: bool = False) -> None:
+        if flexkv_enabled and not namespace_isolated:
+            raise AnchorFullSyncRequired("flexkv_cross_namespace_flush_radix_required")
+
+
 _VALID_BACKENDS: tuple[str, ...] = ("vllm_v1", "sglang")
 _VALID_TRANSPORTS: tuple[str, ...] = ("auto", "colocate_ipc", "nccl_bucketed")
 _VALID_CAST_MODES: tuple[str, ...] = ("sr", "rtn")
 __all__ = [
+    "DerivedPackedWeightCache",
+    "DeviceBlake3ChecksumProvider",
     "FlattenedTensorMetadata",
+    "FullTensorSHA256ChecksumProvider",
+    "SGLangImmutableVersionSession",
+    "WeightChecksumProvider",
     "ZipSRFlattenedTensorBucket",
     "_ipc_shareable_allocations",
     "apply_vllm_sparse_patch",
@@ -380,10 +597,15 @@ __all__ = [
     "build_vllm_sparse_weight_patches",
     "default_moe_weight_mapper",
     "encode_sglang_sparse_named_tensors",
+    "format_vllm_cache_salt",
+    "is_removed_vllm_quant_kernel",
+    "notify_post_inplace_sync",
     "pack_flattened_bucket_payloads",
     "resolve_sglang_bucket_primitives",
+    "resolve_weight_checksum_provider",
     "sglang_zipsr_sparse_weight_loader",
     "sr_cast_fp32_to_bf16",
+    "verify_weights_checksum",
 ]
 
 from .bridges_buckets import (

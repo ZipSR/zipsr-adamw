@@ -288,6 +288,7 @@ class ZipSRMonitor:
         step_weight_flip_ratio: torch.Tensor | float | None = None,
         delta_overflow_block_ratio: torch.Tensor | float | None = None,
         anchor_staleness_lambda: torch.Tensor | float | None = None,
+        update_ulp_snr_rho: torch.Tensor | float | None = None,
         rlvr_policy_entropy: torch.Tensor | float | None = None,
         rlvr_ref_kl: torch.Tensor | float | None = None,
         rlvr_spec_accept_rate: torch.Tensor | float | None = None,
@@ -322,6 +323,7 @@ class ZipSRMonitor:
             (8, step_weight_flip_ratio),
             (9, delta_overflow_block_ratio),
             (10, anchor_staleness_lambda),
+            (11, update_ulp_snr_rho),
             (12, rlvr_policy_entropy),
             (13, rlvr_ref_kl),
             (14, rlvr_spec_accept_rate),
@@ -360,6 +362,7 @@ class ZipSRMonitor:
         cautious_active_rate: torch.Tensor | None = None,
         hsdp_hash_drift_flag: torch.Tensor | float | None = None,
         step_weight_flip_ratio: torch.Tensor | None = None,
+        update_ulp_snr_rho: torch.Tensor | float | None = None,
     ) -> None:
         """Compute and accumulate device-only health metrics with zero `.item()` sync."""
         if not self.enabled:
@@ -373,6 +376,8 @@ class ZipSRMonitor:
             kwargs["hsdp_hash_drift_flag"] = hsdp_hash_drift_flag
         if step_weight_flip_ratio is not None:
             kwargs["step_weight_flip_ratio"] = step_weight_flip_ratio
+        if update_ulp_snr_rho is not None:
+            kwargs["update_ulp_snr_rho"] = update_ulp_snr_rho
         if m_scale is not None and m_scale.numel() > 0:
             ms_f = m_scale.detach().to(device=self.device, dtype=torch.float32)
             kwargs["m_scale_log_mean"] = torch.log10(torch.clamp(ms_f, min=1e-30)).mean()
@@ -387,6 +392,21 @@ class ZipSRMonitor:
             kwargs["lagged_clip_triggered"] = (ls_f < 1.0).to(dtype=torch.float32)
             kwargs["nonfinite_step_flag"] = (~torch.isfinite(ls_f)).to(dtype=torch.float32)
         self.record_metrics(step=step, metrics=kwargs)
+    def record_update_ulp_snr(
+        self,
+        update_ulp_snr_rho: torch.Tensor | float,
+        *,
+        step: int | torch.Tensor | None = None,
+        weight: torch.Tensor | float | None = None,
+    ) -> None:
+        """Accumulate column 11 (`zipsr/update_ulp_snr_rho`) purely on device (zero `.item()`)."""
+        self.record_metrics(step=step, update_ulp_snr_rho=update_ulp_snr_rho, weight=weight)
+    def latest_update_ulp_snr(self) -> float | None:
+        """Return the last flushed coarse-window `zipsr/update_ulp_snr_rho` without device sync."""
+        if self.last_flushed_row is None:
+            return None
+        val = self.last_flushed_row.get("zipsr/update_ulp_snr_rho")
+        return None if val is None or val != val else float(val)
     def _emit_from_host_mirror(self) -> list[dict[str, float]]:
         step_ids_list = self._host_step_ids.tolist()
         ring_cpu = self._host_ring

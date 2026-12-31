@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -14,7 +14,12 @@ from ...kernels.epilogue_delta_ema import (
     DELTA_MODE_XOR_U16,
     DeltaBuffers,
 )
-from ...sync.safetensors_stream import compute_canonical_weights_sha256
+from ...sync.branch_table import format_vllm_cache_salt
+from ...sync.bridges import (
+    WeightChecksumProvider,
+    notify_post_inplace_sync,
+    resolve_weight_checksum_provider,
+)
 from ...sync.split_mxfp8_delta import (
     SplitMXFP8CarryDelta,
     apply_split_mxfp8_carry_delta,
@@ -49,6 +54,7 @@ class MilesBF16SparseDelta:
     values_u16: torch.Tensor
     delta_mode: int
     total_numel: int
+    host_snapshot_bytes: int = 0
 
     def payload_bytes(self) -> int:
         return int(self.indices_i64.numel() * 8 + self.values_u16.numel() * 2)
@@ -97,7 +103,13 @@ def pack_bf16_delta_or_dense_fallback(
     return ("empty", None) if pkt is None else ("sparse", pkt)
 
 
-def apply_bf16_sparse_delta_inplace(dst_weight: torch.Tensor, delta: MilesBF16SparseDelta) -> None:
+def apply_bf16_sparse_delta_inplace(
+    dst_weight: torch.Tensor,
+    delta: MilesBF16SparseDelta,
+    *,
+    weight_version: int | None = None,
+    post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
+) -> None:
     """Apply `MilesBF16SparseDelta` strictly in-place preserving `dst_weight.data_ptr()`."""
     if dst_weight.dtype != torch.bfloat16 or not dst_weight.is_contiguous():
         raise ValueError("BF16 sparse scatter requires contiguous bfloat16 destination weight.")
@@ -116,6 +128,7 @@ def apply_bf16_sparse_delta_inplace(dst_weight: torch.Tensor, delta: MilesBF16Sp
         raise ValueError(f"Unsupported delta_mode={delta.delta_mode}.")
     if int(dst_weight.data_ptr()) != ptr_before:
         raise RuntimeError("Destination weight data_ptr shifted during in-place BF16 scatter.")
+    notify_post_inplace_sync(post_inplace_sync_hooks, weight_version, {delta.name: dst_weight})
 
 
 def pack_split_mxfp8_delta(
@@ -139,6 +152,8 @@ def apply_split_mxfp8_delta_inplace(
     delta: SplitMXFP8CarryDelta,
     *,
     mxfp8_backend: str = "triton",
+    weight_version: int | None = None,
+    post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
 ) -> bool:
     """Apply `SplitMXFP8CarryDelta` in-place; refresh derived scale iff `scale_indices` non-empty."""
     bk = str(mxfp8_backend).strip().lower()
@@ -151,7 +166,9 @@ def apply_split_mxfp8_delta_inplace(
     if not w.is_contiguous() or not sc.is_contiguous():
         raise ValueError("MXFP8 destination weight and weight_scale_inv must be contiguous for zero-copy scatter.")
     w_ptr, s_ptr = int(w.data_ptr()), int(sc.data_ptr())
-    apply_split_mxfp8_carry_delta(w, sc, delta)
+    apply_split_mxfp8_carry_delta(
+        w, sc, delta, weight_version=weight_version, post_inplace_sync_hooks=post_inplace_sync_hooks
+    )
     if int(w.data_ptr()) != w_ptr or int(sc.data_ptr()) != s_ptr:
         raise RuntimeError("Destination MXFP8 data_ptr shifted during in-place scatter.")
     if bk in _SCALE_REFRESH_BACKENDS and delta.scale_indices.numel() > 0:
@@ -165,7 +182,7 @@ def apply_split_mxfp8_delta_inplace(
 
 
 class MilesDeltaBridge:
-    """Lifecycle manager implementing monotonic epochs, SHA-256 checks, and optional probes."""
+    """Lifecycle manager implementing monotonic epochs, SHA-256/BLAKE3 checks, and post-sync hooks."""
 
     def __init__(
         self,
@@ -177,6 +194,10 @@ class MilesDeltaBridge:
         audit_every_n_steps: int = 0,
         max_commit_retries: int = 2,
         retry_backoff_s: float = 0.01,
+        checksum_provider: WeightChecksumProvider | None = None,
+        branch_tag: str = "main",
+        layout_sig_u64: int = 0,
+        post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
     ) -> None:
         self.transport = transport
         self.verify_weights_sha256 = bool(verify_weights_sha256)
@@ -185,6 +206,13 @@ class MilesDeltaBridge:
         self.audit_every_n_steps = max(0, int(audit_every_n_steps))
         self.max_commit_retries = max(0, int(max_commit_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self.checksum_provider = resolve_weight_checksum_provider(transport, provider=checksum_provider)
+        self.branch_tag = str(branch_tag).strip()
+        self.layout_sig_u64 = int(layout_sig_u64)
+        self.post_inplace_sync_hooks: list[Callable[[int, Mapping[str, torch.Tensor]], None]] = list(
+            post_inplace_sync_hooks or ()
+        )
+        self.host_snapshot_bytes: int = 0
         self.last_applied_epoch: int = 0
         self.last_weight_version: int = -1
         self.invalidated: bool = False
@@ -194,6 +222,17 @@ class MilesDeltaBridge:
         self.ignored_stale_versions: int = 0
         self.commit_retry_count: int = 0
         self._active_epoch: int | None = None
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        return {
+            "host_snapshot_bytes": int(self.host_snapshot_bytes),
+            "checksum_algorithm": self.checksum_provider.algorithm,
+            "cache_salt": format_vllm_cache_salt(self.branch_tag, max(0, self.last_weight_version), self.layout_sig_u64),
+            "last_applied_epoch": self.last_applied_epoch,
+            "last_weight_version": self.last_weight_version,
+            "bytes_sent_total": self.bytes_sent_total,
+            "quarantined": self.quarantined,
+        }
 
     def _require_not_quarantined(self) -> None:
         if self.quarantined or self.invalidated:
@@ -275,8 +314,8 @@ class MilesDeltaBridge:
         """Periodic fail-closed rollout checksum patrol; quarantines bridge on mismatch."""
         if not force and (self.audit_every_n_steps <= 0 or (int(step_num) % self.audit_every_n_steps) != 0):
             return True
-        exp_sha = compute_canonical_weights_sha256(train_weights)
-        act_sha = compute_canonical_weights_sha256(rollout_weights)
+        exp_sha = self.checksum_provider.compute_digest(train_weights)
+        act_sha = self.checksum_provider.compute_digest(rollout_weights)
         if exp_sha != act_sha:
             self.invalidated = True
             self.quarantined = True
@@ -330,10 +369,10 @@ class MilesDeltaBridge:
             raise RuntimeError("No active weight update epoch to finalize.")
         epoch = self._active_epoch
         exp_sha = expected_sha256 if expected_sha256 is not None else (
-            compute_canonical_weights_sha256(train_weights) if train_weights is not None else None
+            self.checksum_provider.compute_digest(train_weights) if train_weights is not None else None
         )
         act_sha = actual_sha256 if actual_sha256 is not None else (
-            compute_canonical_weights_sha256(infer_weights) if infer_weights is not None else None
+            self.checksum_provider.compute_digest(infer_weights) if infer_weights is not None else None
         )
         try:
             validate_sync_epoch_and_digest(
@@ -354,6 +393,7 @@ class MilesDeltaBridge:
         self.last_applied_epoch = epoch
         self.last_weight_version = max(self.last_weight_version, int(weight_version) if weight_version is not None else epoch)
         self._active_epoch = None
+        notify_post_inplace_sync(self.post_inplace_sync_hooks, self.last_weight_version, infer_weights or {})
         return epoch
 
 

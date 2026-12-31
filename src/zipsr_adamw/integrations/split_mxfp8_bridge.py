@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
 
+from ..sync.branch_table import format_vllm_cache_salt
+from ..sync.bridges import (
+    WeightChecksumProvider,
+    is_removed_vllm_quant_kernel,
+    notify_post_inplace_sync,
+    resolve_weight_checksum_provider,
+    verify_weights_checksum,
+)
 from ..sync.split_mxfp8_delta import (
     VEC32_GROUP_SIZE,
     ByteScatterTransport,
@@ -74,18 +82,48 @@ class VLLMSplitMXFP8DeltaAdapter:
         *,
         arch_hint: str = "",
         fp8_dtype_tag: str = "e4m3fn",
+        branch_tag: str = "main",
+        layout_sig_u64: int = 0,
+        checksum_provider: WeightChecksumProvider | None = None,
+        post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
     ) -> None:
         if "gfx942" in str(arch_hint).lower() and "fnuz" in str(fp8_dtype_tag).lower():
             raise ValueError("CDNA3 gfx942 e4m3fnuz cannot be routed via IEEE e4m3fn delta adapter.")
+        if is_removed_vllm_quant_kernel(engine):
+            raise ValueError("Removed vLLM v0.36.0+ quantization kernel (gptq_gemm/ExllamaLinearKernel) is unsupported.")
         self.fp8_dtype_tag = validate_fp8_dtype_tag(fp8_dtype_tag)
         finish_fn = getattr(engine, "finish_weight_update", None)
         if not callable(finish_fn):
             raise ValueError("vLLM engine must expose callable finish_weight_update() for safe delta sync.")
         self.engine = engine
         self.transport = transport
+        self.branch_tag = str(branch_tag).strip()
+        self.layout_sig_u64 = int(layout_sig_u64)
+        self.checksum_provider = resolve_weight_checksum_provider(engine, provider=checksum_provider)
+        self.post_inplace_sync_hooks: list[Callable[[int, Mapping[str, torch.Tensor]], None]] = list(
+            post_inplace_sync_hooks or ()
+        )
+        self.host_snapshot_bytes: int = 0
         self.sync_count: int = 0
         self.last_weight_version: int = -1
         self.ignored_stale_versions: int = 0
+
+    def current_cache_salt(self) -> str:
+        return format_vllm_cache_salt(self.branch_tag, max(0, self.last_weight_version), self.layout_sig_u64)
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        return {
+            "host_snapshot_bytes": int(self.host_snapshot_bytes),
+            "sync_count": self.sync_count,
+            "last_weight_version": self.last_weight_version,
+            "checksum_algorithm": self.checksum_provider.algorithm,
+            "cache_salt": self.current_cache_salt(),
+        }
+
+    def verify_rollout_weights(
+        self, train_weights: Mapping[str, torch.Tensor], rollout_weights: Mapping[str, torch.Tensor]
+    ) -> tuple[str, str]:
+        return verify_weights_checksum(train_weights, rollout_weights, provider=self.checksum_provider, engine=self.engine)
 
     @staticmethod
     def _invoke_finish(engine: Any, weight_version: int | None) -> None:
@@ -117,6 +155,7 @@ class VLLMSplitMXFP8DeltaAdapter:
         weight_version: int | None = None,
         max_retries: int = 2,
         backoff_s: float = 0.0,
+        synced_weights: Mapping[str, torch.Tensor] | None = None,
     ) -> int:
         """Scatter sparse carry-flip deltas with monotonic `weight_version` idempotency and retry."""
         if weight_version is not None:
@@ -131,6 +170,7 @@ class VLLMSplitMXFP8DeltaAdapter:
         if weight_version is not None:
             self.last_weight_version = int(weight_version)
         self.sync_count += 1
+        notify_post_inplace_sync(self.post_inplace_sync_hooks, self.last_weight_version, synced_weights or {})
         return self.sync_count
 
 
@@ -148,6 +188,8 @@ class SGLangSplitMXFP8Guard:
         aiter_enabled: bool = False,
         fp8_dtype_tag: str = "e4m3fn",
         is_preswizzled: bool = False,
+        flexkv_enabled: bool = False,
+        flexkv_namespace_isolated: bool = True,
     ) -> tuple[str, str]:
         """Return `('sparse_delta', 'ok')` or `('full_reload', reason)` (or raise if strict)."""
         reason: str | None = None
@@ -161,6 +203,8 @@ class SGLangSplitMXFP8Guard:
             reason = "eplb_slot_permutation_active"
         elif aiter_enabled:
             reason = "aiter_layout_active"
+        elif flexkv_enabled and not flexkv_namespace_isolated:
+            reason = "flexkv_cross_namespace_flush_radix_required"
 
         if reason is None:
             return "sparse_delta", "ok"

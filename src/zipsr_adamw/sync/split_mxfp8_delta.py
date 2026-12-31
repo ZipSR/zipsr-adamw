@@ -2,6 +2,7 @@
 """Pure Layer-2 linear `1x32` `vec32` Split-MXFP8 carry-flip delta protocol (`WBF-P4-1..4`)."""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -42,6 +43,11 @@ class SplitMXFP8CarryDelta:
     layout: str = "linear_vec32"
     is_preswizzled: bool = False
     fp8_dtype_tag: str = _SUPPORTED_FP8_TAG
+    host_snapshot_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if int(self.host_snapshot_bytes) != 0:
+            raise ValueError(f"SplitMXFP8CarryDelta requires host_snapshot_bytes == 0, got {self.host_snapshot_bytes}.")
 
     def payload_bytes(self) -> int:
         return int(
@@ -53,6 +59,13 @@ class SplitMXFP8CarryDelta:
 
     def dense_vec32_bytes(self) -> int:
         return int(self.total_data_numel + self.total_scale_numel)
+
+    def telemetry_summary(self) -> dict[str, int]:
+        return {
+            "host_snapshot_bytes": int(self.host_snapshot_bytes),
+            "payload_bytes": self.payload_bytes(),
+            "dense_vec32_bytes": self.dense_vec32_bytes(),
+        }
 
 
 def validate_fp8_dtype_tag(tag: str) -> str:
@@ -122,6 +135,7 @@ class SplitMXFP8CarryDeltaExtractor:
 
     def __init__(self, *, fp8_dtype_tag: str = _SUPPORTED_FP8_TAG) -> None:
         self.fp8_dtype_tag = validate_fp8_dtype_tag(fp8_dtype_tag)
+        self.host_snapshot_bytes: int = 0
 
     def emit_from_masks(
         self,
@@ -167,10 +181,28 @@ class SplitMXFP8CarryDeltaExtractor:
         return self.emit_from_masks(name, n_d, n_s, n_d != p_d, n_s != p_s)
 
 
+def _dispatch_mxfp8_sync_hooks(
+    hooks: Sequence[Callable[[int, dict[str, torch.Tensor]], None]] | None,
+    weight_version: int | None,
+    name: str,
+    dst_e4m3: torch.Tensor,
+    dst_ue8m0: torch.Tensor,
+) -> None:
+    if not hooks:
+        return
+    ver = 0 if weight_version is None else int(weight_version)
+    synced = {name: dst_e4m3, f"{name}.scale": dst_ue8m0}
+    for hook in hooks:
+        hook(ver, synced)
+
+
 def apply_split_mxfp8_carry_delta(
     dst_e4m3_u8: torch.Tensor,
     dst_ue8m0_u8: torch.Tensor,
     delta: SplitMXFP8CarryDelta,
+    *,
+    weight_version: int | None = None,
+    post_inplace_sync_hooks: Sequence[Callable[[int, dict[str, torch.Tensor]], None]] | None = None,
 ) -> None:
     """Apply a sparse linear `vec32` carry-flip delta in-place with strict bounds/NaN checks."""
     if delta.is_preswizzled or delta.layout != "linear_vec32":
@@ -189,6 +221,7 @@ def apply_split_mxfp8_carry_delta(
         dst_e4m3_u8.copy_(d_u8.view(dst_e4m3_u8.dtype))
     if dst_ue8m0_u8.data_ptr() != s_u8.data_ptr():
         dst_ue8m0_u8.copy_(s_u8)
+    _dispatch_mxfp8_sync_hooks(post_inplace_sync_hooks, weight_version, delta.name, dst_e4m3_u8, dst_ue8m0_u8)
 
 
 def transmit_carry_delta(delta: SplitMXFP8CarryDelta, transport: ByteScatterTransport) -> None:

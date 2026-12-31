@@ -30,6 +30,7 @@ from ..grouping import (
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..optim import ZipSRAdamW
 from ..runtime.builder import build_zipsr_adamw
+from ..sync.bridges import SGLangImmutableVersionSession, format_vllm_cache_salt
 from .trainers import (
     _resolve_step_controller_flag,
     compute_chunked_ce_loss,
@@ -334,12 +335,30 @@ def verl_chunked_logps_entropy(
     )
     assert entropy is not None
     return entropy, log_probs
+def open_sglang_rollout_version_session(
+    branch_tag: str,
+    head_ver: int,
+    *,
+    layout_sig_u64: int = 0,
+    flexkv_enabled: bool = False,
+    flexkv_namespace_isolated: bool = False,
+) -> SGLangImmutableVersionSession:
+    """Bind an immutable SGLang rollout request session and fail closed on unisolated FlexKV."""
+    SGLangImmutableVersionSession.require_flexkv_safe(
+        flexkv_enabled=flexkv_enabled, namespace_isolated=flexkv_namespace_isolated
+    )
+    return SGLangImmutableVersionSession(branch_tag, head_ver, layout_sig_u64=layout_sig_u64)
+
+
 __all__ = [
+    "SGLangImmutableVersionSession",
     "ZipSRTRLConfig",
     "ZipSRVerlAdamW",
     "build_verl_tier0_config",
+    "format_vllm_cache_salt",
     "make_zipsr_grpo_trainer_cls",
     "make_zipsr_sft_trainer_cls",
+    "open_sglang_rollout_version_session",
     "tag_verl_model_for_zipsr",
     "verl_chunked_logps_entropy",
 ]
