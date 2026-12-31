@@ -10,6 +10,12 @@ import torch
 import torch.nn as nn
 
 from ..core.primitives import is_dtensor
+from ..distributed.fsdp2_controller import (
+    FSDP2StepInBackwardController,
+    check_not_graph_capturing,
+)
+from ..runtime.memory_planner import MemoryPlan, plan_memory
+from .auto_config import ACFallbackController
 
 
 @dataclass(kw_only=True)
@@ -29,7 +35,33 @@ class ZipSRTorchTitanConfig:
     expect_dtensor: bool = False
     capturable: bool = False
     use_triton: bool = True
+    fsdp2: bool = False
+    auto_ac_off: bool = False
+    dp_world_size: int = 1
+    vram_budget_gb: float | None = None
+    vram_reserve_fraction: float = 0.12
+    batch_size: int = 1
+    seq_len: int = 512
     extra_kwargs: dict[str, Any] = field(default_factory=dict)
+
+
+def resolve_titan_ac_plan(
+    model_parts: Sequence[nn.Module], cfg: ZipSRTorchTitanConfig
+) -> MemoryPlan:
+    """Solve fixed-intercept `Auto-AC-Off` plan for `TorchTitan` model parts."""
+    target = model_parts[0]
+    return plan_memory(
+        target,
+        optimizer="zipsr_adamw",
+        mode=cfg.mode,
+        emb_state_mode=cfg.emb_state_mode,
+        vram_budget_gb=cfg.vram_budget_gb,
+        vram_reserve_fraction=cfg.vram_reserve_fraction,
+        batch_size=cfg.batch_size,
+        seq_len=cfg.seq_len,
+        dp_world_size=cfg.dp_world_size,
+        auto_ac_off=cfg.auto_ac_off,
+    )
 
 
 def _validate_titan_guards(
@@ -121,7 +153,15 @@ class ZipSRTorchTitanContainer:
             raise ValueError("ZipSRTorchTitanContainer requires at least one model part.")
         self.model_parts: list[nn.Module] = list(model_parts)
         self.config = config
+        if config.fsdp2:
+            check_not_graph_capturing()
         _validate_titan_guards(self.model_parts, config)
+        self.memory_plan: MemoryPlan | None = (
+            resolve_titan_ac_plan(self.model_parts, config) if config.auto_ac_off else None
+        )
+        init_pol = self.memory_plan.ac_policy if self.memory_plan is not None else "full_ac_off"
+        self.ac_fallback = ACFallbackController(initial_policy=init_pol)
+        self.fsdp2_controllers: list[FSDP2StepInBackwardController] = []
         self.optimizers: list[Any] = (
             list(optimizers)
             if optimizers is not None
@@ -217,6 +257,44 @@ class ZipSRTorchTitanContainer:
                     top = max(top, _unwrap_step_int(st["step"]))
         return top
 
+    def attach_fsdp2_controllers(self, **ctrl_kwargs: Any) -> list[FSDP2StepInBackwardController]:
+        """Attach `FSDP2StepInBackwardController` to each sharded model part."""
+        check_not_graph_capturing()
+        ctrls: list[FSDP2StepInBackwardController] = []
+        for part, opt in zip(self.model_parts, self.optimizers, strict=True):
+            ctrls.append(FSDP2StepInBackwardController(part, opt, **ctrl_kwargs))
+        self.fsdp2_controllers = ctrls
+        return ctrls
+
+    def run_step_with_oom_fallback(
+        self,
+        step_fn: Callable[[str], Any],
+        *,
+        on_policy_change: Callable[[str], None] | None = None,
+    ) -> Any:
+        """Run one step with deterministic OOM AC-policy ladder downgrade without breaking step counts."""
+        def _clear_and_run(policy: str) -> Any:
+            return step_fn(policy)
+
+        while True:
+            try:
+                return _clear_and_run(self.ac_fallback.current_policy)
+            except torch.OutOfMemoryError:
+                self.ac_fallback.oom_events += 1
+                for part in self.model_parts:
+                    self.ac_fallback.clear_pending_state(model=part)
+                for opt in self.optimizers:
+                    self.ac_fallback.clear_pending_state(optimizer=opt)
+                for ctrl in self.fsdp2_controllers:
+                    self.ac_fallback.clear_pending_state(controller=ctrl)
+                nxt = self.ac_fallback.next_policy()
+                if nxt is None:
+                    raise
+                self.ac_fallback.current_policy = nxt
+                self.ac_fallback.fallback_history.append(nxt)
+                if callable(on_policy_change):
+                    on_policy_change(nxt)
+
 
 def build_zipsr_torchtitan_optimizers(
     model_parts: Sequence[nn.Module],
@@ -242,6 +320,13 @@ def build_zipsr_torchtitan_optimizers(
         expect_dtensor=bool(overrides.pop("expect_dtensor", False)),
         capturable=bool(overrides.pop("capturable", False)),
         use_triton=bool(overrides.pop("use_triton", True)),
+        fsdp2=bool(overrides.pop("fsdp2", False)),
+        auto_ac_off=bool(overrides.pop("auto_ac_off", False)),
+        dp_world_size=int(overrides.pop("dp_world_size", 1)),
+        vram_budget_gb=overrides.pop("vram_budget_gb", None),
+        vram_reserve_fraction=float(overrides.pop("vram_reserve_fraction", 0.12)),
+        batch_size=int(overrides.pop("batch_size", 1)),
+        seq_len=int(overrides.pop("seq_len", 512)),
         extra_kwargs=dict(overrides),
     )
     return ZipSRTorchTitanContainer(model_parts, cfg)
@@ -252,4 +337,5 @@ __all__ = [
     "ZipSRTorchTitanContainer",
     "build_zipsr_torchtitan_optimizers",
     "guard_no_cpu_dtensor_from_local",
+    "resolve_titan_ac_plan",
 ]

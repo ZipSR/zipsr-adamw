@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
@@ -10,7 +11,96 @@ import torch
 import torch.nn as nn
 
 from ..core.primitives import is_triton_device, is_xpu_available
+from ..distributed.fsdp2_controller import (
+    FSDP2StepInBackwardController,
+    check_not_graph_capturing,
+)
 from ..runtime.memory_planner import plan_memory
+
+AC_FALLBACK_ORDER: tuple[str, ...] = (
+    "full_ac_off",
+    "selective_ac_50",
+    "full_ac",
+    "activation_offload",
+)
+
+
+def _clear_device_cache() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if is_xpu_available():
+        xpu_empty = getattr(getattr(torch, "xpu", None), "empty_cache", None)
+        if callable(xpu_empty):
+            xpu_empty()
+
+
+class ACFallbackController:
+    """Deterministic OOM AC-policy ladder downgrade without corrupting optimizer `step` counts."""
+
+    def __init__(self, initial_policy: str = "full_ac_off") -> None:
+        self.current_policy: str = (
+            initial_policy if initial_policy in AC_FALLBACK_ORDER else "full_ac"
+        )
+        self.fallback_history: list[str] = [self.current_policy]
+        self.oom_events: int = 0
+
+    def next_policy(self) -> str | None:
+        try:
+            idx = AC_FALLBACK_ORDER.index(self.current_policy)
+        except ValueError:
+            return None
+        if idx + 1 >= len(AC_FALLBACK_ORDER):
+            return None
+        return AC_FALLBACK_ORDER[idx + 1]
+
+    @staticmethod
+    def clear_pending_state(
+        model: nn.Module | None = None,
+        optimizer: Any | None = None,
+        controller: Any | None = None,
+    ) -> None:
+        if model is not None:
+            for p in model.parameters():
+                if p.grad is not None:
+                    p.grad = None
+        if optimizer is not None and callable(getattr(optimizer, "zero_grad", None)):
+            optimizer.zero_grad(set_to_none=True)
+        if controller is not None:
+            stepped = getattr(controller, "_stepped_this_iter", None)
+            if isinstance(stepped, set):
+                stepped.clear()
+            if hasattr(controller, "_awaiting_finish_step"):
+                controller._awaiting_finish_step = False
+        _clear_device_cache()
+
+    def run_step(
+        self,
+        step_fn: Callable[[str], Any],
+        *,
+        model: nn.Module | None = None,
+        optimizer: Any | None = None,
+        controller: Any | None = None,
+        on_policy_change: Callable[[str], None] | None = None,
+    ) -> Any:
+        while True:
+            try:
+                return step_fn(self.current_policy)
+            except torch.OutOfMemoryError:
+                self.oom_events += 1
+                self.clear_pending_state(model=model, optimizer=optimizer, controller=controller)
+                nxt = self.next_policy()
+                if nxt is None:
+                    raise
+                prev = self.current_policy
+                self.current_policy = nxt
+                self.fallback_history.append(nxt)
+                warnings.warn(
+                    f"[auto_ac_off] OOM under policy={prev!r}; downgraded to {nxt!r} and retrying step.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                if callable(on_policy_change):
+                    on_policy_change(nxt)
 
 AutoPreset = Literal["balanced", "max_memory", "max_speed", "masterless_bf16"]
 AutoBackend = Literal["auto", "cuda", "rocm", "xpu", "cpu"]
@@ -60,6 +150,12 @@ class AutoZipSRPlan:
     static_optimizer_state_bytes: int
     estimated_total_peak_bytes: int
     reason: str
+    fsdp2: bool = False
+    dp_world_size: int = 1
+    auto_ac_off: bool = False
+    ac_policy: str = "full_ac"
+    ac_off_headroom_bytes: int = 0
+    ac_off_headroom_fraction: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -133,6 +229,9 @@ def _plan_auto_zipsr(
     exclude_modules: tuple[str, ...],
     lr: float | None,
     weight_decay: float | None,
+    fsdp2: bool = False,
+    auto_ac_off: bool = False,
+    dp_world_size: int = 1,
 ) -> AutoZipSRPlan:
     key = str(preset).strip().lower()
     if key not in _PRESET_DEFAULTS:
@@ -146,14 +245,14 @@ def _plan_auto_zipsr(
         mode=str(cfg["mode"]),
         emb_state_mode=str(cfg["emb_state_mode"]),
         vram_budget_gb=vram_budget_gb,
+        dp_world_size=dp_world_size,
+        auto_ac_off=auto_ac_off,
     )
     protected = _find_protected_params(model, exclude_modules)
     eff_lr = float(cfg["lr"] if lr is None else lr)
     eff_wd = float(cfg["weight_decay"] if weight_decay is None else weight_decay)
     sm75_note = _sm75_throughput_notice(resolved_backend)
-    reason = str(mem_plan.reason)
-    if sm75_note:
-        reason = f"{reason}; {sm75_note}"
+    reason = f"{mem_plan.reason}; {sm75_note}" if sm75_note else str(mem_plan.reason)
     return AutoZipSRPlan(
         preset=key,
         backend=resolved_backend,
@@ -168,6 +267,12 @@ def _plan_auto_zipsr(
         static_optimizer_state_bytes=int(mem_plan.static_optimizer_state_bytes),
         estimated_total_peak_bytes=int(mem_plan.estimated_total_peak_bytes),
         reason=reason,
+        fsdp2=bool(fsdp2),
+        dp_world_size=int(mem_plan.dp_world_size),
+        auto_ac_off=bool(auto_ac_off),
+        ac_policy=str(mem_plan.ac_policy),
+        ac_off_headroom_bytes=int(mem_plan.ac_off_headroom_bytes),
+        ac_off_headroom_fraction=float(mem_plan.ac_off_headroom_fraction),
     )
 
 
@@ -201,6 +306,8 @@ class ZipSRAutoHandle:
         tier: str,
         plan: AutoZipSRPlan,
         protected_params: tuple[str, ...],
+        controller: Any = None,
+        ac_fallback: ACFallbackController | None = None,
     ) -> None:
         self._raw = raw
         self.optimizer = optimizer
@@ -208,6 +315,8 @@ class ZipSRAutoHandle:
         self.tier = tier
         self.plan = plan
         self.protected_params = protected_params
+        self.controller = controller
+        self.ac_fallback = ac_fallback
         self._closed = False
 
     @property
@@ -222,10 +331,30 @@ class ZipSRAutoHandle:
     def __class__(self, _value: type[Any]) -> None:
         raise TypeError("ZipSRAutoHandle.__class__ is read-only.")
 
+    def run_step_with_ac_fallback(
+        self,
+        step_fn: Callable[[str], Any],
+        *,
+        model: nn.Module | None = None,
+        on_policy_change: Callable[[str], None] | None = None,
+    ) -> Any:
+        """Run one step with deterministic OOM AC-policy ladder downgrade."""
+        fb = self.ac_fallback or ACFallbackController(initial_policy=self.plan.ac_policy)
+        self.ac_fallback = fb
+        return fb.run_step(
+            step_fn,
+            model=model,
+            optimizer=self.optimizer,
+            controller=self.controller,
+            on_policy_change=on_policy_change,
+        )
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self.controller is not None and callable(getattr(self.controller, "remove_hooks", None)):
+            self.controller.remove_hooks()
         for attr in ("close", "detach"):
             fn = getattr(self._raw, attr, None)
             if callable(fn):
@@ -253,6 +382,44 @@ def _build_zero3_handle(plan: AutoZipSRPlan, clean_excl: tuple[str, ...], kwargs
     return ZipSRAutoHandle(z3_opt, optimizer=z3_opt, backend=plan.backend, tier="deepspeed_zero3", plan=plan, protected_params=plan.protected_params)
 
 
+def _build_fsdp2_handle(
+    model: nn.Module,
+    plan: AutoZipSRPlan,
+    clean_excl: tuple[str, ...],
+    use_triton: bool,
+    kwargs: dict[str, Any],
+) -> ZipSRAutoHandle:
+    check_not_graph_capturing(is_capturing=kwargs.pop("is_capturing", None))
+    fully_shard_fn = kwargs.pop("fully_shard_fn", None)
+    ctrl_kwargs = dict(kwargs.pop("fsdp2_controller_kwargs", None) or {})
+    if not (hasattr(model, "set_requires_gradient_sync") and hasattr(model, "set_post_optim_event")):
+        if fully_shard_fn is None:
+            from torch.distributed.fsdp import fully_shard as _default_fully_shard
+            fully_shard_fn = _default_fully_shard
+        fully_shard_fn(model)
+    from ..runtime.builder import build_zipsr_adamw
+
+    bundle = build_zipsr_adamw(
+        model,
+        lr=plan.lr,
+        weight_decay=plan.weight_decay,
+        mode=plan.mode,
+        emb_state_mode=plan.emb_state_mode,
+        lr_rules=list(kwargs.pop("lr_rules", ())) + _build_protected_rules(clean_excl),
+        create_step_controller=False,
+        state_format="subclass",
+        cast_2d_to_bf16=False,
+        use_triton=use_triton,
+        **kwargs,
+    )
+    ctrl = FSDP2StepInBackwardController(model, bundle.optimizer, **ctrl_kwargs)
+    ac_fb = ACFallbackController(initial_policy=plan.ac_policy)
+    return ZipSRAutoHandle(
+        bundle, optimizer=bundle.optimizer, backend=plan.backend, tier="fsdp2",
+        plan=plan, protected_params=plan.protected_params, controller=ctrl, ac_fallback=ac_fb,
+    )
+
+
 def _build_pager_handle(model: nn.Module, plan: AutoZipSRPlan, clean_excl: tuple[str, ...], vram_budget_gb: float | None, use_triton: bool, kwargs: dict[str, Any]) -> ZipSRAutoHandle:
     custom_excl = [t for t in clean_excl if t.lower() not in _DEFAULT_LAYER_PAGER_EXCLUDES]
     if custom_excl:
@@ -273,18 +440,30 @@ def auto_zipsr(
     dry_run: bool = False,
     lr: float | None = None,
     weight_decay: float | None = None,
+    fsdp2: bool = False,
+    auto_ac_off: bool = False,
+    dp_world_size: int = 1,
     **kwargs: Any,
 ) -> Any:
     """Plan or construct ZipSR optimizer stack with automatic FP32 island protection."""
-    plan = _plan_auto_zipsr(model, preset=preset, vram_budget_gb=vram_budget_gb, backend=backend, exclude_modules=exclude_modules, lr=lr, weight_decay=weight_decay)
+    want_z3 = bool(kwargs.pop("deepspeed_zero3", False))
+    if fsdp2 and want_z3:
+        raise ValueError("auto_zipsr cannot enable both fsdp2=True and deepspeed_zero3=True.")
+    plan = _plan_auto_zipsr(
+        model, preset=preset, vram_budget_gb=vram_budget_gb, backend=backend,
+        exclude_modules=exclude_modules, lr=lr, weight_decay=weight_decay,
+        fsdp2=fsdp2, auto_ac_off=auto_ac_off, dp_world_size=dp_world_size,
+    )
     if dry_run:
         return plan
     clean_excl = tuple(tok.strip() for tok in exclude_modules if tok.strip())
-    if kwargs.pop("deepspeed_zero3", False):
+    if want_z3:
         return _build_zero3_handle(plan, clean_excl, kwargs)
     if plan.recommended_tier == "infeasible":
         raise MemoryError(f"auto_zipsr plan infeasible: {plan.reason}")
     use_triton = bool(kwargs.pop("use_triton", plan.use_triton))
+    if fsdp2:
+        return _build_fsdp2_handle(model, plan, clean_excl, use_triton, kwargs)
     if plan.recommended_tier == "layer_pager":
         return _build_pager_handle(model, plan, clean_excl, vram_budget_gb, use_triton, kwargs)
     from ..runtime.builder import build_zipsr_adamw
@@ -295,7 +474,8 @@ def auto_zipsr(
         cast_2d_to_bf16=bool(kwargs.pop("cast_2d_to_bf16", plan.backend in ("cuda", "rocm", "xpu"))),
         use_triton=use_triton, **kwargs,
     )
-    return ZipSRAutoHandle(bundle, optimizer=bundle.optimizer, backend=plan.backend, tier="resident", plan=plan, protected_params=plan.protected_params)
+    ac_fb = ACFallbackController(initial_policy=plan.ac_policy)
+    return ZipSRAutoHandle(bundle, optimizer=bundle.optimizer, backend=plan.backend, tier="resident", plan=plan, protected_params=plan.protected_params, ac_fallback=ac_fb)
 
 
-__all__ = ["AutoZipSRPlan", "ZipSRAutoHandle", "auto_zipsr"]
+__all__ = ["ACFallbackController", "AC_FALLBACK_ORDER", "AutoZipSRPlan", "ZipSRAutoHandle", "auto_zipsr"]

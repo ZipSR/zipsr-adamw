@@ -14,6 +14,59 @@ from ..core.runtime_hooks import get_host_weight, get_layer_pager
 from ..distributed.layer_pager_hooks import is_materialized_paged_weight
 from .host_dma import create_device_event, create_device_stream, safe_pin_memory
 
+_OFFLOAD_SKIP_COUNTS: dict[str, int] = {
+    "tensor_subclass": 0,
+    "torch_compile": 0,
+    "cuda_graph_capture": 0,
+}
+_OFFLOAD_WARNED_REASONS: set[str] = set()
+
+
+def get_activation_offload_skip_stats() -> dict[str, int]:
+    """Return copy of module-level activation-offload guard skip counters."""
+    return dict(_OFFLOAD_SKIP_COUNTS)
+
+
+def reset_activation_offload_skip_stats(*, reset_warnings: bool = False) -> None:
+    """Reset module-level activation-offload guard skip counters (and optionally warnings)."""
+    for key in _OFFLOAD_SKIP_COUNTS:
+        _OFFLOAD_SKIP_COUNTS[key] = 0
+    if reset_warnings:
+        _OFFLOAD_WARNED_REASONS.clear()
+
+
+def _is_torch_compiling() -> bool:
+    return bool(
+        hasattr(torch, "compiler")
+        and hasattr(torch.compiler, "is_compiling")
+        and torch.compiler.is_compiling()
+    )
+
+
+def _is_cuda_graph_capturing(tensor: torch.Tensor) -> bool:
+    if tensor.device.type != "cuda":
+        return False
+    cap_fn = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if not callable(cap_fn):
+        return False
+    try:
+        return bool(cap_fn())
+    except Exception:
+        return False
+
+
+def _record_guard_skip(reason: str, detail: str, stats: dict[str, int] | None = None) -> None:
+    _OFFLOAD_SKIP_COUNTS[reason] = _OFFLOAD_SKIP_COUNTS.get(reason, 0) + 1
+    if stats is not None:
+        stats[reason] = stats.get(reason, 0) + 1
+    if reason not in _OFFLOAD_WARNED_REASONS:
+        _OFFLOAD_WARNED_REASONS.add(reason)
+        warnings.warn(
+            f"[activation_offload] skipped offload (reason={reason}, detail={detail}).",
+            UserWarning,
+            stacklevel=4,
+        )
+
 
 class _PendingHostPool:
     """Keep pinned CPU buffers alive until their async H2D copy events finish."""
@@ -60,12 +113,29 @@ def _allow_async_h2d(dev: torch.device) -> bool:
         return False
 
 
-def _should_skip_offload(tensor: Any, threshold: int, param_ptrs: set[int]) -> bool:
+def _should_skip_offload(
+    tensor: Any,
+    threshold: int,
+    param_ptrs: set[int],
+    *,
+    stats: dict[str, int] | None = None,
+    is_compiling: bool | None = None,
+    is_capturing: bool | None = None,
+) -> bool:
     if (
         not isinstance(tensor, torch.Tensor)
         or isinstance(tensor, nn.Parameter)
         or bool(getattr(tensor, "_is_param", False))
     ):
+        return True
+    if type(tensor) is not torch.Tensor:
+        _record_guard_skip("tensor_subclass", type(tensor).__name__, stats)
+        return True
+    if _is_torch_compiling() if is_compiling is None else bool(is_compiling):
+        _record_guard_skip("torch_compile", "torch.compiler.is_compiling", stats)
+        return True
+    if _is_cuda_graph_capturing(tensor) if is_capturing is None else bool(is_capturing):
+        _record_guard_skip("cuda_graph_capture", str(tensor.device), stats)
         return True
     if (
         is_materialized_paged_weight(tensor)
@@ -96,10 +166,16 @@ def _collect_param_storage_ptrs(model: nn.Module | None) -> set[int]:
     ptrs: set[int] = set()
     for t in model.parameters():
         if t.numel() > 0:
-            ptrs.add(int(t.untyped_storage().data_ptr()))
+            try:
+                ptrs.add(int(t.untyped_storage().data_ptr()))
+            except (RuntimeError, NotImplementedError):
+                continue
     for b in model.buffers():
         if b.numel() > 0:
-            ptrs.add(int(b.untyped_storage().data_ptr()))
+            try:
+                ptrs.add(int(b.untyped_storage().data_ptr()))
+            except (RuntimeError, NotImplementedError):
+                continue
     return ptrs
 
 
@@ -117,8 +193,19 @@ def _pack_activation(
     want_pin: bool,
     param_ptrs: set[int],
     streams: dict[tuple[str, int], Any],
+    *,
+    stats: dict[str, int] | None = None,
+    is_compiling: bool | None = None,
+    is_capturing: bool | None = None,
 ) -> Any:
-    if _should_skip_offload(tensor, threshold, param_ptrs):
+    if _should_skip_offload(
+        tensor,
+        threshold,
+        param_ptrs,
+        stats=stats,
+        is_compiling=is_compiling,
+        is_capturing=is_capturing,
+    ):
         return tensor
     orig_dev, orig_dt, detached = tensor.device, tensor.dtype, tensor.detach()
     host_buf = torch.empty(tensor.shape, dtype=orig_dt, device="cpu")
@@ -165,4 +252,6 @@ __all__ = [
     "_get_offload_stream",
     "_pack_activation",
     "_should_skip_offload",
+    "get_activation_offload_skip_stats",
+    "reset_activation_offload_skip_stats",
 ]

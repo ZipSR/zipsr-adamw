@@ -106,6 +106,58 @@ def _check_forbidden_extensions(ds_config: Mapping[str, Any], zero_cfg: Mapping[
             raise ValueError(f"ZeRO-3 ZipSR forbids incompatible extension {ext_key!r}.")
 
 
+def validate_communication_data_type_guard(
+    ds_config: Mapping[str, Any],
+    *,
+    ack_bf16_grad_swamping: bool = False,
+) -> str:
+    """Guard `communication_data_type` against DeepSpeed `#8913` BF16 reduce-scatter swamping."""
+    raw_comm = ds_config.get("communication_data_type")
+    comm = str(raw_comm or "").strip().lower()
+    if comm in ("fp16", "float16"):
+        raise ValueError(f"ZeRO-3 ZipSR forbids communication_data_type={raw_comm!r}.")
+    ga = int(ds_config.get("gradient_accumulation_steps", 1) or 1)
+    dt_cfg = ds_config.get("data_types")
+    ga_dt = str(dt_cfg.get("grad_accum_dtype", "")).strip().lower() if isinstance(dt_cfg, Mapping) else ""
+    if ga >= GINV13_BF16_GRAD_ERROR_GA and comm != "fp32" and not ack_bf16_grad_swamping:
+        raise ValueError(
+            f"GINV-13 / DeepSpeed #8913: gradient_accumulation_steps={ga} (>= {GINV13_BF16_GRAD_ERROR_GA}) "
+            f"requires communication_data_type='fp32' (got {raw_comm!r}) to prevent BF16 reduce-scatter swamping; "
+            "pass ack_bf16_grad_swamping=True to override."
+        )
+    if ga >= GINV13_BF16_GRAD_WARN_GA and comm != "fp32":
+        warnings.warn(
+            f"GINV-13 / DeepSpeed #8913: gradient_accumulation_steps={ga} with communication_data_type={raw_comm!r} "
+            "may suffer BF16 reduce-scatter swamping; set communication_data_type='fp32'.",
+            UserWarning,
+            stacklevel=2,
+        )
+    elif ga_dt == "fp32" and comm == "bf16":
+        warnings.warn(
+            "DeepSpeed #8913: grad_accum_dtype='fp32' with communication_data_type='bf16' "
+            "rounds gradients to BF16 during reduce-scatter before FP32 accumulation.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return comm or "unspecified"
+
+
+def validate_reduce_scatter_grad_dtype(
+    observed_dtype: str,
+    *,
+    gradient_accumulation_steps: int,
+    ack_bf16_grad_swamping: bool = False,
+) -> None:
+    """Fail closed when `GAS >= 32` observes BF16 reduce-scatter grads (`DeepSpeed #8913`)."""
+    ga = int(gradient_accumulation_steps)
+    if ga >= GINV13_BF16_GRAD_ERROR_GA and observed_dtype == "bf16" and not ack_bf16_grad_swamping:
+        raise ValueError(
+            f"GINV-13 / DeepSpeed #8913: observed reduce_scatter_grad_dtype='bf16' at "
+            f"gradient_accumulation_steps={ga} (>= {GINV13_BF16_GRAD_ERROR_GA}); "
+            "set communication_data_type='fp32' or pass ack_bf16_grad_swamping=True."
+        )
+
+
 def validate_zero3_ds_config(
     ds_config: Mapping[str, Any],
     *,
@@ -131,6 +183,10 @@ def validate_zero3_ds_config(
     validate_bf16_grad_swamping_guard(
         allow_bf16_grads=bool(allow_bf16_grads),
         gradient_accumulation_steps=int(ds_config.get("gradient_accumulation_steps", 1) or 1),
+        ack_bf16_grad_swamping=bool(ack_bf16_grad_swamping),
+    )
+    validate_communication_data_type_guard(
+        ds_config,
         ack_bf16_grad_swamping=bool(ack_bf16_grad_swamping),
     )
     if z3_optimizer is not None and deepspeed_version is not None:
@@ -287,7 +343,9 @@ __all__ = [
     "probe_split_mxfp8_phase_b_hooks",
     "probe_unverified_deepspeed_alias",
     "validate_bf16_grad_swamping_guard",
+    "validate_communication_data_type_guard",
     "validate_deepspeed_version",
+    "validate_reduce_scatter_grad_dtype",
     "validate_rocm_no_jit",
     "validate_zero3_ds_config",
 ]

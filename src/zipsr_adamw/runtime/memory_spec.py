@@ -46,6 +46,19 @@ class ModelMemorySpec:
     num_experts: int = 0
     num_experts_per_tok: int = 0
     label: str = "custom"
+    q_dim: int = 0
+    kv_dim: int = 0
+    intermediate_size: int = 0
+    num_attention_heads: int = 0
+    num_key_value_heads: int = 0
+
+
+_AC_EXT_KEYS: tuple[str, ...] = (
+    "dp_world_size",
+    "ac_policy",
+    "ac_off_headroom_bytes",
+    "ac_off_headroom_fraction",
+)
 
 
 @dataclass(frozen=True)
@@ -71,9 +84,17 @@ class MemoryPlan:
     transient_q_cache_bytes: int = 0
     theoretical_alloc_gib: float = 0.0
     safe_reserved_upper_bound_gib: float = 0.0
+    dp_world_size: int = 1
+    ac_policy: str = ""
+    ac_off_headroom_bytes: int = 0
+    ac_off_headroom_fraction: float = 0.0
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, *, include_ac_fields: bool = False) -> dict[str, Any]:
+        payload = asdict(self)
+        if not include_ac_fields:
+            for key in _AC_EXT_KEYS:
+                payload.pop(key, None)
+        return payload
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -135,10 +156,27 @@ def _entry_from_param(
     )
 
 
+def _infer_arch_dims(entries: list[TensorMemoryEntry]) -> tuple[int, int, int]:
+    q_dim = kv_dim = inter = 0
+    for ent in entries:
+        if len(ent.shape) != 2:
+            continue
+        low = ent.name.lower()
+        out_dim = int(ent.shape[0])
+        if "q_proj" in low and q_dim == 0:
+            q_dim = out_dim
+        elif ("k_proj" in low or "v_proj" in low) and kv_dim == 0:
+            kv_dim = out_dim
+        elif ("gate_proj" in low or "up_proj" in low) and not ent.is_moe_3d and inter == 0:
+            inter = out_dim
+    return q_dim, kv_dim, inter
+
+
 def _build_spec_from_entries(entries: list[TensorMemoryEntry], label: str) -> ModelMemorySpec:
     layers = {e.layer_idx for e in entries if e.layer_idx is not None}
     embs = [e.shape for e in entries if e.role == "emb" and len(e.shape) == 2]
     exps = [e.shape[0] for e in entries if e.is_moe_3d and e.shape]
+    q_dim, kv_dim, inter = _infer_arch_dims(entries)
     return ModelMemorySpec(
         entries=tuple(entries),
         num_layers=len(layers),
@@ -146,6 +184,9 @@ def _build_spec_from_entries(entries: list[TensorMemoryEntry], label: str) -> Mo
         vocab_size=max((s[0] for s in embs), default=0),
         num_experts=max(exps, default=0),
         label=label,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        intermediate_size=inter,
     )
 
 
@@ -218,6 +259,11 @@ def _promote_emb_entries(spec: ModelMemorySpec) -> ModelMemorySpec:
         num_experts=spec.num_experts,
         num_experts_per_tok=spec.num_experts_per_tok,
         label=spec.label,
+        q_dim=spec.q_dim,
+        kv_dim=spec.kv_dim,
+        intermediate_size=spec.intermediate_size,
+        num_attention_heads=spec.num_attention_heads,
+        num_key_value_heads=spec.num_key_value_heads,
     )
 
 
@@ -232,13 +278,14 @@ def spec_from_hf_config(
         raise ValueError("HF config requires positive hidden_size, num_hidden_layers, and vocab_size.")
     nh = int(_cfg_get(cfg, "num_attention_heads", "n_head", default=1))
     hd = max(1, h // max(1, nh))
-    inter = int(_cfg_get(cfg, "intermediate_size", "n_inner", default=4 * h))
     dims: dict[str, Any] = {
-        "h": h, "q_dim": nh * hd, "kv_d": int(_cfg_get(cfg, "num_key_value_heads", default=nh)) * hd,
-        "inter": inter, "moe_i": int(_cfg_get(cfg, "moe_intermediate_size", default=inter)),
+        "h": h, "q_dim": nh * hd, "nkv": int(_cfg_get(cfg, "num_key_value_heads", default=nh)),
+        "kv_d": int(_cfg_get(cfg, "num_key_value_heads", default=nh)) * hd,
+        "inter": int(_cfg_get(cfg, "intermediate_size", "n_inner", default=4 * h)),
         "n_exp": int(_cfg_get(cfg, "num_experts", "num_local_experts", "n_routed_experts", default=0)),
         "dt": str(_cfg_get(cfg, "torch_dtype", "dtype", default="bfloat16")),
     }
+    dims["moe_i"] = int(_cfg_get(cfg, "moe_intermediate_size", default=dims["inter"]))
     dims["emb_dt"] = (
         "float32"
         if (promote_embeddings and any(t in dims["dt"].lower() for t in ("bf", "fp", "float", "half")))
@@ -254,6 +301,8 @@ def spec_from_hf_config(
         entries=tuple(items), num_layers=nl, hidden_size=h, vocab_size=v, num_experts=dims["n_exp"],
         num_experts_per_tok=int(_cfg_get(cfg, "num_experts_per_tok", default=0)),
         label=str(_cfg_get(cfg, "model_type", default="hf_config")),
+        q_dim=dims["q_dim"], kv_dim=dims["kv_d"], intermediate_size=dims["inter"],
+        num_attention_heads=nh, num_key_value_heads=dims["nkv"],
     )
 
 

@@ -31,19 +31,24 @@ def build_zipsr_ds_config(
     zero_allow_untested_optimizer: bool = True,
     train_micro_batch_size_per_gpu: int = 1,
     gradient_accumulation_steps: int = 1,
+    communication_data_type: str | None = None,
+    allow_bf16_grads: bool = False,
+    ack_bf16_grad_swamping: bool = False,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build zero-fork DeepSpeed ZeRO-3 config omitting `'optimizer'` for zero-copy aliasing."""
+    ga_steps = int(gradient_accumulation_steps)
+    ga_dt = str(grad_accum_dtype)
     cfg: dict[str, Any] = {
         "train_micro_batch_size_per_gpu": int(train_micro_batch_size_per_gpu),
-        "gradient_accumulation_steps": int(gradient_accumulation_steps),
+        "gradient_accumulation_steps": ga_steps,
         "zero_allow_untested_optimizer": bool(zero_allow_untested_optimizer),
         "bf16": {
             "enabled": True,
             "bf16_master_weights_and_grads": True,
             "bf16_optimizer_states": True,
         },
-        "data_types": {"grad_accum_dtype": str(grad_accum_dtype)},
+        "data_types": {"grad_accum_dtype": ga_dt},
         "zero_optimization": {
             "stage": int(stage),
             "offload_optimizer": {"device": "none"},
@@ -53,9 +58,17 @@ def build_zipsr_ds_config(
             "zero_hpz_partition_size": 1,
         },
     }
+    if communication_data_type is not None:
+        cfg["communication_data_type"] = str(communication_data_type)
+    elif ga_steps >= 16 or ga_dt.strip().lower() == "fp32":
+        cfg["communication_data_type"] = "fp32"
     if extra:
         cfg.update(dict(extra))
-    validate_zero3_ds_config(cfg)
+    validate_zero3_ds_config(
+        cfg,
+        allow_bf16_grads=bool(allow_bf16_grads),
+        ack_bf16_grad_swamping=bool(ack_bf16_grad_swamping),
+    )
     return cfg
 
 
@@ -80,6 +93,7 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         lr: float = 1e-4, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
         weight_decay: float = 0.0, global_seed: int = 0, use_cautious: bool = False,
         use_triton: bool | Literal["auto"] | None = "auto", allow_bf16_grads: bool = _UNSET,
+        gradient_accumulation_steps: int = 1, ack_bf16_grad_swamping: bool = False,
     ) -> None:
         if isinstance(params, ZipSRDeepSpeedZero3Bridge):
             bridge, params = params, None
@@ -94,7 +108,21 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
             "eps": float(eps), "weight_decay": float(weight_decay),
         }
         super().__init__(_normalize_opt_groups(params), defaults)
-        self.bridge = bridge if bridge is not None else ZipSRDeepSpeedZero3Bridge(global_seed=global_seed, allow_bf16_grads=eff_bf16)
+        if bridge is None:
+            self.bridge = ZipSRDeepSpeedZero3Bridge(
+                global_seed=global_seed,
+                allow_bf16_grads=eff_bf16,
+                gradient_accumulation_steps=int(gradient_accumulation_steps),
+                ack_bf16_grad_swamping=bool(ack_bf16_grad_swamping),
+            )
+        else:
+            self.bridge = bridge
+            if int(gradient_accumulation_steps) > 1:
+                self.bridge.gradient_accumulation_steps = max(
+                    self.bridge.gradient_accumulation_steps, int(gradient_accumulation_steps)
+                )
+            if ack_bf16_grad_swamping:
+                self.bridge.ack_bf16_grad_swamping = True
         self.allow_bf16_grads: bool = eff_bf16
         self.lr = float(lr)
         self.betas = (float(betas[0]), float(betas[1]))

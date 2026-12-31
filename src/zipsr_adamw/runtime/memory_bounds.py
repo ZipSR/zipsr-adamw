@@ -23,6 +23,15 @@ MUON_AUTO_VRAM_FRACTION: float = 0.08
 MUON_AUTO_HEADROOM_TIER1_BYTES: int = 16 * 1024**3
 MUON_AUTO_HEADROOM_TIER2_BYTES: int = 32 * 1024**3
 MUON_AUTO_HEADROOM_TIER3_BYTES: int = 64 * 1024**3
+MIN_SAFETY_HEADROOM_FRACTION: float = 0.10
+DEFAULT_VRAM_RESERVE_FRACTION: float = 0.12
+AC_LADDER_POLICIES: tuple[str, ...] = (
+    "full_ac_off",
+    "selective_ac_50",
+    "full_ac",
+    "activation_offload",
+    "layer_pager",
+)
 
 
 @dataclass(frozen=True)
@@ -140,24 +149,110 @@ def compute_memory_bounds(
     )
 
 
+def _activation_bytes_for_policy(
+    hidden_size: int,
+    num_layers: int,
+    toks: int,
+    *,
+    q_dim: int,
+    kv_dim: int,
+    intermediate_size: int,
+    ac_mode: str,
+) -> int:
+    h, nl = max(1, int(hidden_size)), max(1, int(num_layers))
+    if q_dim > 0 or kv_dim > 0 or intermediate_size > 0:
+        eff_q = max(0, int(q_dim)) or h
+        full_layer = toks * (3 * h + 2 * eff_q + 2 * (max(0, int(kv_dim)) or eff_q) + 3 * (max(0, int(intermediate_size)) or 4 * h)) * 2
+    else:
+        full_layer = toks * h * 10 * 2
+    ckpt_layer = toks * h * 2 * 2
+    if ac_mode == "full_ac_off":
+        return int(full_layer * nl)
+    if ac_mode == "selective_ac_50":
+        return int(full_layer * (nl // 2) + ckpt_layer * (nl - nl // 2))
+    if ac_mode == "full_ac":
+        return int(ckpt_layer * nl)
+    if ac_mode in ("activation_offload", "layer_pager"):
+        return int(ckpt_layer * min(2, nl))
+    raise ValueError(f"Unsupported ac_mode={ac_mode!r}; expected one of {AC_LADDER_POLICIES}.")
+
+
 def estimate_dynamic_bytes_raw(
     hidden_size: int, num_layers: int, vocab_size: int, grad_bytes: int, *,
     batch_size: int, seq_len: int, gradient_checkpointing: bool,
     chunk_tokens: int = 512, vocab_tile: int = 4096,
+    q_dim: int = 0, kv_dim: int = 0, intermediate_size: int = 0,
+    ac_mode: str | None = None, dp_world_size: int = 1,
+    single_layer_param_bytes: int = 0,
 ) -> int:
-    """Estimate dynamic grad + activation + chunked-CE scratch bytes."""
+    """Estimate dynamic grad + GQA/SwiGLU activation + chunked-CE + FSDP2 workspace bytes."""
     toks = max(1, int(batch_size) * int(seq_len))
-    act_mult = 2 if gradient_checkpointing else 10
-    act_b = toks * max(1, int(hidden_size)) * max(1, int(num_layers)) * act_mult * 2
+    eff_mode = ac_mode if ac_mode is not None else ("full_ac" if gradient_checkpointing else "full_ac_off")
+    act_b = _activation_bytes_for_policy(
+        hidden_size, num_layers, toks,
+        q_dim=q_dim, kv_dim=kv_dim, intermediate_size=intermediate_size, ac_mode=eff_mode,
+    )
     ce_tile_b = min(toks, int(chunk_tokens)) * min(max(1, int(vocab_size)), int(vocab_tile)) * 8 if vocab_size > 0 else 0
-    return int(max(0, grad_bytes) + act_b + ce_tile_b)
+    comm_ws_b = 2 * max(0, int(single_layer_param_bytes)) if int(dp_world_size) > 1 else 0
+    return int(max(0, grad_bytes) + act_b + ce_tile_b + comm_ws_b)
+
+
+@dataclass(frozen=True)
+class AutoACOffDecision:
+    """Result of solving the fixed-intercept `Auto-AC-Off` activation-checkpointing ladder."""
+
+    policy: str
+    gradient_checkpointing: bool
+    selective_ac_fraction: float
+    activation_offload: bool
+    estimated_dynamic_bytes: int
+    safe_reserved_upper_bound_bytes: int
+    ac_off_headroom_bytes: int
+    ac_off_headroom_fraction: float
+
+
+_AC_POLICY_META: dict[str, tuple[bool, float, bool]] = {
+    "full_ac_off": (False, 0.0, False),
+    "selective_ac_50": (True, 0.5, False),
+    "full_ac": (True, 1.0, False),
+    "activation_offload": (True, 1.0, True),
+}
+
+
+def _safe_bound(static_b: int, dyn_b: int, frag: float) -> int:
+    return compute_memory_bounds(static_b, dyn_b, fragmentation_factor=frag).safe_reserved_upper_bound_bytes
+
+
+def solve_auto_ac_off_ladder(
+    static_sharded_bytes: int,
+    *,
+    total_vram_bytes: int | None,
+    usable_vram_bytes: int | None,
+    dyn_by_policy_fn: Any,
+    fragmentation_factor: float = FRAGMENTATION_FACTOR,
+) -> AutoACOffDecision:
+    """Solve `full_ac_off -> selective_ac_50 -> full_ac -> activation_offload -> layer_pager`."""
+    frag = max(FRAGMENTATION_FACTOR, float(fragmentation_factor))
+    dyn_off = int(dyn_by_policy_fn("full_ac_off"))
+    safe_off = _safe_bound(static_sharded_bytes, dyn_off, frag)
+    if usable_vram_bytes is None or total_vram_bytes is None or total_vram_bytes <= 0:
+        return AutoACOffDecision("full_ac_off", False, 0.0, False, dyn_off, safe_off, 0, 1.0)
+    hd_b = int(usable_vram_bytes) - int(safe_off)
+    hd_frac = float(int(total_vram_bytes) - int(safe_off)) / float(total_vram_bytes)
+    last = (dyn_off, safe_off)
+    for pol in ("full_ac_off", "selective_ac_50", "full_ac", "activation_offload"):
+        last = (dyn_off, safe_off) if pol == "full_ac_off" else ((d := int(dyn_by_policy_fn(pol))), _safe_bound(static_sharded_bytes, d, frag))
+        if last[1] <= int(usable_vram_bytes) and (float(int(total_vram_bytes) - last[1]) / float(total_vram_bytes)) >= MIN_SAFETY_HEADROOM_FRACTION:
+            return AutoACOffDecision(pol, *_AC_POLICY_META[pol], last[0], last[1], hd_b, hd_frac)
+    return AutoACOffDecision("layer_pager", True, 1.0, True, last[0], last[1], hd_b, hd_frac)
 
 
 __all__ = [
-    "AUTOGRAD_REF_OVERHEAD_FRACTION", "COMM_BUCKET_CAP_BYTES", "COMM_BUCKET_STATIC_FRACTION",
-    "DEFAULT_MUON_ORTHO_BUCKET_BYTES", "DRIVER_PAD_ALLOC_FRACTION", "DRIVER_PAD_CAP_BYTES",
+    "AC_LADDER_POLICIES", "AUTOGRAD_REF_OVERHEAD_FRACTION", "AutoACOffDecision",
+    "COMM_BUCKET_CAP_BYTES", "COMM_BUCKET_STATIC_FRACTION", "DEFAULT_MUON_ORTHO_BUCKET_BYTES",
+    "DEFAULT_VRAM_RESERVE_FRACTION", "DRIVER_PAD_ALLOC_FRACTION", "DRIVER_PAD_CAP_BYTES",
     "DRIVER_PAD_FLOOR_BYTES", "FRAGMENTATION_FACTOR", "GIB", "MAX_AUTO_MUON_ORTHO_BUCKET_BYTES",
-    "MUON_AUTO_VRAM_FRACTION", "MUON_AUTO_VRAM_THRESHOLD_BYTES", "MemoryBounds",
-    "compute_memory_bounds", "estimate_dynamic_bytes_raw", "probe_groups_total_vram_bytes",
-    "resolve_max_ortho_bucket_bytes",
+    "MIN_SAFETY_HEADROOM_FRACTION", "MUON_AUTO_VRAM_FRACTION", "MUON_AUTO_VRAM_THRESHOLD_BYTES",
+    "MemoryBounds", "compute_memory_bounds", "estimate_dynamic_bytes_raw",
+    "probe_groups_total_vram_bytes", "resolve_max_ortho_bucket_bytes", "solve_auto_ac_off_ladder",
 ]

@@ -240,36 +240,37 @@ class ZeroSyncInBackwardClipper:
         is_fin = torch.isfinite(g_norm)
         safe_g = torch.where(is_fin, g_loc.detach(), torch.zeros_like(g_loc))
         return safe_g, is_fin
-def _check_not_compiled(root_module: nn.Module) -> None:
-    if (
-        hasattr(torch, "compiler")
-        and hasattr(torch.compiler, "is_compiling")
-        and torch.compiler.is_compiling()
-    ):
+_COMPILE_INCOMPAT_MSG: str = (
+    "FSDP2StepInBackwardController is incompatible with torch.compile / compiled_autograd "
+    "because in-backward Triton weight mutation and sharded_param.grad=None violate AOTAutograd capture."
+)
+def _is_cuda_graph_capturing() -> bool:
+    cap_fn = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if not (torch.cuda.is_available() and callable(cap_fn)):
+        return False
+    try:
+        return bool(cap_fn())
+    except Exception:
+        return False
+def check_not_graph_capturing(*, is_capturing: bool | None = None) -> None:
+    """Fail closed when CUDA Graph capture is active under FSDP2 step-in-backward."""
+    if _is_cuda_graph_capturing() if is_capturing is None else bool(is_capturing):
         raise RuntimeError(
-            "FSDP2StepInBackwardController is incompatible with torch.compile / compiled_autograd "
-            "because in-backward Triton weight mutation and sharded_param.grad=None violate AOTAutograd capture."
+            "FSDP2StepInBackwardController is incompatible with CUDA Graph capture "
+            "(post-reduce-scatter hooks mutate sharded weights and clear .grad outside graph pools)."
         )
+def _check_not_compiled(root_module: nn.Module, *, is_capturing: bool | None = None) -> None:
+    check_not_graph_capturing(is_capturing=is_capturing)
+    if hasattr(torch, "compiler") and hasattr(torch.compiler, "is_compiling") and torch.compiler.is_compiling():
+        raise RuntimeError(_COMPILE_INCOMPAT_MSG)
     dynamo_mod = getattr(torch, "_dynamo", None)
-    if dynamo_mod is not None:
-        cfg = getattr(dynamo_mod, "config", None)
-        if bool(getattr(cfg, "compiled_autograd", False)):
-            raise RuntimeError(
-                "FSDP2StepInBackwardController is incompatible with torch.compile / compiled_autograd "
-                "because in-backward Triton weight mutation and sharded_param.grad=None violate AOTAutograd capture."
-            )
-        eval_frame = getattr(dynamo_mod, "eval_frame", None)
-        opt_mod_cls = (
-            getattr(eval_frame, "OptimizedModule", None) if eval_frame is not None else None
-        )
-        if opt_mod_cls is not None:
-            if isinstance(root_module, opt_mod_cls) or any(
-                isinstance(m, opt_mod_cls) for m in root_module.modules()
-            ):
-                raise RuntimeError(
-                    "FSDP2StepInBackwardController is incompatible with torch.compile / compiled_autograd "
-                    "because in-backward Triton weight mutation and sharded_param.grad=None violate AOTAutograd capture."
-                )
+    if dynamo_mod is None:
+        return
+    if bool(getattr(getattr(dynamo_mod, "config", None), "compiled_autograd", False)):
+        raise RuntimeError(_COMPILE_INCOMPAT_MSG)
+    opt_mod_cls = getattr(getattr(dynamo_mod, "eval_frame", None), "OptimizedModule", None)
+    if opt_mod_cls is not None and (isinstance(root_module, opt_mod_cls) or any(isinstance(m, opt_mod_cls) for m in root_module.modules())):
+        raise RuntimeError(_COMPILE_INCOMPAT_MSG)
 def _is_scaler_enabled(scaler: Any) -> bool:
     if scaler is None:
         return False
@@ -601,5 +602,6 @@ def validate_or_rescale_ema_norm_for_world_size(
 __all__ = [
     "FSDP2StepInBackwardController",
     "ZeroSyncInBackwardClipper",
+    "check_not_graph_capturing",
     "validate_or_rescale_ema_norm_for_world_size",
 ]
