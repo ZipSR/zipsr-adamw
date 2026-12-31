@@ -150,7 +150,7 @@ def _bracket_lo_15(val: torch.Tensor, levels: tuple[float, ...]) -> torch.Tensor
 def quantize_nf4_sr_codes(
     x_f32: torch.Tensor, inv_scale: torch.Tensor, u_rand: torch.Tensor
 ) -> torch.Tensor:
-    """NF4 stochastic rounding matching the Triton register tree and L1 LUT path bit-for-bit."""
+    """NF4 stochastic rounding matching Triton register-tree/L1-LUT math under shared Philox streams (up to FP32 rounding tolerance)."""
     y = torch.clamp(x_f32 * inv_scale, -1.0, 1.0)
     lo = _bracket_lo_15(y, NF4_LEVELS_TUPLE)
     hi = lo + 1

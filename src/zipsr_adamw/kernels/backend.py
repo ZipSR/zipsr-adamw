@@ -4,6 +4,10 @@ from __future__ import annotations
 import inspect
 import math
 import os
+import re
+import shutil
+import subprocess
+import sysconfig
 import warnings
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -99,6 +103,21 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3])  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
+def validate_dirty_bitmap(
+    dirty_bitmap: torch.Tensor, n_el: int, dev: torch.device, block_size: int = 128,
+) -> int:
+    """Validate `dirty_bitmap` dtype, device, contiguity, and word capacity (fail-closed)."""
+    if dirty_bitmap.dtype != torch.uint32:
+        raise TypeError(f"dirty_bitmap must have dtype torch.uint32, got {dirty_bitmap.dtype}.")
+    if dirty_bitmap.device != dev:
+        raise ValueError(f"dirty_bitmap device mismatch: expected {dev}, got {dirty_bitmap.device}.")
+    if not dirty_bitmap.is_contiguous():
+        raise ValueError("dirty_bitmap must be contiguous.")
+    n_blk = (int(n_el) + int(block_size) - 1) // int(block_size)
+    req_words = (n_blk + 31) // 32
+    if dirty_bitmap.numel() < req_words:
+        raise ValueError(f"dirty_bitmap numel={dirty_bitmap.numel()} < required {req_words}.")
+    return req_words
 def _supports_hip_launch_kwarg(
     kernel_fn: Any,
     name: str,
@@ -203,7 +222,41 @@ def triton_launch_kwargs(
         kwargs["launch_pdl"] = True
     if should_disable_reflect_ftz(dev, available=available):
         kwargs["enable_reflect_ftz"] = False
+    if dev.type == "cuda" and not is_hip and _supports_cuda_launch_kwarg("enable_fp_fusion", available=available):
+        kwargs["enable_fp_fusion"] = False
     return kwargs
+def supports_cuda_fp_fusion(*, available: bool | None = None) -> bool:
+    """True iff CUDA Triton exposes `CUDAOptions.enable_fp_fusion` (INFRA-09; Tier-4 sm_120 INFRA-16)."""
+    return _supports_cuda_launch_kwarg("enable_fp_fusion", available=available)
+_WARNED_XPU_EAGER_FALLBACK: bool = False
+def probe_xpu_triton_runtime(*, timeout_s: float = 2.0) -> dict[str, Any]:
+    """Pure-stdlib probe for Intel XPU Triton toolchain (`Python.h`, `cc`, `ocloc` `25.18`)."""
+    py_h = os.path.join(sysconfig.get_path("include") or "", "Python.h") if sysconfig.get_path("include") else ""
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
+    ocloc: str | None = shutil.which("ocloc")
+    ocloc_ver: str | None = None
+    ocloc_ok = False
+    if ocloc:
+        try:
+            raw = subprocess.run([ocloc, "--version"], capture_output=True, text=True, timeout=min(2.0, max(0.1, float(timeout_s))), check=False)
+            hit = re.search(r"\b25\.18(?:\.\d+)*\b", f"{raw.stdout} {raw.stderr}".strip())
+            ocloc_ver, ocloc_ok = (hit.group(0), True) if hit else (next(iter(f"{raw.stdout} {raw.stderr}".strip().splitlines()), None), False)
+        except Exception:
+            ocloc_ver, ocloc_ok = None, False
+    py_h_ok = bool(py_h and os.path.isfile(py_h))
+    missing = [*([] if py_h_ok else ["Python.h"]), *([] if cc else ["c_compiler"]), *([] if ocloc_ok else ["ocloc_25.18"])]
+    return {"python_h_ok": py_h_ok, "python_h_path": py_h or None, "c_compiler": cc, "c_compiler_ok": bool(cc), "ocloc_path": ocloc, "ocloc_version": ocloc_ver, "ocloc_ok": ocloc_ok, "missing": missing, "ready": not missing}
+def handle_xpu_triton_fallback(exc: BaseException, *, strict_xpu_triton: bool | None = None, probe_fn: Any = None) -> dict[str, Any]:
+    """Warn once (or fail fast under `ZIPSR_XPU_TRITON_STRICT=1`) before XPU eager fallback."""
+    global _WARNED_XPU_EAGER_FALLBACK
+    info = probe_xpu_triton_runtime() if probe_fn is None else probe_fn()
+    msg = (f"Triton-XPU failed ({type(exc).__name__}); falling back to PyTorch eager (197.9× slower risk on 1.0 B step; install python3.10-dev for Python.h, cc/gcc, and intel-ocloc 25.18 series). Missing: {', '.join(info['missing']) or 'none'}.")
+    if (os.environ.get("ZIPSR_XPU_TRITON_STRICT", "").strip() == "1") if strict_xpu_triton is None else bool(strict_xpu_triton):
+        raise RuntimeError(msg) from exc
+    if not _WARNED_XPU_EAGER_FALLBACK:
+        _WARNED_XPU_EAGER_FALLBACK = True
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    return info
 def supports_cuda_reflect_ftz(*, available: bool | None = None) -> bool:
     """True iff CUDA Triton exposes `CUDAOptions.enable_reflect_ftz` (Triton >= 3.8)."""
     return _supports_cuda_launch_kwarg("enable_reflect_ftz", available=available)
@@ -330,14 +383,14 @@ def advance_step_and_validate_lr(
     if use_cap:
         st_step = st.get("step") if step_t is None else step_t
         if strict_step_t:
-            if not isinstance(st_step, torch.Tensor) or st_step.dtype != torch.float32 or st_step.device != dev or st_step.ndim != 0:  # fmt: skip
-                raise ValueError("Capturable launch requires 0-D float32 step_t on param device.")
+            if not isinstance(st_step, torch.Tensor) or st_step.dtype != torch.int64 or st_step.device != dev or st_step.ndim != 0:  # fmt: skip
+                raise ValueError("Capturable launch requires 0-D int64 step_t on param device.")
         elif not isinstance(st_step, torch.Tensor):
-            st_step = torch.tensor(float(st_step or 0), dtype=torch.float32, device=dev)
+            st_step = torch.tensor(int(st_step or 0), dtype=torch.int64, device=dev)
             if step_t is None:
                 st["step"] = st_step
-        elif st_step.device != dev or st_step.dtype != torch.float32 or st_step.ndim != 0:
-            st_step = st_step.to(device=dev, dtype=torch.float32).reshape(())
+        elif st_step.device != dev or st_step.dtype != torch.int64 or st_step.ndim != 0:
+            st_step = st_step.to(device=dev, dtype=torch.int64).reshape(())
             if step_t is None:
                 st["step"] = st_step
         lr_t = lr.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr, torch.Tensor) else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip

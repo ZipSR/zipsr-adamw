@@ -63,6 +63,7 @@ from .core.schema import (
     compute_state_probe_stats,
     deserialize_load_state_dict,
     migrate_v1_state_dict,
+    run_load_state_dict_with_hooks,
     serialize_state_dict,
     validate_state_meta,
     validate_state_tensor_dtypes,
@@ -70,6 +71,7 @@ from .core.schema import (
 from .core.schema import (
     validate_group_hparams as _validate_group_hparams,
 )
+from .core.schema_meta import warn_weight_mode_risks as _warn_weight_mode_risks
 from .core.step_cpu import (
     apply_cautious_block128 as _apply_cautious_block128,
 )
@@ -237,6 +239,7 @@ class ZipSRAdamW(Optimizer):
         self._warned_non_contig_ids: set[int] = set()
         self._warned_tp_moe3d_ids: set[int] = set()
         self._warned_dcp_stripped_meta: bool = False
+        self._warned_mode_risks: set[str] = set()
         self._fp32_state_decision_cache: dict[int, bool] = {}
         self._param_index_cache: dict[int, tuple[dict[str, Any], int, int]] = {}
         self._mt_cache: OrderedDict[Any, Any] = OrderedDict()
@@ -261,6 +264,7 @@ class ZipSRAdamW(Optimizer):
         self._rebuild_param_index_cache()
         for g in self.param_groups:
             _validate_group_hparams(g)
+        _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
         warn_mps_fallback_once(self)
         emit_startup_summary(
             self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary)
@@ -297,6 +301,7 @@ class ZipSRAdamW(Optimizer):
         elif has_named_groups and "param_names" in pg_in:
             self.param_groups[-1]["param_names"] = list(pg_in["param_names"])
         self._rebuild_param_index_cache()
+        _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
         warn_mps_fallback_once(self)
         self._fp32_state_decision_cache.clear()
         self._mt_cache.clear()
@@ -333,20 +338,15 @@ class ZipSRAdamW(Optimizer):
         allow_dcp_stripped: bool = True, _map_device: torch.device | None = None,
     ) -> None:  # fmt: skip
         """Load a Schema v2 checkpoint with fail-closed validation and dtype/shape preservation."""
-        deserialize_load_state_dict(
-            self,
-            state_dict,
-            load_hparams=load_hparams,
-            strict_meta=strict_meta,
-            allow_dcp_stripped=allow_dcp_stripped,
-            _map_device=_map_device,
-        )
+        run_load_state_dict_with_hooks(self, state_dict, lambda sd: deserialize_load_state_dict(self, sd, load_hparams=load_hparams, strict_meta=strict_meta, allow_dcp_stripped=allow_dcp_stripped, _map_device=_map_device))  # fmt: skip
         self._plugin_mt_handles.clear()
         self._plugin_scalar_bufs.clear()
     def switch_mode(self, mode: str) -> dict[str, Any]:
         """Hot-switch quantized BF16 mode between `'bf16_sr_noeco'` and `'bf16_int8_kahan'`."""
         from .kernels.optim_step import run_switch_mode
-        return run_switch_mode(self, mode, is_capturing_fn=_is_cuda_capturing)
+        out = run_switch_mode(self, mode, is_capturing_fn=_is_cuda_capturing)
+        _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
+        return out
     def register_plugin(self, plugin: ZipSRPlugin) -> None:
         if not isinstance(plugin, ZipSRPlugin):
             raise TypeError(f"Expected a ZipSRPlugin instance, got {type(plugin).__name__}")
@@ -380,7 +380,7 @@ class ZipSRAdamW(Optimizer):
         """Register a 2D external memory table (e.g. Engram) for unified O(1) lazy slot decay."""
         p_loc = _unwrap_local(param)
         entry = {
-            "param": param, "schedule": LazyDecaySchedule(),
+            "param": param, "schedule": LazyDecaySchedule(keep_lrs=(validate_adamw_lazy_policy(policy) == "inertial_coast")),
             "tracker": LazySlotTracker(num_slots, device=p_loc.device),
             "m_state": torch.zeros((num_slots, p_loc.numel() // max(1, num_slots)), dtype=torch.float32, device=p_loc.device),  # fmt: skip
             "v_state": torch.zeros((num_slots, p_loc.numel() // max(1, num_slots)), dtype=torch.float32, device=p_loc.device),  # fmt: skip

@@ -162,30 +162,32 @@ class ZipSRMonitor:
             self._flush_count = int(state["flush_count"])
         if "ring" in state and isinstance(state["ring"], torch.Tensor):
             src_r = state["ring"].to(device=self.device, dtype=self.ring.dtype)
-            if (
-                src_r.ndim == 2
-                and src_r.shape[0] == self.ring.shape[0]
-                and src_r.shape[1] < self.ring.shape[1]
-            ):
+            if src_r.ndim != 2 or src_r.shape[0] != self.ring_capacity or not (1 <= src_r.shape[1] <= self.ring.shape[1]):
+                raise ValueError(f"monitor ring shape mismatch: got {tuple(src_r.shape)}, expected ({self.ring_capacity}, 1..{self.ring.shape[1]}).")
+            if src_r.shape[1] < self.ring.shape[1]:
                 self.ring.zero_()
                 self.ring[:, : src_r.shape[1]].copy_(src_r)
             else:
                 self.ring.copy_(src_r)
         if "counts" in state and isinstance(state["counts"], torch.Tensor):
             src_c = state["counts"].to(device=self.device, dtype=self.counts.dtype)
-            if (
-                src_c.ndim == 2
-                and src_c.shape[0] == self.counts.shape[0]
-                and src_c.shape[1] < self.counts.shape[1]
-            ):
+            if src_c.ndim != 2 or src_c.shape[0] != self.ring_capacity or not (1 <= src_c.shape[1] <= self.counts.shape[1]):
+                raise ValueError(f"monitor counts shape mismatch: got {tuple(src_c.shape)}, expected ({self.ring_capacity}, 1..{self.counts.shape[1]}).")
+            if src_c.shape[1] < self.counts.shape[1]:
                 self.counts.zero_()
                 self.counts[:, : src_c.shape[1]].copy_(src_c)
             else:
                 self.counts.copy_(src_c)
         if "step_ids" in state and isinstance(state["step_ids"], torch.Tensor):
-            self.step_ids.copy_(state["step_ids"].to(device=self.device, dtype=self.step_ids.dtype))
+            src_s = state["step_ids"].to(device=self.device, dtype=self.step_ids.dtype)
+            if tuple(src_s.shape) != tuple(self.step_ids.shape):
+                raise ValueError(f"monitor step_ids shape mismatch: got {tuple(src_s.shape)}, expected {tuple(self.step_ids.shape)}.")
+            self.step_ids.copy_(src_s)
         if "cursor" in state and isinstance(state["cursor"], torch.Tensor):
-            self.cursor.copy_(state["cursor"].to(device=self.device, dtype=self.cursor.dtype))
+            src_cur = state["cursor"].to(device=self.device, dtype=self.cursor.dtype)
+            if tuple(src_cur.shape) != tuple(self.cursor.shape):
+                raise ValueError(f"monitor cursor shape mismatch: got {tuple(src_cur.shape)}, expected {tuple(self.cursor.shape)}.")
+            self.cursor.copy_(src_cur)
     def on_detach(self, optimizer: Any) -> None:
         del optimizer
         if self.enabled:

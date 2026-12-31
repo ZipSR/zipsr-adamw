@@ -12,9 +12,11 @@ from ..quant import validate_m_codebook_meta
 from .primitives import unwrap_local
 from .schema_meta import (
     MODE_TO_INT as MODE_TO_INT, STATE_KEY_EXPECTED_DTYPES,
-    ZIPSR_STATE_SCHEMA_VERSION as ZIPSR_STATE_SCHEMA_VERSION, _assert_no_dataclasses,
-    build_state_meta as build_state_meta, resolve_logical_param_shape, validate_group_hparams,
-    validate_state_meta as validate_state_meta,
+    ZIPSR_STATE_SCHEMA_VERSION as ZIPSR_STATE_SCHEMA_VERSION, _apply_slot_tables_load,
+    _assert_no_dataclasses, _prepare_slot_tables_load, _serialize_slot_tables,
+    build_state_meta as build_state_meta, resolve_logical_param_shape,
+    run_load_state_dict_with_hooks as run_load_state_dict_with_hooks,
+    validate_group_hparams, validate_state_meta as validate_state_meta,
 )
 from .state_subclass import ZipSRState4Bit
 from .step_cpu import moe_expert_state_geometry
@@ -105,6 +107,9 @@ def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
     _assert_no_dataclasses(meta, "zipsr_meta")
     _assert_no_dataclasses(sd.get("param_groups", ()), "param_groups")
     sd["zipsr_meta"] = meta
+    slot_tables = _serialize_slot_tables(optimizer)
+    if slot_tables:
+        sd["zipsr_slot_tables"] = slot_tables
     return sd
 def deserialize_load_state_dict(
     optimizer: Any,
@@ -231,14 +236,14 @@ def deserialize_load_state_dict(
                 if isinstance(v, torch.Tensor):
                     if is_cap:
                         loaded_entry["step"] = (
-                            v.to(device=target_dev, dtype=torch.float32).clone().reshape(())
+                            v.to(device=target_dev, dtype=torch.int64).clone().reshape(())
                         )
                     else:
                         loaded_entry["step"] = v.to(device=target_dev).clone()
                 else:
                     if is_cap:
                         loaded_entry["step"] = torch.tensor(
-                            float(v), dtype=torch.float32, device=target_dev
+                            int(v), dtype=torch.int64, device=target_dev
                         )
                     else:
                         loaded_entry["step"] = int(v)
@@ -265,9 +270,12 @@ def deserialize_load_state_dict(
             else:
                 loaded_entry[k] = copy.deepcopy(v)
         new_state[p_live] = loaded_entry
+    slot_plan = _prepare_slot_tables_load(optimizer, state_dict.get("zipsr_slot_tables"))
     optimizer.state.clear()
     for p_live, st_entry in new_state.items():
         optimizer.state[p_live] = st_entry
+    if slot_plan:
+        _apply_slot_tables_load(slot_plan)
     if load_hparams:
         for g_live, g_saved in zip(optimizer.param_groups, saved_groups, strict=True):
             for k, v in g_saved.items():

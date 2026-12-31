@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 import math
+import warnings
 from typing import Any
 import torch
 from ..quant import (
@@ -17,6 +18,19 @@ from ..quant import (
     philox4x32,
 )
 from .primitives import is_xla_device, unwrap_local
+
+_WARNED_INVALID_CPU_LR: bool = False
+
+
+def _warn_invalid_cpu_lr_once(lr_val: float) -> None:
+    global _WARNED_INVALID_CPU_LR
+    if not _WARNED_INVALID_CPU_LR:
+        _WARNED_INVALID_CPU_LR = True
+        warnings.warn(
+            f"Skipping optimizer step due to invalid non-finite or out-of-range lr={lr_val!r}.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def is_zero_lr(lr: float | torch.Tensor) -> bool:
@@ -95,10 +109,14 @@ def _resolve_tensor_step(
         lr_f = lr_base
     step_t = st["step"]
     if not isinstance(step_t, torch.Tensor):
-        step_t = torch.tensor(float(step_t), dtype=torch.float32, device=dev)
+        step_t = torch.tensor(int(step_t), dtype=torch.int64, device=dev)
         st["step"] = step_t
-    step_t.add_(valid_lr.to(dtype=torch.float32) if valid_lr is not None else 1.0)
-    bc1_t, bc2_t = 1.0 - (b1**step_t), 1.0 - (b2**step_t)
+    elif step_t.dtype != torch.int64 or step_t.device != dev or step_t.ndim != 0:
+        step_t = step_t.to(device=dev, dtype=torch.int64).reshape(())
+        st["step"] = step_t
+    step_t.add_(valid_lr.to(dtype=torch.int64) if valid_lr is not None else 1)
+    step_f = step_t.to(dtype=torch.float32)
+    bc1_t, bc2_t = 1.0 - (b1**step_f), 1.0 - (b2**step_f)
     return (
         True,
         lr_f,
@@ -132,10 +150,12 @@ def resolve_cpu_step_schedule(
             and not isinstance(lr, torch.Tensor)
             and not (math.isfinite(float(lr)) and 0.0 <= float(lr) < FP32_MAX)
         ):
+            _warn_invalid_cpu_lr_once(float(lr))
             return None
         return _resolve_tensor_step(lr, lr_sc_dev, st, b1, b2, dev)
     lr_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
     if not (math.isfinite(lr_f) and 0.0 <= lr_f < FP32_MAX):
+        _warn_invalid_cpu_lr_once(lr_f)
         return None
     prev_step = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
     step_next = prev_step + 1

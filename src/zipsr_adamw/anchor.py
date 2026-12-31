@@ -137,7 +137,9 @@ class HostAnchorW0:
         return vals.reshape(shape).to(dtype=dtype).contiguous()
     def attach(self, optimizer: Any) -> Any:
         """Register an optimizer `step_post_hook` invoking `apply_pull` every `pull_every` steps."""
-        self.detach()
+        if self._hook_handle is not None:
+            self._hook_handle.remove()
+            self._hook_handle = None
         def _post_hook(opt: Any, _args: Any, _kwargs: Any) -> None:
             self.apply_pull(opt, force=False)
         self._hook_handle = optimizer.register_step_post_hook(_post_hook)
@@ -209,38 +211,59 @@ class HostAnchorW0:
                 for k, (p, s) in self._nf4_anchors.items()
             },
         }
+    def _validate_bf16_load(self, state_dict: Mapping[str, Any], expected: set[str]) -> dict[str, torch.Tensor] | None:
+        raw_a = state_dict.get("bf16_anchors")
+        if expected and not isinstance(raw_a, Mapping):
+            raise ValueError("HostAnchorW0 state_dict missing 'bf16_anchors'.")
+        if not isinstance(raw_a, Mapping):
+            return None
+        missing = sorted(expected - {str(k) for k in raw_a})
+        if missing:
+            raise ValueError(f"HostAnchorW0 state_dict missing anchor keys: {missing}")
+        out: dict[str, torch.Tensor] = {}
+        for k, v in raw_a.items():
+            sk = str(k)
+            if sk in self._numels and int(v.numel()) != self._numels[sk]:
+                raise ValueError(f"HostAnchorW0 anchor numel mismatch for {sk!r}: {int(v.numel())} vs {self._numels[sk]}")
+            out[sk] = v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().clone()
+        return out
+    def _validate_nf4_load(self, state_dict: Mapping[str, Any], expected: set[str]) -> dict[str, tuple[torch.Tensor, torch.Tensor]] | None:
+        raw_n = state_dict.get("nf4_anchors")
+        if expected and not isinstance(raw_n, Mapping):
+            raise ValueError("HostAnchorW0 state_dict missing 'nf4_anchors'.")
+        if not isinstance(raw_n, Mapping):
+            return None
+        missing = sorted(expected - {str(k) for k in raw_n})
+        if missing:
+            raise ValueError(f"HostAnchorW0 state_dict missing anchor keys: {missing}")
+        out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for k, (p_t, s_t) in raw_n.items():
+            sk = str(k)
+            if sk in self._nf4_anchors and (tuple(p_t.shape) != tuple(self._nf4_anchors[sk][0].shape) or tuple(s_t.shape) != tuple(self._nf4_anchors[sk][1].shape)):
+                raise ValueError(f"HostAnchorW0 NF4 shape mismatch for {sk!r}.")
+            out[sk] = (p_t.detach().cpu().contiguous().clone(), s_t.detach().cpu().contiguous().clone())
+        return out
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
-        """Restore `HostAnchorW0` metadata and CPU anchor buffers (`RT1-18`)."""
+        """Restore `HostAnchorW0` metadata and CPU anchor buffers transactionally (`RT1-18`)."""
         sd_dtype = str(state_dict.get("storage_dtype", self.storage_dtype))
         if sd_dtype != self.storage_dtype:
-            raise ValueError(
-                f"HostAnchorW0 storage_dtype mismatch: state_dict={sd_dtype!r} "
-                f"vs instance={self.storage_dtype!r}"
-            )
+            raise ValueError(f"HostAnchorW0 storage_dtype mismatch: state_dict={sd_dtype!r} vs instance={self.storage_dtype!r}")
+        expected = set(self._params_by_name.keys())
+        new_shapes = {str(k): tuple(int(d) for d in v) for k, v in state_dict["shapes"].items()} if "shapes" in state_dict else dict(self._shapes)
+        new_numels = {str(k): int(v) for k, v in state_dict["numels"].items()} if "numels" in state_dict else dict(self._numels)
+        for k in expected:
+            if (k in new_shapes and new_shapes[k] != self._shapes[k]) or (k in new_numels and new_numels[k] != self._numels[k]):
+                raise ValueError(f"HostAnchorW0 shape/numel mismatch for {k!r}.")
+        new_bf16 = self._validate_bf16_load(state_dict, expected) if self.storage_dtype == "bf16" else None
+        new_nf4 = self._validate_nf4_load(state_dict, expected) if self.storage_dtype != "bf16" else None
         self._step_count = int(state_dict.get("step_count", 0))
-        if "skip_cold_experts" in state_dict:
-            self.skip_cold_experts = bool(state_dict["skip_cold_experts"])
-        if "sr_seed" in state_dict:
-            self.sr_seed = int(state_dict["sr_seed"])
-        if "shapes" in state_dict:
-            self._shapes = {
-                str(k): tuple(int(d) for d in v) for k, v in state_dict["shapes"].items()
-            }
-        if "numels" in state_dict:
-            self._numels = {str(k): int(v) for k, v in state_dict["numels"].items()}
-        if self.storage_dtype == "bf16" and "bf16_anchors" in state_dict:
-            self._bf16_anchors = {
-                str(k): v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().clone()
-                for k, v in state_dict["bf16_anchors"].items()
-            }
-        elif self.storage_dtype == "nf4_block128" and "nf4_anchors" in state_dict:
-            self._nf4_anchors = {
-                str(k): (
-                    p.detach().cpu().contiguous().clone(),
-                    s.detach().cpu().contiguous().clone(),
-                )
-                for k, (p, s) in state_dict["nf4_anchors"].items()
-            }
+        self.skip_cold_experts = bool(state_dict.get("skip_cold_experts", self.skip_cold_experts))
+        self.sr_seed = int(state_dict.get("sr_seed", self.sr_seed))
+        self._shapes, self._numels = new_shapes, new_numels
+        if new_bf16 is not None:
+            self._bf16_anchors = new_bf16
+        if new_nf4 is not None:
+            self._nf4_anchors = new_nf4
     def _w0_chunk_f32(self, name: str, start: int, end: int, device: torch.device) -> torch.Tensor:
         if self.storage_dtype == "bf16":
             flat = self._bf16_anchors[name].reshape(-1)

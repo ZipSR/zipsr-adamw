@@ -78,7 +78,6 @@ def _moe3d_expert_step_math(
         c_scale = torch.clamp(v_cnt / act, max=float(cautious_max_scale)) if cautious_max_scale is not None else (v_cnt / act)  # fmt: skip
         upd = (upd.view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE) * cm * c_scale).reshape(-1)
     r0, r1, r2, r3 = philox4x32(e_seed, pair_offs, step_counter=step_arg, n_rounds=philox_rounds)
-    r0, r1, r2, r3 = philox4x32(e_seed, pair_offs, step_counter=step_arg, n_rounds=philox_rounds)
     w_out, m_store, k_new_out = moe3d_writeback_expert(
         w_raw, w_pad, upd, m_new, g_pad, den, kahan_row, valid_1d, r0,
         expert_numel=expert_numel, pad_len=pad_len, out_dtype=out_dtype, lr_f=lr_f,

@@ -322,26 +322,37 @@ def _run_cpu_smoke_step() -> tuple[bool, list[dict[str, str]]]:
         ]
 
 
-def run_doctor(*, cpu_only: bool = False) -> dict[str, Any]:
-    """Run privacy-safe diagnostics and return the RFC 8259 JSON report dict."""
-    env_info, findings = _collect_environment(cpu_only=cpu_only)
-    devices, dev_findings = _probe_devices(cpu_only=cpu_only, backend_kind=str(env_info["backend_kind"]))
-    findings.extend(dev_findings)
-    smoke_ok, smoke_findings = _run_cpu_smoke_step()
-    findings.extend(smoke_findings)
+def _check_xpu_runtime_toolchain(
+    *, backend_kind: str, check_xpu: bool,
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    if not check_xpu and backend_kind != "xpu":
+        return None, []
+    from ..kernels.backend import probe_xpu_triton_runtime
+    info = probe_xpu_triton_runtime()
+    if info["ready"]:
+        return info, [_finding(
+            "XPU_TRITON_READY", "info",
+            "XPU Triton runtime toolchain PASS (Python.h, C compiler, ocloc 25.18).",
+            "Native Triton-XPU compilation prerequisites are satisfied.",
+        )]
+    return info, [_finding(
+        "XPU_TRITON_MISSING_TOOLCHAIN", "warn",
+        f"Missing XPU Triton toolchain items: {', '.join(info['missing'])}; missing Python.h causes silent eager fallback (197.9x slowdown risk).",
+        "Install python3.10-dev, cc/gcc, and driver-matched intel-ocloc (25.18 series); set ZIPSR_XPU_TRITON_STRICT=1 to fail fast.",
+    )]
 
+
+def _build_doctor_report(
+    env_info: dict[str, Any],
+    findings: list[dict[str, str]],
+    devices: list[dict[str, Any]],
+    smoke_ok: bool,
+    cpu_only: bool,
+    xpu_rt: dict[str, Any] | None,
+) -> dict[str, Any]:
     severities = {f["severity"] for f in findings}
-    if "fail" in severities:
-        status = "fail"
-        ok = False
-    elif "warn" in severities:
-        status = "warn"
-        ok = True
-    else:
-        status = "pass"
-        ok = True
-
-    return {
+    status, ok = ("fail", False) if "fail" in severities else (("warn", True) if "warn" in severities else ("pass", True))
+    report: dict[str, Any] = {
         "schema_version": "1.0",
         "command": "zipsr-doctor",
         "zipsr_version": __version__,
@@ -358,6 +369,23 @@ def run_doctor(*, cpu_only: bool = False) -> dict[str, Any]:
         "devices": devices,
         "smoke_step_ok": bool(smoke_ok),
     }
+    if xpu_rt is not None:
+        report["xpu_triton_runtime"] = xpu_rt
+    return report
+
+
+def run_doctor(*, cpu_only: bool = False, check_xpu: bool = False) -> dict[str, Any]:
+    """Run privacy-safe diagnostics and return the RFC 8259 JSON report dict."""
+    env_info, findings = _collect_environment(cpu_only=cpu_only)
+    devices, dev_findings = _probe_devices(cpu_only=cpu_only, backend_kind=str(env_info["backend_kind"]))
+    findings.extend(dev_findings)
+    xpu_rt: dict[str, Any] | None = None
+    if check_xpu or env_info["backend_kind"] == "xpu":
+        xpu_rt, xpu_findings = _check_xpu_runtime_toolchain(backend_kind=str(env_info["backend_kind"]), check_xpu=check_xpu)
+        findings.extend(xpu_findings)
+    smoke_ok, smoke_findings = _run_cpu_smoke_step()
+    findings.extend(smoke_findings)
+    return _build_doctor_report(env_info, findings, devices, smoke_ok, cpu_only, xpu_rt)
 
 
 def _render_text(report: dict[str, Any]) -> str:
@@ -378,13 +406,14 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Inspect ZipSR-AdamW runtime compatibility without leaking host paths or env vars.",
     )
     parser.add_argument("--cpu-only", action="store_true", help="Never probe CUDA/ROCm devices.")
+    parser.add_argument("--check-xpu", action="store_true", help="Probe Intel XPU Triton-XPU toolchain (Python.h, cc, ocloc 25.18).")
     parser.add_argument("--json", action="store_true", help="Emit strict JSON report to stdout.")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
-    report = run_doctor(cpu_only=bool(args.cpu_only))
+    report = run_doctor(cpu_only=bool(args.cpu_only), check_xpu=bool(args.check_xpu))
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     else:

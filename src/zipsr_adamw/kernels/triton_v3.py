@@ -41,6 +41,7 @@ from .backend import (
     tl,
     tl_random,
     triton,
+    validate_dirty_bitmap,
     validate_triton_kernel_dtypes,
 )  # fmt: skip
 from .rocm_launch import iter_rocm_cta_chunks
@@ -179,6 +180,12 @@ def launch_zipsr_single_step(
     v_q_plain = _unwrap_plain_tensor(v_q)
     v_sc_plain = _unwrap_plain_tensor(v_scale)
     validate_triton_kernel_dtypes(p_plain, g_plain, strict=True)
+    for _name, _t in (
+        ("p", p_plain), ("g", g_plain), ("m_q", m_q_plain),
+        ("m_scale", m_sc_plain), ("v_q", v_q_plain), ("v_scale", v_sc_plain),
+    ):
+        if _t.device != p_plain.device or not _t.is_contiguous():
+            raise ValueError(f"{_name} must be contiguous on {p_plain.device}, got device={_t.device}, contiguous={_t.is_contiguous()}.")  # fmt: skip
     n_el = p_plain.numel()
     g_blk_off = (
         validate_fsdp2_global_offset_layout(p_plain, global_elem_offset, block_size=ADAMW4BIT_BLOCK_SIZE)
@@ -186,11 +193,7 @@ def launch_zipsr_single_step(
         else 0
     )
     if dirty_bitmap is not None:
-        if dirty_bitmap.dtype != torch.uint32 or not dirty_bitmap.is_contiguous():
-            raise ValueError("dirty_bitmap must be a contiguous uint32 tensor.")
-        req_words = ((n_el // ADAMW4BIT_BLOCK_SIZE) + 31) // 32
-        if dirty_bitmap.numel() < req_words:
-            raise ValueError(f"dirty_bitmap numel={dirty_bitmap.numel()} < required {req_words}.")
+        validate_dirty_bitmap(dirty_bitmap, n_el, p_plain.device, ADAMW4BIT_BLOCK_SIZE)
     if n_el == 0 or (n_el % ADAMW4BIT_BLOCK_SIZE) != 0:
         raise ValueError(
             f"launch_zipsr_single_step requires non-empty numel divisible by {ADAMW4BIT_BLOCK_SIZE}, got {n_el}."
@@ -211,8 +214,11 @@ def launch_zipsr_single_step(
         if kahan is None
         else _unwrap_plain_tensor(kahan)
     )
-    if kahan is not None and k_plain.numel() != n_el:
-        raise ValueError(f"Kahan buffer numel mismatch: expected {n_el}, got {k_plain.numel()}.")
+    if kahan is not None:
+        if k_plain.device != p_plain.device or not k_plain.is_contiguous():
+            raise ValueError(f"kahan must be contiguous on {p_plain.device}, got device={k_plain.device}, contiguous={k_plain.is_contiguous()}.")  # fmt: skip
+        if k_plain.numel() != n_el:
+            raise ValueError(f"Kahan buffer numel mismatch: expected {n_el}, got {k_plain.numel()}.")
     has_lr_scale = lr_scale is not None
     lr_scale_t = (
         lr_scale.to(device=p_plain.device, dtype=torch.float32).reshape(())
@@ -257,7 +263,7 @@ def launch_zipsr_single_step(
             if isinstance(lr, torch.Tensor)
             else torch.full((), float(lr), dtype=torch.float32, device=p_plain.device)
         )
-        step_dev = step_t.to(device=p_plain.device, dtype=torch.float32).reshape(())
+        step_dev = step_t.to(device=p_plain.device, dtype=torch.int64).reshape(())
         cap_fn = torch.ops.zipsr_adamw.step_single_captured if _TRITON_OP_MODE in ("triton_op", "custom_op") else _step_single_captured_impl  # fmt: skip
         cap_fn(
             p_plain, g_plain, m_q_plain, m_sc_plain, v_q_plain, v_sc_plain, k_plain,

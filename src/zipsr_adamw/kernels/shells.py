@@ -68,15 +68,16 @@ def zipsr_single_shell_kernel(
     one_m_b1, one_m_b2 = _resolve_one_m_betas(b1_f, b2_f, one_m_beta1, one_m_beta2)
     use_cap_step = CAPTURED_TENSORS or CAPTURED_STEP
     if use_cap_step:
-        step_f = tl.load(step_ptr).to(tl.float32)
+        step_i64 = tl.load(step_ptr).to(tl.int64)
+        step_f = step_i64.to(tl.float32)
         bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f, NV_NOFTZ_PTX)
-        is_first_rt, step_u64 = step_f <= 1.5, step_f.to(tl.uint64)
+        is_first_rt, step_u64 = step_i64 <= 1, step_i64.to(tl.uint64)
     else:
         inv_bc1_f, bc1_f, inv_sbc2_f, is_first_rt = inv_bc1.to(tl.float32), bc1.to(tl.float32), inv_sqrt_bc2.to(tl.float32), IS_FIRST_STEP  # fmt: skip
         step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
     if EPILOGUE == 2:
         tau_f = tl.load(tau_ptr).to(tl.float32) if CAPTURED_TENSORS else tau.to(tl.float32)
-        valid_tau, one_m_tau_f = (tau_f >= 0.0) & (tau_f <= 1.0) & (tau_f == tau_f), 1.0 - tau_f
+        valid_tau, one_m_tau_f = (tau_f >= 0.0) & (tau_f <= 1.0) & ((tau_f.to(tl.int32, bitcast=True) & 0x7FFFFFFF) <= 0x7F800000), 1.0 - tau_f  # fmt: skip
     else:
         tau_f, valid_tau, one_m_tau_f = tl.full((), 0.0, dtype=tl.float32), False, tl.full((), 1.0, dtype=tl.float32)  # fmt: skip
     nonzero_lr, eps_f, decay_f = eff_lr_f != 0.0, eps.to(tl.float32), 1.0 - eff_lr_f * weight_decay.to(tl.float32)  # fmt: skip
@@ -170,9 +171,9 @@ def _zipsr_mt_cap_prep_kernel(
     """1-CTA prep kernel: validate lr, compute bias-correction, reset counters, advance `step_ptrs`."""
     flt_max_f: tl.constexpr = 3.4028234663852886e38
     lr_f = tl.load(lr_ptr).to(tl.float32) if LR_FROM_PTR else lr_val.to(tl.float32)
-    valid = (lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)
+    valid = ((lr_f.to(tl.int32, bitcast=True) & 0x7FFFFFFF) < 0x7F800000) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)
     s0_i64 = tl.load(step_ptrs_ptr)
-    s_next = tl.load(s0_i64.to(tl.pointer_type(tl.float32))).to(tl.float32) + 1.0
+    s_next = (tl.load(s0_i64.to(tl.pointer_type(tl.int64))).to(tl.int64) + 1).to(tl.float32)
     bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(s_next, beta1.to(tl.float32), beta2.to(tl.float32), NV_NOFTZ_PTX)  # fmt: skip
     tl.store(cap_scalars_ptr + 0, tl.where(valid, lr_f, -1.0))
     tl.store(cap_scalars_ptr + 1, s_next)
@@ -191,8 +192,8 @@ def _zipsr_mt_cap_prep_kernel(
     for base in range(0, n_tensors, BLOCK):
         idx = base + offs0
         m = idx < n_tensors
-        ptrs = tl.load(step_ptrs_ptr + idx, mask=m, other=s0_i64).to(tl.pointer_type(tl.float32))
-        tl.store(ptrs, tl.load(ptrs, mask=m, other=0.0).to(tl.float32) + 1.0, mask=m)
+        ptrs = tl.load(step_ptrs_ptr + idx, mask=m, other=s0_i64).to(tl.pointer_type(tl.int64))
+        tl.store(ptrs, tl.load(ptrs, mask=m, other=0).to(tl.int64) + 1, mask=m)
 @_triton_jit
 def zipsr_multitensor_shell_kernel(
     p_ptrs_ptr, g_ptrs_ptr, mq_ptrs_ptr, ms_ptrs_ptr, vq_ptrs_ptr, vs_ptrs_ptr,
@@ -232,7 +233,7 @@ def zipsr_multitensor_shell_kernel(
         lr_f, inv_bc1_f, bc1_f, inv_sbc2_f = lr.to(tl.float32), inv_bc1.to(tl.float32), bc1.to(tl.float32), inv_sqrt_bc2.to(tl.float32)  # fmt: skip
         is_first_rt = IS_FIRST_STEP
         step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
-    if not ((lr_f == lr_f) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)):
+    if not (((lr_f.to(tl.int32, bitcast=True) & 0x7FFFFFFF) < 0x7F800000) & (lr_f >= 0.0) & (tl.abs(lr_f) < flt_max_f)):
         return
     pid = tl.program_id(axis=0).to(tl.int64)
     if HAS_CTA_OFFSET:
@@ -360,7 +361,7 @@ def zipsr_moe3d_shell_kernel(
     flt_max_f: tl.constexpr = 3.4028234663852886e38
     if not do_step:
         return
-    if not ((lr_f == lr_f) & (tl.abs(lr_f) < flt_max_f) & (lr_f >= 0.0)):
+    if not (((lr_f.to(tl.int32, bitcast=True) & 0x7FFFFFFF) < 0x7F800000) & (tl.abs(lr_f) < flt_max_f) & (lr_f >= 0.0)):
         return
     t_e_i64 = tl.load(expert_steps_ptr + e_id)
     if t_e_i64 <= 0:
@@ -374,10 +375,10 @@ def zipsr_moe3d_shell_kernel(
     inv_lr_f = nv_div_rn(1.0, tl.maximum(lr_f, 1e-8), NV_NOFTZ_PTX)
     orig_e_id = tl.load(expert_id_map_ptr + e_id).to(tl.int64) if HAS_EXPERT_ID_MAP else e_id
     pg_e_id = orig_e_id if (SPARSE_PG_INDEXING and HAS_EXPERT_ID_MAP) else e_id
-    expert_seed_u64 = base_seed_u64.to(tl.uint64) ^ (orig_e_id.to(tl.uint64) * 0x9E3779B97F4A7C15)
+    expert_seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed_u64).to(tl.uint64) ^ (orig_e_id.to(tl.uint64) * 0x9E3779B97F4A7C15)
     step_u64 = t_e_i64.to(tl.uint64)
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
-    e_numel, b_per_e = expert_numel.to(tl.int64), blocks_per_expert.to(tl.int64)
+    e_numel, b_per_e = tl.zeros((), dtype=tl.int64) + expert_numel, tl.zeros((), dtype=tl.int64) + blocks_per_expert
     p_e_ptr, g_e_ptr = p_ptr + pg_e_id * e_numel, g_ptr + pg_e_id * e_numel
     mq_e_ptr, vq_e_ptr = m_q_ptr + e_id * b_per_e * 64, v_q_ptr + e_id * b_per_e * 64
     ms_e_ptr, vs_e_ptr = m_scale_ptr + e_id * b_per_e, v_scale_ptr + e_id * b_per_e
@@ -437,9 +438,9 @@ def zipsr_mxfp8_dual_shell_kernel(
     b1_f, b2_f = beta1.to(tl.float32), beta2.to(tl.float32)
     one_m_b1, one_m_b2 = _resolve_one_m_betas(b1_f, b2_f, one_m_beta1, one_m_beta2)
     if CAPTURED_STEP:
-        step_f = tl.load(step_ptr).to(tl.float32)
-        bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_f, b1_f, b2_f, NV_NOFTZ_PTX)
-        step_u64, is_first_rt = step_f.to(tl.uint64), step_f <= 1.5
+        step_i64 = tl.load(step_ptr).to(tl.int64)
+        bc1_f, inv_bc1_f, inv_sbc2_f = _compute_bias_correction_rt(step_i64.to(tl.float32), b1_f, b2_f, NV_NOFTZ_PTX)
+        step_u64, is_first_rt = step_i64.to(tl.uint64), step_i64 <= 1
     else:
         inv_bc1_f, bc1_f, inv_sbc2_f = inv_bc1.to(tl.float32), bc1.to(tl.float32), inv_sqrt_bc2.to(tl.float32)  # fmt: skip
         step_u64, is_first_rt = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64), IS_FIRST_STEP  # fmt: skip

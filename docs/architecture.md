@@ -32,9 +32,9 @@ Enforced automatically by `tests/cpu/contracts/test_ast_layer_boundaries.py` wit
 | Mode / Family | Weight Format | State Format | Persistent 2D `B/p` | Notes |
 | :--- | :--- | :--- | ---: | :--- |
 | **`bf16_sr_noeco`** (default) | BF16 + Philox-SR | `NF4` `m` + `Dyn4` `v` + FP32 block-128 scales | **`3.0625`** | Zero master weights |
-| **`bf16_rtn_eco050`** | BF16 RTN | `4-bit` `m/v` + bounded error feedback (`eco_ef_cap=0.15`) | **`3.0625`** | Zero master weights |
+| **`bf16_rtn_eco050`** (experimental) | BF16 RTN | `4-bit` `m/v` + bounded error feedback (`eco_ef_cap=0.15`) | **`3.0625`** | Zero master weights; emits `UserWarning` (sub-half-ULP drift risk — prefer `bf16_sr_noeco` or `bf16_int8_kahan`) |
 | **`bf16_int8_kahan`** | BF16 + INT8 residual | `4-bit` `m/v` + FP32 scales + signed INT8 Kahan | **`4.0625`** | Sub-ULP residual tracking |
-| **`fp32_master`** | FP32 | `4-bit` `m/v` + FP32 scales | **`5.0625`** | Full 23-bit mantissa |
+| **`fp32_master`** | FP32 (FP32 params only) | `4-bit` `m/v` + FP32 scales | **`5.0625`** | Full 23-bit mantissa; emits `UserWarning` if used with BF16/FP16 params (no master copy, RTN path) |
 | **`ZipSR-Muon` (`int8_block128`)** | BF16 + Philox-SR | Row-wise INT8 momentum + `UE8M0` scale | **`3.0078`** | Streaming buckets, `max_ortho_bucket_bytes='auto'` (`128 MiB` cap) |
 | **`Split-MXFP8` (`integrations/split_mxfp8.py`)** | `E4M3` + `s4` residual | Shared `2D 32×32` `UE8M0` scale (`440.0` cap) | **`1.5000`** (weights) | Zero FP32 master & zero FP8 weight shadow |
 

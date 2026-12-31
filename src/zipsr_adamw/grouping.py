@@ -328,6 +328,12 @@ def split_zipsr_param_groups(
     )  # fmt: skip
     _check_fp32_non_emb_2d_guard(q_grps + f_grps, max_ratio=max_fp32_non_emb_2d_ratio, action=fp32_guard_action)  # fmt: skip
     return q_grps, f_grps, emb_ids, norm_ids
+def _strip_inherited_hparam_defaults(groups: Sequence[dict[str, Any]], explicit: set[str]) -> None:
+    for grp in groups:
+        for hk in ("lr", "betas", "eps"):
+            grp.pop(hk, None) if hk not in explicit else None
+        if "weight_decay" not in explicit and not grp.get("zipsr_norm"):
+            grp.pop("weight_decay", None)
 def tag_zipsr_param_groups(
     model: nn.Module,
     raw_groups: Sequence[dict[str, Any]],
@@ -366,6 +372,7 @@ def tag_zipsr_param_groups(
         ps_list = [raw_ps] if isinstance(raw_ps, torch.Tensor) else list(raw_ps)
         named_sub = [(id_to_name.get(id(p)) or get_param_name(p, raw_grp), p) for p in ps_list]
         extra_meta = {k: v for k, v in raw_grp.items() if k not in _RESERVED_GROUP_KEYS}
+        explicit_hparam_keys: set[str] = {k for k in ("lr", "weight_decay", "betas", "eps") if k in raw_grp}
         g_betas = tuple(raw_grp.get("betas", (0.9, 0.999)))
         q_grps, f_grps = _build_groups_from_named_params(
             named_sub, emb_ids, norm_ids, exempt_ids, lr=raw_grp.get("lr", 1e-3),
@@ -379,18 +386,10 @@ def tag_zipsr_param_groups(
             preserve_user_decay_1d=True, promote_ssm_conv_fp32=promote_ssm_conv_fp32,
             profile=prof,
         )  # fmt: skip
-        tagged.extend(q_grps)
-        tagged.extend(f_grps)
+        _strip_inherited_hparam_defaults((*q_grps, *f_grps), explicit_hparam_keys)
+        tagged.extend((*q_grps, *f_grps))
     return tagged
-__all__ = [
-    "ArchProfile", "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS", "GroupingPolicy", "ParamOverrideRule",
-    "get_arch_profile", "is_1d_norm_module", "is_adaln_module", "is_embedding_module",
-    "is_modality_fp32_param_name", "is_moe_grouped_tensor", "list_arch_profiles",
-    "match_exempt_cautious_names", "match_exempt_cautious_param_ids",
-    "match_exempt_cautious_param_names", "promote_embeddings_and_norms_to_fp32",
-    "register_arch_profile", "split_zipsr_named_params", "split_zipsr_param_groups",
-    "tag_zipsr_param_groups",
-]  # fmt: skip
+__all__ = ["ArchProfile", "DEFAULT_EXEMPT_CAUTIOUS_PATTERNS", "GroupingPolicy", "ParamOverrideRule", "get_arch_profile", "is_1d_norm_module", "is_adaln_module", "is_embedding_module", "is_modality_fp32_param_name", "is_moe_grouped_tensor", "list_arch_profiles", "match_exempt_cautious_names", "match_exempt_cautious_param_ids", "match_exempt_cautious_param_names", "promote_embeddings_and_norms_to_fp32", "register_arch_profile", "split_zipsr_named_params", "split_zipsr_param_groups", "tag_zipsr_param_groups"]  # fmt: skip
 from .core.grouping_helpers import (  # noqa: E402, F401
     _apply_override_rule,
     _build_groups_from_named_params,
