@@ -17,7 +17,7 @@
 Default `ZipSR-AdamW` cuts 2D persistent memory to **`3.0625 B/p`** (`4×` smaller than FP32 master AdamW). `v0.3.0` adds streaming **`3.008 B/2D-p` `ZipSR-Muon + ASM`**, decoupled **`ZipSR-Dion`**, **`1.5 B/p` zero-shadow `Split-MXFP8`**, dual-tier non-FTZ CUDA math, Block-128 elastic DCP (`N → N-k`), and `HSDPReplicaHashGuard` drift patrol.
 Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Metal) · [zipsr-silicon](https://github.com/a2o-labs/zipsr-silicon) (FPGA / ASIC RTL).
 
-[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
+[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [FAQ](docs/FAQ.md) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
 
 ### At a Glance (`v0.3.0`)
 
@@ -152,9 +152,20 @@ All `21/21` tracked verification slots are **`FILLED`** (`pending=0`; Runpod `$1
 - **`Sleek v0.3.0` single-GPU experiments (zero PyTorch, no multi-GPU FSDP2/HSDP/DCP):** `nvfp4-zipsr-pretraining/` (`GPT-2 124M` `95,960`–`109,606 tok/s`, `355M` `41,770 tok/s` / `-38.8%` peak VRAM vs BF16 on RTX 5070 Ti), `quartet2-nvfp4-train/` (`2`-layer SwiGLU+RMSNorm MLP prototype + `96` cubins), and `hybrid-gdn-moe/` (`154.13M` / `69.20M` active `96`-expert prototype, `26.21M` tokens, `4.13×` opt-state shrink).
 - **Clean-room algorithmic attribution:** Reference concepts draw strictly on permissive upstream works (`jundot/omlx` `Apache-2.0`, `ologan/sleek` `BSD-3-Clause`, `NVIDIA-NeMo/Automodel` `Apache-2.0`, `Dao-AILab/flash-attention`, `microsoft/dion` `MIT`, `huggingface/peft` `Apache-2.0`) with zero third-party source copied into this repository. For sparse RLVR weight synchronization, prior art includes **`PULSE` (`arXiv:2602.03839v2`, `CC BY 4.0`)** and **`vime v0.4.0` (`Apache-2.0`)**; `ZipSR` anchors its differentiation strictly on (a) zero-FP32-master / zero-snapshot online kernel `carry-flip` emission, (b) quantized `Split-MXFP8` dirty-block rollout reload (`PLUS-4a`: `1024` steps, `0 B` mismatch), and (c) `numdiff-kit` cross-precision error-budget auditing (see [`docs/related_work.md`](docs/related_work.md) §6).
 
+## FAQ: Why Not Just CPU-Offload Optimizer States and Ignore `16 B/p`?
+
+| Layer | Key Quantified Constraint (`2026-12-31` Runpod pricing & public benchmarks) |
+| :--- | :--- |
+| **1. Host RAM cgroup OOM** | Full BF16 AdamW needs `84–112 GB` (`7B`), `168–224 GB` (`14B`), `384–512 GB` (`32B`), `840–1,120 GB` (`70B`). Standard Runpod containers ship `41 GB` (`RTX 4090`, `2.05×–2.73×` over), `35 GB` (`RTX 5090`, `2.40×–3.20×` over), `94 GB` (`L40S`), `117–125 GB` (`A100`), `500 GB` (`4× H100 SXM`), and `1,104 GB` (`4× H200`). |
+| **2. PCIe / vCPU / Graph / RLVR** | PCIe Gen4/Gen5 (`31.5 / 63.0 GB/s`) is `60×–150×` slower than HBM3/HBM3e (`~1.12 s/step` pure Gen4 transfer for `7B` at `4 B/p` round-trip); containers carry `6–16` vCPUs (`~3–4` physical cores on 4090/5090/A100 PCIe) and `torchrun` defaults to `OMP_NUM_THREADS=1`. Offload also breaks `CUDA Graph` capture and contends with colocated RLVR (`SGLang`/`vLLM`/`Miles`). |
+| **3. Honest Boundaries** | CPU offload *is* appropriate for very large `grad_accum`, `1–2 TB` multi-core bare-metal hosts, or `GH200`/`GB200` with `900 GB/s` `NVLink-C2C`. |
+| **4. Orthogonal Synergy** | Unbiased `BF16-SR` (`2.00–3.06 B/p`) fixes pure-BF16 micro-update underflow near `1.0` (`0.0078` spacing, where `0.00001` updates round to zero) so `7B` fits on a single `L40S`/`A100` with **zero offload**. At extreme scale, ZipSR stacks with offload to cut Host RAM and bus traffic another `4×–6×` and shrinks `7B` checkpoints from `84 GB` to `~21.4 GB` (`~4×`). |
+
+See [`docs/FAQ.md`](docs/FAQ.md) for the full four-layer breakdown and Runpod SKU matrix.
+
 ## Documentation & Verification
 
-- **Architecture & 6-Layer DAG:** [`docs/architecture.md`](docs/architecture.md) · **Related Work & Landscape:** [`docs/related_work.md`](docs/related_work.md)
+- **Architecture & 6-Layer DAG:** [`docs/architecture.md`](docs/architecture.md) · **Related Work & Landscape:** [`docs/related_work.md`](docs/related_work.md) · **FAQ (CPU Offload vs `16 B/p`):** [`docs/FAQ.md`](docs/FAQ.md)
 - **Machine-Readable Summary:** [`docs/llms.txt`](docs/llms.txt) · **Release History:** [`CHANGELOG.md`](CHANGELOG.md) · **Examples:** [`examples/`](examples/)
 - **Interactive Calculator & CLIs:** [VRAM & RL Fleet Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) (`zipsr-calc`, `zipsr-convert`, `zipsr-export-delta`)
 

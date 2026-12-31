@@ -38,6 +38,33 @@ All comparisons below are strictly clean-room, grounded in public arXiv preprint
 - **`Dion` (`arXiv:2504.05295v3`), `Dion2` (`arXiv:2512.16928v1`), `Orth-Dion` (`arXiv:2605.16341v1`):** High-precision low-rank orthonormalized updates; naive 8-bit compression collapses Dion (re-verified independently in `ologan/sleek-experiments`), motivating decoupled `(P, R)` + orthogonal residual state.
 - **`CompleteP-Muon` (`arXiv:2612.32809v1`), `Complete Scion` (`arXiv:2611.15291v1`), `ASM` (`arXiv:2612.34357v1`), `Hyperball` (`arXiv:2606.16899v2`):** All assume **FP32 master weights**; `ZipSR` studies angular-step stabilization (`ASM`) and cross-width transfer under masterless 4-bit/INT8 state and BF16-SR ULP floors.
 - **`HOLON` (`arXiv:2612.42618v1`):** High-precision master-weight `12`-GEMM polar projection with uphill cosine damping, evaluated only on `10M`/`99M` T4 FP16 runs; includes no low-bit momentum quantization and no masterless support.
+- **Basis-rotated preconditioned optimizers (`SOAP` `arXiv:2409.11321`, `ARO` `arXiv:2602.09006`, `BATH` technical blog `2026-12-18`, `MIT`):** Choose orthogonal matrix bases via curvature eigenvectors (`SOAP`), first-order alignment (`ARO`), or a joint alignment-curvature criterion (`BATH-Lion`, reporting `21%–31%` token savings over AdamW at `134M–1B` with FP32 Kronecker statistics/bases and replicated or whole-matrix `ZeRO-1` state); these basis-selection methods are orthogonal to `zipsr-adamw`'s masterless `BF16-SR`/`Split-MXFP8` parameter residency, 4-bit compressed optimizer state, and `FSDP2`/`ZeRO-3` sharding.
+
+```bibtex
+@misc{ge2026bath,
+  author = {Yuze Ge and Kang An and Yuxing Liu and Shiqian Ma and Tong Zhang and Jiaxiang Li},
+  title  = {{BATH}: A Better Basis for Descent},
+  year   = {2026},
+  url    = {https://infinity-stars.github.io/blogs/BATH}
+}
+
+@inproceedings{vyas2025soap,
+  author    = {Nikhil Vyas and Depen Morwani and Rosie Zhao and Mujin Kwun and Itai Shapira and David Brandfonbrener and Lucas Janson and Sham Kakade},
+  title     = {{SOAP}: Improving and Stabilizing Shampoo using Adam},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2025},
+  eprint    = {2409.11321},
+  archivePrefix = {arXiv}
+}
+
+@misc{gong2026aro,
+  author        = {Wenbo Gong and Javier Zazo and Qijun Luo and Sebastian Nowozin},
+  title         = {{ARO}: A New Lens On Matrix Optimization For Large Models},
+  year          = {2026},
+  eprint        = {2602.09006},
+  archivePrefix = {arXiv}
+}
+```
 
 ## 6. Sparse Asynchronous RLVR Weight Synchronization
 
