@@ -47,8 +47,16 @@ def _emit_async_delta_sync_trace(capacity: int = 4) -> list[dict[str, Any]]:
     """Run real VersionedDeltaRing + SliceGuardTable transitions and emit 4-key JSONL records."""
     import torch
 
+    from zipsr_adamw.sync.delta_artifact import pack_ulp_diff_bytes, unpack_ulp_diff_bytes
     from zipsr_adamw.sync.delta_math import DELTA_MODE_XOR_U16, SparseTensorDelta
     from zipsr_adamw.sync.ring import SliceGuardTable, VersionedDeltaRing
+
+    w_base = {"layers.0.e0": torch.ones(4, dtype=torch.bfloat16)}
+    w_ft = {"layers.0.e0": torch.full((4,), 1.5, dtype=torch.bfloat16)}
+    blob, _ = pack_ulp_diff_bytes(w_base, w_ft, compression="raw")
+    recon = unpack_ulp_diff_bytes(w_base, blob, verify=True)
+    if not torch.equal(recon["layers.0.e0"].view(torch.uint8), w_ft["layers.0.e0"].view(torch.uint8)):
+        raise RuntimeError("delta_artifact pack/unpack roundtrip violated ExactWeightParity.")
 
     ring = VersionedDeltaRing(capacity=capacity)
     guards = SliceGuardTable()
@@ -189,9 +197,53 @@ def _emit_async_dcp_trace(capacity: int = 4) -> list[dict[str, Any]]:
     return records
 
 
-def _emit_zero3_trace(capacity: int = 4) -> list[dict[str, Any]]:
+def _validate_reshard_owner_bijection(
+    owners_w2: list[int],
+    owners_w4: list[int],
+    *,
+    n_blocks: int = 4,
+) -> None:
+    """Enforce exact block coverage, rank bounds, and zero drop/duplicate owners."""
+    if len(owners_w2) != n_blocks or len(owners_w4) != n_blocks:
+        raise RuntimeError(f"Inv_ReshardBijection violated: len mismatch ({len(owners_w2)}, {len(owners_w4)}) vs {n_blocks}.")
+    if any(not (0 <= o < 2) for o in owners_w2) or any(not (0 <= o < 4) for o in owners_w4):
+        raise RuntimeError(f"Inv_ReshardBijection violated: owner out of rank range ({owners_w2}, {owners_w4}).")
+    w2_counts = {r: owners_w2.count(r) for r in range(2)}
+    w4_counts = {r: owners_w4.count(r) for r in range(4)}
+    if set(owners_w2) != {0, 1} or any(c != n_blocks // 2 for c in w2_counts.values()):
+        raise RuntimeError(f"Inv_ReshardBijection violated for W=2: {w2_counts}.")
+    if set(owners_w4) != {0, 1, 2, 3} or any(c != 1 for c in w4_counts.values()):
+        raise RuntimeError(f"Inv_ReshardBijection violated for W=4: {w4_counts}.")
+
+
+def _owners_from_chunks(chunks: list[tuple[int, int]], n_blocks: int) -> list[int]:
+    owners = [-1] * n_blocks
+    for rank, (start, end) in enumerate(chunks):
+        for blk in range(start, end):
+            if owners[blk] != -1:
+                raise RuntimeError(f"Inv_ReshardBijection violated: duplicate block {blk} ownership.")
+            owners[blk] = rank
+    if any(o == -1 for o in owners):
+        raise RuntimeError(f"Inv_ReshardBijection violated: unassigned block in {owners}.")
+    return owners
+
+
+def _emit_zero3_trace(
+    capacity: int = 4,
+    *,
+    owners_w2_override: list[int] | None = None,
+    owners_w4_override: list[int] | None = None,
+) -> list[dict[str, Any]]:
     """Emit 4-key ring projection of ZeRO-3 gather/release/step/reshard invariants."""
+    import torch
+
     from zipsr_adamw.core.primitives import derive_hsdp_sr_seed
+    from zipsr_adamw.core.state_subclass import ZipSRState4Bit
+    from zipsr_adamw.distributed.dcp_block128 import (
+        compute_block128_dim0_chunks,
+        pack_elastic_dcp_bundle,
+        reshard_elastic_dcp_bundles,
+    )
 
     head = 0
     tail = 0
@@ -205,11 +257,28 @@ def _emit_zero3_trace(capacity: int = 4) -> list[dict[str, Any]]:
     if s_w2 != s_w4:
         raise RuntimeError("Inv_PhiloxTopologyInvariant violated: topology-dependent seed.")
 
-    # Verify Inv_Block128NoSplit & Inv_ReshardBijection for 4 blocks across W=2 <-> W=4.
-    owners_w2 = [b // 2 for b in range(4)]
-    owners_w4 = [b for b in range(4)]
-    if sorted(range(len(owners_w2))) != sorted(range(len(owners_w4))):
-        raise RuntimeError("Inv_ReshardBijection violated.")
+    # Verify Inv_Block128NoSplit & Inv_ReshardBijection via real dcp_block128 chunking & reshard.
+    c_w2 = compute_block128_dim0_chunks((4, 128), 2, block_size=128)
+    c_w4 = compute_block128_dim0_chunks((4, 128), 4, block_size=128)
+    owners_w2 = _owners_from_chunks(c_w2, 4) if owners_w2_override is None else list(owners_w2_override)
+    owners_w4 = _owners_from_chunks(c_w4, 4) if owners_w4_override is None else list(owners_w4_override)
+    _validate_reshard_owner_bijection(owners_w2, owners_w4, n_blocks=4)
+
+    full_4b = ZipSRState4Bit.from_float(torch.ones((4, 128)), kind="nf4", block_size=128)
+    b4 = [
+        pack_elastic_dcp_bundle(
+            state4bit={"w": full_4b[a:b]},
+            expert_steps=None,
+            ema_shadow=None,
+            global_elem_offsets={"w": a * 128},
+            world_size=4,
+            block_size=128,
+        )
+        for a, b in c_w4
+    ]
+    b2, _ = reshard_elastic_dcp_bundles(b4, 2)
+    if len(b2) != 2 or tuple(b2[0]["state4bit"]["w"]["shape"]) != (2, 128):
+        raise RuntimeError("Inv_ReshardBijection violated during real 4->2 DCP bundle reshard.")
 
     def _snap(action: str) -> None:
         records.append(

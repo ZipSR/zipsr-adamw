@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -254,18 +254,72 @@ def _reshard_named_entry(
     return out_pairs, counters
 
 
+def _validate_ema_parts(
+    src_bundles: list[dict[str, Any]],
+    order: list[int],
+    parts: list[torch.Tensor],
+    k: str,
+    is_sharded_state: bool,
+) -> int:
+    if not is_sharded_state:
+        if any(pt.ndim == 0 or pt.shape[1:] != parts[0].shape[1:] or pt.dtype != parts[0].dtype for pt in parts):
+            raise ValueError(f"ema_shadow[{k!r}] inconsistent shard shapes across source bundles.")
+        return sum(int(pt.shape[0]) for pt in parts)
+    exp_rows = 0
+    for i, pt in zip(order, parts, strict=True):
+        st_sh = tuple(int(d) for d in src_bundles[i]["state4bit"][k]["shape"])
+        if tuple(int(d) for d in pt.shape) != st_sh:
+            raise ValueError(f"ema_shadow[{k!r}] shard shape {tuple(pt.shape)} != state4bit shape {st_sh}.")
+        exp_rows += st_sh[0]
+    return exp_rows
+
+
+def _reshard_ema_key(src_bundles: list[dict[str, Any]], k: str, ws: int, bs: int, is_sharded: bool) -> list[torch.Tensor]:
+    if not all(k in (b.get("ema_shadow") or {}) for b in src_bundles):
+        raise ValueError(f"ema_shadow key {k!r} missing from one or more source DCP bundles.")
+    first = src_bundles[0]["ema_shadow"][k]
+    if not is_sharded and all(
+        b["ema_shadow"][k].shape == first.shape and b["ema_shadow"][k].dtype == first.dtype and torch.equal(b["ema_shadow"][k], first)
+        for b in src_bundles[1:]
+    ):
+        return [first for _ in range(ws)]
+    order = sorted(range(len(src_bundles)), key=lambda i: int(src_bundles[i]["meta"]["philox_block_offsets"][k])) if is_sharded else list(range(len(src_bundles)))
+    parts = [src_bundles[i]["ema_shadow"][k].detach().cpu().contiguous() for i in order]
+    exp_rows = _validate_ema_parts(src_bundles, order, parts, k, is_sharded)
+    full_ema = torch.cat(parts, dim=0)
+    if int(full_ema.shape[0]) != exp_rows:
+        raise ValueError(f"ema_shadow[{k!r}] total rows {full_ema.shape[0]} != expected {exp_rows}.")
+    return [full_ema[a:b].contiguous() for a, b in compute_block128_dim0_chunks(full_ema.shape, ws, block_size=bs)]
+
+
+def _reshard_ema_per_rank(src_bundles: list[dict[str, Any]], ws: int, bs: int) -> Sequence[dict[str, torch.Tensor] | None]:
+    src0 = src_bundles[0]
+    if not bool(src0["meta"]["has_ema"]):
+        return [None] * ws
+    st_keys = set(src0["state4bit"].keys())
+    ema_keys = sorted((src0.get("ema_shadow") or {}).keys())
+    if any(sorted((b.get("ema_shadow") or {}).keys()) != ema_keys for b in src_bundles[1:]):
+        raise ValueError("DCP bundle ema_shadow keys mismatch across ranks.")
+    out: list[dict[str, torch.Tensor]] = [{} for _ in range(ws)]
+    for k in ema_keys:
+        for r, sl in enumerate(_reshard_ema_key(src_bundles, k, ws, bs, k in st_keys)):
+            out[r][k] = sl
+    return out
+
+
 def _build_rank_bundles(
     rank_st: list[dict[str, ZipSRState4Bit]],
     rank_off: list[dict[str, int]],
-    src0: dict[str, Any],
+    src_bundles: list[dict[str, Any]],
     ws: int,
 ) -> list[dict[str, Any]]:
+    src0 = src_bundles[0]
     bs = int(src0["meta"]["block_size"])
     exp_steps = src0.get("expert_steps")
-    ema = src0.get("ema_shadow") if src0["meta"]["has_ema"] else None
+    ema_list = _reshard_ema_per_rank(src_bundles, ws, bs)
     return [
         pack_elastic_dcp_bundle(
-            state4bit=rank_st[r], expert_steps=exp_steps, ema_shadow=ema,
+            state4bit=rank_st[r], expert_steps=exp_steps, ema_shadow=ema_list[r],
             global_elem_offsets=rank_off[r], world_size=ws, block_size=bs,
         )
         for r in range(ws)
@@ -302,7 +356,7 @@ def reshard_elastic_dcp_bundles(
         entries, philox_map[nm] = _reshard_named_entry(src_bundles, nm, ws, int(src_bundles[0]["meta"]["block_size"]))
         for r, (off, sh) in enumerate(entries):
             rank_st[r][nm], rank_off[r][nm] = sh, off
-    return _build_rank_bundles(rank_st, rank_off, src_bundles[0], ws), philox_map
+    return _build_rank_bundles(rank_st, rank_off, src_bundles, ws), philox_map
 
 
 def _resolve_tile_elems(
@@ -316,62 +370,85 @@ def _resolve_tile_elems(
     return block128_row_step(shape, block_size=block_size) * max(1, row_stride)
 
 
-def _collect_tensor_l2_chunks(
-    nm: str,
-    g_loc: torch.Tensor,
-    tile_elems: int,
-    g_off: int,
-) -> list[tuple[str, int, float]]:
-    out: list[tuple[str, int, float]] = []
-    flat = g_loc.detach().reshape(-1).to(dtype=torch.float64)
-    pos = 0
-    while pos < flat.numel():
-        abs_pos = g_off + pos
-        take = min(tile_elems - (abs_pos % tile_elems), flat.numel() - pos)
-        out.append((nm, abs_pos // tile_elems, float(flat[pos : pos + take].square().sum().item())))
-        pos += take
-    return out
+def _collect_tensor_l2_tiles(g_loc: torch.Tensor, tile_elems: int, g_off: int) -> tuple[int, torch.Tensor]:
+    """Compute per-tile FP64 squared sums on-device with zero per-tile `.item()` calls."""
+    flat_sq = g_loc.detach().reshape(-1).to(dtype=torch.float64).square()
+    n_el, t0 = int(flat_sq.numel()), g_off // tile_elems
+    n_t = ((g_off + n_el - 1) // tile_elems) - t0 + 1
+    if g_off % tile_elems == 0 and n_el % tile_elems == 0:
+        return t0, flat_sq.view(n_t, tile_elems).sum(dim=1)
+    out = torch.zeros(n_t, dtype=torch.float64, device=g_loc.device)
+    head_take = min(tile_elems - (g_off % tile_elems), n_el) if (g_off % tile_elems) else 0
+    if head_take:
+        out[0] = flat_sq[:head_take].sum()
+    n_mid = (n_el - head_take) // tile_elems
+    if n_mid > 0:
+        out[int(head_take > 0) : int(head_take > 0) + n_mid] = flat_sq[head_take : head_take + n_mid * tile_elems].view(n_mid, tile_elems).sum(dim=1)
+    if head_take + n_mid * tile_elems < n_el:
+        out[-1] = flat_sq[head_take + n_mid * tile_elems :].sum()
+    return t0, out
 
 
-def _collect_local_l2_chunks(
+def _resolve_l2_group(group: Any | None) -> Any | None:
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    return dist.group.WORLD if group is None else group
+
+
+def _merge_tile_entry(prev: tuple[int, torch.Tensor], cur: tuple[int, torch.Tensor]) -> tuple[int, torch.Tensor]:
+    lo = min(prev[0], cur[0])
+    hi = max(prev[0] + int(prev[1].numel()), cur[0] + int(cur[1].numel()))
+    merged = torch.zeros(hi - lo, dtype=torch.float64, device=cur[1].device)
+    merged[prev[0] - lo : prev[0] - lo + prev[1].numel()].add_(prev[1].to(device=cur[1].device))
+    merged[cur[0] - lo : cur[0] - lo + cur[1].numel()].add_(cur[1])
+    return lo, merged
+
+
+def _collect_local_tile_map(
     items: list[tuple[str, torch.Tensor]],
     chunk_elems: int | None,
     block_size: int,
     global_elem_offsets: Mapping[str, int] | None,
-) -> list[tuple[str, int, float]]:
-    out: list[tuple[str, int, float]] = []
+) -> dict[str, tuple[int, torch.Tensor]]:
+    tile_map: dict[str, tuple[int, torch.Tensor]] = {}
     for raw_name, grad in items:
         g_loc = unwrap_local(grad)
         if g_loc is None or g_loc.numel() == 0:
             continue
         nm = str(raw_name)
         g_off = int(global_elem_offsets.get(nm, 0)) if global_elem_offsets is not None else 0
-        out.extend(_collect_tensor_l2_chunks(nm, g_loc, _resolve_tile_elems(g_loc.shape, chunk_elems, block_size), g_off))
-    return out
+        entry = _collect_tensor_l2_tiles(g_loc, _resolve_tile_elems(g_loc.shape, chunk_elems, block_size), g_off)
+        tile_map[nm] = _merge_tile_entry(tile_map[nm], entry) if nm in tile_map else entry
+    return tile_map
 
 
-def _reduce_l2_chunks_ordered(partials: list[tuple[str, int, float]]) -> float:
-    by_chunk: dict[tuple[str, int], float] = {}
-    for nm, ci, val in partials:
-        key = (nm, ci)
-        by_chunk[key] = by_chunk.get(key, 0.0) + val
+def _sum_tile_vec_ordered(vec: torch.Tensor) -> float:
     acc = 0.0
-    for key in sorted(by_chunk):
-        acc += by_chunk[key]
+    for val in vec.detach().cpu().tolist():
+        acc += val
     return math.sqrt(acc)
 
 
-def _gather_l2_partials(partials: list[tuple[str, int, float]], group: Any | None) -> list[tuple[str, int, float]]:
+def _reduce_l2_norm_collective(tile_map: dict[str, tuple[int, torch.Tensor]], group: Any | None) -> float:
     import torch.distributed as dist
 
-    if group is None or not (dist.is_available() and dist.is_initialized()):
-        return partials
-    ws = dist.get_world_size(group=group)
-    if ws <= 1:
-        return partials
-    gathered: list[list[tuple[str, int, float]]] = [[] for _ in range(ws)]
-    dist.all_gather_object(gathered, partials, group=group)
-    return [entry for part in gathered for entry in part]
+    eff_group, names = _resolve_l2_group(group), sorted(tile_map)
+    if not names:
+        return 0.0
+    if eff_group is None or dist.get_world_size(group=eff_group) <= 1:
+        return _sum_tile_vec_ordered(torch.cat([tile_map[nm][1].cpu() for nm in names], dim=0))
+    cdev = tile_map[names[0]][1].device
+    max_t = torch.tensor([tile_map[nm][0] + int(tile_map[nm][1].numel()) for nm in names], dtype=torch.int64, device=cdev)
+    dist.all_reduce(max_t, op=dist.ReduceOp.MAX, group=eff_group)
+    counts = [int(c) for c in max_t.cpu().tolist()]
+    global_tiles, off = torch.zeros(sum(counts), dtype=torch.float64, device=cdev), 0
+    for nm, cnt in zip(names, counts, strict=True):
+        global_tiles[off + tile_map[nm][0] : off + tile_map[nm][0] + int(tile_map[nm][1].numel())].add_(tile_map[nm][1].to(device=cdev))
+        off += cnt
+    dist.all_reduce(global_tiles, op=dist.ReduceOp.SUM, group=eff_group)
+    return _sum_tile_vec_ordered(global_tiles)
 
 
 def _apply_clip_inplace(items: list[tuple[str, torch.Tensor]], clip_coef: torch.Tensor) -> None:
@@ -395,16 +472,14 @@ def ordered_l2_clip_grad_norm(
 
     When ``chunk_elems`` is ``None`` (default), partitions each tensor into
     block-aligned logical row tiles ``step_rows = block_size // gcd(block_size, row_stride)``
-    and sums gathered FP64 partial norms in canonical tile order ``0 .. N_tiles - 1``.
+    and sums tensor-reduced FP64 tile sums in canonical tile order ``0 .. N_tiles - 1``.
     """
     if chunk_elems is not None and int(chunk_elems) <= 0:
         raise ValueError(f"chunk_elems must be > 0, got {chunk_elems}")
     items = list(named_grads.items()) if isinstance(named_grads, Mapping) else list(named_grads)
     eff_chunk = None if chunk_elems is None else int(chunk_elems)
-    all_partials = _gather_l2_partials(
-        _collect_local_l2_chunks(items, eff_chunk, int(block_size), global_elem_offsets), group
-    )
-    total_norm = torch.tensor(_reduce_l2_chunks_ordered(all_partials), dtype=torch.float32)
+    tile_map = _collect_local_tile_map(items, eff_chunk, int(block_size), global_elem_offsets)
+    total_norm = torch.tensor(_reduce_l2_norm_collective(tile_map, group), dtype=torch.float32)
     if error_if_nonfinite and not bool(torch.isfinite(total_norm).item()):
         raise RuntimeError("ordered_l2_clip_grad_norm encountered non-finite total norm.")
     _apply_clip_inplace(items, torch.clamp(float(max_norm) / (total_norm + 1e-6), max=1.0))

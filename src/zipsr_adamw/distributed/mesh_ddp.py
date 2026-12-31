@@ -514,7 +514,7 @@ class LocalStepsZDR2Wrapper:
     def sync_context(self) -> Any:
         import contextlib
         no_sync = getattr(self.model, "no_sync", None)
-        return no_sync() if (callable(no_sync) and self._local_step < self.local_steps - 1) else contextlib.nullcontext()
+        return no_sync() if callable(no_sync) else contextlib.nullcontext()
     def _update_outer_buf(self, name: str, mean_du_f32: torch.Tensor) -> torch.Tensor:
         if self.outer_momentum == 0.0:
             return mean_du_f32 * self.outer_lr

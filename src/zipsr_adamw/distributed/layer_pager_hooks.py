@@ -11,34 +11,15 @@ from typing import Any
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
-from ..core.primitives import (
-    get_device_module,
-    is_accelerator_tensor,
-    wrap_host_tensor_for_dtensor,
-)
-from ..core.primitives import unwrap_local as _unwrap_local
-from ..core.runtime_hooks import (
-    set_host_weight,
-    set_logical_shape,
-)
+from ..core.primitives import get_device_module, is_accelerator_tensor, unwrap_local as _unwrap_local, wrap_host_tensor_for_dtensor
+from ..core.runtime_hooks import set_host_weight, set_layer_pager, set_logical_shape
 from ..core.state_subclass import ZipSRState4Bit
-from ..runtime.host_dma import allocate_aligned_host_tensor as _allocate_aligned_host_tensor
-from ..runtime.host_dma import create_device_event, safe_pin_memory
-def _pin_if_possible(
-    t: torch.Tensor, *, use_pin_memory: bool, target_device: torch.device | None = None
-) -> torch.Tensor:
+from ..runtime.host_dma import allocate_aligned_host_tensor as _allocate_aligned_host_tensor, create_device_event, safe_pin_memory
+def _pin_if_possible(t: torch.Tensor, *, use_pin_memory: bool, target_device: torch.device | None = None) -> torch.Tensor:
     if t.device.type != "cpu":
         t = t.detach().to(device="cpu")
     return safe_pin_memory(t, device=target_device, enabled=use_pin_memory)
-def _state_item_to_host(
-    val: Any,
-    *,
-    use_pin_memory: bool,
-    dst_existing: Any = None,
-    target_device: torch.device | None = None,
-    ref_param: torch.Tensor | None = None,
-    global_shape: tuple[int, ...] | torch.Size | None = None,
-) -> Any:
+def _state_item_to_host(val: Any, *, use_pin_memory: bool, dst_existing: Any = None, target_device: torch.device | None = None, ref_param: torch.Tensor | None = None, global_shape: tuple[int, ...] | torch.Size | None = None) -> Any:
     if isinstance(val, ZipSRState4Bit):
         if isinstance(dst_existing, ZipSRState4Bit) and dst_existing._shape == val._shape:
             dst_existing.codes.copy_(val.codes.detach(), non_blocking=is_accelerator_tensor(val.codes) and dst_existing.codes.is_pinned())
@@ -201,19 +182,35 @@ def _is_inside_checkpoint_recompute(max_depth: int = 32) -> bool:
         frame = frame.f_back
         depth += 1
     return False
-def _assert_no_ddp(model: nn.Module) -> None:
-    ddp_cls = nn.parallel.DistributedDataParallel
-    if isinstance(model, ddp_cls):
-        raise RuntimeError(
-            "LayerPagedZipSR does not support DistributedDataParallel; "
-            "use an un-wrapped single-node model with host paging."
-        )
-    fsdp_cls: tuple[type[Any], ...] = ()
+def _assert_no_ddp_fast(model: nn.Module) -> None:
+    cls_list: list[type[Any]] = [nn.parallel.DistributedDataParallel, nn.DataParallel]
     try:
-        from torch.distributed.fsdp import FSDPModule
-        fsdp_cls = (FSDPModule,)
+        from torch.distributed.fsdp import FullyShardedDataParallel
+        cls_list.append(FullyShardedDataParallel)
     except ImportError:
         pass
+    try:
+        from torch.distributed.fsdp import FSDPModule
+        cls_list.append(FSDPModule)
+    except ImportError:
+        pass
+    blocked = tuple(cls_list)
+    if isinstance(model, blocked):
+        raise RuntimeError(
+            f"LayerPagedZipSR does not support {type(model).__name__}; "
+            "use an un-wrapped single-node model with host paging."
+        )
+def _assert_no_ddp(model: nn.Module) -> None:
+    _assert_no_ddp_fast(model)
+    cls_list: list[type[Any]] = [nn.parallel.DistributedDataParallel, nn.DataParallel]
+    for mod_name, attr in (("torch.distributed.fsdp", "FullyShardedDataParallel"), ("torch.distributed.fsdp", "FSDPModule")):
+        try:
+            cls = getattr(__import__(mod_name, fromlist=[attr]), attr, None)
+            if isinstance(cls, type):
+                cls_list.append(cls)
+        except ImportError:
+            pass
+    blocked = tuple(cls_list)
     dtensor_cls: tuple[type[Any], ...] = ()
     try:
         from torch.distributed.tensor import DTensor
@@ -224,21 +221,11 @@ def _assert_no_ddp(model: nn.Module) -> None:
             dtensor_cls = (DTensor,)
         except ImportError:
             pass
-    if fsdp_cls and isinstance(model, fsdp_cls):
-        raise RuntimeError(
-            "LayerPagedZipSR does not support FSDP2/FSDPModule; "
-            "use an un-wrapped single-node model with host paging."
-        )
     for m_name, mod in model.named_modules():
-        if isinstance(mod, ddp_cls):
+        if isinstance(mod, blocked):
             raise RuntimeError(
-                f"LayerPagedZipSR detected DistributedDataParallel submodule {m_name!r}; "
-                "refusing to replace live DDP parameters with 0-element sentinels."
-            )
-        if fsdp_cls and isinstance(mod, fsdp_cls):
-            raise RuntimeError(
-                f"LayerPagedZipSR detected FSDP2/FSDPModule submodule {m_name!r}; "
-                "refusing to replace sharded parameters with 0-element sentinels."
+                f"LayerPagedZipSR detected {type(mod).__name__} submodule {m_name!r}; "
+                "refusing to replace wrapped/sharded parameters with 0-element sentinels."
             )
     if dtensor_cls:
         for p_name, p in model.named_parameters(remove_duplicate=False):
@@ -329,6 +316,8 @@ class _PagedLayerRecord:
     ld_post_hook_handle: Any = None
     grad_hook_handles: list[Any] = field(default_factory=list)
     hf_gc_taken_over: bool = False
+    orig_hf_gc_flag: bool | None = None
+    has_orig_hf_gc_func: bool = False
     orig_hf_gc_func: Any = None
     materialized_depth: int = 0
 def _evict_param_to_host(pager: Any, p: nn.Parameter) -> None:
@@ -341,6 +330,7 @@ def _evict_param_to_host(pager: Any, p: nn.Parameter) -> None:
     pager._orig_meta[p] = (orig_dev, orig_dt, orig_shape)
     set_logical_shape(p, orig_shape)
     set_host_weight(p, hw)
+    set_layer_pager(p, pager)
     p.data = torch.empty((0,), dtype=slab_dt, device=orig_dev)
 def _collect_layer_bindings(pager: Any, mod: nn.Module, eligible_ids: set[int], paged_seen: set[int]) -> tuple[list[_PagedParamBinding], list[nn.Parameter]]:
     bindings, unique_params, layer_seen = [], [], set()
@@ -359,13 +349,13 @@ def _collect_layer_bindings(pager: Any, mod: nn.Module, eligible_ids: set[int], 
     return bindings, unique_params
 def _materialize_layer_weights(pager: Any, rec: _PagedLayerRecord, grad_enabled: bool, is_recompute: bool, inp_dt: torch.dtype | None) -> dict[int, torch.Tensor]:
     autocast_on = _is_autocast_active(rec.bindings[0].param.device)
-    slot_hint = rec.layer_id % max(2, pager.prefetch_depth)
     has_fp32_res = any(q.is_floating_point() and q.dtype == torch.float32 and q not in pager.host_weights for q in rec.module.parameters(recurse=True))
+    base_slot = (rec.layer_id % max(1, pager.prefetch_depth)) * max(1, getattr(pager, "_slab_stride", len(rec.unique_params)))
     w_map: dict[int, torch.Tensor] = {}
-    for p in rec.unique_params:
+    for p_idx, p in enumerate(rec.unique_params):
         hw_dt = pager._sync_host_weight_pin(p, p.device if p.device.type != "cpu" else pager._orig_meta[p][0]).dtype
         c_dt = inp_dt if (inp_dt is not None and not autocast_on and inp_dt != hw_dt and has_fp32_res) else hw_dt
-        w_mat = _FetchPagedParamFn.apply(p, pager, rec.layer_id, p, c_dt, True, slot_hint, is_recompute) if grad_enabled else pager._materialize_param_for_forward(rec.layer_id, p, compute_dtype=c_dt, grad_enabled_outer=False, slot_hint=slot_hint, is_recompute=False)
+        w_mat = _FetchPagedParamFn.apply(p, pager, rec.layer_id, p, c_dt, True, base_slot + p_idx, is_recompute) if grad_enabled else pager._materialize_param_for_forward(rec.layer_id, p, compute_dtype=c_dt, grad_enabled_outer=False, slot_hint=base_slot + p_idx, is_recompute=False)
         try:
             _MATERIALIZED_PAGED_WEIGHTS.add(w_mat)
         except TypeError:
@@ -413,9 +403,13 @@ def _make_paged_hf_gc_wrapper(pager: Any, rec: _PagedLayerRecord, orig_gc_fn: Ca
         pass
     return _wrapped_gc
 def _take_over_hf_gc(pager: Any, rec: _PagedLayerRecord) -> None:
-    if bool(getattr(rec.module, "gradient_checkpointing", False)):
-        setattr(rec.module, "gradient_checkpointing", False)  # noqa: B010
-        rec.hf_gc_taken_over = True
+    if hasattr(rec.module, "gradient_checkpointing"):
+        cur_flag = bool(rec.module.gradient_checkpointing)
+        if rec.orig_hf_gc_flag is None:
+            rec.orig_hf_gc_flag = cur_flag
+        if cur_flag:
+            setattr(rec.module, "gradient_checkpointing", False)  # noqa: B010
+            rec.hf_gc_taken_over = True
     gc_fn = getattr(rec.module, "_gradient_checkpointing_func", None)
     if callable(gc_fn):
         try:
@@ -423,7 +417,9 @@ def _take_over_hf_gc(pager: Any, rec: _PagedLayerRecord) -> None:
         except TypeError:
             already = False
         if not already:
-            rec.orig_hf_gc_func = gc_fn
+            if not rec.has_orig_hf_gc_func:
+                rec.orig_hf_gc_func = gc_fn
+                rec.has_orig_hf_gc_func = True
             setattr(rec.module, "_gradient_checkpointing_func", _make_paged_hf_gc_wrapper(pager, rec, gc_fn))  # noqa: B010
 def _make_paged_forward(pager: Any, rec: _PagedLayerRecord) -> Callable[..., Any]:
     def _run_inner(*args: Any, **kwargs: Any) -> Any:
@@ -431,6 +427,8 @@ def _make_paged_forward(pager: Any, rec: _PagedLayerRecord) -> Callable[..., Any
     def _paged_forward(*args: Any, **kwargs: Any) -> Any:
         if pager._detached:
             return rec.orig_forward(*args, **kwargs)
+        _assert_no_ddp_fast(pager.model)
+        _assert_no_ddp_fast(rec.module)
         _take_over_hf_gc(pager, rec)
         need_ckpt = bool(torch.is_grad_enabled()) and not _is_inside_checkpoint_forward() and not _is_inside_checkpoint_recompute()
         if need_ckpt and (pager.auto_checkpoint or rec.hf_gc_taken_over):
@@ -514,7 +512,7 @@ def _step_paged_subclass_dev(pager: Any, p: nn.Parameter, hw: torch.Tensor, g_ho
         ev_cmp.record(cur_st)
         s0.wait_event(ev_cmp)
         with mod.stream(s0):
-            upd_host = _state_dict_to_host(dev_st, use_pin_memory=pager.use_pin_memory, target_device=target_dev)
+            upd_host = _state_dict_to_host(dev_st, use_pin_memory=pager.use_pin_memory, existing=host_st, target_device=target_dev)
             hw_tmp = d_w.detach().to(device="cpu").clone()
             ev_d2h = create_device_event(target_dev, device_mod=mod)
             ev_d2h.record(s0)
