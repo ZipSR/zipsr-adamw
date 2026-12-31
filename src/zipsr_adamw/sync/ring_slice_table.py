@@ -93,6 +93,8 @@ class _LockedSliceApplyContext:
         try:
             if exc_type is None:
                 self._table._slice_vers[self._slice_key] = self._to_ver
+            else:
+                self._table._fence_on_apply_error_locked(self._slice_key)
         finally:
             self._table._lock.release()
 class SliceGuardTable:
@@ -101,6 +103,21 @@ class SliceGuardTable:
         self._lock = threading.RLock()
         self._guards: dict[str, ExpertSliceGuard] = {}
         self._slice_vers: dict[str, int] = {}
+    def _fence_on_apply_error_locked(self, slice_key: str) -> None:
+        prev = self._guards.get(slice_key)
+        if prev is None or prev.state == SLICE_GUARD_FENCED:
+            return
+        self._guards[slice_key] = ExpertSliceGuard(
+            slice_key=prev.slice_key,
+            layer_name=prev.layer_name,
+            logical_expert_id=prev.logical_expert_id,
+            physical_slot_id=prev.physical_slot_id,
+            slice_offset=prev.slice_offset,
+            slice_numel=prev.slice_numel,
+            epoch_token=prev.epoch_token + 1,
+            data_ptr=prev.data_ptr,
+            state=SLICE_GUARD_FENCED,
+        )
     def _assert_disjoint_locked(
         self, slice_key: str, *, physical_slot_id: int, data_ptr: int
     ) -> None:

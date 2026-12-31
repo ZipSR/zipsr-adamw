@@ -107,6 +107,63 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         self._smx_reclaim: Any = None
         self._smx_update_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
         self._smx_steps_routed: int = 0
+        self._param_to_group_idx: dict[int, int] = {}
+        self._rebuild_param_group_map()
+
+    def _rebuild_param_group_map(self) -> None:
+        mapping: dict[int, int] = {}
+        for idx, group in enumerate(self.param_groups):
+            for p in group["params"]:
+                mapping[id(p)] = idx
+                ds_t = getattr(p, "ds_tensor", None)
+                if isinstance(ds_t, torch.Tensor):
+                    mapping[id(ds_t)] = idx
+        self._param_to_group_idx = mapping
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        super().add_param_group(param_group)
+        self._rebuild_param_group_map()
+
+    @staticmethod
+    def _group_hparams(group: Mapping[str, Any]) -> tuple[float, tuple[float, float], float, float]:
+        betas = group["betas"]
+        return (float(group["lr"]), (float(betas[0]), float(betas[1])), float(group["eps"]), float(group["weight_decay"]))
+
+    def _unique_all_group_hparams(self) -> tuple[float, tuple[float, float], float, float]:
+        unique = {self._group_hparams(g) for g in self.param_groups}
+        if len(unique) == 1:
+            return next(iter(unique))
+        raise ValueError("Heterogeneous param_groups require explicit parameter-to-group mapping for ZeRO-3 step.")
+
+    def _lookup_param_group_idx(self, p: Any) -> int | None:
+        g_idx = self._param_to_group_idx.get(id(p))
+        if g_idx is not None:
+            return g_idx
+        ds_t = getattr(p, "ds_tensor", None)
+        return self._param_to_group_idx.get(id(ds_t)) if isinstance(ds_t, torch.Tensor) else None
+
+    def _resolve_subgroup_hparams(self, active_sg: int | None) -> tuple[float, tuple[float, float], float, float]:
+        z3_opt = getattr(self.bridge, "_z3_optimizer", None)
+        fp16_groups = getattr(z3_opt, "fp16_groups", None)
+        if active_sg is not None and isinstance(fp16_groups, list) and 0 <= int(active_sg) < len(fp16_groups):
+            matched = {
+                self._group_hparams(self.param_groups[g_idx])
+                for p in fp16_groups[int(active_sg)]
+                if (g_idx := self._lookup_param_group_idx(p)) is not None
+            }
+            if len(matched) > 1:
+                raise ValueError(f"Heterogeneous param_groups inside ZeRO-3 subgroup {active_sg}; split groups before step.")
+            if matched:
+                return next(iter(matched))
+        if active_sg is not None and 0 <= int(active_sg) < len(self.param_groups):
+            return self._group_hparams(self.param_groups[int(active_sg)])
+        return self._unique_all_group_hparams()
+
+    def _resolve_param_hparams(self, p_ds: torch.Tensor) -> tuple[float, tuple[float, float], float, float]:
+        g_idx = self._param_to_group_idx.get(id(p_ds))
+        if g_idx is not None:
+            return self._group_hparams(self.param_groups[g_idx])
+        return self._unique_all_group_hparams()
 
     def attach_split_mxfp8_reclaim(
         self,
@@ -120,11 +177,23 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         self._smx_reclaim = reclaim
         self._smx_update_fn = update_fn
 
-    def _resolve_smx_update_fn(self) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    def _resolve_smx_update_fn(
+        self,
+        *,
+        lr: float | None = None,
+        weight_decay: float | None = None,
+    ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
         if self._smx_update_fn is not None:
             return self._smx_update_fn
-        lr, wd = self.lr, self.weight_decay
-        return lambda w, g: w * (1.0 - lr * wd) - lr * g
+        if lr is None or weight_decay is None:
+            g_lr, _betas, _eps, g_wd = self._resolve_subgroup_hparams(getattr(self.bridge, "_active_sg", None))
+            eff_lr = g_lr if lr is None else float(lr)
+            eff_wd = g_wd if weight_decay is None else float(weight_decay)
+        else:
+            eff_lr, eff_wd = float(lr), float(weight_decay)
+        if eff_lr == 0.0:
+            return lambda w, _g: w
+        return lambda w, g: w * (1.0 - eff_lr * eff_wd) - eff_lr * g
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
         """Execute active ZeRO-3 subgroup step; fail closed if `bridge.attach()` was not called."""
@@ -138,25 +207,38 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
         active_sg = self.bridge._active_sg
-        if self._smx_reclaim is not None and self._smx_registry is not None and active_sg in self._smx_reclaim.smx_subgroups:
+        lr, betas, eps, wd = self._resolve_subgroup_hparams(active_sg)
+        if active_sg is not None and self._smx_reclaim is not None and self._smx_registry is not None and active_sg in self._smx_reclaim.smx_subgroups:
+            sg_id = int(active_sg)
+            if lr == 0.0 and self._smx_update_fn is None:
+                self._smx_reclaim.captured_grads.pop(sg_id, None)
+                return loss
             n_upd = self._smx_reclaim.step_reclaimed_subgroup(
-                active_sg,
+                sg_id,
                 self._smx_registry,
-                update_fn=self._resolve_smx_update_fn(),
+                update_fn=self._resolve_smx_update_fn(lr=lr, weight_decay=wd),
                 base_seed=self.bridge.global_seed,
             )
             self._smx_steps_routed += int(n_upd)
             self.step_num = max(self.step_num, max(self._smx_reclaim._step_counts.values(), default=0))
             return loss
+        if lr == 0.0:
+            if active_sg is not None:
+                for attr in ("_captured_param_grads", "captured_fp32_grads"):
+                    buf = getattr(self.bridge, attr, None)
+                    if isinstance(buf, dict):
+                        buf.pop(int(active_sg), None)
+            return loss
         self.step_num = max(
             self.step_num,
             self.bridge.step_active_subgroup(
-                lr=self.lr, b1=self.betas[0], b2=self.betas[1], eps=self.eps,
-                wd=self.weight_decay, use_cautious=self.use_cautious, use_triton=self.use_triton,
+                lr=lr, b1=betas[0], b2=betas[1], eps=eps,
+                wd=wd, use_cautious=self.use_cautious, use_triton=self.use_triton,
             ),
         )
         return loss
 
+    @torch.no_grad()
     def step_shard(
         self,
         p_ds: torch.Tensor,
@@ -168,14 +250,17 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         valid_numel: int,
         process_group: Any = None,
     ) -> int:
+        lr, betas, eps, wd = self._resolve_param_hparams(p_ds)
+        if lr == 0.0:
+            return int(rank) * int(partition_numel)
         st = self.bridge.get_or_init_4bit_state(param_name, valid_numel, p_ds)
         next_step = int(st["step"]) + 1
         g_off, _active = step_zero3_partition(
             p_ds, g_fp32, st, param_name=param_name, rank=rank,
             partition_numel=partition_numel, valid_numel=valid_numel,
             global_seed=self.bridge.global_seed, step_int=next_step,
-            lr=self.lr, b1=self.betas[0], b2=self.betas[1], eps=self.eps,
-            wd=self.weight_decay, use_cautious=self.use_cautious,
+            lr=lr, b1=betas[0], b2=betas[1], eps=eps,
+            wd=wd, use_cautious=self.use_cautious,
             use_triton=self.use_triton, process_group=process_group,
         )
         self.step_num = max(self.step_num, next_step)
