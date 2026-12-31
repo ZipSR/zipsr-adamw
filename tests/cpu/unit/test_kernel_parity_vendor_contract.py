@@ -1,0 +1,175 @@
+# Copyright 2026 ZipSR-AdamW Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Pure-CPU cross-vendor parity invariant and strict 0-ULP contract tests."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+import torch
+
+from tests.conftest import REPO_ROOT
+
+FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "kernel_parity"
+EXPECTED_SUITES = (
+    "triton_v3_single",
+    "triton_v3_multitensor",
+    "triton_moe3d",
+    "triton_fp8_epilogue",
+    "triton_target_ema",
+)
+CROSS_VENDOR_EXACT_SUITES = ("triton_v3_single", "triton_fp8_epilogue")
+_FP32_POS_NORMAL_MIN_BITS = 0x00800000
+_FP32_POS_NORMAL_MAX_BITS = 0x7F7FFFFF
+
+
+def _load_parity_helpers() -> object:
+    path = REPO_ROOT / "tests" / "gpu" / "test_kernel_bitwise_parity_gpu.py"
+    spec = importlib.util.spec_from_file_location("parity_vendor_contract_mod", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _is_suffix_key(tname: str, suffix: str) -> bool:
+    return tname == suffix or tname.endswith(f"_{suffix}")
+
+
+def _assert_pos_normal_fp32_bits(t: torch.Tensor, label: str) -> None:
+    assert t.dtype == torch.int32, f"{label}: expected int32 bits, got {t.dtype}"
+    assert not ((t < _FP32_POS_NORMAL_MIN_BITS) | (t > _FP32_POS_NORMAL_MAX_BITS)).any(), (
+        f"{label}: contains non-positive-normal FP32 bits"
+    )
+
+
+def test_vendor_fixture_bijection_and_cross_vendor_invariants() -> None:
+    """GUARD-OPTB-01(a,b): verify rocm/cuda bijection, 0-ULP discrete/BF16, and tight FP32 bounds."""
+    rocm_dir = FIXTURE_DIR / "rocm"
+    cuda_dir = FIXTURE_DIR / "cuda"
+    assert sorted(p.stem for p in rocm_dir.glob("*.pt")) == sorted(EXPECTED_SUITES)
+    assert sorted(p.stem for p in cuda_dir.glob("*.pt")) == sorted(EXPECTED_SUITES)
+
+    for suite_name in EXPECTED_SUITES:
+        ref_r = torch.load(rocm_dir / f"{suite_name}.pt", map_location="cpu", weights_only=True)
+        ref_c = torch.load(cuda_dir / f"{suite_name}.pt", map_location="cpu", weights_only=True)
+        assert set(ref_r.keys()) == set(ref_c.keys()), f"{suite_name}: case key mismatch"
+
+        for case_name in sorted(ref_r.keys()):
+            r_case, c_case = ref_r[case_name], ref_c[case_name]
+            assert set(r_case.keys()) == set(c_case.keys()), f"{suite_name}/{case_name}: tensor keys mismatch"
+            for tname in sorted(r_case.keys()):
+                rt, ct = r_case[tname], c_case[tname]
+                label = f"{suite_name}/{case_name}/{tname}"
+                assert rt.dtype == ct.dtype, f"{label}: dtype mismatch {rt.dtype} vs {ct.dtype}"
+                assert rt.shape == ct.shape, f"{label}: shape mismatch {tuple(rt.shape)} vs {tuple(ct.shape)}"
+
+                if suite_name in CROSS_VENDOR_EXACT_SUITES:
+                    assert torch.equal(rt, ct), f"{label}: expected cross-vendor 0-ULP equality"
+                    continue
+
+                if (
+                    _is_suffix_key(tname, "m_q")
+                    or _is_suffix_key(tname, "v_q")
+                    or (_is_suffix_key(tname, "p") and rt.dtype == torch.int16)
+                    or tname in ("tgt", "expert_steps", "monitor_cnt")
+                    or (tname == "monitor_row" and "single_expert" in case_name)
+                ):
+                    assert torch.equal(rt, ct), f"{label}: expected cross-vendor 0-ULP equality"
+                elif _is_suffix_key(tname, "m_scale") or _is_suffix_key(tname, "v_scale"):
+                    _assert_pos_normal_fp32_bits(rt, f"{label} (rocm)")
+                    _assert_pos_normal_fp32_bits(ct, f"{label} (cuda)")
+                    max_ulp = int((rt.to(torch.int64) - ct.to(torch.int64)).abs().max().item())
+                    assert max_ulp <= 2, f"{label}: cross-vendor scale max_ulp={max_ulp} > 2"
+                elif _is_suffix_key(tname, "kahan_i8") or tname == "tgt_kahan":
+                    assert rt.dtype == torch.int8, f"{label}: expected int8, got {rt.dtype}"
+                    max_lsb = int((rt.to(torch.int16) - ct.to(torch.int16)).abs().max().item())
+                    assert max_lsb <= 1, f"{label}: cross-vendor residual max_lsb={max_lsb} > 1"
+                elif _is_suffix_key(tname, "p") and rt.dtype == torch.int32:
+                    rf, cf = rt.view(torch.float32), ct.view(torch.float32)
+                    assert torch.isfinite(rf).all() and torch.isfinite(cf).all(), f"{label}: non-finite FP32 p"
+                    max_abs = float((rf - cf).abs().max().item())
+                    max_ulp = int((rt.to(torch.int64) - ct.to(torch.int64)).abs().max().item())
+                    assert max_abs <= 1e-7, f"{label}: cross-vendor FP32 p max_abs={max_abs} > 1e-7"
+                    assert max_ulp <= 32, f"{label}: cross-vendor FP32 p max_ulp={max_ulp} > 32"
+                elif tname == "monitor_row" and "single_expert" not in case_name:
+                    rf, cf = rt.view(torch.float32), ct.view(torch.float32)
+                    assert torch.isfinite(rf).all() and torch.isfinite(cf).all(), f"{label}: non-finite monitor_row"
+                    max_abs = float((rf - cf).abs().max().item())
+                    assert max_abs <= 1e-6, f"{label}: cross-vendor monitor_row max_abs={max_abs} > 1e-6"
+                else:
+                    raise AssertionError(f"{label}: unclassified cross-vendor fixture key (dtype={rt.dtype})")
+
+
+def test_same_vendor_strict_0ulp_negative_controls_and_aggregation() -> None:
+    """GUARD-OPTB-01(c): strict 0-ULP rejects 1-ULP/1-LSB drift and aggregates all mismatches."""
+    mod = _load_parity_helpers()
+    check_eq = mod._assert_nested_bitwise_equal  # type: ignore[attr-defined]
+    base = torch.tensor([1043815465, 1045994913], dtype=torch.int32)
+
+    for strict_key, dt, base_val in (
+        ("m_scale", torch.int32, 1043815465),
+        ("t1_m_scale", torch.int32, 1043815465),
+        ("v_scale", torch.int32, 1043815465),
+        ("p", torch.int16, 100),
+        ("m_q", torch.uint8, 7),
+        ("kahan_i8", torch.int8, 0),
+    ):
+        r_t = torch.tensor([base_val], dtype=dt)
+        g_t = torch.tensor([base_val + 1], dtype=dt)
+        with pytest.raises(AssertionError, match="BITWISE MISMATCH"):
+            check_eq({"c0": {strict_key: g_t}}, {"c0": {strict_key: r_t}}, "suite_strict")
+
+    # Non-short-circuiting aggregation across multiple cases and tensors.
+    ref = {
+        "a_case": {"m_scale": base, "p": torch.tensor([1], dtype=torch.int16)},
+        "z_case": {"v_scale": base, "kahan_i8": torch.tensor([0], dtype=torch.int8)},
+    }
+    got = {
+        "a_case": {"m_scale": base + 1, "p": torch.tensor([2], dtype=torch.int16)},
+        "z_case": {"v_scale": base + 1, "kahan_i8": torch.tensor([1], dtype=torch.int8)},
+    }
+    with pytest.raises(AssertionError) as exc_info:
+        check_eq(got, ref, "suite_agg")
+    msg = str(exc_info.value)
+    assert "suite_agg/a_case/m_scale" in msg
+    assert "suite_agg/a_case/p" in msg
+    assert "suite_agg/z_case/v_scale" in msg
+    assert "suite_agg/z_case/kahan_i8" in msg
+
+
+def test_vendor_routing_and_missing_backend_skip(tmp_path: Path) -> None:
+    """GUARD-OPTB-01(c): route rocm/cuda/xpu cleanly and skip missing non-primary backend dirs."""
+    mod = _load_parity_helpers()
+    detect = mod._detect_fixture_vendor  # type: ignore[attr-defined]
+    resolve = mod._resolve_fixture_path  # type: ignore[attr-defined]
+
+    assert detect("6.4.0", cuda_available=True, xpu_available=False) == "rocm"
+    assert detect(None, cuda_available=True, xpu_available=False) == "cuda"
+    assert detect(None, cuda_available=False, xpu_available=True) == "xpu"
+
+    assert resolve("triton_v3_single", vendor="rocm", fixture_dir=FIXTURE_DIR) == (
+        FIXTURE_DIR / "rocm" / "triton_v3_single.pt"
+    )
+    assert resolve("triton_v3_single", vendor="cuda", fixture_dir=FIXTURE_DIR) == (
+        FIXTURE_DIR / "cuda" / "triton_v3_single.pt"
+    )
+
+    with pytest.raises(pytest.skip.Exception, match="backend 'xpu'"):
+        resolve("triton_v3_single", vendor="xpu", fixture_dir=tmp_path)
+
+    with pytest.raises(AssertionError, match="Missing frozen golden fixture"):
+        resolve("triton_v3_single", vendor="cuda", fixture_dir=tmp_path)

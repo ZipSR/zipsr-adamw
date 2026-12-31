@@ -18,6 +18,7 @@ from __future__ import annotations
 from tests.conftest import REPO_ROOT
 
 import math
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -594,49 +595,91 @@ COLLECTORS = {
     "triton_target_ema": collect_triton_target_ema,
 }
 
+def _detect_fixture_vendor(
+    hip_version: str | None = None,
+    *,
+    cuda_available: bool | None = None,
+    xpu_available: bool | None = None,
+) -> str:
+    if hip_version is None and cuda_available is None and xpu_available is None:
+        hip_version = getattr(torch.version, "hip", None)
+        cuda_available = bool(torch.cuda.is_available())
+        xpu_mod = getattr(torch, "xpu", None)
+        xpu_available = bool(xpu_mod.is_available()) if xpu_mod is not None else False
+    if hip_version is not None:
+        return "rocm"
+    if xpu_available and not cuda_available:
+        return "xpu"
+    return "cuda"
+
+
 def _assert_nested_bitwise_equal(
     got: dict[str, dict[str, torch.Tensor]],
     ref: dict[str, dict[str, torch.Tensor]],
     suite_name: str,
 ) -> None:
     assert set(got.keys()) == set(ref.keys()), f"{suite_name}: case key mismatch"
+    failures: list[str] = []
     for case_name in sorted(ref.keys()):
         g_case, r_case = got[case_name], ref[case_name]
-        assert set(g_case.keys()) == set(r_case.keys()), f"{suite_name}/{case_name}: tensor keys"
+        if set(g_case.keys()) != set(r_case.keys()):
+            failures.append(f"{suite_name}/{case_name}: tensor keys mismatch")
+            continue
         for tname in sorted(r_case.keys()):
             gt, rt = g_case[tname], r_case[tname]
-            assert gt.dtype == rt.dtype, f"{suite_name}/{case_name}/{tname}: dtype mismatch {gt.dtype} vs {rt.dtype}"
+            label = f"{suite_name}/{case_name}/{tname}"
+            if gt.dtype != rt.dtype:
+                failures.append(f"{label}: dtype mismatch {gt.dtype} vs {rt.dtype}")
+                continue
             # v0.2.7 widened ZipSRMonitor ring rows from 8 (legacy 4-slot fixture) to 16 slots
             # and added slot 8 = zipsr/step_weight_flip_ratio; keep slots 0..rt.numel() bitwise identical.
             if tname in ("monitor_row", "monitor_cnt") and gt.shape[0] > rt.shape[0]:
                 gt_head = gt[: rt.shape[0]]
                 if tname == "monitor_row":
                     flip_val = float(gt[8].view(torch.float32).item())
-                    assert 0.0 <= flip_val, f"{suite_name}/{case_name}: bad slot8 flip={flip_val}"
+                    if not (0.0 <= flip_val):
+                        failures.append(f"{suite_name}/{case_name}: bad slot8 flip={flip_val}")
                 else:
                     cnt8 = float(gt[8].view(torch.float32).item())
-                    assert cnt8 > 0.0, f"{suite_name}/{case_name}: slot8 monitor_cnt not incremented"
+                    if not (cnt8 > 0.0):
+                        failures.append(f"{suite_name}/{case_name}: slot8 monitor_cnt not incremented")
             else:
-                assert gt.shape == rt.shape, (
-                    f"{suite_name}/{case_name}/{tname}: meta mismatch "
-                    f"{gt.dtype}/{tuple(gt.shape)} vs {rt.dtype}/{tuple(rt.shape)}"
-                )
+                if gt.shape != rt.shape:
+                    failures.append(f"{label}: meta mismatch {gt.dtype}/{tuple(gt.shape)} vs {rt.dtype}/{tuple(rt.shape)}")
+                    continue
                 gt_head = gt
-            # Multi-expert FP32 atomic_add on monitor_row has non-deterministic reduction order
-            # (<= 1-2 FP32 ULPs); single-expert monitor_row and all other tensors stay torch.equal.
+            # Strict same-vendor 0-ULP torch.equal for every tensor; only multi-expert atomic
+            # monitor_row retains its existing non-deterministic atomic_add <= 1e-6 bound.
             if tname == "monitor_row" and "single_expert" not in case_name:
                 diff = (gt_head.view(torch.float32) - rt.view(torch.float32)).abs().max().item()
-                assert diff <= 1e-6, f"{suite_name}/{case_name}/{tname}: atomic monitor diff={diff}"
-            else:
-                assert torch.equal(gt_head, rt), (
-                    f"{suite_name}/{case_name}/{tname}: BITWISE MISMATCH "
-                    f"({int((gt_head != rt).sum().item())}/{gt_head.numel()} elements differ)"
-                )
+                if diff > 1e-6:
+                    failures.append(f"{label}: atomic monitor diff={diff}")
+            elif not torch.equal(gt_head, rt):
+                n_diff = int((gt_head != rt).sum().item())
+                failures.append(f"{label}: BITWISE MISMATCH ({n_diff}/{gt_head.numel()} elements differ)")
+    if failures:
+        raise AssertionError("\n".join(failures))
+
+
+def _resolve_fixture_path(
+    suite_name: str,
+    *,
+    vendor: str | None = None,
+    fixture_dir: Path | None = None,
+) -> Path:
+    eff_vendor = _detect_fixture_vendor() if vendor is None else vendor
+    base_dir = FIXTURE_DIR if fixture_dir is None else fixture_dir
+    vendor_dir = base_dir / eff_vendor
+    if not vendor_dir.is_dir() and eff_vendor not in ("rocm", "cuda"):
+        pytest.skip(f"No kernel parity fixtures recorded for backend '{eff_vendor}' at {vendor_dir}")
+    fixture_path = vendor_dir / f"{suite_name}.pt"
+    assert fixture_path.is_file(), f"Missing frozen golden fixture: {fixture_path}"
+    return fixture_path
+
 
 @pytest.mark.parametrize("suite_name", tuple(COLLECTORS.keys()))
 def test_wave3_kernel_bitwise_parity_gpu(gpu_device: torch.device, suite_name: str) -> None:
-    fixture_path = FIXTURE_DIR / f"{suite_name}.pt"
-    assert fixture_path.is_file(), f"Missing frozen golden fixture: {fixture_path}"
+    fixture_path = _resolve_fixture_path(suite_name)
     ref = torch.load(fixture_path, map_location="cpu", weights_only=True)
     got = COLLECTORS[suite_name](gpu_device)
     _assert_nested_bitwise_equal(got, ref, suite_name)

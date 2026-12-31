@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Capture pre-refactor GPU kernel outputs into `tests/fixtures/kernel_parity/*.pt`."""
+"""Capture pre-refactor GPU kernel outputs into `tests/fixtures/kernel_parity/<vendor>/*.pt`."""
 
 from __future__ import annotations
 
@@ -25,13 +25,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "kernel_parity"
 
 
-def _load_collectors() -> dict[str, object]:
+def _load_parity_mod() -> object:
     path = REPO_ROOT / "tests" / "gpu" / "test_kernel_bitwise_parity_gpu.py"
     spec = importlib.util.spec_from_file_location("wave3_parity_mod", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return dict(mod.COLLECTORS)
+    return mod
 
 
 def _preserve_moe3d_4slot_monitor(data: dict[str, dict[str, torch.Tensor]]) -> dict[str, dict[str, torch.Tensor]]:
@@ -59,8 +59,11 @@ def main() -> int:
     if not torch.cuda.is_available():
         raise SystemExit("ERROR: GPU required to capture Wave 3 kernel parity fixtures.")
     dev = torch.device("cuda", 0)
-    FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
-    collectors = _load_collectors()
+    mod = _load_parity_mod()
+    vendor = str(mod._detect_fixture_vendor())  # type: ignore[attr-defined]
+    out_dir = FIXTURE_DIR / vendor
+    out_dir.mkdir(parents=True, exist_ok=True)
+    collectors = dict(mod.COLLECTORS)  # type: ignore[attr-defined]
     wanted = [s.strip() for s in args.suites.split(",") if s.strip()] if args.suites else list(collectors.keys())
     unknown = [s for s in wanted if s not in collectors]
     if unknown:
@@ -71,11 +74,12 @@ def main() -> int:
         data = fn(dev)  # type: ignore[operator]
         if name == "triton_moe3d":
             data = _preserve_moe3d_4slot_monitor(data)
-        out_path = FIXTURE_DIR / f"{name}.pt"
+        out_path = out_dir / f"{name}.pt"
         torch.save(data, out_path)
         sz = out_path.stat().st_size
         total_bytes += sz
-        print(f"CAPTURED {name}: {len(data)} cases, {sz} bytes -> {out_path.name}")
+        print(f"CAPTURED {vendor}/{name}: {len(data)} cases, {sz} bytes -> {vendor}/{out_path.name}")
+    print(f"VENDOR={vendor}")
     print(f"TOTAL_FIXTURE_BYTES={total_bytes}")
     return 0
 
