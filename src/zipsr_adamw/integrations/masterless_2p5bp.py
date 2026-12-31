@@ -3,8 +3,9 @@
 
 `WBF-POL-02` dual-scope disclosure: controlled 2D `Split-MXFP8` `AllGather` wire reduction is
 `-49.95%` (`1.000977 B/p` vs BF16 `2.00 B/p`, `s4_bytes_on_wire == 0`); `14B-70B` mixed
-whole-model effective reduction is `-27.7%..-30.4%`. Final qualification label
-(`PRETRAIN_VERIFIED` vs opt-in `EXPERIMENTAL / SFT_RLVR_PREFERRED`) awaits Pod C `r6` silicon.
+whole-model effective reduction is `-27.7%..-30.4%`. Final qualification label is set to explicit
+opt-in `EXPERIMENTAL_SFT_RLVR_PREFERRED` per `Pod C r8` `2.0B` `kjj0/finewebedu10B-gpt2` silicon
+(`A1 - A0 = +0.003764 nats > +0.0020`, `nonfinite = 0`, zero new DeepSpeed private `AllGather` hooks).
 Kept as a submodule export so `docs/PUBLIC_ABI.json` stays `0-diff` (`Δcore = 0`, `Δkernels = 0`).
 """
 from __future__ import annotations
@@ -26,7 +27,7 @@ BPP_OPT_MUON_INT8: float = 1.0 + 1.0 / 128.0
 BPP_OPT_MUON_ASM_4BIT: float = 0.5 + 1.0 / 16.0
 BPP_OPT_ADAMW_4BIT: float = 1.0 + 1.0 / 16.0
 BPP_OPT_ADAMW_TAIL_VROW: float = 0.5 + 1.0 / 16.0 + 1.0 / 1024.0
-QUALIFICATION_STATUS: str = "PENDING_PODC_R6_SILICON"
+QUALIFICATION_STATUS: str = "EXPERIMENTAL_SFT_RLVR_PREFERRED"
 WIRE_REDUCTION_2D_PCT: float = -49.95
 WIRE_REDUCTION_MIXED_RANGE_PCT: tuple[float, float] = (-27.7, -30.4)
 
