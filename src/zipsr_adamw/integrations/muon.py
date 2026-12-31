@@ -36,54 +36,29 @@ from .muon_int8_triton import (
 from ..optim import ZipSRAdamW
 from ..quant import DEFAULT_PHILOX_ROUNDS
 from .muon_ops import (
+    _VALID_MUON_ADJUST_LR_MODES as _VALID_MUON_ADJUST_LR_MODES,
+    _VALID_MUON_MOMENTUM_MODES as _VALID_MUON_MOMENTUM_MODES,
+    _VALID_MUON_ORTHO_PRECONDS as _VALID_MUON_ORTHO_PRECONDS,
+    _VALID_MUON_SCALE_DTYPES as _VALID_MUON_SCALE_DTYPES,
+    _VALID_MUON_WEIGHT_MODES as _VALID_MUON_WEIGHT_MODES,
+    _all_gather_and_ortho as _all_gather_and_ortho,
     _init_muon_moe3d_lazy_entry,
+    _is_hard_muon_excluded_name,
+    _is_muon_excluded_name as _is_muon_excluded_name,
+    _MuonLiveStateDict as _MuonLiveStateDict,
+    _resolve_rms_matched_eff_lr,
     _validate_muon_init_modes,
+    _wrap_row_state_dtensor as _wrap_row_state_dtensor,
     convert_loaded_muon_entry,
     flush_muon_moe3d_lazy_entry,
-    step_muon_moe3d_lazy_inactive_wd,
-)
-from .muon_ops import (
-    _VALID_MUON_ADJUST_LR_MODES as _VALID_MUON_ADJUST_LR_MODES,
-    _VALID_MUON_ORTHO_PRECONDS as _VALID_MUON_ORTHO_PRECONDS,
-    _resolve_rms_matched_eff_lr,
-)
-from .muon_ops import (
-    _VALID_MUON_MOMENTUM_MODES as _VALID_MUON_MOMENTUM_MODES,
-)
-from .muon_ops import (
-    _VALID_MUON_SCALE_DTYPES as _VALID_MUON_SCALE_DTYPES,
-)
-from .muon_ops import (
-    _VALID_MUON_WEIGHT_MODES as _VALID_MUON_WEIGHT_MODES,
-)
-from .muon_ops import (
-    _all_gather_and_ortho as _all_gather_and_ortho,
-)
-from .muon_ops import (
-    _is_hard_muon_excluded_name,
-)
-from .muon_ops import (
-    _is_muon_excluded_name as _is_muon_excluded_name,
-)
-from .muon_ops import (
-    _MuonLiveStateDict as _MuonLiveStateDict,
-)
-from .muon_ops import (
-    _wrap_row_state_dtensor as _wrap_row_state_dtensor,
-)
-from .muon_ops import (
     newton_schulz_5 as newton_schulz_5,
-)
-from .muon_ops import (
     split_muon_and_zipsr_param_groups as split_muon_and_zipsr_param_groups,
+    step_muon_moe3d_lazy_inactive_wd,
 )
 from .muon_asm import AsmNormState, build_asm_meta, validate_asm_meta
 from .muon_ortho import (
-    DEFAULT_MAX_BUCKET_BATCH,
-    apply_normuon_post_ortho_local,
-    build_ortho_spec_buckets,
-    ortho_batch_polar_express,
-    prepare_muon_bucket_entry,
+    DEFAULT_MAX_BUCKET_BATCH, apply_normuon_post_ortho_local, build_ortho_spec_buckets,
+    ortho_batch_polar_express, prepare_muon_bucket_entry, validate_muon_ortho_steps,
     wrap_normuon_v_dtensor,
 )
 from .muon_graph_ops import (
@@ -135,6 +110,7 @@ class MuonWithZipSRAux(Optimizer):
         ortho_precond: Literal["none", "aurora_diag"] = "none",
     ) -> None:
         eff_ortho_dt, eff_adj = _validate_muon_init_modes(ortho_method, polar_express_variant, normuon_dtype, normuon_beta2, normuon_eps, ortho_work_dtype, muon_momentum_mode, muon_weight_mode, muon_scale_dtype, adjust_lr, muon_adjust_lr_mode, ortho_precond)
+        validate_muon_ortho_steps(ortho_method, polar_express_variant, ns_steps)
         muon_groups, aux_groups, emb_ids, norm_ids = split_muon_and_zipsr_param_groups(
             model, muon_lr=muon_lr, aux_lr=aux_lr, weight_decay=weight_decay, aux_weight_decay=aux_weight_decay,
             betas=betas, eps=eps, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps,
@@ -234,6 +210,7 @@ class MuonWithZipSRAux(Optimizer):
             pg["is_muon"] = True
             for k in ("lr", "weight_decay", "momentum", "nesterov", "ns_steps"):
                 pg.setdefault(k, self.defaults[k])
+            validate_muon_ortho_steps(self.ortho_method, self.polar_express_variant, pg["ns_steps"])
             if self.external_muon is not None:
                 self.external_muon.add_param_group(pg)
             else:

@@ -16,6 +16,7 @@ from .muon_ortho_tight import (
     pe_loop_tight_gram0,
     resolve_polar_express_coeffs_strict,
     schatten4_prenorm_and_gram0,
+    validate_ortho_steps_contract,
 )
 # Strict two-enum Polar Express coefficients (arXiv:2505.16932v5).
 # NEVER divide nanochat_prebaked_1p02 a second time by 1.01 or 1.02.
@@ -73,6 +74,9 @@ def validate_ortho_dtype(work_dtype: torch.dtype | str) -> torch.dtype:
     if dt not in (torch.bfloat16, torch.float32):
         raise ValueError(f"Polar Express requires bfloat16 or float32, got {dt}.")
     return dt
+def validate_muon_ortho_steps(ortho_method: str, variant: str, steps: int) -> int:
+    """Validate `(ortho_method, variant, steps)` eagerly (fail-fast in `__init__`)."""
+    return validate_ortho_steps_contract(ortho_method, variant, steps, POLAR_EXPRESS_COEFFS)
 def _get_coeffs(
     ortho_method: str, variant: str, steps: int
 ) -> tuple[tuple[float, float, float], ...]:
@@ -80,14 +84,12 @@ def _get_coeffs(
         raise ValueError(f"Unsupported ortho_method={ortho_method!r}")
     if variant not in POLAR_EXPRESS_COEFFS:
         raise ValueError(f"Unsupported polar_express_variant={variant!r}")
+    if isinstance(steps, bool) or not isinstance(steps, int) or int(steps) < 1:
+        raise ValueError(f"ortho_steps must be a positive int, got {steps!r}")
     n = int(steps)
-    if n < 1 or n > 5:
-        raise ValueError(f"ortho_steps must be in [1, 5], got {steps}")
-    return (
-        resolve_polar_express_coeffs_strict(variant, n, POLAR_EXPRESS_COEFFS)
-        if ortho_method == "polar_express"
-        else (_NS5_COEFFS,) * n
-    )
+    if ortho_method == "polar_express":
+        return resolve_polar_express_coeffs_strict(variant, n, POLAR_EXPRESS_COEFFS)
+    return (_NS5_COEFFS,) * n
 def _pe_loop(
     x: torch.Tensor, coeffs: tuple[tuple[float, float, float], ...], w_dt: torch.dtype
 ) -> torch.Tensor:
@@ -122,12 +124,16 @@ def batched_polar_express_3d(
     steps: int = 5,
     work_dtype: torch.dtype | str = torch.bfloat16,
     ortho_precond: str = "none",
+    norm_mode: str | None = None,
+    eps: float = 1e-7,
 ) -> torch.Tensor:
     """3D batched Polar Express or NS-5 orthogonalization over `[B, R, C]` via `torch.bmm`."""
     if mats.ndim != 3 or mats.dtype == torch.float16:
         raise ValueError(f"Expected 3D non-float16 tensor, got {tuple(mats.shape)} {mats.dtype}")
     if ortho_precond not in ("none", "aurora_diag"):
         raise ValueError(f"Unsupported ortho_precond={ortho_precond!r}; expected 'none' or 'aurora_diag'.")
+    if norm_mode not in (None, "frobenius", "schatten4"):
+        raise ValueError(f"Unsupported norm_mode={norm_mode!r}; expected None, 'frobenius', or 'schatten4'.")
     w_dt, coeffs = validate_ortho_dtype(work_dtype), _get_coeffs(ortho_method, variant, steps)
     m32, active_mask = (
         _aurora_diag_step1_f32(mats.to(dtype=torch.float32))
@@ -136,13 +142,19 @@ def batched_polar_express_3d(
     )
     tall = int(mats.shape[1]) > int(mats.shape[2])
     x32 = m32.transpose(1, 2) if tall else m32
-    x0, gram0 = schatten4_prenorm_and_gram0(x32, w_dt, is_pe=(ortho_method == "polar_express"))
-    if active_mask is not None and len(coeffs) > 1:
-        s1 = min(2, max(1, len(coeffs) - 1))
-        # [BG-STA-STAGE2-OPNORM]: NO second Frobenius norm before coeffs[s1:].
-        x = _pe_loop(_aurora_diag_stage2_f32(pe_loop_tight_gram0(x0, gram0, coeffs[:s1], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[s1:], w_dt)
+    if (norm_mode or ("schatten4" if ortho_method == "polar_express" else "frobenius")) == "frobenius":
+        x0 = (x32 / (x32.norm(dim=(-2, -1), keepdim=True) + float(eps))).to(dtype=w_dt)
+        if active_mask is not None and len(coeffs) > 1:
+            x = _pe_loop(_aurora_diag_stage2_f32(_pe_loop(x0, coeffs[: min(2, max(1, len(coeffs) - 1))], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[min(2, max(1, len(coeffs) - 1)) :], w_dt)
+        else:
+            x = _pe_loop(x0, coeffs, w_dt)
     else:
-        x = pe_loop_tight_gram0(x0, gram0, coeffs, w_dt)
+        x0, gram0 = schatten4_prenorm_and_gram0(x32, w_dt, is_pe=(ortho_method == "polar_express"))
+        if active_mask is not None and len(coeffs) > 1:
+            # [BG-STA-STAGE2-OPNORM]: NO second Frobenius norm before coeffs[s1:].
+            x = _pe_loop(_aurora_diag_stage2_f32(pe_loop_tight_gram0(x0, gram0, coeffs[: min(2, max(1, len(coeffs) - 1))], w_dt).to(dtype=torch.float32), active_mask, tall=tall).to(dtype=w_dt), coeffs[min(2, max(1, len(coeffs) - 1)) :], w_dt)
+        else:
+            x = pe_loop_tight_gram0(x0, gram0, coeffs, w_dt)
     return (x.transpose(1, 2) if tall else x).to(dtype=mats.dtype).contiguous()
 def polar_express_2d(
     mat: torch.Tensor,
@@ -152,6 +164,8 @@ def polar_express_2d(
     steps: int = 5,
     work_dtype: torch.dtype | str = torch.bfloat16,
     ortho_precond: str = "none",
+    norm_mode: str | None = None,
+    eps: float = 1e-7,
 ) -> torch.Tensor:
     """2D Polar Express or NS-5 orthogonalization (delegates to `batched_polar_express_3d`)."""
     if mat.ndim != 2:
@@ -163,6 +177,8 @@ def polar_express_2d(
         steps=steps,
         work_dtype=work_dtype,
         ortho_precond=ortho_precond,
+        norm_mode=norm_mode,
+        eps=eps,
     ).squeeze(0)
 @dataclass(frozen=True)
 class OrthoBucketItem:

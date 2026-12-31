@@ -1,4 +1,4 @@
-# ZipSR-AdamW v0.2.9p1 single-GPU 24 GB QLoRA-Killer full-parameter recipe (Apache-2.0)
+# ZipSR-AdamW v0.3.2 single-GPU 24 GB QLoRA-Killer full-parameter recipe (Apache-2.0)
 base_model: Qwen/Qwen2.5-7B
 model_type: AutoModelForCausalLM
 load_in_4bit: false

@@ -186,6 +186,83 @@ def _build_protected_rules(exclude_modules: tuple[str, ...]) -> list[Any]:
     ]
 
 
+_DEFAULT_LAYER_PAGER_EXCLUDES: frozenset[str] = frozenset({"embed", "norm", "lm_head"})
+
+
+class ZipSRAutoHandle:
+    """Unified handle returned by `auto_zipsr()` across resident, layer_pager, and zero3."""
+
+    def __init__(
+        self,
+        raw: Any,
+        *,
+        optimizer: Any,
+        backend: str,
+        tier: str,
+        plan: AutoZipSRPlan,
+        protected_params: tuple[str, ...],
+    ) -> None:
+        self._raw = raw
+        self.optimizer = optimizer
+        self.backend = backend
+        self.tier = tier
+        self.plan = plan
+        self.protected_params = protected_params
+        self._closed = False
+
+    @property
+    def raw(self) -> Any:
+        return self._raw
+
+    @property
+    def __class__(self) -> type[Any]:
+        return type(self._raw)
+
+    @__class__.setter
+    def __class__(self, _value: type[Any]) -> None:
+        raise TypeError("ZipSRAutoHandle.__class__ is read-only.")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for attr in ("close", "detach"):
+            fn = getattr(self._raw, attr, None)
+            if callable(fn):
+                fn()
+                return
+
+    def __enter__(self) -> ZipSRAutoHandle:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+def _build_zero3_handle(plan: AutoZipSRPlan, clean_excl: tuple[str, ...], kwargs: dict[str, Any]) -> ZipSRAutoHandle:
+    from .deepspeed_zero3 import ZipSRDeepSpeedOptimizer, ZipSRDeepSpeedZero3Bridge
+
+    explicit_br = kwargs.pop("bridge", None)
+    if explicit_br is not None and clean_excl:
+        raise NotImplementedError("auto_zipsr(deepspeed_zero3=True) cannot merge exclude_modules into a pre-built bridge.")
+    bridge = explicit_br or ZipSRDeepSpeedZero3Bridge(global_seed=int(kwargs.pop("global_seed", 0)), exclude_modules=clean_excl)
+    z3_opt = ZipSRDeepSpeedOptimizer(bridge=bridge, lr=plan.lr, weight_decay=plan.weight_decay, use_triton=bool(kwargs.pop("use_triton", plan.use_triton)))
+    return ZipSRAutoHandle(z3_opt, optimizer=z3_opt, backend=plan.backend, tier="deepspeed_zero3", plan=plan, protected_params=plan.protected_params)
+
+
+def _build_pager_handle(model: nn.Module, plan: AutoZipSRPlan, clean_excl: tuple[str, ...], vram_budget_gb: float | None, use_triton: bool, kwargs: dict[str, Any]) -> ZipSRAutoHandle:
+    custom_excl = [t for t in clean_excl if t.lower() not in _DEFAULT_LAYER_PAGER_EXCLUDES]
+    if custom_excl:
+        raise NotImplementedError(f"layer_pager backend does not support custom exclude_modules={custom_excl!r}.")
+    from ..distributed.layer_pager import LayerPagedZipSR
+
+    pager = LayerPagedZipSR.for_consumer_gpu(model, vram_gb=float(vram_budget_gb if vram_budget_gb is not None else 16.0), lr=plan.lr, weight_decay=plan.weight_decay, mode=plan.mode, emb_state_mode=plan.emb_state_mode, pin_memory=plan.backend in ("cuda", "xpu"), use_triton=use_triton, **kwargs)
+    return ZipSRAutoHandle(pager, optimizer=pager, backend=plan.backend, tier="layer_pager", plan=plan, protected_params=plan.protected_params)
+
+
 def auto_zipsr(
     model: nn.Module,
     *,
@@ -199,59 +276,26 @@ def auto_zipsr(
     **kwargs: Any,
 ) -> Any:
     """Plan or construct ZipSR optimizer stack with automatic FP32 island protection."""
-    plan = _plan_auto_zipsr(
-        model,
-        preset=preset,
-        vram_budget_gb=vram_budget_gb,
-        backend=backend,
-        exclude_modules=exclude_modules,
-        lr=lr,
-        weight_decay=weight_decay,
-    )
+    plan = _plan_auto_zipsr(model, preset=preset, vram_budget_gb=vram_budget_gb, backend=backend, exclude_modules=exclude_modules, lr=lr, weight_decay=weight_decay)
     if dry_run:
         return plan
+    clean_excl = tuple(tok.strip() for tok in exclude_modules if tok.strip())
     if kwargs.pop("deepspeed_zero3", False):
-        from .deepspeed_zero3 import ZipSRDeepSpeedOptimizer
-
-        return ZipSRDeepSpeedOptimizer(
-            lr=plan.lr,
-            weight_decay=plan.weight_decay,
-            use_triton=bool(kwargs.pop("use_triton", plan.use_triton)),
-        )
+        return _build_zero3_handle(plan, clean_excl, kwargs)
     if plan.recommended_tier == "infeasible":
         raise MemoryError(f"auto_zipsr plan infeasible: {plan.reason}")
-
     use_triton = bool(kwargs.pop("use_triton", plan.use_triton))
     if plan.recommended_tier == "layer_pager":
-        from ..distributed.layer_pager import LayerPagedZipSR
-
-        return LayerPagedZipSR.for_consumer_gpu(
-            model,
-            vram_gb=float(vram_budget_gb if vram_budget_gb is not None else 16.0),
-            lr=plan.lr,
-            weight_decay=plan.weight_decay,
-            mode=plan.mode,
-            emb_state_mode=plan.emb_state_mode,
-            pin_memory=plan.backend in ("cuda", "xpu"),
-            use_triton=use_triton,
-            **kwargs,
-        )
-
+        return _build_pager_handle(model, plan, clean_excl, vram_budget_gb, use_triton, kwargs)
     from ..runtime.builder import build_zipsr_adamw
 
-    rules = list(kwargs.pop("lr_rules", ())) + _build_protected_rules(exclude_modules)
-    cast_bf16 = bool(kwargs.pop("cast_2d_to_bf16", plan.backend in ("cuda", "rocm", "xpu")))
-    return build_zipsr_adamw(
-        model,
-        lr=plan.lr,
-        weight_decay=plan.weight_decay,
-        mode=plan.mode,
-        emb_state_mode=plan.emb_state_mode,
-        lr_rules=rules,
-        cast_2d_to_bf16=cast_bf16,
-        use_triton=use_triton,
-        **kwargs,
+    bundle = build_zipsr_adamw(
+        model, lr=plan.lr, weight_decay=plan.weight_decay, mode=plan.mode, emb_state_mode=plan.emb_state_mode,
+        lr_rules=list(kwargs.pop("lr_rules", ())) + _build_protected_rules(clean_excl),
+        cast_2d_to_bf16=bool(kwargs.pop("cast_2d_to_bf16", plan.backend in ("cuda", "rocm", "xpu"))),
+        use_triton=use_triton, **kwargs,
     )
+    return ZipSRAutoHandle(bundle, optimizer=bundle.optimizer, backend=plan.backend, tier="resident", plan=plan, protected_params=plan.protected_params)
 
 
-__all__ = ["AutoZipSRPlan", "auto_zipsr"]
+__all__ = ["AutoZipSRPlan", "ZipSRAutoHandle", "auto_zipsr"]
