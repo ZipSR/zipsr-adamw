@@ -81,7 +81,7 @@ def try_launch_plugin_single(
         g_local = g_local.contiguous()
     if capturable and not isinstance(st.get("step"), torch.Tensor):
         st["step"] = torch.tensor(
-            float(st.get("step", 0)), dtype=torch.float32, device=p_local.device
+            int(st.get("step", 0)), dtype=torch.int64, device=p_local.device
         )
     sc = _mt_shared()._fill_plugin_scalars(
         optimizer,

@@ -164,15 +164,30 @@ def build_or_get_mt_bucket(
     if has_elem_offsets:
         bucket["elem_offsets"] = torch.tensor(elem_offs, dtype=torch.int64, device=dev)
     if is_cap:
-        bucket["step_ptrs"] = torch.tensor(
-            [_ptr_to_i64(it["step_t"].data_ptr()) for it in items], dtype=torch.int64, device=dev
-        )
+        bucket["step_ptrs"] = _pack_cap_step_ptrs(items, dev)
         bucket["cap_scalars"] = torch.zeros(5, dtype=torch.float32, device=dev)
     mt_cache[topo_key] = bucket
     mt_cache.move_to_end(topo_key)
     while len(mt_cache) > mt_cache_max_entries:
         mt_cache.popitem(last=False)
     return bucket, True
+def _pack_cap_step_ptrs(items: list[dict[str, Any]], dev: torch.device) -> torch.Tensor:
+    ptrs: list[int] = []
+    for it in items:
+        st_t = it.get("step_t")
+        numel_fn = getattr(st_t, "numel", None)
+        if (
+            st_t is None
+            or getattr(st_t, "dtype", None) != torch.int64
+            or getattr(st_t, "device", None) != dev
+            or (callable(numel_fn) and int(numel_fn()) != 1)
+            or not callable(getattr(st_t, "data_ptr", None))
+        ):
+            raise ValueError(
+                "capturable=True MT bucket requires 1-element int64 step_t on bucket device."
+            )
+        ptrs.append(_ptr_to_i64(st_t.data_ptr()))
+    return torch.tensor(ptrs, dtype=torch.int64, device=dev)
 def _try_dispatch_plugin_mt(
     optimizer: Any,
     m_items: list[dict[str, Any]],
@@ -228,7 +243,7 @@ def _try_dispatch_plugin_mt(
                         )
                     )
                 elif math.isfinite(float(lr_v)) and 0.0 <= float(lr_v) < FP32_MAX:
-                    it["step_t"].add_(1.0)
+                    it["step_t"].add_(1)
             record_optimizer_step_stats(optimizer.monitor, step=m_step, st=it.get("st"))
         return True
     min_mt = (

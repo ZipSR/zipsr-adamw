@@ -104,7 +104,7 @@ def flush_mt_buckets(
                         (torch.isfinite(lr_b) & (lr_b >= 0.0) & (lr_b < FP32_MAX)).to(st_t.dtype)
                     )
                 elif math.isfinite(float(lr_arg)) and 0.0 <= float(lr_arg) < FP32_MAX:
-                    st_t.add_(1.0)
+                    st_t.add_(1)
                 else:
                     continue
                 cap_kw: dict[str, Any] = {"step_t": st_t, "is_first_step": False}
@@ -235,9 +235,19 @@ def enqueue_mt_if_eligible(
     )
     eff_mt_cap = None if raw_mt_cap < 0 else int(raw_mt_cap)
     step_raw = st.get("step")
+    if (
+        capturable
+        and isinstance(step_raw, torch.Tensor)
+        and step_raw.dtype == torch.float32
+        and step_raw.device == p_local.device
+        and step_raw.numel() == 1
+        and not (p_local.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+    ):
+        step_raw = step_raw.to(dtype=torch.int64)
+        st["step"] = step_raw
     cap_ok = (not capturable) or (
         isinstance(step_raw, torch.Tensor)
-        and step_raw.dtype == torch.float32
+        and step_raw.dtype == torch.int64
         and step_raw.device == p_local.device
         and step_raw.numel() == 1
         and (

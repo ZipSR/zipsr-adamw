@@ -450,7 +450,7 @@ def init_param_state(
     """Allocate initial optimizer state dictionary for `p` (FP32, row-v, MoE3D, subclass, or packed)."""
     del group
     p_local, dev = unwrap_local(p), unwrap_local(p).device
-    step_val: int | torch.Tensor = torch.zeros((), dtype=torch.float32, device=dev) if (capturable or is_xla_device(dev)) else 0  # fmt: skip
+    step_val: int | torch.Tensor = torch.zeros((), dtype=torch.int64, device=dev) if (capturable or is_xla_device(dev)) else 0  # fmt: skip
     if use_emb_rowv:
         init_emb_rowv_state, _ = get_emb_rowv_ops()
         est = init_emb_rowv_state(p_local, capturable=capturable, block_c=block_size)

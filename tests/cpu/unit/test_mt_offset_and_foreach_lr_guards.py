@@ -284,3 +284,110 @@ def test_fp32_foreach_and_single_lr_parity_and_invalid_lr_guards() -> None:
                 assert torch.equal(p.detach(), w_init[i])
                 assert int(opt_bad.state[p]["step"]) == 0
                 assert torch.isfinite(p.detach()).all()
+
+
+def test_capturable_int64_step_mt_bucket_load_state_dict_and_guards() -> None:
+    """`[P0-W1B-RT-01]`: capturable step_t is 0-D int64 (8 B), survives resume, and rejects fp32."""
+    p0, p1, _, _ = _make_bf16_shards(_SEED_BASE + 10)
+    opt = ZipSRAdamW(
+        [{"params": [p0, p1], "lr": 1e-3, "weight_decay": 0.0, "capturable": True}],
+        use_triton=True,
+        warn_untagged_params=False,
+    )
+    opt._plugin_mode = "auto"
+    opt._plugin_backend_active = False
+    grp = opt.param_groups[0]
+    mt_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for idx, p in enumerate((p0, p1)):
+        st, _ = opt._get_or_init_state(p, grp, use_fp32_state=False, capturable=True)
+        assert isinstance(st["step"], torch.Tensor)
+        assert st["step"].dtype == torch.int64 and st["step"].ndim == 0
+        assert st["step"].numel() * st["step"].element_size() == 8
+        assert p.grad is not None
+        assert enqueue_mt_if_eligible(
+            opt, mt_buckets, p, p, p.grad, grp, st, idx, idx,
+            lr=1e-3, b1=0.9, b2=0.999, eps=1e-8, wd=0.0,
+            triton_available=True, is_triton_device_fn=lambda _d: True,
+            validate_dtypes_fn=validate_triton_kernel_dtypes, capturable=True,
+        ) is True
+
+    seen_buckets: list[dict[str, Any]] = []
+    seen_single: list[torch.Tensor] = []
+
+    def _cap_mt(bucket: dict[str, Any], **_kw: Any) -> None:
+        seen_buckets.append(bucket)
+
+    def _cap_single(*_args: Any, **kw: Any) -> None:
+        seen_single.append(kw["step_t"])
+
+    flush_mt_buckets(
+        opt, mt_buckets,
+        is_accelerator_tensor_fn=lambda _t: False, get_device_module_fn=lambda _d: None,
+        launch_single_fn=_cap_single, launch_mt_fn=_cap_mt,
+    )
+    assert len(seen_buckets) == 1
+    assert seen_buckets[0]["step_ptrs"].tolist() == [opt.state[p0]["step"].data_ptr(), opt.state[p1]["step"].data_ptr()]
+
+    # Resume roundtrip keeps capturable step_t as 8-byte int64 and enqueues cleanly.
+    p0_r, p1_r, _, _ = _make_bf16_shards(_SEED_BASE + 11)
+    opt_r = ZipSRAdamW(
+        [{"params": [p0_r, p1_r], "lr": 1e-3, "weight_decay": 0.0, "capturable": True}],
+        use_triton=True,
+        warn_untagged_params=False,
+    )
+    opt_r._plugin_mode = "auto"
+    opt_r._plugin_backend_active = False
+    opt_r.load_state_dict(opt.state_dict())
+    grp_r = opt_r.param_groups[0]
+    mt_r: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for idx, p in enumerate((p0_r, p1_r)):
+        st_r = opt_r.state[p]
+        assert st_r["step"].dtype == torch.int64 and st_r["step"].numel() * st_r["step"].element_size() == 8
+        assert p.grad is not None
+        assert enqueue_mt_if_eligible(
+            opt_r, mt_r, p, p, p.grad, grp_r, st_r, idx, idx,
+            lr=1e-3, b1=0.9, b2=0.999, eps=1e-8, wd=0.0,
+            triton_available=True, is_triton_device_fn=lambda _d: True,
+            validate_dtypes_fn=validate_triton_kernel_dtypes, capturable=True,
+        ) is True
+
+    # Single-element capturable MT flush with Python float lr increments int64 step without RuntimeError.
+    ps, _, _, _ = _make_bf16_shards(_SEED_BASE + 12)
+    opt_s = ZipSRAdamW(
+        [{"params": [ps], "lr": 1e-3, "weight_decay": 0.0, "capturable": True}],
+        use_triton=True,
+        warn_untagged_params=False,
+    )
+    opt_s._plugin_mode = "auto"
+    opt_s._plugin_backend_active = False
+    grp_s = opt_s.param_groups[0]
+    st_s, _ = opt_s._get_or_init_state(ps, grp_s, use_fp32_state=False, capturable=True)
+    # Legacy manually injected 0-D float32 step migrates cleanly to int64 outside graph capture.
+    st_s["step"] = torch.zeros((), dtype=torch.float32)
+    mt_s: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    assert ps.grad is not None
+    assert enqueue_mt_if_eligible(
+        opt_s, mt_s, ps, ps, ps.grad, grp_s, st_s, 0, 0,
+        lr=1e-3, b1=0.9, b2=0.999, eps=1e-8, wd=0.0,
+        triton_available=True, is_triton_device_fn=lambda _d: True,
+        validate_dtypes_fn=validate_triton_kernel_dtypes, capturable=True,
+    ) is True
+    assert st_s["step"].dtype == torch.int64
+    flush_mt_buckets(
+        opt_s, mt_s,
+        is_accelerator_tensor_fn=lambda _t: False, get_device_module_fn=lambda _d: None,
+        launch_single_fn=_cap_single, launch_mt_fn=_cap_mt,
+    )
+    assert len(seen_single) == 1 and seen_single[0].dtype == torch.int64 and int(seen_single[0].item()) == 1
+
+    # Negative: direct build_or_get_mt_bucket rejects float32 step_t fail-closed.
+    with pytest.raises(ValueError, match="int64 step_t"):
+        build_or_get_mt_bucket(
+            opt_s._mt_cache, 8, ("cpu", 0),
+            [{
+                "p_local": ps, "g_local": ps.grad, "m_q": st_s["m_q"], "m_scale": st_s["m_scale"],
+                "v_q": st_s["v_q"], "v_scale": st_s["v_scale"], "kahan": None,
+                "n_blk": 2, "wd": 0.0, "seed_i64": 1, "elem_offset": 0,
+                "capturable": True, "step_t": torch.zeros((), dtype=torch.float32),
+            }],
+        )
