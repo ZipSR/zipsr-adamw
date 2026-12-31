@@ -12,6 +12,8 @@ Use upstream native `torch.xpu` (`torch 2.14.1+xpu`) + `triton-xpu 3.8.0` + `one
    Missing `Python.h` causes `triton-xpu 3.8.0` to **silently fall back to PyTorch eager**, slowing the `1.0 B` step from **`75.0773 ms`** to **`14860.0413 ms`** (**`197.9×`** regression; `live_spv_scanned=0`, `peak_allocated=7.0464 GiB` vs `4.7471 GiB`).
 2. **Install `intel-ocloc` matching the Level-Zero driver (`25.18.33578.95`):**
    Required to compile real native `.zebin` ELF binaries and run non-vacuous zero-spill audits when `TRITON_XPU_GEN_NATIVE_CODE=1`.
+   - **Runtime probe & fail-fast (`v0.3.2`):** Run `zipsr doctor --check-xpu` (or `zipsr_adamw.kernels.backend.probe_xpu_triton_runtime()`) to verify `python_h_ok`, `c_compiler_ok`, `ocloc_version` (`25.18` series), and `ready` without `IPEX` or network access.
+   - Set `ZIPSR_XPU_TRITON_STRICT=1` (or pass `strict_xpu_triton=True` to `handle_xpu_triton_fallback`) to raise `RuntimeError` immediately instead of warning once and falling back to eager (`197.9×` slower risk).
 3. **Dual-GPU `oneCCL` (`xccl`) environment variables:**
    - `CCL_ROOT=<venv_prefix>`
    - Prepend `$VENV/lib:$VENV/lib/ccl` to `LD_LIBRARY_PATH`

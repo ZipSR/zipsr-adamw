@@ -239,6 +239,7 @@ class ZipSRAdamW(Optimizer):
         self._warned_non_contig_ids: set[int] = set()
         self._warned_tp_moe3d_ids: set[int] = set()
         self._warned_dcp_stripped_meta: bool = False
+        self._warned_mode_risks: set[str] = set()
         self._fp32_state_decision_cache: dict[int, bool] = {}
         self._param_index_cache: dict[int, tuple[dict[str, Any], int, int]] = {}
         self._mt_cache: OrderedDict[Any, Any] = OrderedDict()
@@ -263,7 +264,6 @@ class ZipSRAdamW(Optimizer):
         self._rebuild_param_index_cache()
         for g in self.param_groups:
             _validate_group_hparams(g)
-        self._warned_mode_risks: set[str] = set()
         _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
         warn_mps_fallback_once(self)
         emit_startup_summary(

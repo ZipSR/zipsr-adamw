@@ -54,9 +54,16 @@ from .backend import (
 )  # fmt: skip
 from .triton_adamw.quant_helpers import (
     _bf16_half_ulp_f32,
+    _fp32_to_bf16_sr_u16_triton,
     _pack_kahan_i8_rtn_triton,
     _philox4x32_scalar_hi,
 )
+def plan_lazy_wd_catchup_grid(n_slots: int, expert_numel: int, block: int = 256) -> tuple[int, int]:
+    """Return CUDA-safe `(cdiv(expert_numel, block), n_slots)` grid for lazy WD catch-up."""
+    ns = int(n_slots)
+    if ns < 0 or ns > 65535:
+        raise ValueError(f"MoE lazy WD catch-up gridDim.y requires 0 <= n_slots <= 65535, got {ns}.")
+    return (triton.cdiv(int(expert_numel), int(block)), ns)
 @_triton_jit
 def _apply_lazy_wd_catchup_kernel(
     p_ptr,
@@ -67,16 +74,19 @@ def _apply_lazy_wd_catchup_kernel(
     HAS_KAHAN: tl.constexpr,
     BLOCK: tl.constexpr = 256,
     NV_NOFTZ_PTX: tl.constexpr = False,
+    base_seed=0,
+    step_counter=0,
+    PHILOX_ROUNDS: tl.constexpr = DEFAULT_PHILOX_ROUNDS,
 ):
     """Apply closed-form cold-expert weight decay catch-up only on active lagging experts."""
-    e_id = tl.program_id(axis=0).to(tl.int64)
+    e_id = tl.program_id(axis=1).to(tl.int64)
     if tl.load(mask_ptr + e_id) == 0:
         return
     c = tl.load(catchup_ptr + e_id).to(tl.float32)
     if c == 1.0:
         return
-    e_numel = expert_numel.to(tl.int64)
-    offs = tl.program_id(axis=1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    e_numel = tl.zeros((), dtype=tl.int64) + expert_numel
+    offs = tl.program_id(axis=0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     m = offs < e_numel
     base = e_id * e_numel + offs
     w = tl.load(p_ptr + base, mask=m, other=0.0).to(tl.float32)
@@ -88,6 +98,14 @@ def _apply_lazy_wd_catchup_kernel(
         k_new = _pack_kahan_i8_rtn_triton(w_eff - w_bf_f, _bf16_half_ulp_f32(w_bf_f), NV_NOFTZ_PTX)
         tl.store(p_ptr + base, w_bf.to(p_ptr.dtype.element_ty), mask=m)
         tl.store(kahan_ptr + base, k_new, mask=m)
+    elif p_ptr.dtype.element_ty == tl.bfloat16:
+        seed_u64 = (tl.zeros((), dtype=tl.int64) + base_seed).to(tl.uint64) ^ (e_id.to(tl.uint64) * 0x9E3779B97F4A7C15)
+        step_u64 = (tl.zeros((), dtype=tl.int64) + step_counter).to(tl.uint64)
+        c0 = (offs >> 1).to(tl.uint32)
+        c2, c3 = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        r0 = _philox4x32_scalar_hi(seed_u64, c0, 0, c2, c3, N_ROUNDS=PHILOX_ROUNDS, VEC_LEN=BLOCK)[0]
+        r16 = tl.where((offs & 1) == 0, r0 & 0xFFFF, (r0 >> 16) & 0xFFFF)
+        tl.store(p_ptr + base, _fp32_to_bf16_sr_u16_triton(w * c, r16), mask=m)
     else:
         tl.store(p_ptr + base, (w * c).to(p_ptr.dtype.element_ty), mask=m)
 def _apply_lazy_wd_catchup_impl(
@@ -95,7 +113,8 @@ def _apply_lazy_wd_catchup_impl(
     catchup_t: torch.Tensor, expert_numel: int, has_kahan: bool,
 ) -> None:  # fmt: skip
     n_slots = int(p_2d.shape[0])
-    _wrap_launch(_apply_lazy_wd_catchup_kernel)[(n_slots, triton.cdiv(expert_numel, 256))](
+    grid = plan_lazy_wd_catchup_grid(n_slots, expert_numel, 256)
+    _wrap_launch(_apply_lazy_wd_catchup_kernel)[grid](
         p_2d, kahan_arg, eff_mask, catchup_t, expert_numel,
         HAS_KAHAN=has_kahan, BLOCK=256,
         NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_2d.device),
@@ -215,7 +234,7 @@ def launch_zipsr_moe3d_step(
             state["step"].add_(1)
         elif use_captured:
             state["step"] = torch.tensor(
-                float(state.get("step", 0)) + 1.0, dtype=torch.float32, device=param.device
+                int(state.get("step", 0)) + 1, dtype=torch.int64, device=param.device
             )
         else:
             state["step"] = int(state.get("step", 0)) + 1
@@ -401,7 +420,7 @@ def launch_zipsr_moe3d_step(
             step_cur.add_(1)
         else:
             state["step"] = torch.tensor(
-                float(step_cur or 0) + 1.0, dtype=torch.float32, device=dev
+                int(step_cur or 0) + 1, dtype=torch.int64, device=dev
             )
         return
     grid = (n_slots, triton.cdiv(blocks_per_expert, bpp))

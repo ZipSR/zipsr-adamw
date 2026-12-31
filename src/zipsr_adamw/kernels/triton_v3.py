@@ -263,7 +263,7 @@ def launch_zipsr_single_step(
             if isinstance(lr, torch.Tensor)
             else torch.full((), float(lr), dtype=torch.float32, device=p_plain.device)
         )
-        step_dev = step_t.to(device=p_plain.device, dtype=torch.float32).reshape(())
+        step_dev = step_t.to(device=p_plain.device, dtype=torch.int64).reshape(())
         cap_fn = torch.ops.zipsr_adamw.step_single_captured if _TRITON_OP_MODE in ("triton_op", "custom_op") else _step_single_captured_impl  # fmt: skip
         cap_fn(
             p_plain, g_plain, m_q_plain, m_sc_plain, v_q_plain, v_sc_plain, k_plain,

@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 
-from ..quant import bf16_half_ulp_f32, pack_kahan_i8_rtn
+from ..quant import DEFAULT_PHILOX_ROUNDS, bf16_half_ulp_f32, fp32_to_bf16_sr_u16, pack_kahan_i8_rtn, philox4x32
 from .primitives import unwrap_local
 
 VALID_COLD_WD_POLICIES: tuple[str, ...] = ("lazy_exact", "skip")
@@ -63,8 +63,17 @@ def compute_step_log_decay(lr_f: float, wd: float) -> float:
     return 0.0 if prod == 0.0 else (math.log1p(-prod) if prod < 1.0 else math.log(1e-30))
 
 
-def apply_lazy_wd_to_row(p_row: torch.Tensor, factor: float, kahan_row: torch.Tensor | None = None) -> None:
-    """Multiply a single weight slot row by `factor` in FP32, preserving optional Kahan residual."""
+def apply_lazy_wd_to_row(
+    p_row: torch.Tensor,
+    factor: float,
+    kahan_row: torch.Tensor | None = None,
+    *,
+    sr_seed: int = 0,
+    step_counter: int = 0,
+    elem_offset: int = 0,
+    philox_rounds: int = DEFAULT_PHILOX_ROUNDS,
+) -> None:
+    """Multiply a single weight slot row by `factor` in FP32 with Kahan residual or BF16 Philox SR."""
     if kahan_row is not None and p_row.dtype == torch.bfloat16:
         wf, kp = p_row.to(dtype=torch.float32), kahan_row.to(dtype=torch.float32)
         w_eff = (wf + (kp * (1.0 / 127.0)) * bf16_half_ulp_f32(wf)) * factor
@@ -72,6 +81,16 @@ def apply_lazy_wd_to_row(p_row: torch.Tensor, factor: float, kahan_row: torch.Te
         w_bf_f = w_bf.to(dtype=torch.float32)
         kahan_row.copy_(pack_kahan_i8_rtn(w_eff - w_bf_f, bf16_half_ulp_f32(w_bf_f)))
         p_row.copy_(w_bf)
+        return
+    if p_row.dtype == torch.bfloat16:
+        w_ideal = p_row.to(dtype=torch.float32) * factor
+        n_el = int(w_ideal.numel())
+        if n_el == 0:
+            return
+        pair_offs = torch.arange((n_el + 1) // 2, device=w_ideal.device, dtype=torch.int64) + (int(elem_offset) // 2)
+        r0 = philox4x32(int(sr_seed), pair_offs, step_counter=int(step_counter), n_rounds=int(philox_rounds))[0]
+        r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)[:n_el]
+        p_row.copy_(fp32_to_bf16_sr_u16(w_ideal, r16))
         return
     p_row.copy_((p_row.to(dtype=torch.float32) * factor).to(dtype=p_row.dtype))
 

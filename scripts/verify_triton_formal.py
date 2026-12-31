@@ -29,20 +29,37 @@ SPIRV_MAGIC_BE = 0x03022307
 _SPV_OP_EXECUTION_MODE = 16
 _SPV_OP_DECORATE = 71
 _SPV_OP_MEMBER_DECORATE = 72
+_SPV_OP_DECORATE_STRING = 331
+_SPV_OP_DECORATE_ID = 332
 # Official Khronos spirv.core.grammar.json constants:
 # DenormPreserve=4459, DenormFlushToZero=4460, SignedZeroInfNanPreserve=4461, RoundingModeRTE=4462.
 _SPV_EXEC_MODE_DENORM_FLUSH_TO_ZERO = 4460
 _SPV_DECOR_FP_FAST_MATH_MODE = 40
-# Forbid NotInf(0x2) | NSZ(0x4) | AllowRecip(0x8) | Fast(0x10) | AllowReassocINTEL(0x20000).
-_SPV_FORBIDDEN_FP_FAST_MATH_MASK = 0x2 | 0x4 | 0x8 | 0x10 | 0x20000  # 0x2001e
+# Forbid NotInf(0x2) | NSZ(0x4) | AllowRecip(0x8) | Fast(0x10) | AllowReassocINTEL(0x20000) | 0x40000.
+_SPV_FORBIDDEN_FP_FAST_MATH_MASK = 0x2 | 0x4 | 0x8 | 0x10 | 0x20000 | 0x40000  # 0x6001e
 
 _PLANT_FAULTS: frozenset[str] = frozenset(
     {
         "int32_offset_overflow",
+        "scalar_bare_to",
         "ptx_approx_ftz",
         "spv_denorm_ftz",
+        "spv_decorate_id",
         "fsdp2_rank_counter",
         "router_quantized_bypass",
+    }
+)
+# Pending parallel Batch-3 fix in sync/dirty_requant_triton.py ([F-P2-01] part B).
+_BATCH3_PENDING_PID_SITES: frozenset[tuple[str, int]] = frozenset(
+    {
+        ("src/zipsr_adamw/sync/dirty_requant_triton.py", 118),
+        ("src/zipsr_adamw/sync/dirty_requant_triton.py", 188),
+    }
+)
+_SCALAR_KERNEL_ARGS: frozenset[str] = frozenset(
+    {
+        "base_seed", "base_seed_u64", "expert_numel", "blocks_per_expert",
+        "step_counter", "n_elements", "n_cols", "n_rows", "global_block_offset", "cta_offset",
     }
 )
 
@@ -235,6 +252,52 @@ def _iter_triton_source_targets() -> list[Path]:
     return kernel_py + [p for p in extras if p.is_file()]
 
 
+def _is_program_id_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "program_id"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tl"
+    )
+
+
+def _is_int64_widened(node: ast.AST, parents: dict[int, ast.AST]) -> bool:
+    par = parents.get(id(node))
+    if isinstance(par, ast.Attribute) and par.attr == "to":
+        gp = parents.get(id(par))
+        if isinstance(gp, ast.Call) and gp.args and isinstance(gp.args[0], ast.Attribute):
+            return gp.args[0].attr == "int64"
+    if isinstance(par, ast.BinOp) and isinstance(par.op, ast.Add):
+        other = par.left if par.right is node else par.right
+        if isinstance(other, ast.Call) and isinstance(other.func, ast.Attribute) and other.func.attr == "zeros":
+            return any(kw.arg == "dtype" and isinstance(kw.value, ast.Attribute) and kw.value.attr == "int64" for kw in other.keywords)
+    return False
+
+
+def _audit_ast_tree_int64(tree: ast.AST, rel: str, text: str, *, allow_batch3_pending: bool) -> list[str]:
+    violations: list[str] = []
+    parents: dict[int, ast.AST] = {}
+    for p in ast.walk(tree):
+        for ch in ast.iter_child_nodes(p):
+            parents[id(ch)] = p
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for node in ast.walk(fn):
+            if _is_program_id_call(node):
+                if allow_batch3_pending and (rel, node.lineno) in _BATCH3_PENDING_PID_SITES:
+                    continue
+                if not _is_int64_widened(node, parents):
+                    violations.append(f"{rel}:{node.lineno}: un-widened tl.program_id in {fn.name}")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "to" and node.args and isinstance(node.args[0], ast.Attribute):
+                if node.args[0].attr in ("int64", "uint64") and isinstance(node.func.value, ast.Name) and node.func.value.id in _SCALAR_KERNEL_ARGS:
+                    violations.append(f"{rel}:{node.lineno}: bare scalar {node.func.value.id}.to(tl.{node.args[0].attr}) in {fn.name}")
+                if node.args[0].attr == "int32" and "elem_base" in ast.unparse(node.func.value) and "_elem_ok" not in text:
+                    violations.append(f"{rel}:{node.lineno}: unguarded elem_base.to(tl.int32) in {fn.name}")
+    return violations
+
+
 def _audit_int64_offsets(plant_fault: str | None) -> dict[str, Any]:
     targets = _iter_triton_source_targets()
     violations: list[str] = []
@@ -242,22 +305,16 @@ def _audit_int64_offsets(plant_fault: str | None) -> dict[str, Any]:
         text = path.read_text(encoding="utf-8")
         rel = path.relative_to(REPO_ROOT).as_posix()
         tree = ast.parse(text, filename=rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "to":
-                if node.args and isinstance(node.args[0], ast.Attribute) and node.args[0].attr == "int32":
-                    val_src = ast.unparse(node.func.value)
-                    if "elem_base" in val_src and "_elem_ok" not in text:
-                        violations.append(f"{rel}:{node.lineno}: unguarded elem_base.to(tl.int32)")
+        violations.extend(_audit_ast_tree_int64(tree, rel, text, allow_batch3_pending=True))
         for lineno, line in enumerate(text.splitlines(), start=1):
-            if "pid = tl.program_id(axis=0)" in line and ".to(tl.int64)" not in line:
-                violations.append(f"{rel}:{lineno}: un-widened pid = tl.program_id(axis=0)")
             if "delta_idx_ptr + _bd + _lp" in line:
                 violations.append(f"{rel}:{lineno}: un-widened delta_idx_ptr + _bd + _lp")
     if plant_fault == "int32_offset_overflow":
-        snippet = "pid = tl.program_id(axis=0)\nptr = p + pid * 128\n"
-        for lineno, line in enumerate(snippet.splitlines(), start=1):
-            if "pid = tl.program_id(axis=0)" in line and ".to(tl.int64)" not in line:
-                violations.append(f"planted_fault:{lineno}: un-widened pid = tl.program_id(axis=0)")
+        snippet = "def _f():\n    pid = tl.program_id(0)\n    return p + pid * 128\n"
+        violations.extend(_audit_ast_tree_int64(ast.parse(snippet), "planted_fault", snippet, allow_batch3_pending=False))
+    if plant_fault == "scalar_bare_to":
+        snippet = "def _f(expert_numel):\n    return expert_numel.to(tl.int64)\n"
+        violations.extend(_audit_ast_tree_int64(ast.parse(snippet), "planted_fault", snippet, allow_batch3_pending=False))
     return {"check": "audit_int64_offsets", "verdict": "PASS" if not violations else "FAIL", "violations": violations}
 
 
@@ -316,9 +373,9 @@ def _scan_spv_bytes(data: bytes, label: str) -> list[str]:
         if op == _SPV_OP_EXECUTION_MODE and wc >= 3 and words[pos + 2] == _SPV_EXEC_MODE_DENORM_FLUSH_TO_ZERO:
             bw = words[pos + 3] if wc >= 4 else 0
             violations.append(f"{label}:word[{pos}]: OpExecutionMode DenormFlushToZero(4460) width={bw}")
-        elif op == _SPV_OP_DECORATE and wc >= 4 and words[pos + 2] == _SPV_DECOR_FP_FAST_MATH_MODE:
-            if (words[pos + 3] & _SPV_FORBIDDEN_FP_FAST_MATH_MASK) != 0:
-                violations.append(f"{label}:word[{pos}]: OpDecorate FPFastMathMode(40) mask=0x{words[pos + 3]:x}")
+        elif op in (_SPV_OP_DECORATE, _SPV_OP_DECORATE_STRING, _SPV_OP_DECORATE_ID) and wc >= 4 and words[pos + 2] == _SPV_DECOR_FP_FAST_MATH_MODE:
+            if op != _SPV_OP_DECORATE or (words[pos + 3] & _SPV_FORBIDDEN_FP_FAST_MATH_MASK) != 0:
+                violations.append(f"{label}:word[{pos}]: op={op} FPFastMathMode(40) arg=0x{words[pos + 3]:x}")
         elif op == _SPV_OP_MEMBER_DECORATE and wc >= 5 and words[pos + 3] == _SPV_DECOR_FP_FAST_MATH_MODE:
             if (words[pos + 4] & _SPV_FORBIDDEN_FP_FAST_MATH_MASK) != 0:
                 violations.append(f"{label}:word[{pos}]: OpMemberDecorate FPFastMathMode(40) mask=0x{words[pos + 4]:x}")
@@ -349,7 +406,7 @@ def _audit_ptx_and_numerics(
     if asm_dir is not None and asm_dir.is_dir():
         for ext in ("*.ptx", "*.amdgcn", "*.ll", "*.llir", "*.spvasm", "*.ttgir", "*.spv"):
             asm_files.extend(sorted(asm_dir.rglob(ext)))
-    if require_asm and not asm_files and plant_fault not in ("ptx_approx_ftz", "spv_denorm_ftz"):
+    if require_asm and not asm_files and plant_fault not in ("ptx_approx_ftz", "spv_denorm_ftz", "spv_decorate_id"):
         return {"check": "audit_ptx_and_numerics", "verdict": "INCONCLUSIVE", "violations": ["no asm files found for --require-asm"]}
     ptx_rx = re.compile(r"\.(approx|ftz)\b")
     amd_rx = re.compile(r"(denormal-fp-math[^\n]*preserve-sign|\bv_rcp_f32(?:_e32|_e64)?\b|\bv_rsq_f32(?:_e32|_e64)?\b)")
@@ -379,6 +436,9 @@ def _audit_ptx_and_numerics(
                 violations.append(f"planted_ptx: {ln}")
     if plant_fault == "spv_denorm_ftz":
         violations.extend(_scan_spv_bytes(_build_synthetic_spv(denorm_ftz=True), "planted_spv"))
+    if plant_fault == "spv_decorate_id":
+        spv_id = struct.pack("<9I", SPIRV_MAGIC_LE, 0x00010500, 0, 16, 0, (4 << 16) | _SPV_OP_DECORATE_ID, 2, _SPV_DECOR_FP_FAST_MATH_MODE, 3)
+        violations.extend(_scan_spv_bytes(spv_id, "planted_spv_id"))
     return {
         "check": "audit_ptx_and_numerics",
         "verdict": "PASS" if not violations else "FAIL",

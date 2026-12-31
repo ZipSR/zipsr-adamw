@@ -236,14 +236,14 @@ def deserialize_load_state_dict(
                 if isinstance(v, torch.Tensor):
                     if is_cap:
                         loaded_entry["step"] = (
-                            v.to(device=target_dev, dtype=torch.float32).clone().reshape(())
+                            v.to(device=target_dev, dtype=torch.int64).clone().reshape(())
                         )
                     else:
                         loaded_entry["step"] = v.to(device=target_dev).clone()
                 else:
                     if is_cap:
                         loaded_entry["step"] = torch.tensor(
-                            float(v), dtype=torch.float32, device=target_dev
+                            int(v), dtype=torch.int64, device=target_dev
                         )
                     else:
                         loaded_entry["step"] = int(v)

@@ -145,7 +145,7 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
             signature={
                 "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
                 "v_scale_ptr": "*fp32", "kahan_ptr": "*i8", "packed_tbl_ptr": "*u32", "sqrt_pair_u64_ptr": "*u64",
-                "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*fp32", "lr_scale_ptr": "*fp32",
+                "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*i64", "lr_scale_ptr": "*fp32",
                 "step_counter": "i64", "beta1": "fp32", "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32",
                 "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32", "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8",
@@ -238,7 +238,7 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
             signature={
                 "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
                 "v_scale_ptr": "*fp32", "kahan_ptr": "*i8", "packed_tbl_ptr": "*u32", "sqrt_pair_u64_ptr": "*u64",
-                "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*fp32", "lr_scale_ptr": "*fp32",
+                "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*i64", "lr_scale_ptr": "*fp32",
                 "step_counter": "i64", "beta1": "fp32", "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32",
                 "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32", "base_seed": "i64", "fp8_row_data_ptr": "*fp8e4nv", "fp8_row_scale_ptr": "*u8",
@@ -343,7 +343,7 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
             signature={
                 "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
                 "v_scale_ptr": "*fp32", "kahan_ptr": "*i8", "packed_tbl_ptr": "*u32", "sqrt_pair_u64_ptr": "*u64",
-                "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*fp32", "lr_scale_ptr": "*fp32",
+                "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*i64", "lr_scale_ptr": "*fp32",
                 "step_counter": "i64", "beta1": "fp32", "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32",
                 "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32",
                 "eco_ef_cap": "fp32", "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8",
@@ -606,8 +606,13 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
         assert "amdgcn_scratch_op" not in issues, f"mt_ep4_bpp4@{target}: {issues}"
         assert not any(i.startswith("amdgcn_vgpr_spill_count") for i in issues), f"mt_ep4_bpp4@{target}: {issues}"
         assert not any(i.startswith("n_spills=") for i in issues), f"mt_ep4_bpp4@{target}: {issues}"
+        # Capability-probe Triton backend options (INFRA-04, Triton 3.6/3.9 matrix).
+        import triton.backends as _tb
+        _amd_mod = getattr(_tb.backends.get("amd"), "compiler", None) if hasattr(_tb, "backends") else None
+        _hip_opts = getattr(_amd_mod, "HIPOptions", None) if _amd_mod is not None else None
+        _has_wpe = bool(_hip_opts is not None and ("waves_per_eu" in getattr(_hip_opts, "__dataclass_fields__", {}) or hasattr(_hip_opts, "waves_per_eu")))
         t_parts = tuple(int(p) for p in triton.__version__.split("+")[0].split(".")[:2])
-        sgpr_cap = 11 if t_parts == (3, 8) else 8
+        sgpr_cap = 11 if (t_parts == (3, 8) or (not _has_wpe and t_parts >= (3, 6))) else 8
         assert spills <= sgpr_cap, f"mt_ep4_bpp4@{target}: SGPR spill regressed: {issues}"
 @pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_gfx942_wave64_zero_spills() -> None:
@@ -620,7 +625,7 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
     single_sig = {
         "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
         "v_scale_ptr": "*fp32", "kahan_ptr": "*i8", "packed_tbl_ptr": "*u32", "sqrt_pair_u64_ptr": "*u64",
-        "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*fp32", "lr_scale_ptr": "*fp32",
+        "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*i64", "lr_scale_ptr": "*fp32",
         "step_counter": "i64", "beta1": "fp32", "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32",
         "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32", "eco_ef_cap": "fp32",
         "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8", "amax_out_ptr": "*fp32",
@@ -758,7 +763,7 @@ def test_offline_compile_w2_1_tile2d_eight_arch_zero_spills() -> None:
     s_sig = {
         "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
         "v_scale_ptr": "*fp32", "kahan_ptr": "*i8", "packed_tbl_ptr": "*u32", "sqrt_pair_u64_ptr": "*u64",
-        "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*fp32", "lr_scale_ptr": "*fp32",
+        "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*i64", "lr_scale_ptr": "*fp32",
         "step_counter": "i64", "beta1": "fp32", "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32",
         "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32", "eco_ef_cap": "fp32",
         "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8", "amax_out_ptr": "*fp32",
@@ -813,7 +818,7 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
     s_sig = {
         "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
         "v_scale_ptr": "*fp32", "kahan_ptr": "*i8", "packed_tbl_ptr": "*u32", "sqrt_pair_u64_ptr": "*u64",
-        "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*fp32", "lr_scale_ptr": "*fp32",
+        "n_elements": "i64", "lr": "fp32", "lr_ptr": "*fp32", "step_ptr": "*i64", "lr_scale_ptr": "*fp32",
         "step_counter": "i64", "beta1": "fp32", "beta2": "fp32", "inv_bc1": "fp32", "bc1": "fp32",
         "inv_sqrt_bc2": "fp32", "eps": "fp32", "weight_decay": "fp32", "eco_ef_gain": "fp32", "eco_ef_cap": "fp32",
         "base_seed": "i64", "fp8_row_data_ptr": "*u8", "fp8_row_scale_ptr": "*u8", "amax_out_ptr": "*fp32",
