@@ -371,6 +371,24 @@ def _update_sparse_row(
     entry["v_state"][slot_id].copy_(v_new)
 
 
+def _dedup_sparse_ids_and_grads(
+    active_slot_ids: torch.Tensor, grad_slices: torch.Tensor, num_slots: int, row_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raw_ids = active_slot_ids.detach().reshape(-1).to(dtype=torch.int64)
+    if bool((raw_ids < 0).any().item()) or bool((raw_ids >= num_slots).any().item()):
+        raise IndexError(f"active_slot_ids out of range [0, {num_slots}).")
+    g_raw = unwrap_local(grad_slices)
+    if g_raw.numel() != raw_ids.numel() * row_dim:
+        raise ValueError(f"grad_slices numel={g_raw.numel()} does not match active_slot_ids={raw_ids.numel()} x {row_dim}.")
+    uniq_ids, inv = torch.unique(raw_ids, sorted=True, return_inverse=True)
+    g_in = g_raw.reshape(raw_ids.numel(), row_dim)
+    if uniq_ids.numel() == raw_ids.numel():
+        return uniq_ids, g_in
+    g_agg = torch.zeros((uniq_ids.numel(), row_dim), dtype=torch.float32, device=g_in.device)
+    g_agg.index_add_(0, inv.to(device=g_in.device), g_in.to(dtype=torch.float32))
+    return uniq_ids, g_agg
+
+
 @torch.no_grad()
 def step_sparse_slot_table_adamw(
     param: torch.Tensor,
@@ -382,31 +400,17 @@ def step_sparse_slot_table_adamw(
     wd: float,
 ) -> int:
     """Exact O(active_slots) AdamW update on a 2D external memory table (e.g. Engram)."""
-    num_slots = int(entry["tracker"].num_slots)
-    raw_ids = active_slot_ids.detach().reshape(-1).to(dtype=torch.int64)
-    if raw_ids.numel() == 0:
+    if active_slot_ids.numel() == 0:
         entry["schedule"].advance(lr, wd)
         return 0
-    if bool((raw_ids < 0).any().item()) or bool((raw_ids >= num_slots).any().item()):
-        raise IndexError(f"active_slot_ids out of range [0, {num_slots}).")
-    p_2d = unwrap_local(param).view(num_slots, -1)
-    g_raw = unwrap_local(grad_slices)
-    if g_raw.numel() != raw_ids.numel() * int(p_2d.shape[1]):
-        raise ValueError(f"grad_slices numel={g_raw.numel()} does not match active_slot_ids={raw_ids.numel()} x {int(p_2d.shape[1])}.")
-    uniq_ids, inv = torch.unique(raw_ids, sorted=True, return_inverse=True)
-    g_in = g_raw.reshape(raw_ids.numel(), int(p_2d.shape[1]))
-    if uniq_ids.numel() < raw_ids.numel():
-        g_agg = torch.zeros((uniq_ids.numel(), int(p_2d.shape[1])), dtype=torch.float32, device=g_in.device)
-        g_agg.index_add_(0, inv.to(device=g_in.device), g_in.to(dtype=torch.float32))
-    else:
-        g_agg = g_in
+    p_2d = unwrap_local(param).view(int(entry["tracker"].num_slots), -1)
+    uniq_ids, g_agg = _dedup_sparse_ids_and_grads(active_slot_ids, grad_slices, int(entry["tracker"].num_slots), int(p_2d.shape[1]))
     cur_step = entry["schedule"].advance(lr, wd)
     ls_view = entry["tracker"].i32_view(cur_step)
     uniq_dev = uniq_ids.to(device=ls_view.device)
-    ls_sel = ls_view.index_select(0, uniq_dev).detach().cpu().tolist()
     step_cfg = {"b1": entry["beta1"], "b2": entry["beta2"], "eps": entry["eps"], "lr": float(lr), "wd": float(wd)}
-    for idx, sid in enumerate(uniq_ids.detach().cpu().tolist()):
-        _update_sparse_row(p_2d[sid], g_agg[idx], entry, int(sid), int(ls_sel[idx]), step_cfg)
+    for idx, (sid, s_prev) in enumerate(zip(uniq_ids.detach().cpu().tolist(), ls_view.index_select(0, uniq_dev).detach().cpu().tolist(), strict=True)):
+        _update_sparse_row(p_2d[int(sid)], g_agg[idx], entry, int(sid), int(s_prev), step_cfg)
     ls_view.index_fill_(0, uniq_dev, cur_step)
     return int(uniq_ids.numel())
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import math
 import warnings
-from array import array
 from typing import Any
 import torch
 import torch.distributed as dist
@@ -13,9 +12,11 @@ from ..quant import validate_m_codebook_meta
 from .primitives import unwrap_local
 from .schema_meta import (
     MODE_TO_INT as MODE_TO_INT, STATE_KEY_EXPECTED_DTYPES,
-    ZIPSR_STATE_SCHEMA_VERSION as ZIPSR_STATE_SCHEMA_VERSION, _assert_no_dataclasses,
-    build_state_meta as build_state_meta, resolve_logical_param_shape, validate_group_hparams,
-    validate_state_meta as validate_state_meta,
+    ZIPSR_STATE_SCHEMA_VERSION as ZIPSR_STATE_SCHEMA_VERSION, _apply_slot_tables_load,
+    _assert_no_dataclasses, _prepare_slot_tables_load, _serialize_slot_tables,
+    build_state_meta as build_state_meta, resolve_logical_param_shape,
+    run_load_state_dict_with_hooks as run_load_state_dict_with_hooks,
+    validate_group_hparams, validate_state_meta as validate_state_meta,
 )
 from .state_subclass import ZipSRState4Bit
 from .step_cpu import moe_expert_state_geometry
@@ -110,92 +111,6 @@ def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
     if slot_tables:
         sd["zipsr_slot_tables"] = slot_tables
     return sd
-def _index_live_params(optimizer: Any) -> dict[int, Any]:
-    return {idx: p for idx, p in enumerate(p for g in optimizer.param_groups for p in g.get("params", ()))}
-def _serialize_slot_tables(optimizer: Any) -> dict[str, dict[str, Any]]:
-    tables = getattr(optimizer, "_lazy_slot_tables", None)
-    if not tables:
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for g_idx, p_live in _index_live_params(optimizer).items():
-        entry = tables.get(id(p_live))
-        if entry is None:
-            continue
-        sched = entry["schedule"]
-        out[str(g_idx)] = {
-            "num_slots": int(entry["tracker"].num_slots),
-            "m_state": entry["m_state"].detach().cpu().clone(),
-            "v_state": entry["v_state"].detach().cpu().clone(),
-            "last_step": entry["tracker"].last_step.detach().cpu().clone(),
-            "cum_log_wd": [float(x) for x in sched.cum_log_wd],
-            "lrs": [float(x) for x in getattr(sched, "_lrs", ())],
-            "keep_lrs": bool(getattr(sched, "keep_lrs", False)),
-            "beta1": float(entry["beta1"]),
-            "beta2": float(entry["beta2"]),
-            "eps": float(entry["eps"]),
-            "policy": str(entry["policy"]),
-            "cold_wd_policy": str(entry["cold_wd_policy"]),
-        }
-    return out
-def _prepare_slot_tables_load(
-    optimizer: Any, raw_tables: Any, map_device: torch.device | None,
-) -> list[tuple[dict[str, Any], dict[str, Any], torch.device]]:
-    if raw_tables is None:
-        return []
-    if not isinstance(raw_tables, dict):
-        raise ValueError(f"zipsr_slot_tables must be a dict, got {type(raw_tables).__name__}")
-    idx_map = _index_live_params(optimizer)
-    live_tables = getattr(optimizer, "_lazy_slot_tables", {})
-    plan: list[tuple[dict[str, Any], dict[str, Any], torch.device]] = []
-    for k, saved in raw_tables.items():
-        try:
-            g_idx = int(k)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid zipsr_slot_tables key {k!r}") from exc
-        p_live = idx_map.get(g_idx)
-        entry = live_tables.get(id(p_live)) if p_live is not None else None
-        if entry is None:
-            raise ValueError(f"zipsr_slot_tables[{k!r}] has no registered lazy slot table on live optimizer.")
-        if not isinstance(saved, dict):
-            raise ValueError(f"zipsr_slot_tables[{k!r}] must be a dict.")
-        exp_slots = int(entry["tracker"].num_slots)
-        if int(saved.get("num_slots", -1)) != exp_slots:
-            raise ValueError(f"zipsr_slot_tables[{k!r}] num_slots mismatch: got {saved.get('num_slots')!r}, expected {exp_slots}")
-        for tk in ("m_state", "v_state", "last_step"):
-            tv = saved.get(tk)
-            exp_t = entry["tracker"].last_step if tk == "last_step" else entry[tk]
-            if not isinstance(tv, torch.Tensor) or tuple(tv.shape) != tuple(exp_t.shape):
-                raise ValueError(f"zipsr_slot_tables[{k!r}][{tk!r}] shape mismatch.")
-        cum = saved.get("cum_log_wd")
-        if not isinstance(cum, (list, tuple, array)) or len(cum) < 1:
-            raise ValueError(f"zipsr_slot_tables[{k!r}]['cum_log_wd'] must be a non-empty sequence.")
-        dev = unwrap_local(p_live).device if map_device is None else torch.device(map_device)
-        plan.append((entry, saved, dev))
-    return plan
-def _apply_slot_tables_load(plan: list[tuple[dict[str, Any], dict[str, Any], torch.device]]) -> None:
-    from .moe_lazy_decay import validate_adamw_lazy_policy, validate_cold_wd_policy
-    for entry, saved, dev in plan:
-        entry["m_state"].copy_(saved["m_state"].to(device=entry["m_state"].device, dtype=entry["m_state"].dtype))
-        entry["v_state"].copy_(saved["v_state"].to(device=entry["v_state"].device, dtype=entry["v_state"].dtype))
-        entry["tracker"].last_step.copy_(saved["last_step"].to(device=entry["tracker"].last_step.device, dtype=entry["tracker"].last_step.dtype))
-        sched = entry["schedule"]
-        sched._cum_log_wd = array("d", (float(x) for x in saved["cum_log_wd"]))
-        sched.keep_lrs = bool(saved.get("keep_lrs", sched.keep_lrs))
-        sched._lrs = [float(x) for x in saved.get("lrs", ())] if sched.keep_lrs else []
-        entry["beta1"], entry["beta2"], entry["eps"] = float(saved["beta1"]), float(saved["beta2"]), float(saved["eps"])
-        entry["policy"] = validate_adamw_lazy_policy(str(saved["policy"]))
-        entry["cold_wd_policy"] = validate_cold_wd_policy(str(saved["cold_wd_policy"]))
-        del dev
-def run_load_state_dict_with_hooks(optimizer: Any, state_dict: dict[str, Any], load_fn: Any) -> None:
-    """Invoke PyTorch `_optimizer_load_state_dict_{pre,post}_hooks` around `load_fn`."""
-    cur_sd = state_dict
-    for hook in list((getattr(optimizer, "_optimizer_load_state_dict_pre_hooks", None) or {}).values()):
-        res = hook(optimizer, cur_sd)
-        if res is not None:
-            cur_sd = res
-    load_fn(cur_sd)
-    for hook in list((getattr(optimizer, "_optimizer_load_state_dict_post_hooks", None) or {}).values()):
-        hook(optimizer)
 def deserialize_load_state_dict(
     optimizer: Any,
     state_dict: dict[str, Any],
@@ -355,7 +270,7 @@ def deserialize_load_state_dict(
             else:
                 loaded_entry[k] = copy.deepcopy(v)
         new_state[p_live] = loaded_entry
-    slot_plan = _prepare_slot_tables_load(optimizer, state_dict.get("zipsr_slot_tables"), _map_device)
+    slot_plan = _prepare_slot_tables_load(optimizer, state_dict.get("zipsr_slot_tables"))
     optimizer.state.clear()
     for p_live, st_entry in new_state.items():
         optimizer.state[p_live] = st_entry
