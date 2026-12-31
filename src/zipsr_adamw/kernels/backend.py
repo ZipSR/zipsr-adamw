@@ -233,12 +233,14 @@ def probe_xpu_triton_runtime(*, timeout_s: float = 2.0) -> dict[str, Any]:
     """Pure-stdlib probe for Intel XPU Triton toolchain (`Python.h`, `cc`, `ocloc` `25.18`)."""
     py_h = os.path.join(sysconfig.get_path("include") or "", "Python.h") if sysconfig.get_path("include") else ""
     cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
-    ocloc, ocloc_ver, ocloc_ok = shutil.which("ocloc"), None, False
+    ocloc: str | None = shutil.which("ocloc")
+    ocloc_ver: str | None = None
+    ocloc_ok = False
     if ocloc:
         try:
             raw = subprocess.run([ocloc, "--version"], capture_output=True, text=True, timeout=min(2.0, max(0.1, float(timeout_s))), check=False)
             hit = re.search(r"\b25\.18(?:\.\d+)*\b", f"{raw.stdout} {raw.stderr}".strip())
-            ocloc_ver, ocloc_ok = (hit.group(0), True) if hit else (((f"{raw.stdout} {raw.stderr}".strip() or "").splitlines()[:1] or [None])[0], False)
+            ocloc_ver, ocloc_ok = (hit.group(0), True) if hit else (next(iter(f"{raw.stdout} {raw.stderr}".strip().splitlines()), None), False)
         except Exception:
             ocloc_ver, ocloc_ok = None, False
     py_h_ok = bool(py_h and os.path.isfile(py_h))

@@ -372,7 +372,7 @@ def tag_zipsr_param_groups(
         ps_list = [raw_ps] if isinstance(raw_ps, torch.Tensor) else list(raw_ps)
         named_sub = [(id_to_name.get(id(p)) or get_param_name(p, raw_grp), p) for p in ps_list]
         extra_meta = {k: v for k, v in raw_grp.items() if k not in _RESERVED_GROUP_KEYS}
-        explicit_hparam_keys = {k for k in ("lr", "weight_decay", "betas", "eps") if k in raw_grp}
+        explicit_hparam_keys: set[str] = {k for k in ("lr", "weight_decay", "betas", "eps") if k in raw_grp}
         g_betas = tuple(raw_grp.get("betas", (0.9, 0.999)))
         q_grps, f_grps = _build_groups_from_named_params(
             named_sub, emb_ids, norm_ids, exempt_ids, lr=raw_grp.get("lr", 1e-3),
