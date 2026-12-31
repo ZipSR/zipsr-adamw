@@ -564,7 +564,7 @@ def test_polar_express_normuon_bucketing_and_ckpt_backcompat() -> None:
     o_0 = polar_express_2d(mats[0], variant="nanochat_prebaked_1p02")
     assert torch.allclose(o_b[0].float(), o_0.float(), atol=1e-2, rtol=1e-2)
     assert not torch.equal(o_b, o_u)
-    # Bucketing caps batch by max_bucket_bytes and max_batch <= 16.
+    # Bucketing caps batch by max_bucket_bytes and DEFAULT_MAX_BUCKET_BATCH (64).
     ps = [torch.randn(64, 64) for _ in range(20)]
     chunks = build_ortho_buckets(
         [(p, p) for p in ps],
@@ -575,7 +575,17 @@ def test_polar_express_normuon_bucketing_and_ckpt_backcompat() -> None:
         max_bucket_bytes=128 * 1024 * 1024,
         max_batch=32,
     )
-    assert len(chunks) == 2 and len(chunks[0]) == 16 and len(chunks[1]) == 4
+    assert len(chunks) == 1 and len(chunks[0]) == 20
+    chunks_16 = build_ortho_buckets(
+        [(p, p) for p in ps],
+        ortho_method="polar_express",
+        variant="nanochat_prebaked_1p02",
+        steps=5,
+        work_dtype=torch.bfloat16,
+        max_bucket_bytes=128 * 1024 * 1024,
+        max_batch=16,
+    )
+    assert len(chunks_16) == 2 and len(chunks_16[0]) == 16 and len(chunks_16[1]) == 4
     # NorMuon preserves Frobenius norm.
     o_in = torch.randn(16, 32, dtype=torch.float32)
     o_nm, v_nm = apply_normuon_post_ortho_local(o_in, None, beta2=0.95)

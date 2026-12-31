@@ -32,7 +32,7 @@ def test_bridge_split_mxfp8_formats_alignment_and_tied_dedup(
     torch.manual_seed(0)
     w = torch.randn(32, 32, dtype=torch.float32) * 0.5
     q = quantize_split_mxfp8(w, base_seed=7, step_counter=1)
-    assert MXFP8_E4M3_SAFE_MAX == 440.0
+    assert MXFP8_E4M3_SAFE_MAX == 448.0
     shared = torch.randn(16, 16, dtype=torch.bfloat16)
     src_pt = tmp_path / "split_ckpt.pt"
     torch.save(

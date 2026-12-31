@@ -61,13 +61,8 @@ def _assert_non_aliasing(a: torch.Tensor, b: torch.Tensor, label: str) -> None:
 
 
 def streaming_frobenius_norm(mats: torch.Tensor) -> torch.Tensor:
-    """Compute `[B, 1, 1]` FP32 Frobenius norm without full `m32` clone on normal-scale inputs."""
-    amax = mats.abs().amax(dim=(-2, -1), keepdim=True).to(dtype=torch.float32)
-    extreme = bool(((amax > 1e18) | ((amax > 0.0) & (amax < 1e-18))).any().item())
-    if extreme:
-        scale = torch.clamp(amax, min=1e-30)
-        return (mats.to(dtype=torch.float32) / scale).square().sum(dim=(-2, -1), keepdim=True).sqrt() * scale
-    return mats.square().sum(dim=(-2, -1), keepdim=True, dtype=torch.float32).sqrt()
+    """Compute `[B, 1, 1]` FP32 Frobenius norm without full `m32` clone or host `.item()` sync."""
+    return torch.linalg.vector_norm(mats, ord=2, dim=(-2, -1), keepdim=True, dtype=torch.float32)
 
 
 def schatten4_prenorm_and_gram0(

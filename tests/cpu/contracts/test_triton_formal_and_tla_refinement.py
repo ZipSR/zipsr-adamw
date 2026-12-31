@@ -36,14 +36,16 @@ def test_verify_triton_formal_all_pass_and_four_planted_faults() -> None:
     assert pos.returncode == 0, pos.stdout + "\n" + pos.stderr
     data = json.loads(pos.stdout)
     assert data["verdict"] == "PASS"
-    assert data["checks_total"] == 12
-    assert data["checks_passed"] == 12
+    assert data["checks_total"] == 13
+    assert data["checks_passed"] == 13
 
     for fault in (
         "int32_offset_overflow",
         "ptx_approx_ftz",
         "fsdp2_rank_counter",
         "router_quantized_bypass",
+        "ttir_assert",
+        "debug_true",
     ):
         neg = subprocess.run(
             [sys.executable, str(TRITON_FORMAL_SCRIPT), "--all", "--plant-fault", fault],

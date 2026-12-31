@@ -28,6 +28,7 @@ from ..core.runtime_hooks import (
 )
 from ..core.schema import MODE_TO_INT as _MODE_TO_INT
 from ..core.step_cpu import is_zero_lr as _is_zero_lr
+from ..core.warm_tail import fold_and_release_kahan_slot
 from .dispatch import (
     _is_cuda_capturing,
     apply_target_ema_fp32_param,
@@ -58,8 +59,26 @@ from .triton_v3 import (
 _SWITCH_MODES: tuple[str, str] = ("bf16_sr_noeco", "bf16_int8_kahan")
 
 
+def _fold_switch_kahan_slot(
+    opt: Any, p: torch.Tensor, p_loc: torch.Tensor, g: dict[str, Any], st: dict[str, Any], p_idx: int, global_p_idx: int
+) -> str:
+    if isinstance(st.get("kahan_i8"), torch.Tensor):
+        cap = bool(g.get("capturable", getattr(opt, "capturable", False)))
+        policy = str(getattr(opt, "warm_tail_graph_policy", "prealloc"))
+        seed = opt._derive_seed(p, g, p_idx, global_p_idx, 0) if hasattr(opt, "_derive_seed") else int(getattr(opt, "global_seed", 0))
+        g_off = resolve_param_elem_offset(g, p_idx, p_loc, block_size=getattr(opt, "block_size", 128), capturable=cap)
+        fold_and_release_kahan_slot(
+            p, st, seed=seed, step_counter=st.get("step", 0), global_elem_offset=g_off, capturable=cap, graph_policy=policy
+        )
+    if st.get("kahan_i8") is None:
+        st.pop("kahan_i8", None)
+        return "freed"
+    return "noop"
+
+
 def _switch_param_kahan_slot(
-    opt: Any, p: torch.Tensor, g: dict[str, Any], st: dict[str, Any], mode: str, is_ext_ovr: bool
+    opt: Any, p: torch.Tensor, g: dict[str, Any], st: dict[str, Any], mode: str, is_ext_ovr: bool,
+    *, p_idx: int = 0, global_p_idx: int = 0,
 ) -> str:
     p_loc = _unwrap_local(p)
     if is_ext_ovr:
@@ -76,27 +95,27 @@ def _switch_param_kahan_slot(
             st["kahan_i8"] = torch.zeros(p_loc.numel(), dtype=torch.int8, device=p_loc.device)
         return "alloc"
     if mode == "bf16_sr_noeco" and "kahan_i8" in st:
-        st.pop("kahan_i8", None)
-        return "freed"
+        return _fold_switch_kahan_slot(opt, p, p_loc, g, st, p_idx, global_p_idx)
     return "noop"
 
 
 def _switch_group_params(
-    opt: Any, g: dict[str, Any], mode: str, sw_ints: tuple[int, int], counts: dict[str, int]
-) -> None:
+    opt: Any, g: dict[str, Any], mode: str, sw_ints: tuple[int, int], counts: dict[str, int], global_p_idx: int = 0
+) -> int:
     g_ovr = g.get("mode")
     is_ext_ovr = g_ovr is not None and g_ovr not in _SWITCH_MODES
     if g_ovr in _SWITCH_MODES:
         g["mode"] = mode
     if not is_ext_ovr and g.get("weight_mode") in sw_ints:
         g["weight_mode"] = opt.weight_mode
-    for p in g["params"]:
+    for p_idx, p in enumerate(g["params"]):
         st = opt.state.get(p)
-        if st is None or "step" not in st:
-            continue
-        tag = _switch_param_kahan_slot(opt, p, g, st, mode, is_ext_ovr)
-        if tag in counts:
-            counts[tag] += 1
+        if st is not None and "step" in st:
+            tag = _switch_param_kahan_slot(opt, p, g, st, mode, is_ext_ovr, p_idx=p_idx, global_p_idx=global_p_idx)
+            if tag in counts:
+                counts[tag] += 1
+        global_p_idx += 1
+    return global_p_idx
 
 
 def run_switch_mode(opt: Any, mode: str, *, is_capturing_fn: Any = None) -> dict[str, Any]:
@@ -112,8 +131,9 @@ def run_switch_mode(opt: Any, mode: str, *, is_capturing_fn: Any = None) -> dict
     from_mode, counts = opt.mode, {"alloc": 0, "freed": 0, "fp32": 0, "ovr": 0}
     opt.mode, opt.weight_mode = mode, _MODE_TO_INT[mode]
     sw_ints = (_MODE_TO_INT["bf16_sr_noeco"], _MODE_TO_INT["bf16_int8_kahan"])
+    global_p_idx = 0
     for g in opt.param_groups:
-        _switch_group_params(opt, g, mode, sw_ints, counts)
+        global_p_idx = _switch_group_params(opt, g, mode, sw_ints, counts, global_p_idx)
     opt._mt_cache.clear()
     opt._plugin_mt_handles.clear()
     opt._fp32_state_decision_cache.clear()

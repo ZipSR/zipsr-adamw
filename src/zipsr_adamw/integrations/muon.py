@@ -57,7 +57,7 @@ from .muon_ops import (
 )
 from .muon_asm import AsmNormState, build_asm_meta, validate_asm_meta
 from .muon_ortho import (
-    DEFAULT_MAX_BUCKET_BATCH, alloc_chunk_prepare_buf, apply_normuon_post_ortho_local,
+    alloc_chunk_prepare_buf, apply_normuon_post_ortho_local,
     build_ortho_spec_buckets, ortho_batch_polar_express, prepare_muon_bucket_entry,
     probe_groups_free_vram_bytes, validate_muon_ortho_steps, wrap_normuon_v_dtensor,
 )
@@ -106,7 +106,7 @@ class MuonWithZipSRAux(Optimizer):
         normuon_dtype: Literal["float32", "bfloat16"] = "float32", cwd_2d_only: bool = False,
         ortho_work_dtype: Literal["bfloat16", "float32"] = "bfloat16",
         max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
-        max_ortho_batch: int = DEFAULT_MAX_BUCKET_BATCH,
+        max_ortho_batch: int = 16,
         ortho_precond: Literal["none", "aurora_diag"] = "none",
     ) -> None:
         eff_ortho_dt, eff_adj = _validate_muon_init_modes(ortho_method, polar_express_variant, normuon_dtype, normuon_beta2, normuon_eps, ortho_work_dtype, muon_momentum_mode, muon_weight_mode, muon_scale_dtype, adjust_lr, muon_adjust_lr_mode, ortho_precond)

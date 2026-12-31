@@ -109,7 +109,7 @@ def _zipsr_adamw_tile2d_step_device(
 ):
     """Process `TILE_ROWS` independent 128-elem blocks in parallel (1 warp per block; PVC A2: 4/8)."""
     tl.static_assert(EPILOGUE == 0 or EPILOGUE == 3, "tile2d supports EPILOGUE in {0, 3}")
-    tl.static_assert(TILE_ROWS == 1 or TILE_ROWS == 4 or TILE_ROWS == 8, "tile2d supports TILE_ROWS in {1, 4, 8}")
+    tl.static_assert(((TILE_ROWS == 1) or (TILE_ROWS == 4)) or (TILE_ROWS == 8), "tile2d supports TILE_ROWS in {1, 4, 8}")
     row_mask = row_ids < n_blk_64
     rm = row_mask[:, None]
     e_b, b_b = (row_ids * 128)[:, None], (row_ids * 64)[:, None]

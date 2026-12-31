@@ -209,3 +209,40 @@ def test_monitor_col11_update_ulp_snr_rho_coarse_window_feeds_warm_tail() -> Non
     for r in rows[:MIN_ESCALATION_STREAK]:
         last_dec = latch.observe(r["zipsr/update_ulp_snr_rho"])
     assert last_dec is not None and last_dec.state == "escalated" and last_dec.just_escalated
+
+
+def test_switch_mode_folds_kahan_i8_via_philox_sr_noncap_and_cap_prealloc() -> None:
+    """Integration: switch_mode('bf16_sr_noeco') folds non-zero kahan_i8 via Philox-7 SR."""
+    from zipsr_adamw import ZipSRAdamW
+
+    torch.manual_seed(SEED_BASE + 17)
+    # Non-capturable: folds residual into BF16 weight and removes kahan_i8 state key.
+    p = torch.nn.Parameter(torch.ones((128, 128), dtype=torch.bfloat16))
+    opt = ZipSRAdamW([p], lr=1e-2, mode="bf16_int8_kahan", use_triton=False, warn_untagged_params=False, global_seed=SEED_BASE)
+    p.grad = torch.randn_like(p) * 1e-3
+    opt.step()
+    w_before = p.detach().clone()
+    opt.state[p]["kahan_i8"].fill_(64)
+    res_off = opt.switch_mode("bf16_sr_noeco")
+    assert res_off["kahan_freed"] == 1
+    assert "kahan_i8" not in opt.state[p]
+    assert not torch.equal(p.detach(), w_before), "kahan_i8 residual was silently dropped!"
+    assert float((p.detach().float() - w_before.float()).mean().item()) > 0.0
+
+    # Capturable prealloc: folds residual, zeroes tensor in-place, preserves data_ptr & key.
+    p_cap = torch.nn.Parameter(torch.ones((128, 128), dtype=torch.bfloat16))
+    opt_cap = ZipSRAdamW(
+        [p_cap], lr=1e-2, mode="bf16_int8_kahan", capturable=True, use_triton=False, warn_untagged_params=False, global_seed=SEED_BASE
+    )
+    p_cap.grad = torch.randn_like(p_cap) * 1e-3
+    opt_cap.step()
+    k_cap = opt_cap.state[p_cap]["kahan_i8"]
+    ptr_before = int(k_cap.data_ptr())
+    w_cap_before = p_cap.detach().clone()
+    k_cap.fill_(64)
+    res_cap = opt_cap.switch_mode("bf16_sr_noeco")
+    assert res_cap["kahan_freed"] == 0
+    assert opt_cap.state[p_cap]["kahan_i8"] is k_cap
+    assert int(k_cap.data_ptr()) == ptr_before
+    assert int(k_cap.abs().sum().item()) == 0
+    assert not torch.equal(p_cap.detach(), w_cap_before)
