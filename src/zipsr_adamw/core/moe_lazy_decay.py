@@ -11,6 +11,7 @@ polar orthogonalization is positively homogeneous (`Polar(a*M) == Polar(M)` for 
 from __future__ import annotations
 
 import math
+from array import array
 from typing import Any
 
 import torch
@@ -81,16 +82,17 @@ _apply_lazy_wd_to_row = apply_lazy_wd_to_row
 class LazyDecaySchedule:
     """Exact `float64` prefix sum `L[t] = sum_{i<=t} log1p(-lr_i * wd)` for O(1) catch-up."""
 
-    def __init__(self) -> None:
-        self._cum_log_wd: list[float] = [0.0]
-        self._lrs: list[float] = [0.0]
+    def __init__(self, *, keep_lrs: bool = False) -> None:
+        self._cum_log_wd: array[float] = array("d", (0.0,))
+        self.keep_lrs: bool = bool(keep_lrs)
+        self._lrs: list[float] = [0.0] if self.keep_lrs else []
 
     @property
     def step(self) -> int:
         return len(self._cum_log_wd) - 1
 
     @property
-    def cum_log_wd(self) -> list[float]:
+    def cum_log_wd(self) -> array[float]:
         return self._cum_log_wd
 
     def advance(self, lr: float, wd: float) -> int:
@@ -103,7 +105,8 @@ class LazyDecaySchedule:
             raise ValueError(f"LazyDecaySchedule requires 0.0 <= lr*wd < 1.0, got {prod!r}")
         delta = 0.0 if prod == 0.0 else math.log1p(-prod)
         self._cum_log_wd.append(self._cum_log_wd[-1] + delta)
-        self._lrs.append(lr_f)
+        if self.keep_lrs:
+            self._lrs.append(lr_f)
         return self.step
 
     def factor(self, last_step: int, cur_step_prev: int) -> float:
@@ -128,6 +131,8 @@ class LazyDecaySchedule:
         s, t_prev = int(last_step), int(cur_step_prev)
         if s <= 0 or s >= t_prev:
             return 0.0
+        if not self._lrs:
+            raise RuntimeError("LazyDecaySchedule was created with keep_lrs=False; pass keep_lrs=True for inertial_coast.")
         r = float(beta1) / max(math.sqrt(max(float(beta2), 1e-30)), 1e-30)
         if r <= 0.0:
             return 0.0
@@ -377,18 +382,33 @@ def step_sparse_slot_table_adamw(
     wd: float,
 ) -> int:
     """Exact O(active_slots) AdamW update on a 2D external memory table (e.g. Engram)."""
-    cur_step = entry["schedule"].advance(lr, wd)
-    ids = [int(i) for i in active_slot_ids.detach().reshape(-1).tolist()]
-    if not ids:
+    num_slots = int(entry["tracker"].num_slots)
+    raw_ids = active_slot_ids.detach().reshape(-1).to(dtype=torch.int64)
+    if raw_ids.numel() == 0:
+        entry["schedule"].advance(lr, wd)
         return 0
-    ls_cpu = entry["tracker"].i32_view(cur_step).detach().cpu().tolist()
+    if bool((raw_ids < 0).any().item()) or bool((raw_ids >= num_slots).any().item()):
+        raise IndexError(f"active_slot_ids out of range [0, {num_slots}).")
+    p_2d = unwrap_local(param).view(num_slots, -1)
+    g_raw = unwrap_local(grad_slices)
+    if g_raw.numel() != raw_ids.numel() * int(p_2d.shape[1]):
+        raise ValueError(f"grad_slices numel={g_raw.numel()} does not match active_slot_ids={raw_ids.numel()} x {int(p_2d.shape[1])}.")
+    uniq_ids, inv = torch.unique(raw_ids, sorted=True, return_inverse=True)
+    g_in = g_raw.reshape(raw_ids.numel(), int(p_2d.shape[1]))
+    if uniq_ids.numel() < raw_ids.numel():
+        g_agg = torch.zeros((uniq_ids.numel(), int(p_2d.shape[1])), dtype=torch.float32, device=g_in.device)
+        g_agg.index_add_(0, inv.to(device=g_in.device), g_in.to(dtype=torch.float32))
+    else:
+        g_agg = g_in
+    cur_step = entry["schedule"].advance(lr, wd)
+    ls_view = entry["tracker"].i32_view(cur_step)
+    uniq_dev = uniq_ids.to(device=ls_view.device)
+    ls_sel = ls_view.index_select(0, uniq_dev).detach().cpu().tolist()
     step_cfg = {"b1": entry["beta1"], "b2": entry["beta2"], "eps": entry["eps"], "lr": float(lr), "wd": float(wd)}
-    for idx, sid in enumerate(ids):
-        _update_sparse_row(unwrap_local(param).view(entry["tracker"].num_slots, -1)[sid], unwrap_local(grad_slices).view(len(ids), -1)[idx], entry, sid, int(ls_cpu[sid]), step_cfg)
-    mask = torch.zeros(entry["tracker"].num_slots, dtype=torch.uint8, device=entry["tracker"].last_step.device)
-    mask[ids] = 1
-    entry["tracker"].mark_active(cur_step, mask)
-    return len(ids)
+    for idx, sid in enumerate(uniq_ids.detach().cpu().tolist()):
+        _update_sparse_row(p_2d[sid], g_agg[idx], entry, int(sid), int(ls_sel[idx]), step_cfg)
+    ls_view.index_fill_(0, uniq_dev, cur_step)
+    return int(uniq_ids.numel())
 
 
 __all__ = [

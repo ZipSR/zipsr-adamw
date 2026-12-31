@@ -63,6 +63,7 @@ from .core.schema import (
     compute_state_probe_stats,
     deserialize_load_state_dict,
     migrate_v1_state_dict,
+    run_load_state_dict_with_hooks,
     serialize_state_dict,
     validate_state_meta,
     validate_state_tensor_dtypes,
@@ -337,14 +338,7 @@ class ZipSRAdamW(Optimizer):
         allow_dcp_stripped: bool = True, _map_device: torch.device | None = None,
     ) -> None:  # fmt: skip
         """Load a Schema v2 checkpoint with fail-closed validation and dtype/shape preservation."""
-        deserialize_load_state_dict(
-            self,
-            state_dict,
-            load_hparams=load_hparams,
-            strict_meta=strict_meta,
-            allow_dcp_stripped=allow_dcp_stripped,
-            _map_device=_map_device,
-        )
+        run_load_state_dict_with_hooks(self, state_dict, lambda sd: deserialize_load_state_dict(self, sd, load_hparams=load_hparams, strict_meta=strict_meta, allow_dcp_stripped=allow_dcp_stripped, _map_device=_map_device))  # fmt: skip
         self._plugin_mt_handles.clear()
         self._plugin_scalar_bufs.clear()
     def switch_mode(self, mode: str) -> dict[str, Any]:
@@ -386,7 +380,7 @@ class ZipSRAdamW(Optimizer):
         """Register a 2D external memory table (e.g. Engram) for unified O(1) lazy slot decay."""
         p_loc = _unwrap_local(param)
         entry = {
-            "param": param, "schedule": LazyDecaySchedule(),
+            "param": param, "schedule": LazyDecaySchedule(keep_lrs=(validate_adamw_lazy_policy(policy) == "inertial_coast")),
             "tracker": LazySlotTracker(num_slots, device=p_loc.device),
             "m_state": torch.zeros((num_slots, p_loc.numel() // max(1, num_slots)), dtype=torch.float32, device=p_loc.device),  # fmt: skip
             "v_state": torch.zeros((num_slots, p_loc.numel() // max(1, num_slots)), dtype=torch.float32, device=p_loc.device),  # fmt: skip

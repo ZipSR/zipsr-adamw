@@ -131,15 +131,18 @@ class ZipsrEmb32StepController:
             return grad
         max_n = float(self.per_param_clip_norm)
         g_norm = torch.linalg.vector_norm(grad.float())
-        coef = torch.clamp(max_n / (g_norm + 1e-6), max=1.0)
-        return grad.mul(coef.to(device=grad.device, dtype=grad.dtype))
+        coef = torch.clamp(max_n / (g_norm + 1e-6), max=1.0).to(device=grad.device)
+        return grad * coef if grad.dtype == torch.float32 else (grad.float() * coef).to(dtype=grad.dtype)
     def _clip_per_param_inplace(self, grad: torch.Tensor) -> None:
         if self.per_param_clip_norm is None:
             return
         max_n = float(self.per_param_clip_norm)
         g_norm = torch.linalg.vector_norm(grad.float())
-        coef = torch.clamp(max_n / (g_norm + 1e-6), max=1.0)
-        grad.mul_(coef.to(device=grad.device, dtype=grad.dtype))
+        coef = torch.clamp(max_n / (g_norm + 1e-6), max=1.0).to(device=grad.device)
+        if grad.dtype == torch.float32:
+            grad.mul_(coef)
+        else:
+            grad.copy_(grad.float().mul_(coef).to(dtype=grad.dtype))
     def _step_param_from_hook(self, param: nn.Parameter, t: torch.Tensor, pid: int) -> None:
         if pid in self._final_step_touched_pids:
             raise RuntimeError("step_in_backward=True detected consecutive final microsteps without an intervening controller.step(); call controller.step() after each optimizer step.")
@@ -257,7 +260,7 @@ class ZipsrEmb32StepController:
             if p.grad is None:
                 continue
             pid = id(p)
-            g_f32 = p.grad.detach().to(dtype=torch.float32)
+            g_f32 = p.grad.detach().to(dtype=torch.float32, copy=(alpha != 1.0))
             if alpha != 1.0:
                 g_f32.mul_(alpha)
             prev = self._fp32_grads.get(pid)
@@ -321,7 +324,11 @@ class ZipsrEmb32StepController:
             total_norm = torch.sqrt(sq_sums.sum())
             coef = torch.clamp(float(self.max_grad_norm) / (total_norm + 1e-6), max=1.0)
             for g in active_grads:
-                g.mul_(coef.to(device=g.device, dtype=g.dtype))
+                c_dev = coef.to(device=g.device)
+                if g.dtype == torch.float32:
+                    g.mul_(c_dev)
+                else:
+                    g.copy_(g.float().mul_(c_dev).to(dtype=g.dtype))
             return total_norm
         return None
     def release_transient_grads(self, *, clear_native_grads: bool = True) -> None:
