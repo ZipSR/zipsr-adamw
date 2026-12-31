@@ -21,6 +21,7 @@ def bf16_to_mono_u16(values: torch.Tensor) -> torch.Tensor:
     x = raw.to(torch.int32) & _MOD16_MASK
     return torch.where((x & 0x8000) == 0, x ^ 0x8000, x ^ _MOD16_MASK)
 _XPU_TRITON_PROBE_RESULT: bool | None = None
+_XPU_TRITON_PROBE_ERROR: str | None = None
 _CPU_MIRROR_MESH_CACHE: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 _CPU_MIRROR_MESH_FALLBACK: dict[tuple[Any, ...], Any] = {}
 def contiguous_stride(shape: tuple[int, ...] | torch.Size) -> tuple[int, ...]:
@@ -146,27 +147,33 @@ def get_device_module(device: torch.device | str) -> Any:
             return xpu_mod
     raise RuntimeError(f"No accelerator device module available for device={dev!r}")
 def _triton_xpu_probe_ok() -> bool:
-    """Best-effort check whether Triton's Intel XPU backend is usable.
-    Caches `True` permanently, but re-probes when a prior result was `False` and
-    `is_xpu_available()` is now `True` (avoids latching transient init failures).
-    """
-    global _XPU_TRITON_PROBE_RESULT
-    if _XPU_TRITON_PROBE_RESULT is True:
-        return True
-    if _XPU_TRITON_PROBE_RESULT is False and not is_xpu_available():
-        return False
+    """One-shot check whether Triton's Intel XPU backend is usable; latches result and sanitized error."""
+    global _XPU_TRITON_PROBE_RESULT, _XPU_TRITON_PROBE_ERROR
+    if _XPU_TRITON_PROBE_RESULT is not None:
+        return _XPU_TRITON_PROBE_RESULT
     try:
         import triton.runtime.driver as _drv
         active = getattr(_drv, "active", None)
         target_fn = getattr(active, "get_current_target", None)
         if callable(target_fn):
             tgt = target_fn()
-            _XPU_TRITON_PROBE_RESULT = str(getattr(tgt, "backend", "")).lower() == "xpu"
-            return _XPU_TRITON_PROBE_RESULT
-    except Exception:
-        pass
+            ok = str(getattr(tgt, "backend", "")).lower() == "xpu"
+            _XPU_TRITON_PROBE_RESULT = ok
+            _XPU_TRITON_PROBE_ERROR = None if ok else "triton_xpu_backend_unavailable"
+            return ok
+        _XPU_TRITON_PROBE_ERROR = "triton_xpu_get_current_target_missing"
+    except Exception as exc:
+        _XPU_TRITON_PROBE_ERROR = f"{type(exc).__name__}:triton_xpu_driver_init_failed"
     _XPU_TRITON_PROBE_RESULT = False
     return False
+def get_xpu_triton_probe_error() -> str | None:
+    """Return the latched sanitized XPU Triton probe error (zero host paths)."""
+    return _XPU_TRITON_PROBE_ERROR
+def reset_xpu_triton_probe_cache() -> None:
+    """Clear the latched one-shot XPU Triton probe state (for tests)."""
+    global _XPU_TRITON_PROBE_RESULT, _XPU_TRITON_PROBE_ERROR
+    _XPU_TRITON_PROBE_RESULT = None
+    _XPU_TRITON_PROBE_ERROR = None
 def is_triton_device(device: torch.device | str) -> bool:
     """Return True when `device` supports launching ZipSR Triton v3 kernels."""
     dev = torch.device(device)
@@ -405,6 +412,7 @@ __all__ = [
     "extract_dtensor_shard_coord",
     "fold_seed_to_i32",
     "get_device_module",
+    "get_xpu_triton_probe_error",
     "global_shape",
     "has_non_dim0_shard",
     "is_accelerator_available",
@@ -415,6 +423,7 @@ __all__ = [
     "is_xpu_available",
     "is_xpu_bf16_supported",
     "pin_memory_supported",
+    "reset_xpu_triton_probe_cache",
     "safe_pin_memory",
     "split_seed64_to_u32_pair",
     "to_signed_i64",

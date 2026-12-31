@@ -1,14 +1,19 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Schatten-4 tight pre-scaling & independently refitted Polar Express tables (`OPT-3a`).
+"""Schatten-4 tight pre-scaling, symmetric SYRK wiring, and 4-step ping-pong buffer reuse.
 
-NO `[:n]` slicing of 5-step Remez tables (`WBF-PERF-04b`). NO manual Triton SYRK (`OPT-3b` deferred).
-Step 0 reuses `gram_pre` scaled by `alpha^2`, yielding strictly `3k` `torch.bmm` calls for `k` steps.
+NO `[:n]` slicing of 5-step Remez tables (`WBF-PERF-04b`).
+- `schatten4_prenorm_and_gram0` avoids materializing a full FP32 `m32` clone on normal-scale inputs.
+- `pe_loop_reuse_gram0` uses strictly non-aliased `(buf_x, buf_tmp)` and `(buf_g, buf_b)` slots with
+  `torch.baddbmm(buf_x, buf_b, buf_x, beta=ak, alpha=1.0, out=buf_tmp)` and symmetric `syrk_gram`.
+- `pe_loop_tight_gram0` retains strict `3k` `torch.bmm` parity for direct legacy callers.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 
 import torch
+
+from .muon_syrk_triton import syrk_gram
 
 # Independently refitted Schatten-4 Remez tables copied from `zipsr-mlx` `core/constants.py:228-235`.
 # Only step counts passing the ||O^T O - I||_2 <= 0.25 gate are registered:
@@ -44,18 +49,48 @@ def resolve_polar_express_coeffs_strict(
     )
 
 
+def _assert_non_aliasing(a: torch.Tensor, b: torch.Tensor, label: str) -> None:
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return
+    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+        return
+    a0 = a.storage_offset() * a.element_size()
+    b0 = b.storage_offset() * b.element_size()
+    if a0 < b0 + b.numel() * b.element_size() and b0 < a0 + a.numel() * a.element_size():
+        raise ValueError(f"{label}: ping-pong buffers must not alias.")
+
+
+def streaming_frobenius_norm(mats: torch.Tensor) -> torch.Tensor:
+    """Compute `[B, 1, 1]` FP32 Frobenius norm without full `m32` clone on normal-scale inputs."""
+    amax = mats.abs().amax(dim=(-2, -1), keepdim=True).to(dtype=torch.float32)
+    extreme = bool(((amax > 1e18) | ((amax > 0.0) & (amax < 1e-18))).any().item())
+    if extreme:
+        scale = torch.clamp(amax, min=1e-30)
+        return (mats.to(dtype=torch.float32) / scale).square().sum(dim=(-2, -1), keepdim=True).sqrt() * scale
+    return mats.square().sum(dim=(-2, -1), keepdim=True, dtype=torch.float32).sqrt()
+
+
 def schatten4_prenorm_and_gram0(
-    x32: torch.Tensor, w_dt: torch.dtype, *, is_pe: bool
+    mats: torch.Tensor,
+    w_dt: torch.dtype,
+    *,
+    is_pe: bool,
+    buf_x: torch.Tensor | None = None,
+    buf_g: torch.Tensor | None = None,
+    syrk_mode: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-GEMM Frobenius pre-scale (avoids `1e20 -> 1e40` overflow) + Schatten-4 `gram0`."""
+    """Streaming Frobenius pre-scale (zero full `m32` clone) + Schatten-4 symmetric `gram0`."""
     eps_pre = 1e-6 if is_pe else 1e-7
-    safety = 1.01 if is_pe else 1.0
-    x_pre = (x32 / (x32.norm(dim=(-2, -1), keepdim=True) + eps_pre)).to(dtype=w_dt)
-    gram_pre = torch.bmm(x_pre, x_pre.transpose(1, 2))
-    s4 = gram_pre.to(torch.float32).norm(dim=(-2, -1), keepdim=True).sqrt()
-    alpha = 1.0 / (s4 * safety + eps_pre)
-    x0 = (x_pre.to(torch.float32) * alpha).to(dtype=w_dt)
-    gram0 = (gram_pre.to(torch.float32) * (alpha * alpha)).to(dtype=w_dt)
+    inv_frob = (1.0 / (streaming_frobenius_norm(mats) + eps_pre)).to(dtype=w_dt)
+    if buf_x is not None:
+        buf_x.copy_(mats)
+        x_pre = buf_x.mul_(inv_frob)
+    else:
+        x_pre = mats.to(dtype=w_dt) * inv_frob
+    gram_pre = syrk_gram(x_pre, tall=False, mode=syrk_mode, out=buf_g)
+    alpha = 1.0 / (streaming_frobenius_norm(gram_pre).sqrt() * (1.01 if is_pe else 1.0) + eps_pre)
+    x0 = x_pre.mul_(alpha.to(dtype=w_dt)) if buf_x is not None else (x_pre.to(torch.float32) * alpha).to(dtype=w_dt)
+    gram0 = gram_pre.mul_((alpha * alpha).to(dtype=w_dt)) if buf_g is not None else (gram_pre.to(torch.float32) * (alpha * alpha)).to(dtype=w_dt)
     return x0, gram0
 
 
@@ -65,12 +100,55 @@ def pe_loop_tight_gram0(
     coeffs: tuple[tuple[float, float, float], ...],
     w_dt: torch.dtype,
 ) -> torch.Tensor:
-    """Run Polar Express reusing precomputed `gram0` on step 0 (strictly `3k` `bmm` total)."""
+    """Legacy-contract Polar Express reusing `gram0` on step 0 (strictly `3k` `torch.bmm` calls)."""
     for idx, (ak, bk, ck) in enumerate(coeffs):
         gram = gram0 if idx == 0 else torch.bmm(x, x.transpose(1, 2))
         b_mat = (bk * gram.to(torch.float32) + ck * torch.bmm(gram, gram).to(torch.float32)).to(dtype=w_dt)  # fmt: skip
         x = (ak * x.to(torch.float32) + torch.bmm(b_mat, x).to(torch.float32)).to(dtype=w_dt)
     return x
+
+
+def _alloc_pe_reuse_slots(
+    cur_x: torch.Tensor,
+    gram0: torch.Tensor | None,
+    w_dt: torch.dtype,
+    buf_tmp: torch.Tensor | None,
+    buf_g: torch.Tensor | None,
+    buf_b: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    g_shape = (int(cur_x.shape[0]), int(cur_x.shape[1]), int(cur_x.shape[1]))
+    cur_tmp = torch.empty_like(cur_x) if buf_tmp is None else buf_tmp
+    g_slot = gram0 if (gram0 is not None and buf_g is None and gram0.dtype == w_dt) else (torch.empty(g_shape, dtype=w_dt, device=cur_x.device) if buf_g is None else buf_g)
+    b_slot = torch.empty(g_shape, dtype=w_dt, device=cur_x.device) if buf_b is None else buf_b
+    _assert_non_aliasing(cur_x, cur_tmp, "pe_loop_reuse_gram0(buf_x, buf_tmp)")
+    _assert_non_aliasing(g_slot, b_slot, "pe_loop_reuse_gram0(buf_g, buf_b)")
+    return cur_tmp, g_slot, b_slot
+
+
+def pe_loop_reuse_gram0(
+    x: torch.Tensor,
+    gram0: torch.Tensor | None,
+    coeffs: tuple[tuple[float, float, float], ...],
+    w_dt: torch.dtype,
+    *,
+    buf_tmp: torch.Tensor | None = None,
+    buf_g: torch.Tensor | None = None,
+    buf_b: torch.Tensor | None = None,
+    syrk_mode: str | None = None,
+) -> torch.Tensor:
+    """4-step buffer-reuse Polar Express (`buf_x`/`buf_tmp` ping-pong + `buf_g`/`buf_b` + SYRK)."""
+    cur_x = x if (x.dtype == w_dt and x.is_contiguous()) else x.to(dtype=w_dt).contiguous()
+    cur_tmp, g_slot, b_slot = _alloc_pe_reuse_slots(cur_x, gram0, w_dt, buf_tmp, buf_g, buf_b)
+    for idx, (ak, bk, ck) in enumerate(coeffs):
+        cur_g = gram0 if (idx == 0 and gram0 is not None) else syrk_gram(cur_x, tall=False, mode=syrk_mode, out=g_slot)
+        syrk_gram(cur_g, tall=False, mode=syrk_mode, out=b_slot)
+        if w_dt == torch.float32:
+            b_slot.mul_(ck).add_(cur_g, alpha=bk)
+        else:
+            b_slot.copy_((bk * cur_g.to(torch.float32) + ck * b_slot.to(torch.float32)).to(dtype=w_dt))
+        torch.baddbmm(cur_x, b_slot, cur_x, beta=ak, alpha=1.0, out=cur_tmp)
+        cur_x, cur_tmp = cur_tmp, cur_x
+    return cur_x
 
 
 def validate_ortho_steps_contract(
@@ -92,8 +170,10 @@ def validate_ortho_steps_contract(
 
 __all__ = [
     "POLAR_EXPRESS_COEFFS_BY_STEPS",
+    "pe_loop_reuse_gram0",
     "pe_loop_tight_gram0",
     "resolve_polar_express_coeffs_strict",
     "schatten4_prenorm_and_gram0",
+    "streaming_frobenius_norm",
     "validate_ortho_steps_contract",
 ]

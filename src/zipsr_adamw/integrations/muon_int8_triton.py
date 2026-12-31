@@ -3,8 +3,8 @@
 from __future__ import annotations
 from collections.abc import Callable
 import torch
-from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, is_xla_device, to_signed_i64
-from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, needs_nv_noftz_ptx, tl, triton, triton_launch_kwargs
+from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, get_xpu_triton_probe_error, is_triton_device, is_xla_device, to_signed_i64
+from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, handle_xpu_triton_fallback, needs_nv_noftz_ptx, tl, triton, triton_launch_kwargs
 from ..kernels.epilogue_delta_ema import DELTA_MODE_MONO_TRIT_1ULP, DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16, DeltaBuffers
 from ..kernels.nv_noftz_math import nv_div_rn, nv_floor
 from ..kernels.shells import _register_triton_or_custom_op
@@ -249,21 +249,25 @@ def _muon_bf16_sr_writeback_kernel(
 def _muon_prepare_triton_op_impl(
     g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor, out_bf16: torch.Tensor,
     beta: float, nesterov: bool, is_first: bool, is_e8m0: bool,
+    *, num_warps: int | None = None, num_stages: int | None = None, grf_mode: str | None = None,
 ) -> None:
     launch_prepare_triton_kernel(
         _muon_int8_momentum_prepare_kernel, g, m_q, m_scale, out_bf16,
         beta, nesterov, is_first, is_e8m0, MUON_INT8_BLOCK_SIZE,
         nv_noftz_ptx=needs_nv_noftz_ptx(g.device),
+        num_warps=num_warps, num_stages=num_stages, grf_mode=grf_mode,
     )
 
 
 def _muon_wb_triton_op_impl(
     p: torch.Tensor, ortho: torch.Tensor, eff_decay: float, eff_lr: float,
     base_seed: int, step_lo: int, step_hi: int, philox_rounds: int, use_cwd: bool,
+    *, num_warps: int | None = None, num_stages: int | None = None, grf_mode: str | None = None,
 ) -> None:
     launch_wb_triton_kernel(
         _muon_bf16_sr_writeback_kernel, p, ortho, eff_decay, eff_lr,
         base_seed, step_lo, step_hi, philox_rounds, use_cwd,
+        num_warps=num_warps, num_stages=num_stages, grf_mode=grf_mode,
     )
 
 
@@ -301,8 +305,13 @@ _MUON_OP_MODE: str = _register_triton_or_custom_op([
 _ensure_muon_fake_impls(_MUON_OP_MODE)
 
 
-def launch_muon_int8_prepare(g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor, out_bf16: torch.Tensor, *, beta: float, nesterov: bool = True, is_first: bool = False, scale_dtype: str = "fp32", use_triton: bool = True) -> torch.Tensor:
-    """Launch fused Triton INT8 Muon momentum prepare on GPU, or exact CPU reference fallback."""
+def launch_muon_int8_prepare(
+    g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.Tensor, out_bf16: torch.Tensor, *,
+    beta: float, nesterov: bool = True, is_first: bool = False, scale_dtype: str = "fp32",
+    use_triton: bool = True, require_triton: bool = False,
+    num_warps: int | None = None, num_stages: int | None = None, grf_mode: str | None = None,
+) -> torch.Tensor:
+    """Launch fused Triton INT8 Muon momentum prepare on GPU (direct `out_bf16` write), or CPU ref."""
     rows, cols, _n_blk = _validate_prepare_tensors(g, m_q, m_scale, out_bf16, scale_dtype, MUON_INT8_BLOCK_SIZE)
     if not (m_q.device == g.device and m_scale.device == g.device and out_bf16.device == g.device):
         raise ValueError("muon_int8_prepare requires all tensors on the same device.")
@@ -315,14 +324,24 @@ def launch_muon_int8_prepare(g: torch.Tensor, m_q: torch.Tensor, m_scale: torch.
         raise TypeError(f"muon_int8_prepare requires out_bf16 dtype bfloat16, got {out_bf16.dtype}.")
     if rows == 0 or cols == 0:
         return out_bf16
-    if use_triton and TRITON_ZIPSR_AVAILABLE and g.device.type in ("cuda", "xpu") and all(t.is_contiguous() for t in (g, m_q, m_scale, out_bf16)):
-        if _MUON_OP_MODE in ("triton_op", "custom_op") and hasattr(torch.ops.zipsr_adamw, "muon_int8_prepare"):
+    dev_ok = g.device.type == "cuda" or (g.device.type == "xpu" and is_triton_device(g.device))
+    if use_triton and TRITON_ZIPSR_AVAILABLE and dev_ok and all(t.is_contiguous() for t in (g, m_q, m_scale, out_bf16)):
+        has_ovr = num_warps is not None or num_stages is not None or grf_mode is not None
+        if not has_ovr and _MUON_OP_MODE in ("triton_op", "custom_op") and hasattr(torch.ops.zipsr_adamw, "muon_int8_prepare"):
             torch.ops.zipsr_adamw.muon_int8_prepare(
                 g, m_q, m_scale, out_bf16, float(beta), bool(nesterov), bool(is_first), scale_dtype == "e8m0"
             )
         else:
-            _muon_prepare_triton_op_impl(g, m_q, m_scale, out_bf16, float(beta), bool(nesterov), bool(is_first), scale_dtype == "e8m0")
+            _muon_prepare_triton_op_impl(
+                g, m_q, m_scale, out_bf16, float(beta), bool(nesterov), bool(is_first), scale_dtype == "e8m0",
+                num_warps=num_warps, num_stages=num_stages, grf_mode=grf_mode,
+            )
         return out_bf16
+    if use_triton and g.device.type == "xpu":
+        handle_xpu_triton_fallback(
+            RuntimeError(get_xpu_triton_probe_error() or "triton_xpu_prepare_unavailable"),
+            require_triton=require_triton,
+        )
     if _MUON_PREPARE_REF_FN is None:
         raise RuntimeError("Muon CPU ref not registered; import zipsr_adamw.integrations.muon first.")
     return _MUON_PREPARE_REF_FN(g, m_q, m_scale, out_bf16, beta=beta, nesterov=nesterov, is_first=is_first, scale_dtype=scale_dtype)
@@ -333,6 +352,7 @@ def _launch_muon_wb_triton(
     w_sq_sum_buf: torch.Tensor | None, w_sq_sum_slot: int,
     eff_lr_buf: torch.Tensor | None, deterministic_norm: bool | None,
     w_sq_scratch: torch.Tensor | None,
+    num_warps: int | None = None, num_stages: int | None = None, grf_mode: str | None = None,
 ) -> torch.Tensor:
     numel = p.numel()
     if numel == 0:
@@ -340,7 +360,8 @@ def _launch_muon_wb_triton(
     block = MUON_INT8_BLOCK_SIZE if (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP) else 256
     n_blocks = triton.cdiv(numel, block)
     st_u64 = int(step_counter) & 0xFFFFFFFFFFFFFFFF
-    if ep == 0 and w_sq_sum_buf is None and eff_lr_buf is None and not isinstance(step_counter, torch.Tensor):
+    has_ovr = num_warps is not None or num_stages is not None or grf_mode is not None
+    if not has_ovr and ep == 0 and w_sq_sum_buf is None and eff_lr_buf is None and not isinstance(step_counter, torch.Tensor):
         if _MUON_OP_MODE in ("triton_op", "custom_op") and hasattr(torch.ops.zipsr_adamw, "muon_bf16_sr_writeback"):
             torch.ops.zipsr_adamw.muon_bf16_sr_writeback(
                 p, ortho, float(eff_decay), float(eff_lr), to_signed_i64(int(base_seed)),
@@ -354,8 +375,8 @@ def _launch_muon_wb_triton(
         w_sq_sum_ptr=wsq_ptr, w_sq_sum_slot=int(w_sq_sum_slot), eff_lr_ptr=eff_lr_buf,
         N_ROUNDS=int(philox_rounds), BLOCK=block, EPILOGUE=ep, DELTA_MODE=dm,
         USE_CWD=bool(use_cwd), HAS_W_SQ_SUM=has_wsq, DETERMINISTIC_NORM=det_norm,
-        HAS_EFF_LR_PTR=(eff_lr_buf is not None),
-        **triton_launch_kwargs(p.device, kernel_fn=_muon_bf16_sr_writeback_kernel),
+        HAS_EFF_LR_PTR=(eff_lr_buf is not None), debug=False,
+        **triton_launch_kwargs(p.device, num_warps=num_warps, num_stages=num_stages, grf_mode=grf_mode, kernel_fn=_muon_bf16_sr_writeback_kernel, debug=False),
     )  # fmt: skip
     if det_norm and scratch is not None and w_sq_sum_buf is not None:
         w_sq_sum_buf[int(w_sq_sum_slot)] = scratch.sum(dtype=torch.float32)
@@ -383,17 +404,28 @@ def launch_muon_bf16_sr_writeback(
     eff_lr_buf: torch.Tensor | None = None,
     deterministic_norm: bool | None = None,
     w_sq_scratch: torch.Tensor | None = None,
+    require_triton: bool = False,
+    num_warps: int | None = None,
+    num_stages: int | None = None,
+    grf_mode: str | None = None,
 ) -> torch.Tensor:
     """Launch fused Triton Philox-7 BF16 SR writeback on GPU, or registered CPU fallback."""
     ep, dm = _validate_muon_epilogue(epilogue, delta_mode, delta_buffers, p, ortho)
     eff_decay = (1.0 - float(lr) * float(weight_decay)) if decay_override is None else float(decay_override)  # fmt: skip
     if eff_lr_buf is None and float(eff_lr) == 0.0 and eff_decay == 1.0 and not (ep == 4 and dm == DELTA_MODE_MONO_TRIT_1ULP):  # fmt: skip
         return p
-    if use_triton and TRITON_ZIPSR_AVAILABLE and p.device.type in ("cuda", "xpu") and p.dtype == torch.bfloat16 and p.is_contiguous() and ortho.is_contiguous():  # fmt: skip
+    dev_ok = p.device.type == "cuda" or (p.device.type == "xpu" and is_triton_device(p.device))
+    if use_triton and TRITON_ZIPSR_AVAILABLE and dev_ok and p.dtype == torch.bfloat16 and p.is_contiguous() and ortho.is_contiguous():  # fmt: skip
         return _launch_muon_wb_triton(
             p, ortho, eff_decay, eff_lr, base_seed, step_counter, philox_rounds,
             ep, dm, delta_buffers, use_cwd, w_sq_sum_buf, w_sq_sum_slot,
             eff_lr_buf, deterministic_norm, w_sq_scratch,
+            num_warps=num_warps, num_stages=num_stages, grf_mode=grf_mode,
+        )
+    if use_triton and p.device.type == "xpu":
+        handle_xpu_triton_fallback(
+            RuntimeError(get_xpu_triton_probe_error() or "triton_xpu_writeback_unavailable"),
+            require_triton=require_triton,
         )
     if _MUON_WRITEBACK_REF_FN is None:
         raise RuntimeError("Muon CPU ref not registered; import zipsr_adamw.integrations.muon first.")  # fmt: skip

@@ -45,6 +45,22 @@ class BackendProfile:
     allow_maxnreg: bool
     tile_rows: int = 1
     launch_pdl: bool = False
+    grf_mode: str | None = None
+def _validate_xpu_grf_mode(val: str | None) -> str | None:
+    if val is None or not str(val).strip():
+        return None
+    s = str(val).strip()
+    if s not in ("128", "256"):
+        raise ValueError(f"ZIPSR_XPU_GRF_MODE must be '128' or '256', got {val!r}")
+    return s
+PVC_TUNING_ARMS: dict[str, dict[str, Any]] = {
+    "A0": {"tile_rows": 1, "bpp": 4, "num_warps": 4, "grf_mode": None, "debug": False},
+    "A1": {"tile_rows": 1, "bpp": 4, "num_warps": 4, "grf_mode": None, "debug": False},
+    "A2": {"tile_rows": 4, "bpp": 16, "num_warps": 8, "grf_mode": None, "debug": False},
+    "A3": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "debug": False},
+    "A4": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "debug": False},
+    "A5": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "debug": False},
+}
 def _detect_hip_family(device: torch.device) -> str:
     """Classify AMD ROCm GPU architecture from `gcnArchName`."""
     try:

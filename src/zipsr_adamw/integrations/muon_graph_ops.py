@@ -86,16 +86,22 @@ def launch_prepare_triton_kernel(
     is_e8m0: bool,
     block_c: int,
     nv_noftz_ptx: bool = False,
+    num_warps: int | None = None,
+    num_stages: int | None = None,
+    grf_mode: str | None = None,
 ) -> None:
     """Graph-safe Triton launch helper for INT8 Muon momentum prepare (zero `.item()`)."""
     rows, cols = int(g.shape[0]), int(g.shape[1])
     n_blk = (cols + block_c - 1) // block_c
-    lk = triton_launch_kwargs(g.device, kernel_fn=kernel_fn)
+    lk = triton_launch_kwargs(
+        g.device, num_warps=num_warps, num_stages=num_stages,
+        grf_mode=grf_mode, kernel_fn=kernel_fn, debug=False,
+    )
     _wrap_launch(kernel_fn)[(rows, n_blk)](
         g, m_q, m_scale, out_bf16, rows, cols, n_blk,
         float(beta), 1.0 - float(beta),
         IS_FIRST=bool(is_first), NESTEROV=bool(nesterov),
-        IS_E8M0=bool(is_e8m0), BLOCK_C=block_c, NV_NOFTZ_PTX=bool(nv_noftz_ptx), **lk,
+        IS_E8M0=bool(is_e8m0), BLOCK_C=block_c, NV_NOFTZ_PTX=bool(nv_noftz_ptx), debug=False, **lk,
     )
 
 
@@ -110,17 +116,23 @@ def launch_wb_triton_kernel(
     step_hi: int,
     philox_rounds: int,
     use_cwd: bool,
+    num_warps: int | None = None,
+    num_stages: int | None = None,
+    grf_mode: str | None = None,
 ) -> None:
     """Graph-safe Triton launch helper for standard Philox-7 BF16 SR writeback."""
     numel = int(p.numel())
     n_blocks = triton.cdiv(numel, 256)
+    lk = triton_launch_kwargs(
+        p.device, num_warps=num_warps, num_stages=num_stages,
+        grf_mode=grf_mode, kernel_fn=kernel_fn, debug=False,
+    )
     _wrap_launch(kernel_fn)[(n_blocks,)](
         p, ortho, numel, float(eff_decay), float(eff_lr),
         to_signed_i64(int(base_seed)), int(step_lo), int(step_hi),
         N_ROUNDS=int(philox_rounds), BLOCK=256, EPILOGUE=0, DELTA_MODE=0,
         USE_CWD=bool(use_cwd), HAS_W_SQ_SUM=False, DETERMINISTIC_NORM=False,
-        HAS_EFF_LR_PTR=False,
-        **triton_launch_kwargs(p.device, kernel_fn=kernel_fn),
+        HAS_EFF_LR_PTR=False, debug=False, **lk,
     )
 
 
