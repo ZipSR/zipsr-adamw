@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -292,7 +292,7 @@ def _reshard_ema_key(src_bundles: list[dict[str, Any]], k: str, ws: int, bs: int
     return [full_ema[a:b].contiguous() for a, b in compute_block128_dim0_chunks(full_ema.shape, ws, block_size=bs)]
 
 
-def _reshard_ema_per_rank(src_bundles: list[dict[str, Any]], ws: int, bs: int) -> list[dict[str, torch.Tensor] | None]:
+def _reshard_ema_per_rank(src_bundles: list[dict[str, Any]], ws: int, bs: int) -> Sequence[dict[str, torch.Tensor] | None]:
     src0 = src_bundles[0]
     if not bool(src0["meta"]["has_ema"]):
         return [None] * ws

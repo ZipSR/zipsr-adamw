@@ -241,8 +241,10 @@ def write_safetensors_stream(
     pad_header_align: bool = False, tail_pad_key: str | None = None, tmp_prefix: str = ".st_",
 ) -> tuple[str, int]:
     """Stream tensors to SafeTensors atomically with optional mmap/page alignment."""
-    header, plan, cursor = _build_stream_header(keys, tensors, metadata, dtype_overrides, tensor_align, pad_tensor_gaps)
-    hdr_bytes, tail_pad = _pad_header_tail(header, cursor, tensor_align if pad_header_align else 1, page_align, tail_pad_key)
+    eff_pad_gaps = bool(pad_tensor_gaps or tensor_align > 1)
+    eff_tail_key = tail_pad_key if tail_pad_key is not None else ("__zipsr_tail_pad__" if page_align > 1 else None)
+    header, plan, cursor = _build_stream_header(keys, tensors, metadata, dtype_overrides, tensor_align, eff_pad_gaps)
+    hdr_bytes, tail_pad = _pad_header_tail(header, cursor, tensor_align if pad_header_align else 1, page_align, eff_tail_key)
     file_h = hashlib.sha256()
     def _emit(fh: Any) -> tuple[str, int]:
         prefix = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes
@@ -251,7 +253,7 @@ def write_safetensors_stream(
         total = len(prefix)
         for key, gap in plan:
             total += _write_zeros(fh, file_h, gap) + stream_tensor_to_file(fh, tensors[key], file_h)
-        rem = tail_pad if tail_pad_key is not None else pad_len(total, page_align)
+        rem = tail_pad if eff_tail_key is not None else pad_len(total, page_align)
         return file_h.hexdigest(), total + _write_zeros(fh, file_h, rem)
     return atomic_stream_write(out_path, _emit, prefix=tmp_prefix)
 __all__ = [
@@ -281,7 +283,7 @@ def _collect_target_state(model_or_state: Any, include_buffers: bool) -> dict[st
         return model_or_state
     if not include_buffers:
         return dict(model_or_state.named_parameters())
-    out = dict(model_or_state.named_parameters(remove_duplicate=False))
+    out: dict[str, torch.Tensor] = dict(model_or_state.named_parameters(remove_duplicate=False))
     out.update(model_or_state.named_buffers(remove_duplicate=False))
     return out
 def _apply_bf16_ulp_int64_inplace(
