@@ -158,6 +158,8 @@ def _regroup_converted_state(pinfo: dict[Any, dict[str, Any]], model_sd: dict[st
     return out_groups, remapped
 def _stamp_one_group_flags(g: dict[str, Any], pinfo: dict[Any, dict[str, Any]], has_model: bool) -> dict[str, Any]:
     gc_out, pids = dict(g), list(g.get("params") or [])
+    for bad_key in ("maximize", "amsgrad", "differentiable", "fused"):
+        gc_out.pop(bad_key, None)
     if not (has_model and pids and all(p in pinfo for p in pids)):
         return gc_out
     for fl in ("fp32_state", "is_moe_grouped", "cautious_exempt", "zipsr_emb", "zipsr_norm"):

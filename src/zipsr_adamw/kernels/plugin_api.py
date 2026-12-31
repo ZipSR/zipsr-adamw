@@ -496,7 +496,7 @@ def make_step_scalars_0d(
         torch.tensor(float(lr), dtype=torch.float32, device=dev),
         torch.tensor(1.0 / bc1, dtype=torch.float32, device=dev),
         torch.tensor(1.0 / (bc2**0.5), dtype=torch.float32, device=dev),
-        torch.tensor(float(t - 1), dtype=torch.float32, device=dev),
+        torch.tensor(t - 1, dtype=torch.int64, device=dev),
     )
 __all__ = [
     "ENTRY_POINT_GROUP", "ENV_KERNEL_BACKEND", "STATE_LAYOUT_CONTRACT", "SUPPORTED_SCALAR_ABIS",

@@ -428,9 +428,9 @@ def test_multitensor_protocol_n1_n4_conformance() -> None:
     rep = verify_backend_conformance(mt, device="cpu", check_zero_sync=False)
     assert rep.passed, rep.failures
     assert rep.checks["multitensor_n1_n4"] is True
-    # Confirm 0-based step_t helper contract stays unchanged.
+    # Confirm 0-based 0-D int64 step_t helper contract (BUG-T1-01).
     _, _, _, st0 = make_step_scalars_0d("cpu", lr=1e-3, step=1, beta1=0.9, beta2=0.999)
-    assert float(st0.item()) == 0.0
+    assert st0.dtype == torch.int64 and st0.ndim == 0 and int(st0.item()) == 0
 
 def test_delta_sync_vectorized_coalesce_zero_item_and_zstd_timeout() -> None:
     base_w = torch.arange(0, 64, dtype=torch.float32).to(torch.bfloat16)

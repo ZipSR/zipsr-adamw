@@ -260,3 +260,34 @@ def test_packaging_ci_wheel_isolation_and_changelog_ologan_ack() -> None:
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [0.3.2]" in changelog
     assert "Ologan" in changelog
+
+
+def test_from_adamw_strips_unsupported_adamw_group_options(tmp_path: Path) -> None:
+    """BUG-T1-02: from-adamw strips maximize/amsgrad/differentiable/fused even without --model-state."""
+    torch.manual_seed(SEED_BASE + 13)
+    model = nn.Linear(16, 16, bias=False)
+    opt_a = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.1)
+    model(torch.randn(2, 16)).pow(2).mean().backward()
+    opt_a.step()
+
+    sd = opt_a.state_dict()
+    for bad_key in ("maximize", "amsgrad", "differentiable", "fused"):
+        sd["param_groups"][0][bad_key] = True
+
+    am_pt = tmp_path / "adamw_opts.pt"
+    z_pt = tmp_path / "zipsr_opts.pt"
+    torch.save(sd, am_pt)
+
+    assert convert_main(["from-adamw", "--in", str(am_pt), "--out", str(z_pt), "--mode", "bf16_sr_noeco", "--verify"]) == 0
+    z_sd = torch.load(z_pt, map_location="cpu", weights_only=True)
+    for bad_key in ("maximize", "amsgrad", "differentiable", "fused"):
+        assert bad_key not in z_sd["param_groups"][0]
+
+    # Positive: load_state_dict succeeds cleanly into matching 1-group ZipSRAdamW.
+    opt_z = ZipSRAdamW([model.weight], lr=1e-3, weight_decay=0.1, mode="bf16_sr_noeco", min_numel=128, use_triton=False)
+    opt_z.load_state_dict(z_sd)
+
+    # Negative control: schema validation still rejects unsupported option if present.
+    z_sd_bad = {"state": z_sd["state"], "param_groups": [{**z_sd["param_groups"][0], "fused": True}], "zipsr_meta": z_sd["zipsr_meta"]}
+    with pytest.raises(ValueError, match="fused=True"):
+        opt_z.load_state_dict(z_sd_bad)

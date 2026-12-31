@@ -23,7 +23,7 @@ from ..kernels.dispatch_mt import _ptr_to_i64
 
 VALID_SYRK_MODES: tuple[str, ...] = ("auto", "syrk", "matmul")
 SYRK_CROSSOVER_MIN_S_BY_FAMILY: dict[str, int] = {
-    "cuda": 1024,
+    "cuda": 2048,
     "rocm": 2048,
     "xpu": 512,
     "cpu": 1 << 30,
@@ -241,11 +241,11 @@ def syrk_ref_symmetric(
 def _syrk_launch_kwargs(
     dev: torch.device, *, num_warps: int | None, grf_mode: str | None, kernel_fn: Any
 ) -> dict[str, Any]:
-    is_rocm_auto = num_warps is None and _detect_silicon_family(dev) == "rocm"
+    is_gpu_auto = num_warps is None and _detect_silicon_family(dev) in ("rocm", "cuda")
     return triton_launch_kwargs(
         dev,
-        num_warps=(8 if is_rocm_auto else num_warps),
-        num_stages=(1 if is_rocm_auto else None),
+        num_warps=(8 if is_gpu_auto else num_warps),
+        num_stages=(1 if is_gpu_auto else None),
         grf_mode=grf_mode,
         kernel_fn=kernel_fn,
     )
