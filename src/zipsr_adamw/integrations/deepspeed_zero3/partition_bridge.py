@@ -2,6 +2,7 @@
 """Zero-fork ZeRO-3 partition bridge closing `WBF-Z3-01..03`, `P0-Z3-LIVE-02`, and Gap A/B/C."""
 from __future__ import annotations
 import math
+import re
 import time
 import warnings
 from collections import OrderedDict
@@ -29,14 +30,23 @@ from .mt_bucket import (
 )
 from .version_guards import assert_zero_copy_alias, probe_unverified_deepspeed_alias
 BLOCK_SIZE = 128
+_FP32_ISLAND_TOKEN_RE = re.compile(
+    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk_?)?norm|ln_[0-9]+|ln_f|bias|router)(?:$|[._])"
+)
+_NO_DECAY_TOKEN_RE = re.compile(
+    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk_?)?norm|ln_[0-9]+|ln_f|bias)(?:$|[._])"
+)
 
 def classify_zero3_param(
     name: str, orig_shape: tuple[int, ...], ds_numel: int, world_size: int,
     *, min_numel: int = 4096, emb_state_mode: str = "4bit",
+    exclude_modules: tuple[str, ...] = (),
 ) -> str:
     """Route ZeRO-3 param to `'trunk_4bit'`, `'emb_rowv'`, or `'fp32_island'`."""
     low = name.lower()
-    if len(orig_shape) < 2 or "norm" in low or "bias" in low or "router" in low:
+    if exclude_modules and any((tok := t.strip().lower()) and tok in low for t in exclude_modules):
+        return "fp32_island"
+    if len(orig_shape) < 2 or _FP32_ISLAND_TOKEN_RE.search(low) is not None:
         return "fp32_island"
     if ("embed" in low or "lm_head" in low or "wte" in low) and emb_state_mode == "row_v_int8_m":
         if int(orig_shape[0]) % max(1, int(world_size)) == 0:
@@ -84,10 +94,13 @@ def _alloc_fp32_state(numel: int, device: torch.device, dtype: torch.dtype) -> d
     }
 def _reduce_cautious_scalar(local_active: int, device: torch.device, process_group: Any) -> int:
     """Reduce cautious active count on `device` (`P1-Z3-LIVE-04(3)`, NCCL-safe)."""
-    if process_group is None or not (dist.is_available() and dist.is_initialized()):
+    if not (dist.is_available() and dist.is_initialized()):
+        return int(local_active)
+    pg = dist.group.WORLD if process_group is None else process_group
+    if pg is not None and (pg is dist.group.WORLD or hasattr(pg, "size")) and dist.get_world_size(pg) <= 1:
         return int(local_active)
     buf = torch.tensor([int(local_active)], dtype=torch.int64, device=device)
-    dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=process_group)
+    dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=pg)
     return int(buf.item())
 def _step_triton_direct(
     p_view: torch.Tensor, g_view: torch.Tensor, st: dict[str, Any], *,
@@ -234,9 +247,10 @@ def _alias_fp32_subgroups(z3_optimizer: Any) -> int:
 class ZipSRDeepSpeedZero3Bridge:
     """Zero-fork bridge handling Gap A aliasing, Stage3 subgroup hooks, and shard stepping."""
 
-    def __init__(self, *, global_seed: int = 0, min_numel: int = 4096, allow_bf16_grads: bool = False) -> None:
+    def __init__(self, *, global_seed: int = 0, min_numel: int = 4096, allow_bf16_grads: bool = False, exclude_modules: tuple[str, ...] = ()) -> None:
         self.allow_bf16_grads = check_allow_bf16_bool(allow_bf16_grads, ctx="ZipSRDeepSpeedZero3Bridge")
         self.global_seed, self.min_numel = int(global_seed), int(min_numel)
+        self.exclude_modules: tuple[str, ...] = tuple(str(t) for t in exclude_modules if str(t).strip())
         self.states: dict[str, dict[str, Any]] = {}
         self.captured_fp32_grads: dict[int, torch.Tensor] = {}
         self._captured_param_grads: dict[int, list[torch.Tensor | None]] = {}
@@ -337,11 +351,11 @@ class ZipSRDeepSpeedZero3Bridge:
             return
         validate_grad_dtype(g_raw, allow_bf16_grads=self.allow_bf16_grads, ctx=name)
         g_sc = (scale_grad_inv_fp32 if (opts["use_triton"] and TRITON_ZIPSR_AVAILABLE and is_triton_device(p_ds.device)) else scale_grad_fp32)(g_raw, valid_n, self._active_combined_scale)  # fmt: skip
-        if classify_zero3_param(name, orig_shape, ds_numel, world, min_numel=self.min_numel) == "fp32_island":
+        if classify_zero3_param(name, orig_shape, ds_numel, world, min_numel=self.min_numel, exclude_modules=self.exclude_modules) == "fp32_island":
             st = self.get_or_init_fp32_state(name, valid_n, p_ds)
             step_fp32_island_partition(
                 p_ds, g_sc, st, valid_numel=valid_n, lr=opts["lr"], b1=opts["b1"], b2=opts["b2"],
-                eps=opts["eps"], wd=(0.0 if (len(orig_shape) < 2 or "norm" in name.lower() or "bias" in name.lower()) else float(opts["wd"])),
+                eps=opts["eps"], wd=(0.0 if (len(orig_shape) < 2 or _NO_DECAY_TOKEN_RE.search(name.lower()) is not None) else float(opts["wd"])),
                 use_cautious=opts["use_cautious"], global_seed=self.global_seed, process_group=pg,
                 param_name=name, rank=rank, partition_numel=int(p_ds.numel()), global_elem_offset=rank * int(p_ds.numel()),
                 precomputed_active=precomputed_active,
@@ -357,10 +371,14 @@ class ZipSRDeepSpeedZero3Bridge:
             )
         self.step_count = max(self.step_count, int(st["step"]))
 
+    def _classify_param(self, name: str, orig_shape: tuple[int, ...], ds_numel: int, world_size: int, **kw: Any) -> str:
+        kw.setdefault("exclude_modules", self.exclude_modules)
+        return classify_zero3_param(name, orig_shape, ds_numel, world_size, **kw)
+
     def _collect_mt_or_step_pairs(
         self, pairs: list[tuple[Any, Any, torch.Tensor]], opts: Mapping[str, Any]
     ) -> tuple[list[dict[str, Any]], list[tuple[Any, Any, torch.Tensor]]]:
-        return collect_zero3_step_split(self, pairs, opts, classify_fn=classify_zero3_param, rank_world_fn=_resolve_rank_world, wrap_view_fn=wrap_partition_view_2d)  # fmt: skip
+        return collect_zero3_step_split(self, pairs, opts, classify_fn=self._classify_param, rank_world_fn=_resolve_rank_world, wrap_view_fn=wrap_partition_view_2d)  # fmt: skip
 
     def last_step_telemetry(self) -> dict[str, Any]:
         """Return zero-sync read-only telemetry snapshot for `EXP-1` attribution."""
@@ -379,7 +397,7 @@ class ZipSRDeepSpeedZero3Bridge:
         pairs = [(p, m, g) for p, m, g in zip(self._z3_optimizer.fp16_groups[sg], self._param_meta[sg], grads, strict=True) if g is not None]
         try:
             return execute_zero3_active_subgroup(
-                self, pairs, opts, classify_fn=classify_zero3_param, rank_world_fn=_resolve_rank_world,
+                self, pairs, opts, classify_fn=self._classify_param, rank_world_fn=_resolve_rank_world,
                 wrap_view_fn=wrap_partition_view_2d, step_one_fn=self._step_one_param,
             )
         finally:

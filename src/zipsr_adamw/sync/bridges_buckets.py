@@ -25,8 +25,16 @@ from ..kernels.triton_v3 import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_
 from ..quant import DEFAULT_PHILOX_ROUNDS, fp32_to_bf16_sr_u16, philox4x32
 
 _SR_CAST_BLOCK: int = 1024
-_MOE_GATE_UP_RE = re.compile(r"^(?P<prefix>.*?)(?:\.experts)?\.(?:gate_up_proj|w13(?:_weight|\.weight)?)$")
-_MOE_DOWN_RE = re.compile(r"^(?P<prefix>.*?)(?:\.experts)?\.(?:down_proj|w2(?:_weight|\.weight)?)$")
+_MOE_GATE_UP_RE = re.compile(r"^(?:(?P<prefix>.+?)\.)?(?:gate_up_proj|w13(?:_weight|\.weight)?)$")
+_MOE_DOWN_RE = re.compile(r"^(?:(?P<prefix>.+?)\.)?(?:down_proj|w2(?:_weight|\.weight)?)$")
+
+
+def _moe_experts_base(prefix: str | None) -> str:
+    if not prefix or prefix == "experts":
+        return "experts"
+    if prefix.endswith(".experts"):
+        return prefix
+    return f"{prefix}.experts"
 
 
 @_triton_jit
@@ -89,7 +97,7 @@ def default_moe_weight_mapper(
         return [(name, tensor)]
     m_gu = _MOE_GATE_UP_RE.match(name)
     if m_gu is not None:
-        base = f"{m_gu.group('prefix')}.experts" if m_gu.group("prefix") else "experts"
+        base = _moe_experts_base(m_gu.group("prefix"))
         if tensor.ndim == 4:
             if tensor.shape[1] != 2:
                 raise ValueError(f"Expected 4D gate_up dim 1 == 2 for {name!r}, got {tuple(tensor.shape)}")
@@ -106,7 +114,7 @@ def default_moe_weight_mapper(
     if m_dn is not None:
         if tensor.ndim == 4:
             raise ValueError(f"Expected 3D down_proj/w2 for {name!r}, got 4D {tuple(tensor.shape)}")
-        base = f"{m_dn.group('prefix')}.experts" if m_dn.group("prefix") else "experts"
+        base = _moe_experts_base(m_dn.group("prefix"))
         if target_layout == "fused":
             return [(f"{base}.w2_weight", tensor)]
         return [(f"{base}.{e}.down_proj.weight", tensor[e]) for e in range(tensor.shape[0])]

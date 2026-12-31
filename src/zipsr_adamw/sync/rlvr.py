@@ -12,7 +12,12 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from ..core.primitives import derive_hsdp_sr_seed, is_xpu_available
+from ..core.primitives import (
+    derive_hsdp_sr_seed,
+    get_device_module,
+    is_xpu_available,
+    unwrap_local as _unwrap_local,
+)
 from ..core.runtime_hooks import get_expert_pager, get_layer_pager, get_logical_shape
 from .bridges import (
     _VALID_BACKENDS,
@@ -21,7 +26,6 @@ from .bridges import (
     FlattenedTensorMetadata,
     ZipSRFlattenedTensorBucket,
     _iter_fsdp_scopes,
-    _storage_ptr,
     _sync_accelerator_stream,
     _unwrap_global,
     default_moe_weight_mapper,
@@ -35,6 +39,29 @@ from .delta_math import (
     validate_expert_slot_sync_header,
     validate_sparse_delta_layout,
 )
+
+
+def _tensor_view_key(t: torch.Tensor) -> tuple[int, int, tuple[int, ...], tuple[int, ...]] | None:
+    tl_loc = _unwrap_local(t)
+    if bool(getattr(tl_loc, "is_meta", False)) or tl_loc.numel() == 0:
+        return None
+    s_ptr = int(tl_loc.untyped_storage().data_ptr())
+    if s_ptr == 0:
+        return None
+    return (s_ptr, int(tl_loc.storage_offset()), tuple(int(d) for d in tl_loc.shape), tuple(int(s) for s in tl_loc.stride()))
+
+
+def _resolve_pager_expected_versions(ep: Any) -> dict[str, int] | None:
+    for attr in ("expected_slot_versions", "slot_versions"):
+        val = getattr(ep, attr, None)
+        if isinstance(val, dict):
+            return {str(k): int(v) for k, v in val.items()}
+    fn = getattr(ep, "get_slot_versions", None)
+    if callable(fn):
+        res = fn()
+        if isinstance(res, dict):
+            return {str(k): int(v) for k, v in res.items()}
+    return None
 
 
 class ZipSRWeightSync:
@@ -372,8 +399,59 @@ class ZipSRWeightSync:
             return self._vllm_wt_attr("start_weight_update"), self._vllm_wt_attr("finish_weight_update")
         return None, None
     def _finish_sync_lifecycle(self, end_fn: Any | None, *, ok: bool) -> None:
-        if end_fn is not None and ok:
-            end_fn()
+        if ok:
+            if end_fn is not None:
+                end_fn()
+            return
+        eng = self._unwrap_engine()
+        for owner in (self.engine, eng):
+            if owner is None:
+                continue
+            for mname in ("abort_weight_update", "cancel_weight_update"):
+                fn = getattr(owner, mname, None)
+                if callable(fn):
+                    fn()
+                    return
+        for mname in ("abort_weight_update", "cancel_weight_update"):
+            wt_fn = self._vllm_wt_attr(mname) if self.backend == "vllm_v1" else None
+            if callable(wt_fn):
+                wt_fn()
+                return
+        if end_fn is None:
+            return
+        try:
+            params = inspect.signature(end_fn).parameters
+            accepts_aborted = "aborted" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            accepts_aborted = False
+        if accepts_aborted:
+            end_fn(aborted=True)
+        else:
+            warnings.warn(
+                "ZipSRWeightSync push failed; skipping commit-only end/finish_weight_update hook lacking aborted= parameter or abort_weight_update().",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    def _record_bucket_event(self, st: dict[str, Any], dev: Any) -> None:
+        factory = getattr(self, "_bucket_event_factory", None)
+        if callable(factory):
+            ev = factory()
+            if callable(getattr(ev, "record", None)):
+                ev.record()
+            st["b_ev"] = ev
+        elif dev is not None and (d := torch.device(dev)).type in ("cuda", "xpu"):
+            st["b_ev"] = ("stream_sync", d)
+    def _wait_bucket_event(self, st: dict[str, Any]) -> None:
+        ev = st.get("b_ev")
+        if ev is None:
+            return
+        if isinstance(ev, tuple) and len(ev) == 2 and ev[0] == "stream_sync":
+            d = ev[1]
+            if (d.type == "cuda" and torch.cuda.is_available()) or (d.type == "xpu" and is_xpu_available()):
+                get_device_module(d).current_stream(d).synchronize()
+        elif callable(getattr(ev, "synchronize", None)):
+            ev.synchronize()
+        st["b_ev"] = None
     def _push_one_tensor(self, name: str, tensor: torch.Tensor, param: torch.Tensor, step_num: int, st: dict[str, Any]) -> None:
         t_local = tensor.to_local() if hasattr(tensor, "to_local") else tensor
         log_sh = get_logical_shape(param)
@@ -405,6 +483,7 @@ class ZipSRWeightSync:
     def _flush_bucket_state(self, st: dict[str, Any]) -> None:
         if st["b_buf"] is not None and st["b_used"] > 0:
             self._flush_bucket(st["b_buf"], st["b_used"], st["b_meta"])
+            self._record_bucket_event(st, st["b_dev"])
             st["n_buckets"] += 1
             st["b_meta"], st["b_used"] = [], 0
     def _append_colocate(self, st: dict[str, Any], name: str, out_t: torch.Tensor, nb: int, was_zc: bool) -> None:
@@ -429,6 +508,7 @@ class ZipSRWeightSync:
             return
         if st["b_used"] + n_el > cap and st["b_used"] > 0:
             self._flush_bucket_state(st)
+        self._wait_bucket_event(st)
         st["b_buf"][st["b_used"] : st["b_used"] + n_el].copy_(flat)
         meta["offset"] = st["b_used"]
         st["b_meta"].append(meta)
@@ -445,7 +525,7 @@ class ZipSRWeightSync:
             )
         export_fn = getattr(ep, "export_slot_sync_guards", None)
         if callable(export_fn):
-            return validate_expert_slot_sync_header(export_fn(), require_flushed=True)
+            return validate_expert_slot_sync_header(export_fn(), expected_versions=_resolve_pager_expected_versions(ep), require_flushed=True)
         return None
     def push_weights(self, *, wake_tags: list[str] | None = None) -> dict[str, Any]:
         """Push live weights to rollout engine and return transfer telemetry."""
@@ -478,10 +558,10 @@ class ZipSRWeightSync:
                         seen_ids.add(id(param))
                         is_dp = param in pager_hw
                         src_p = pager_hw[param] if is_dp else param
-                        ptr = 0 if (in_fsdp or is_dp) else _storage_ptr(param)
-                        if ptr != 0 and ptr in seen_ptrs:
+                        ptr = None if (in_fsdp or is_dp) else _tensor_view_key(param)
+                        if ptr is not None and ptr in seen_ptrs:
                             continue
-                        if ptr != 0:
+                        if ptr is not None:
                             seen_ptrs.add(ptr)
                         mapped = list(self.moe_name_mapper(raw_name, src_p)) if self.moe_name_mapper is not None else [(raw_name, src_p)]
                         for nm, t in mapped:

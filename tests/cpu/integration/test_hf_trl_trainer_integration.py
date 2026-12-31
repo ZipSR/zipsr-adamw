@@ -309,5 +309,7 @@ def test_s4_attach_fullft_axolotl_and_llamafactory_hooks() -> None:
     opt_lf = build_llamafactory_zipsr_optimizer(nn.Linear(8, 8), tr.args, use_triton=False)
     assert opt_lf.param_groups
     ax = ZipSRAxolotlPlugin(use_triton=False)
-    opt_ax, kw = ax.get_optimizer_cls_and_kwargs(tr.args, nn.Linear(8, 8))
+    opt_factory, kw = ax.get_optimizer_cls_and_kwargs(tr.args, nn.Linear(8, 8))
+    assert callable(opt_factory) and not isinstance(opt_factory, torch.optim.Optimizer)
+    opt_ax = opt_factory(None, **kw)
     assert opt_ax.param_groups and kw["grad_accum"] == 2

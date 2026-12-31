@@ -19,7 +19,7 @@ from ..grouping import (
     split_zipsr_param_groups,
 )
 from .muon_int8_triton import MUON_INT8_BLOCK_SIZE, decode_e8m0_to_f32, encode_f32_to_e8m0
-from .muon_ortho import batched_polar_express_3d, wrap_normuon_v_dtensor
+from .muon_ortho import batched_polar_express_3d, polar_express_2d, wrap_normuon_v_dtensor
 from .muon_state import (
     _ASM_ADJUST_LR_MODES as _ASM_ADJUST_LR_MODES, _HARD_EMBED_TOKENS as _HARD_EMBED_TOKENS, _MUON_EXCLUDED_EXTRA_PATTERNS,
     _MuonLiveStateDict as _MuonLiveStateDict, _TOP_OUTPUT_PARENTS as _TOP_OUTPUT_PARENTS, _VALID_MUON_ADJUST_LR_MODES as _VALID_MUON_ADJUST_LR_MODES,
@@ -85,29 +85,24 @@ def newton_schulz_5(
     steps: int = 5,
     eps: float = 1e-7,
     compute_dtype: torch.dtype | None = None,
+    norm_mode: str = "frobenius",
 ) -> torch.Tensor:
-    """Zero-dependency quintic Newton-Schulz orthogonalization (`G -> ~U V^T`)."""
+    """Zero-dependency quintic Newton-Schulz orthogonalization delegating to `polar_express_2d`."""
     if grad.ndim != 2:
         raise ValueError(f"newton_schulz_5 expects a 2D tensor, got shape {tuple(grad.shape)}")
-    a, b, c = 3.4445, -4.7750, 2.0315
-    orig_dtype = grad.dtype
     work_dtype = (
         compute_dtype
         if compute_dtype is not None
-        else (torch.bfloat16 if orig_dtype == torch.bfloat16 else torch.float32)
+        else (torch.bfloat16 if grad.dtype == torch.bfloat16 else torch.float32)
     )
-    x_f32 = grad.to(dtype=torch.float32)
-    transposed = x_f32.shape[0] > x_f32.shape[1]
-    if transposed:
-        x_f32 = x_f32.t()
-    x = (x_f32 / (x_f32.norm() + float(eps))).to(dtype=work_dtype)
-    for _ in range(max(1, int(steps))):
-        gram = x @ x.t()
-        poly = b * gram + c * (gram @ gram)
-        x = a * x + poly @ x
-    if transposed:
-        x = x.t()
-    return x.to(dtype=orig_dtype).contiguous()
+    return polar_express_2d(
+        grad,
+        ortho_method="ns5",
+        steps=max(1, int(steps)),
+        work_dtype=work_dtype,
+        norm_mode=norm_mode,
+        eps=eps,
+    )
 def _is_muon_excluded_name(name: str, pats: Sequence[str]) -> bool:
     if _name_matches_exempt_cautious(name, pats):
         return True

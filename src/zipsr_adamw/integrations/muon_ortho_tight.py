@@ -73,9 +73,27 @@ def pe_loop_tight_gram0(
     return x
 
 
+def validate_ortho_steps_contract(
+    ortho_method: str,
+    variant: str,
+    steps: int,
+    full_table: Mapping[str, tuple[tuple[float, float, float], ...]],
+) -> int:
+    """Fail-fast validator for `(ortho_method, variant, steps)` usable from `__init__`."""
+    if isinstance(steps, bool) or not isinstance(steps, int) or int(steps) < 1:
+        raise ValueError(f"ns_steps/ortho_steps must be a positive int, got {steps!r}")
+    n = int(steps)
+    if ortho_method == "polar_express":
+        resolve_polar_express_coeffs_strict(variant, n, full_table)
+    elif ortho_method != "ns5":
+        raise ValueError(f"Unsupported ortho_method={ortho_method!r}")
+    return n
+
+
 __all__ = [
     "POLAR_EXPRESS_COEFFS_BY_STEPS",
     "pe_loop_tight_gram0",
     "resolve_polar_express_coeffs_strict",
     "schatten4_prenorm_and_gram0",
+    "validate_ortho_steps_contract",
 ]

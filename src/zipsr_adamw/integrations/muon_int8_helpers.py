@@ -252,6 +252,24 @@ def _store_muon_int8_blocks(
     m_q.copy_(q_blk.reshape(rows, n_blk * bs)[:, :cols].to(device=m_q.device))
 
 
+def assert_fp32_ulp_close(actual: torch.Tensor, expected: torch.Tensor, *, max_ulp: int = 1) -> int:
+    """Assert two FP32 tensors match within `max_ulp` IEEE-754 ULPs; return max observed ULP diff."""
+    if actual.shape != expected.shape:
+        raise ValueError(f"Shape mismatch: {tuple(actual.shape)} vs {tuple(expected.shape)}")
+    if actual.dtype != torch.float32 or expected.dtype != torch.float32:
+        raise TypeError("assert_fp32_ulp_close requires float32 tensors.")
+    if actual.numel() == 0:
+        return 0
+    a = actual.detach().cpu().contiguous().view(torch.int32).to(torch.int64)
+    b = expected.detach().cpu().contiguous().view(torch.int32).to(torch.int64)
+    a_ord = torch.where(a < 0, -a - 0x80000000, a)
+    b_ord = torch.where(b < 0, -b - 0x80000000, b)
+    diff = int((a_ord - b_ord).abs().max().item())
+    if diff > int(max_ulp):
+        raise AssertionError(f"FP32 ULP mismatch: max_ulp_diff={diff} > allowed max_ulp={int(max_ulp)}")
+    return diff
+
+
 def _muon_int8_prepare_ref(
     g: torch.Tensor,
     m_q: torch.Tensor,
@@ -264,7 +282,11 @@ def _muon_int8_prepare_ref(
     scale_dtype: str = "fp32",
     block_size: int = MUON_INT8_BLOCK_SIZE,
 ) -> torch.Tensor:
-    """Pure-PyTorch bit-exact reference for row-wise block-128 INT8 RTN Muon momentum prepare."""
+    """Pure-PyTorch reference for row-wise block-128 INT8 RTN Muon momentum prepare.
+
+    Contract vs Triton kernel: `m_q` and `e8m0` scales are bit-exact; `fp32` `m_scale`
+    agrees within `<= 1 ULP` (division vs reciprocal-multiply rounding on GPU).
+    """
     rows, cols, n_blk = _validate_prepare_tensors(
         g, m_q, m_scale, out_bf16, scale_dtype, block_size
     )

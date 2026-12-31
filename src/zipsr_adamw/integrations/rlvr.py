@@ -30,7 +30,12 @@ from ..grouping import (
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..optim import ZipSRAdamW
 from ..runtime.builder import build_zipsr_adamw
-from .trainers import compute_chunked_ce_loss, has_unbypassable_dist_wrapper, resolve_base_and_lm_head
+from .trainers import (
+    _resolve_step_controller_flag,
+    compute_chunked_ce_loss,
+    has_unbypassable_dist_wrapper,
+    resolve_base_and_lm_head,
+)
 @dataclass
 class ZipSRTRLConfig:
     """Optimizer and chunked-loss knobs forwarded to TRL trainer subclasses."""
@@ -47,22 +52,19 @@ class ZipSRTRLConfig:
     expert_paged: bool | None = None
     page_mode: Literal["states_only", "weights_and_states"] = "states_only"
     hot_cache_experts: int = 0
+    create_step_controller: bool | None = None
     zipsr_kwargs: dict[str, Any] = field(default_factory=dict)
 def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> Any:
     if getattr(trainer, "optimizer", None) is None:
         args = getattr(trainer, "args", None)
-        lr = float(getattr(args, "learning_rate", 2e-5))
-        weight_decay = float(getattr(args, "weight_decay", 0.01))
-        beta1 = float(getattr(args, "adam_beta1", 0.9))
-        beta2 = float(getattr(args, "adam_beta2", 0.999))
-        eps = float(getattr(args, "adam_epsilon", 1e-8))
         grad_accum = int(getattr(args, "gradient_accumulation_steps", 1))
+        z_kw = dict(cfg.zipsr_kwargs)
         bundle = build_zipsr_adamw(
             trainer.model,
-            lr=lr,
-            weight_decay=weight_decay,
-            betas=(beta1, beta2),
-            eps=eps,
+            lr=float(getattr(args, "learning_rate", 2e-5)),
+            weight_decay=float(getattr(args, "weight_decay", 0.01)),
+            betas=(float(getattr(args, "adam_beta1", 0.9)), float(getattr(args, "adam_beta2", 0.999))),
+            eps=float(getattr(args, "adam_epsilon", 1e-8)),
             mode=cfg.mode,
             use_cautious=cfg.use_cautious,
             cautious_2d_only=cfg.cautious_2d_only,
@@ -71,27 +73,18 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
             preset=cfg.preset,
             state_format=cfg.state_format,
             grad_accum=grad_accum,
-            create_step_controller=False,
-            **dict(cfg.zipsr_kwargs),
+            create_step_controller=_resolve_step_controller_flag(grad_accum, z_kw.get("use_transient_fp32_grad", "auto"), cfg.create_step_controller),
+            **z_kw,
         )
+        if bundle.controller is not None:
+            trainer.zipsr_controller = bundle.controller
+            bundle.optimizer.step_controller = bundle.controller
         opt: Any = bundle.optimizer
         if cfg.cpu_offload:
-            use_paged = (
-                bool(cfg.expert_paged)
-                if cfg.expert_paged is not None
-                else bool(opt.expert_chunked_3d)
-            )
-            if use_paged:
-                opt = get_expert_pager_cls()(
-                    opt,
-                    model=trainer.model,
-                    page_mode=cfg.page_mode,
-                    hot_cache_experts=int(cfg.hot_cache_experts),
-                )
+            if (bool(cfg.expert_paged) if cfg.expert_paged is not None else bool(opt.expert_chunked_3d)):
+                opt = get_expert_pager_cls()(opt, model=trainer.model, page_mode=cfg.page_mode, hot_cache_experts=int(cfg.hot_cache_experts))
             else:
-                raise RuntimeError(
-                    "CPUOffloadZipSR has been removed; use LayerPagedZipSR instead."
-                )
+                raise RuntimeError("CPUOffloadZipSR has been removed; use LayerPagedZipSR instead.")
         trainer.optimizer = opt
     return trainer.optimizer
 def make_zipsr_sft_trainer_cls(base_cls: type[Any]) -> type[Any]:
@@ -307,7 +300,7 @@ class ZipSRVerlAdamW(ZipSRAdamW):
         else:
             staged = [get_staged_param_tags(p) for p in raw_items]
             if raw_items and all(t is not None for t in staged):
-                final_params = _build_verl_tagged_groups(raw_items, staged, exempt_ids=exempt_ids, pats=tuple(exempt_cautious_patterns), mode=mode_res, promote_embeddings=promote_embeddings, promote_norms=promote_norms, cast_2d_to_bf16=cast_2d_to_bf16, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, eff_emb_fp32=eff_emb_fp32, canon_emb_mode=canon_emb_mode)  # type: ignore[arg-type]
+                final_params = _build_verl_tagged_groups(raw_items, staged, exempt_ids=exempt_ids, pats=tuple(exempt_cautious_patterns), mode=mode_res, promote_embeddings=promote_embeddings, promote_norms=promote_norms, cast_2d_to_bf16=cast_2d_to_bf16, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, eff_emb_fp32=eff_emb_fp32, canon_emb_mode=canon_emb_mode)
             else:
                 if eff_use_cautious and require_param_names_for_cautious:
                     raise ValueError("ZipSRVerlAdamW received untagged parameters with use_cautious=True. Call tag_verl_model_for_zipsr(model) before build_optimizer, or pass use_cautious=False (Tier-0) / require_param_names_for_cautious=False.")

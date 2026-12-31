@@ -2,6 +2,7 @@
 """Zero-`.item()`, zero-graph-break exact chunked linear cross-entropy."""
 from __future__ import annotations
 import contextlib
+import math
 import sys
 import weakref
 from collections.abc import Iterator
@@ -211,9 +212,19 @@ def _compute_logit_scale(
 ) -> float:
     eff = 1.0
     if logit_scale_multiply is not None:
-        eff *= float(logit_scale_multiply)
-    if logit_scale_divide is not None and float(logit_scale_divide) != 0.0:
-        eff /= float(logit_scale_divide)
+        if isinstance(logit_scale_multiply, bool):
+            raise ValueError(f"logit_scale_multiply must be a finite positive float, got {logit_scale_multiply!r}")
+        mul = float(logit_scale_multiply)
+        if not math.isfinite(mul) or mul <= 0.0:
+            raise ValueError(f"logit_scale_multiply must be finite and > 0.0, got {logit_scale_multiply!r}")
+        eff *= mul
+    if logit_scale_divide is not None:
+        if isinstance(logit_scale_divide, bool):
+            raise ValueError(f"logit_scale_divide must be a finite positive float, got {logit_scale_divide!r}")
+        div = float(logit_scale_divide)
+        if not math.isfinite(div) or div <= 0.0:
+            raise ValueError(f"logit_scale_divide must be finite and > 0.0, got {logit_scale_divide!r}")
+        eff /= div
     return eff
 def _chunk_loss_and_terms_branchless(
     logits_f32: torch.Tensor,
@@ -268,8 +279,11 @@ def _ce_reduce_out(
     loss_sum: torch.Tensor, valid_count: torch.Tensor, n_items: torch.Tensor | None,
     reduction: str, device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduce chunk sums; all-`ignore_index` batches deterministically return `0.0`."""
     z = torch.zeros((), dtype=torch.float32, device=device)
     if reduction == "sum":
+        if n_items is not None:
+            raise ValueError("n_items cannot be combined with reduction='sum'.")
         return torch.ones((), dtype=torch.float32, device=device), torch.where(valid_count > 0.0, loss_sum, z)
     denom = torch.clamp(n_items.to(device=device, dtype=torch.float32).reshape(()), min=1.0) if n_items is not None else torch.clamp(valid_count, min=1.0)
     return denom, torch.where(valid_count > 0.0, loss_sum / denom, z)
@@ -382,6 +396,8 @@ def _chunked_module_fallback(
             anchor = anchor + p.sum().float() * 0.0
     tot_l = tot_l + anchor
     if reduction == "sum":
+        if n_items is not None:
+            raise ValueError("n_items cannot be combined with reduction='sum'.")
         return tot_l
     denom = n_items.to(device=device, dtype=torch.float32).reshape(()) if n_items is not None else tot_n
     return tot_l / torch.clamp(denom, min=1.0)
@@ -397,10 +413,10 @@ def _logps_chunk_fwd(
     vm = t_c != ignore_index
     safe_t = torch.where(vm, t_c, torch.zeros_like(t_c))
     z = F.linear(torch.where(vm.unsqueeze(-1), h_c, torch.zeros_like(h_c)), w_comp, b_comp).float()
-    if temp_f != 1.0:
-        z = z / temp_f
     if softcap_f is not None:
         z = softcap_f * torch.tanh(z / softcap_f)
+    if temp_f != 1.0:
+        z = z / temp_f
     lse = torch.logsumexp(z, dim=-1)
     logp = torch.where(vm, z.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1) - lse, torch.zeros_like(lse))
     if not compute_entropy:
@@ -417,6 +433,8 @@ def _logps_chunk_dlogits(
     if softcap_f is not None:
         tanh_c = torch.tanh(z / softcap_f)
         z = softcap_f * tanh_c
+    if temp_f != 1.0:
+        z = z / temp_f
     lse = torch.logsumexp(z, dim=-1, keepdim=True)
     p_c = torch.exp(z - lse)
     d_z = torch.zeros_like(p_c)
@@ -428,10 +446,10 @@ def _logps_chunk_dlogits(
         log_p = z - lse
         d_z.add_(-p_c * (log_p - (p_c * log_p).sum(dim=-1, keepdim=True)) * ge_c)
     d_z = torch.where(vm.unsqueeze(-1), d_z, torch.zeros_like(d_z))
-    if tanh_c is not None:
-        d_z.mul_(1.0 - tanh_c * tanh_c)
     if temp_f != 1.0:
         d_z.div_(temp_f)
+    if tanh_c is not None:
+        d_z.mul_(1.0 - tanh_c * tanh_c)
     return d_z if d_z.dtype == compute_dtype else d_z.to(dtype=compute_dtype)
 class _ChunkedLogpsEntropyFn(torch.autograd.Function):
     """Exact zero-`.item()` chunked per-token log-probs and optional Shannon entropy."""
@@ -483,8 +501,6 @@ class _ChunkedLogpsEntropyFn(torch.autograd.Function):
                 hs = hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype)
                 h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
                 z = F.linear(h_c, w_comp, b_comp).float()
-                if ctx.temperature != 1.0:
-                    z = z / ctx.temperature
                 gl_c = grad_logps[start:end].float().unsqueeze(-1) if grad_logps is not None else None
                 ge_c = grad_ent[start:end].float().unsqueeze(-1) if (ctx.compute_entropy and grad_ent is not None) else None
                 d_l = _logps_chunk_dlogits(z, safe_t, vm, gl_c, ge_c, ctx.temperature, ctx.logit_softcapping, ctx.compute_dtype)
@@ -509,10 +525,10 @@ def _chunked_logps_module_fallback(
         z = lm_head(torch.where(vm.unsqueeze(-1), h_c, torch.zeros_like(h_c))).float()
         if lm_head_bias is not None and not mod_has_bias:
             z = z + lm_head_bias.float()
-        if temp_f != 1.0:
-            z = z / temp_f
         if sc_f is not None:
             z = sc_f * torch.tanh(z / sc_f)
+        if temp_f != 1.0:
+            z = z / temp_f
         log_p = z - torch.logsumexp(z, dim=-1, keepdim=True)
         lp_c = log_p.gather(1, torch.where(vm, t_c, torch.zeros_like(t_c)).unsqueeze(1)).squeeze(1)
         lp_chunks.append(torch.where(vm, lp_c, torch.zeros_like(lp_c)))

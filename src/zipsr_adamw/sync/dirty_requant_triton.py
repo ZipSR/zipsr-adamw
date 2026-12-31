@@ -8,6 +8,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 import torch
+from ..kernels.backend import cuda_noftz_launch_kw, needs_nv_noftz_ptx
+from ..kernels.nv_noftz_math import nv_div_rn
 triton: Any
 tl: Any
 try:
@@ -114,21 +116,29 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
         FP8_IS_FNUZ: tl.constexpr = False,
         BLOCKS_PER_CTA: tl.constexpr = 8,
+        NV_NOFTZ_PTX: tl.constexpr = False,
     ):
-        row_idx = tl.program_id(0) * BLOCKS_PER_CTA + tl.arange(0, BLOCKS_PER_CTA)
+        n_dirty = tl.zeros((), dtype=tl.int64) + n_dirty
+        m_rows = tl.zeros((), dtype=tl.int64) + m_rows
+        k_s = tl.zeros((), dtype=tl.int64) + k_s
+        nrb = tl.zeros((), dtype=tl.int64) + nrb
+        ncb = tl.zeros((), dtype=tl.int64) + ncb
+        b_stride_s = tl.zeros((), dtype=tl.int64) + b_stride_s
+        kq_stride_s = tl.zeros((), dtype=tl.int64) + kq_stride_s
+        row_idx = tl.program_id(0).to(tl.int64) * BLOCKS_PER_CTA + tl.arange(0, BLOCKS_PER_CTA).to(tl.int64)
         id_mask = row_idx < n_dirty
         blk_id = tl.load(dirty_ids_ptr + row_idx, mask=id_mask, other=0).to(tl.int64)
         k_id = blk_id % k_s
         row_all = blk_id // k_s
         r_id = row_all % m_rows
         b_id = row_all // m_rows
-        offs = tl.arange(0, BLOCK_K)
+        offs = tl.arange(0, BLOCK_K).to(tl.int64)
         elem_base = blk_id[:, None] * BLOCK_K + offs[None, :]
         vals = tl.load(w_ptr + elem_base, mask=id_mask[:, None], other=0.0).to(tl.float32)
         fp8_max: tl.constexpr = 240.0 if FP8_IS_FNUZ else 448.0
         amax = tl.max(tl.abs(vals), axis=1)
         is_zero = amax == 0.0
-        raw_s = amax / fp8_max
+        raw_s = nv_div_rn(amax, fp8_max, NV_NOFTZ_PTX)
         is_sub = raw_s <= 5.877471754111438e-39
         s_norm = tl.maximum(raw_s, 1.1754943508222875e-38)
         bits = s_norm.to(tl.int32, bitcast=True)
@@ -184,23 +194,29 @@ if _TRITON_AVAILABLE:
         LAYOUT_ID: tl.constexpr,
         BLOCK_PAIRS: tl.constexpr,
         BLOCKS_PER_CTA: tl.constexpr = 16,
+        NV_NOFTZ_PTX: tl.constexpr = False,
     ):
-        row_idx = tl.program_id(0) * BLOCKS_PER_CTA + tl.arange(0, BLOCKS_PER_CTA)
+        n_dirty = tl.zeros((), dtype=tl.int64) + n_dirty
+        m_rows = tl.zeros((), dtype=tl.int64) + m_rows
+        k_s = tl.zeros((), dtype=tl.int64) + k_s
+        nrb = tl.zeros((), dtype=tl.int64) + nrb
+        ncb = tl.zeros((), dtype=tl.int64) + ncb
+        row_idx = tl.program_id(0).to(tl.int64) * BLOCKS_PER_CTA + tl.arange(0, BLOCKS_PER_CTA).to(tl.int64)
         id_mask = row_idx < n_dirty
         blk_id = tl.load(dirty_ids_ptr + row_idx, mask=id_mask, other=0).to(tl.int64)
         k_id = blk_id % k_s
         row_all = blk_id // k_s
         r_id = row_all % m_rows
         b_id = row_all // m_rows
-        p_offs = tl.arange(0, BLOCK_PAIRS)
+        p_offs = tl.arange(0, BLOCK_PAIRS).to(tl.int64)
         base_16 = blk_id[:, None] * 16 + p_offs[None, :] * 2
         lo_vals = tl.load(w_ptr + base_16, mask=id_mask[:, None], other=0.0).to(tl.float32)
         hi_vals = tl.load(w_ptr + base_16 + 1, mask=id_mask[:, None], other=0.0).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(lo_vals), axis=1), tl.max(tl.abs(hi_vals), axis=1))
-        s_blk_f32 = tl.minimum(tl.maximum((amax / 6.0) / weight_scale_2, 0.0), 448.0)
+        s_blk_f32 = tl.minimum(tl.maximum(nv_div_rn(nv_div_rn(amax, 6.0, NV_NOFTZ_PTX), weight_scale_2, NV_NOFTZ_PTX), 0.0), 448.0)
         s_blk_fp8 = s_blk_f32.to(tl.float8e4nv)
         denom = s_blk_fp8.to(tl.float32) * weight_scale_2
-        inv_denom = tl.where(denom > 0.0, 1.0 / tl.maximum(denom, 1e-30), 0.0)
+        inv_denom = tl.where(denom > 0.0, nv_div_rn(1.0, tl.maximum(denom, 1e-30), NV_NOFTZ_PTX), 0.0)
         c_lo = _quant_e2m1_codes(lo_vals * inv_denom[:, None])
         c_hi = _quant_e2m1_codes(hi_vals * inv_denom[:, None])
         packed = (c_lo | (c_hi << 4)).to(tl.uint8)
@@ -273,7 +289,9 @@ def launch_dirty_requant_mxfp8_triton(
         BLOCK_K=32,
         FP8_IS_FNUZ=cap[3],
         BLOCKS_PER_CTA=blocks_per_cta,
+        NV_NOFTZ_PTX=needs_nv_noftz_ptx(w_bf16.device),
         num_warps=1 if blocks_per_cta == 1 else (2 if blocks_per_cta == 8 else 4),
+        **cuda_noftz_launch_kw(w_bf16.device),
     )
 def launch_dirty_requant_nvfp4_triton(
     w_bf16: torch.Tensor,
@@ -321,5 +339,7 @@ def launch_dirty_requant_nvfp4_triton(
         LAYOUT_ID=layout_id,
         BLOCK_PAIRS=8,
         BLOCKS_PER_CTA=blocks_per_cta,
+        NV_NOFTZ_PTX=needs_nv_noftz_ptx(w_bf16.device),
         num_warps=nw,
+        **cuda_noftz_launch_kw(w_bf16.device),
     )
