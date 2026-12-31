@@ -13,9 +13,12 @@ import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
+
 import torch
 import torch.nn as nn
-from ..core.primitives import DELTA_MODE_SIGNED_ULP_MOD16, bf16_to_mono_u16, unwrap_local
+
+from .. import __version__
+from ..core.primitives import bf16_to_mono_u16, unwrap_local
 from .checkpoint_io import (
     _append_tensor_raw,
     _atomic_torch_save,
@@ -27,7 +30,15 @@ from .checkpoint_io import (
     _write_aligned_safetensors,
     load_state_dict_source,
 )
-from .delta_math import SparseTensorDelta, _fnv1a64_hex, apply_signed_ulp_delta_inplace, invert_sparse_delta
+from .delta_math import _fnv1a64_hex
+from .safetensors_stream import (
+    _apply_bf16_ulp_int64_inplace as _apply_bf16_ulp_int64_inplace,
+    _apply_manifest_loop,
+    _collect_target_state,
+    _restore_snapshots,
+    _snapshot_targets,
+    _validate_delta_entries,
+)
 ZDELTA_MAGIC: bytes = b"ZSRDELTA\x01\x00"
 ZIPSR_DELTA_FORMAT: str = "zipsr_delta_v1"
 _MMAP_ALIGN_BYTES: int = 16384
@@ -186,20 +197,25 @@ def _validate_zdelta_entries(entries: list[dict[str, Any]], base_sd: Mapping[str
     validated: list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]] = []
     seen: set[str] = set()
     cursor = 0
+    req = ("key", "dtype", "shape", "offset", "length", "encoding", "sha256")
     for entry in entries:
-        key = str(entry["key"])
-        if key in seen or key not in base_sd:
-            raise ValueError(f"Duplicate or missing base key {key!r} in .zdelta.")
+        if not isinstance(entry, Mapping) or any(rk not in entry for rk in req):
+            raise ValueError("Malformed .zdelta manifest entry: missing required field(s).")
+        key, sha = str(entry["key"]), entry["sha256"]
+        if key in seen or key not in base_sd or not isinstance(sha, str) or not sha:
+            raise ValueError(f"Duplicate, missing base key, or invalid sha256 for {key!r} in .zdelta.")
         seen.add(key)
-        dt, sh = _STR_TO_DTYPE.get(str(entry["dtype"])), tuple(int(d) for d in entry["shape"])
-        if dt is None or any(d < 0 for d in sh):
-            raise ValueError(f"Unsupported dtype or negative shape dim for .zdelta key {key!r}.")
-        off, ln = int(entry["offset"]), int(entry["length"])
+        raw_sh, off_r, ln_r = entry["shape"], entry["offset"], entry["length"]
+        if not isinstance(raw_sh, list) or any(not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in raw_sh):
+            raise ValueError(f"Invalid shape for .zdelta key {key!r}.")
+        if not isinstance(off_r, int) or isinstance(off_r, bool) or not isinstance(ln_r, int) or isinstance(ln_r, bool):
+            raise ValueError(f"Invalid offset/length type for .zdelta key {key!r}.")
+        dt, sh = _STR_TO_DTYPE.get(str(entry["dtype"])), tuple(int(d) for d in raw_sh)
         w0 = base_sd[key].detach().cpu().contiguous()
-        if off != cursor or ln < 0 or w0.shape != sh or w0.dtype != dt:
+        if dt is None or off_r != cursor or ln_r < 0 or w0.shape != sh or w0.dtype != dt:
             raise ValueError(f"Bounds or base mismatch for .zdelta key {key!r}.")
-        validated.append((key, dt, sh, str(entry["encoding"]), off, ln, str(entry["sha256"]), w0))
-        cursor += ln
+        validated.append((key, dt, sh, str(entry["encoding"]), int(off_r), int(ln_r), sha, w0))
+        cursor += int(ln_r)
     return validated, cursor
 def _decode_one_zdelta_entry(item: tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor], raw_planes: bytes, verify: bool) -> torch.Tensor:
     key, dt, sh, enc, off, ln, sha, w0 = item
@@ -228,7 +244,9 @@ def _fnv64_state_fingerprint(sd: Mapping[str, torch.Tensor]) -> str:
     return _fnv1a64_hex([_hash_one_tensor_fp(key, unwrap_local(sd[key])) for key in sorted(sd.keys())])
 def _extract_state_dict(src: nn.Module | Mapping[str, torch.Tensor] | str | Path) -> dict[str, torch.Tensor]:
     if isinstance(src, nn.Module):
-        return {k: unwrap_local(v).detach().cpu().contiguous() for k, v in src.named_parameters()}
+        out = {k: unwrap_local(v).detach().cpu().contiguous() for k, v in src.named_parameters(remove_duplicate=False)}
+        out.update({k: unwrap_local(v).detach().cpu().contiguous() for k, v in src.named_buffers(remove_duplicate=False)})
+        return out
     if isinstance(src, Mapping):
         return {str(k): unwrap_local(v).detach().cpu().contiguous() for k, v in src.items()}
     return {str(k): unwrap_local(v).detach().cpu().contiguous() for k, v in load_state_dict_source(src, allow_unsafe_pickle=False).items()}
@@ -260,12 +278,8 @@ def _encode_bf16_zdr2_entry(name: str, w0: torch.Tensor, w1: torch.Tensor, cfg: 
     tensors[f"{name}.__zdr2_dense"] = du_i16.reshape(w0.shape).contiguous()
     return {"encoding": "zdr2_dense", "orig_dtype": "bf16", "shape": [int(d) for d in w0.shape], "nnz": int(nz.numel()), "max_abs_ulp": max_ulp}
 def _encode_one_zdr2_param(
-    name: str,
-    w0: torch.Tensor,
-    w1: torch.Tensor,
-    cfg: tuple[str, int, int, float | None, float],
-    include_non_bf16: bool,
-    tensors: dict[str, torch.Tensor],
+    name: str, w0: torch.Tensor, w1: torch.Tensor, cfg: tuple[str, int, int, float | None, float],
+    include_non_bf16: bool, tensors: dict[str, torch.Tensor],
 ) -> dict[str, Any] | None:
     if w0.shape != w1.shape or w0.dtype != w1.dtype:
         raise ValueError(f"Shape/dtype mismatch for {name!r}: {w0.shape}/{w0.dtype} vs {w1.shape}/{w1.dtype}")
@@ -279,20 +293,13 @@ def _encode_one_zdr2_param(
         if nnz == 0:
             return None
         tensors[f"{name}.__fp32_mod32"] = d_i32
-        return {"encoding": "fp32_mod32", "orig_dtype": "fp32", "shape": [int(d) for d in w0.shape], "nnz": nnz, "max_abs_ulp": 0}
+        return {"encoding": "fp32_mod32", "orig_dtype": "fp32", "shape": list(w0.shape), "nnz": nnz, "max_abs_ulp": 0}
     diff = (w1.to(torch.float32) - w0.to(torch.float32)).contiguous()
     nnz = int(torch.count_nonzero(diff).item())
     if nnz == 0:
         return None
     tensors[f"{name}.__fp32_diff"] = diff
-    return {
-        "encoding": "fp32_diff",
-        "orig_dtype": _DTYPE_TO_STR.get(w0.dtype, str(w0.dtype)),
-        "shape": [int(d) for d in w0.shape],
-        "nnz": nnz,
-        "max_abs_ulp": 0,
-    }
-# Streaming pure-stdlib safetensors helpers keep large-model exports O(1 tensor) in host RAM.
+    return {"encoding": "fp32_diff", "orig_dtype": _DTYPE_TO_STR.get(w0.dtype, str(w0.dtype)), "shape": list(w0.shape), "nnz": nnz, "max_abs_ulp": 0}
 _StreamAcc = tuple[list[str], list[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]
 def _build_zdr2_meta_and_save(
     base_sd: Mapping[str, torch.Tensor], ft_sd: Mapping[str, torch.Tensor], tensors: dict[str, torch.Tensor],
@@ -302,32 +309,16 @@ def _build_zdr2_meta_and_save(
     if not tensors:
         tensors["__zipsr_empty__"] = torch.zeros(1, dtype=torch.int8)
     return _zdr2_export_report(mode, out_p, _write_aligned_safetensors(tensors, meta, out_p), len(manifest), meta)
-def _zdr2_export_report(
-    mode: str,
-    out_p: Path,
-    nbytes: int,
-    n_tensors: int,
-    meta: dict[str, str],
-) -> dict[str, Any]:
-    """Assemble the canonical export summary mapping."""
+def _zdr2_export_report(mode: str, out_p: Path, nbytes: int, n_tensors: int, meta: dict[str, str]) -> dict[str, Any]:
     return {
-        "format": ZIPSR_DELTA_FORMAT,
-        "mode": mode,
-        "out_path": str(out_p),
-        "bytes": nbytes,
-        "n_tensors": n_tensors,
-        "base_fingerprint_fnv64": meta["base_fingerprint_fnv64"],
+        "format": ZIPSR_DELTA_FORMAT, "mode": mode, "out_path": str(out_p), "bytes": nbytes,
+        "n_tensors": n_tensors, "base_fingerprint_fnv64": meta["base_fingerprint_fnv64"],
         "ft_fingerprint_fnv64": meta["ft_fingerprint_fnv64"],
     }
 def _stream_export_safetensors(
-    base_p: Path,
-    ft_p: Path,
-    out_p: Path,
-    cfg: tuple[str, int, int, float | None, float],
-    inc_non_bf16: bool,
-    metadata: Mapping[str, str] | None,
+    base_p: Path, ft_p: Path, out_p: Path, cfg: tuple[str, int, int, float | None, float],
+    inc_non_bf16: bool, metadata: Mapping[str, str] | None,
 ) -> dict[str, Any]:
-    """Stream-encode a `.safetensors` pair one tensor at a time directly to disk."""
     _reject_symlink(base_p, "base")
     _reject_symlink(ft_p, "ft")
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -340,35 +331,23 @@ def _stream_export_safetensors(
         if os.path.exists(p_tmp):
             os.unlink(p_tmp)
 def _make_zdr2_meta(
-    manifest: dict[str, dict[str, Any]],
-    mode: str,
-    min_ulp: int,
-    base_fp: str,
-    ft_fp: str,
-    metadata: Mapping[str, str] | None,
+    manifest: dict[str, dict[str, Any]], mode: str, min_ulp: int, base_fp: str, ft_fp: str,
+    metadata: Mapping[str, str] | None, *, include_buffers: bool = True,
 ) -> dict[str, str]:
-    """Build the `zipsr_delta_v1` safetensors metadata header dictionary."""
     meta = {
-        "format": ZIPSR_DELTA_FORMAT,
-        "zipsr_version": "0.2.9p1",
-        "mode": mode,
+        "format": ZIPSR_DELTA_FORMAT, "zipsr_version": __version__, "mode": mode,
         "reversible": "true" if (mode == "zdr2_exact" and min_ulp <= 1) else "false",
-        "base_fingerprint_fnv64": base_fp,
-        "ft_fingerprint_fnv64": ft_fp,
+        "include_buffers": "true" if include_buffers else "false",
+        "base_fingerprint_fnv64": base_fp, "ft_fingerprint_fnv64": ft_fp,
         "tensor_manifest_json": json.dumps(manifest, sort_keys=True),
     }
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
     return meta
 def _stream_encode_all(
-    safe_open: Any,
-    base_p: Path,
-    ft_p: Path,
-    fd: int,
-    cfg: tuple[str, int, int, float | None, float],
-    inc_nb: bool,
+    safe_open: Any, base_p: Path, ft_p: Path, fd: int,
+    cfg: tuple[str, int, int, float | None, float], inc_nb: bool,
 ) -> _StreamAcc:
-    """Iterate sorted keys across base and fine-tuned safetensors files."""
     acc: _StreamAcc = ([], [], {}, {})
     off = 0
     with (
@@ -385,17 +364,9 @@ def _stream_encode_all(
             _append_tensor_raw(pf, "__zipsr_empty__", torch.zeros(1, dtype=torch.int8), acc[2], off)
     return acc
 def _stream_one_key(
-    fb: Any,
-    ff: Any,
-    pf: io.BufferedWriter,
-    k: str,
-    present: tuple[bool, bool],
-    cfg: tuple[str, int, int, float | None, float],
-    inc_nb: bool,
-    acc: _StreamAcc,
-    off: int,
+    fb: Any, ff: Any, pf: io.BufferedWriter, k: str, present: tuple[bool, bool],
+    cfg: tuple[str, int, int, float | None, float], inc_nb: bool, acc: _StreamAcc, off: int,
 ) -> int:
-    """Hash and encode a single tensor key directly into the temp payload stream."""
     w0 = fb.get_tensor(k) if present[0] else None
     w1 = ff.get_tensor(k) if present[1] else None
     if w0 is not None:
@@ -455,60 +426,13 @@ def _load_zipsr_delta_meta(delta_path: str | Path) -> tuple[dict[str, str], dict
             raise ValueError(f"Invalid delta format={meta.get('format')!r}; expected {ZIPSR_DELTA_FORMAT!r}.")
         for k in fh.keys():
             tensors[k] = fh.get_tensor(k)
-    manifest = json.loads(meta.get("tensor_manifest_json", "{}"))
+    try:
+        manifest = json.loads(meta.get("tensor_manifest_json", "{}"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed tensor_manifest_json: {exc}") from exc
+    if not isinstance(manifest, dict) or not all(isinstance(v, dict) and isinstance(v.get("encoding"), str) for v in manifest.values()):
+        raise ValueError("Invalid tensor_manifest_json structure in zipsr_delta_v1 header.")
     return meta, manifest, tensors
-def _slerp_rows_local_f32(w0_f32: torch.Tensor, wft_f32: torch.Tensor, alpha: float) -> torch.Tensor:
-    r0 = w0_f32.reshape(1 if w0_f32.ndim <= 1 else int(w0_f32.shape[0]), -1)
-    r1 = wft_f32.reshape(1 if wft_f32.ndim <= 1 else int(wft_f32.shape[0]), -1)
-    n0, n1 = torch.linalg.norm(r0, dim=1, keepdim=True), torch.linalg.norm(r1, dim=1, keepdim=True)
-    u0, u1 = r0 / torch.clamp(n0, min=1e-8), r1 / torch.clamp(n1, min=1e-8)
-    cos_t = torch.clamp((u0 * u1).sum(dim=1, keepdim=True), -1.0, 1.0)
-    theta = torch.acos(torch.clamp(cos_t, -1.0 + 1e-7, 1.0 - 1e-7))
-    sin_t = torch.clamp(torch.sin(theta), min=1e-8)
-    sl = ((torch.sin((1.0 - alpha) * theta) / sin_t) * u0 + (torch.sin(alpha * theta) / sin_t) * u1) * ((1.0 - alpha) * n0 + alpha * n1)
-    return torch.where((cos_t.abs() > 0.9995) | (n0 <= 1e-8) | (n1 <= 1e-8), (1.0 - alpha) * r0 + alpha * r1, sl).reshape(w0_f32.shape)
-def _apply_one_zdr2_tensor(target: torch.Tensor, name: str, entry: dict[str, Any], dt: dict[str, torch.Tensor], *, sign: int, alpha: float, wise_ft_mode: str) -> None:
-    enc = entry["encoding"]
-    if enc == "zero":
-        return
-    p_loc = unwrap_local(target)
-    if enc == "fp32_mod32":
-        d_i64 = dt[f"{name}.__fp32_mod32"].to(device=p_loc.device, dtype=torch.int64)
-        w_ft = ((p_loc.view(torch.int32).to(torch.int64) + int(sign) * d_i64) & 0xFFFFFFFF).to(torch.int32).view(torch.float32)
-        p_loc.copy_(w_ft if float(alpha) == 1.0 else (1.0 - float(alpha)) * p_loc + float(alpha) * w_ft)
-        return
-    if enc == "fp32_diff":
-        diff = dt[f"{name}.__fp32_diff"].to(device=p_loc.device, dtype=torch.float32)
-        p_loc.copy_((p_loc.to(torch.float32) + float(sign) * float(alpha) * diff).to(dtype=p_loc.dtype))
-        return
-    if p_loc.dtype != torch.bfloat16:
-        raise ValueError(f"BF16 ZDR2 delta for {name!r} requires bfloat16 target, got {p_loc.dtype}.")
-    if enc == "zdr2_sparse":
-        idx = dt[f"{name}.__zdr2_idx"].to(device=p_loc.device, dtype=torch.int32)
-        ulp_u16 = dt[f"{name}.__zdr2_ulp"].to(device=p_loc.device).view(torch.uint16)
-        patch = SparseTensorDelta(name, idx, ulp_u16, DELTA_MODE_SIGNED_ULP_MOD16)
-        if sign < 0:
-            patch = invert_sparse_delta(patch)
-        if float(alpha) == 1.0:
-            apply_signed_ulp_delta_inplace(p_loc, patch)
-            return
-        w_ft = p_loc.detach().clone()
-        apply_signed_ulp_delta_inplace(w_ft, patch)
-    else:
-        du_u16 = dt[f"{name}.__zdr2_dense"].to(device=p_loc.device).view(torch.uint16)
-        if sign < 0:
-            du_u16 = ((-du_u16.to(torch.int32)) & 0xFFFF).to(torch.uint16)
-        idx = torch.arange(p_loc.numel(), device=p_loc.device, dtype=torch.int32)
-        patch = SparseTensorDelta(name, idx, du_u16.reshape(-1), DELTA_MODE_SIGNED_ULP_MOD16)
-        if float(alpha) == 1.0:
-            apply_signed_ulp_delta_inplace(p_loc, patch)
-            return
-        w_ft = p_loc.detach().clone()
-        apply_signed_ulp_delta_inplace(w_ft, patch)
-    if wise_ft_mode == "slerp":
-        p_loc.copy_(_slerp_rows_local_f32(p_loc.to(torch.float32), w_ft.to(torch.float32), float(alpha)).to(dtype=torch.bfloat16))
-    else:
-        p_loc.copy_(((1.0 - float(alpha)) * p_loc.to(torch.float32) + float(alpha) * w_ft.to(torch.float32)).to(dtype=torch.bfloat16))
 @torch.no_grad()
 def apply_zipsr_delta(
     model_or_state: nn.Module | dict[str, torch.Tensor], delta_path: str | Path, *,
@@ -519,14 +443,18 @@ def apply_zipsr_delta(
     if wise_ft_mode not in ("linear", "slerp"):
         raise ValueError(f"Unsupported wise_ft_mode={wise_ft_mode!r}; expected 'linear' or 'slerp'.")
     meta, manifest, dt = _load_zipsr_delta_meta(delta_path)
-    tgt = dict(model_or_state.named_parameters()) if isinstance(model_or_state, nn.Module) else model_or_state
+    _validate_delta_entries(manifest, dt)
+    tgt = _collect_target_state(model_or_state, meta.get("include_buffers", "false") == "true")
     if not inplace:
         tgt = {k: v.detach().clone() for k, v in tgt.items()}
     if verify_base_hash and _fnv64_state_fingerprint(tgt) != meta.get("base_fingerprint_fnv64", ""):
         raise ValueError(f"Base fingerprint mismatch vs delta={meta.get('base_fingerprint_fnv64', '')}.")
-    for name, entry in manifest.items():
-        if name in tgt:
-            _apply_one_zdr2_tensor(tgt[name], name, entry, dt, sign=1, alpha=float(alpha), wise_ft_mode=wise_ft_mode)
+    snaps = _snapshot_targets(tgt, (manifest,)) if inplace else []
+    try:
+        _apply_manifest_loop(tgt, manifest, dt, sign=1, alpha=float(alpha), wise_ft_mode=wise_ft_mode)
+    except Exception:
+        _restore_snapshots(snaps)
+        raise
     out: dict[str, Any] = {"format": ZIPSR_DELTA_FORMAT, "n_applied": sum(n in tgt for n in manifest), "alpha": float(alpha), "wise_ft_mode": wise_ft_mode}
     return {**out, "state": tgt} if not inplace else out
 @torch.no_grad()
@@ -542,28 +470,31 @@ def swap_zipsr_delta(
     nxt = _load_zipsr_delta_meta(next_delta_path) if next_delta_path is not None else None
     if act is not None and nxt is not None and act[0].get("base_fingerprint_fnv64") != nxt[0].get("base_fingerprint_fnv64"):
         raise ValueError(f"Delta base fingerprint mismatch: active={act[0].get('base_fingerprint_fnv64')} vs next={nxt[0].get('base_fingerprint_fnv64')}.")
-    params = dict(model.named_parameters())
-    n_rev = n_app = 0
     if act is not None:
         if act[0].get("reversible") != "true":
             raise ValueError("Cannot swap out a non-reversible sparse-block delta.")
-        for name, entry in act[1].items():
-            if name in params:
-                _apply_one_zdr2_tensor(params[name], name, entry, act[2], sign=-1, alpha=1.0, wise_ft_mode="linear")
-                n_rev += 1
-    if verify_base_hash and (act is not None or nxt is not None):
-        exp_fp = (nxt[0] if nxt is not None else act[0]).get("base_fingerprint_fnv64", "")  # type: ignore[index]
-        live_fp = _fnv64_state_fingerprint(params)
-        if live_fp != exp_fp:
-            raise ValueError(f"Base fingerprint mismatch after revert: live={live_fp} vs expected={exp_fp}.")
+        _validate_delta_entries(act[1], act[2])
     if nxt is not None:
-        for name, entry in nxt[1].items():
-            if name in params:
-                _apply_one_zdr2_tensor(params[name], name, entry, nxt[2], sign=1, alpha=1.0, wise_ft_mode="linear")
-                n_app += 1
+        _validate_delta_entries(nxt[1], nxt[2])
+    inc_buf = any(d is not None and d[0].get("include_buffers", "false") == "true" for d in (act, nxt))
+    params = _collect_target_state(model, inc_buf)
+    snaps = _snapshot_targets(params, [d[1] for d in (act, nxt) if d is not None])
+    try:
+        n_rev = _apply_manifest_loop(params, act[1], act[2], sign=-1, alpha=1.0, wise_ft_mode="linear") if act is not None else 0
+        if verify_base_hash and (act is not None or nxt is not None):
+            exp_fp = (nxt[0] if nxt is not None else act[0]).get("base_fingerprint_fnv64", "")  # type: ignore[index]
+            live_fp = _fnv64_state_fingerprint(params)
+            if live_fp != exp_fp:
+                raise ValueError(f"Base fingerprint mismatch after revert: live={live_fp} vs expected={exp_fp}.")
+        n_app = _apply_manifest_loop(params, nxt[1], nxt[2], sign=1, alpha=1.0, wise_ft_mode="linear") if nxt is not None else 0
+    except Exception:
+        _restore_snapshots(snaps)
+        raise
     return {"format": ZIPSR_DELTA_FORMAT, "n_reverted": n_rev, "n_applied": n_app}
 def export_delta(base_source: Mapping[str, torch.Tensor] | str | Path, ft_source: Mapping[str, torch.Tensor] | str | Path, out_path: str | Path, *, fmt: str = "zdr2-safetensors", compression: str = "auto", allow_unsafe_pickle: bool = False, **_legacy_kwargs: Any) -> dict[str, Any]:
     """Export `zdr2-safetensors` (default) or lossless `ulp-diff` `.zdelta`."""
+    if _legacy_kwargs:
+        raise ValueError(f"Unsupported export_delta kwargs: {sorted(_legacy_kwargs)}")
     norm_fmt = str(fmt).strip().lower()
     if norm_fmt == "zdr2-safetensors":
         return export_zipsr_delta(base_source, ft_source, out_path)

@@ -39,9 +39,7 @@ def _broadcast_param_inplace(p: torch.Tensor, *, src_rank: int, group: Any) -> N
     grp_ranks = dist.get_process_group_ranks(group) if group is not None else None
     global_src = int(src_rank)
     if grp_ranks and global_src not in grp_ranks:
-        if not (0 <= global_src < len(grp_ranks)):
-            raise ValueError(f"src_rank={src_rank} out of bounds for group ranks {grp_ranks}")
-        global_src = int(grp_ranks[global_src])
+        raise ValueError(f"src_rank={src_rank} is not a member of group ranks {grp_ranks}")
     loc = unwrap_local(p)
     if isinstance(loc, ZipSRState4Bit):
         dist.broadcast(loc.codes, src=global_src, group=group)

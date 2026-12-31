@@ -36,9 +36,43 @@ _DTYPE_MAP: dict[str, torch.dtype] = {
 _PT_TENSORS_KEY = "__zipsr_tensors__"
 _PT_METADATA_KEY = "__zipsr_metadata__"
 _DEFAULT_EXCLUDED_PEFT_LEAVES: frozenset[str] = frozenset({"embed_tokens", "lm_head"})
-def _reject_symlink(path: Path, role: str) -> None:
+def _read_umask() -> int:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    cur = os.umask(0o077)
+    os.umask(cur)
+    return cur
+def _apply_umask_mode(fd: int, mode: int = 0o666) -> None:
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, mode & ~_read_umask())
+def _fsync_dir(parent_dir: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    dfd = os.open(str(parent_dir), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+def _reject_symlink(path: Path, role: str, *, base_dir: Path | None = None) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink {role} path: {path}")
+    stop = base_dir.resolve() if base_dir is not None else None
+    if not path.is_absolute():
+        cur = Path(".")
+        for part in path.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Refusing symlink {role} parent path: {cur}")
+        return
+    for parent in path.parents:
+        if parent == Path(path.anchor) or (stop is not None and parent == stop):
+            break
+        if parent.is_symlink():
+            raise ValueError(f"Refusing symlink {role} parent path: {parent}")
 def _validate_safe_path(path: Path, role: str, *, base_dir: Path | None = None) -> Path:
     """Validate path against traversal (`..`), symlink escapes, and CVE-2026-65920."""
     if ".." in path.parts:
@@ -74,8 +108,10 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
+            _apply_umask_mode(fh.fileno())
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
@@ -88,8 +124,10 @@ def _atomic_torch_save(obj: Any, path: Path) -> None:
         with os.fdopen(fd, "wb") as fh:
             torch.save(obj, fh)
             fh.flush()
+            _apply_umask_mode(fh.fileno())
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
@@ -143,8 +181,10 @@ def _save_safetensors_file(
     try:
         st_save_file(clean, tmp_name, metadata=dict(metadata or {"format": "pt"}))
         with open(tmp_name, "rb") as fh:
+            _apply_umask_mode(fh.fileno())
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
@@ -459,8 +499,10 @@ def _finalize_aligned_safetensors(
             while chunk := src.read(8 * 1024 * 1024):
                 dst.write(chunk)
             dst.flush()
+            _apply_umask_mode(dst.fileno())
             os.fsync(dst.fileno())
         os.replace(tmp_name, out_p)
+        _fsync_dir(out_p.parent)
         return out_p.stat().st_size
     except BaseException:
         if os.path.exists(tmp_name):

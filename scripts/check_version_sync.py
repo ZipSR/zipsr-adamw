@@ -51,6 +51,19 @@ def _check_skill_bundle_parity() -> list[str]:
     return diffs
 
 
+def _check_delta_artifact_dynamic_version() -> list[str]:
+    da = ROOT / "src" / "zipsr_adamw" / "sync" / "delta_artifact.py"
+    if not da.is_file():
+        return ["missing:src/zipsr_adamw/sync/delta_artifact.py"]
+    txt = da.read_text(encoding="utf-8")
+    issues: list[str] = []
+    if "0.2.9p1" in txt:
+        issues.append("stale_version_literal:delta_artifact.py:0.2.9p1")
+    if "__version__" not in txt:
+        issues.append("missing_dynamic_version:delta_artifact.py:__version__")
+    return issues
+
+
 def main() -> int:
     versions: dict[str, str] = {}
     missing: list[str] = []
@@ -66,11 +79,12 @@ def main() -> int:
         else:
             versions[key] = m.group(1)
     skill_diffs = _check_skill_bundle_parity()
-    if missing or skill_diffs:
-        print(json.dumps({"ok": False, "missing": missing, "skill_diffs": skill_diffs}))
+    delta_issues = _check_delta_artifact_dynamic_version()
+    if missing or skill_diffs or delta_issues:
+        print(json.dumps({"ok": False, "missing": missing, "skill_diffs": skill_diffs, "delta_issues": delta_issues}))
         return 1
     ok = len(set(versions.values())) == 1
-    print(json.dumps({"ok": ok, "versions": versions, "skill_bundle_parity": "ok"}))
+    print(json.dumps({"ok": ok, "versions": versions, "skill_bundle_parity": "ok", "delta_version_dynamic": "ok"}))
     return 0 if ok else 1
 
 
