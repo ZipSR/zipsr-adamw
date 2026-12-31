@@ -242,7 +242,7 @@ def probe_xpu_triton_runtime(*, timeout_s: float = 2.0) -> dict[str, Any]:
         except Exception:
             ocloc_ver, ocloc_ok = None, False
     py_h_ok = bool(py_h and os.path.isfile(py_h))
-    missing = [k for k, ok in (("Python.h", py_h_ok), ("c_compiler", bool(cc)), ("ocloc_25.18", ocloc_ok)) if not ok]
+    missing = [*([] if py_h_ok else ["Python.h"]), *([] if cc else ["c_compiler"]), *([] if ocloc_ok else ["ocloc_25.18"])]
     return {"python_h_ok": py_h_ok, "python_h_path": py_h or None, "c_compiler": cc, "c_compiler_ok": bool(cc), "ocloc_path": ocloc, "ocloc_version": ocloc_ver, "ocloc_ok": ocloc_ok, "missing": missing, "ready": not missing}
 def handle_xpu_triton_fallback(exc: BaseException, *, strict_xpu_triton: bool | None = None, probe_fn: Any = None) -> dict[str, Any]:
     """Warn once (or fail fast under `ZIPSR_XPU_TRITON_STRICT=1`) before XPU eager fallback."""
