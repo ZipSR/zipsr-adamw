@@ -78,6 +78,16 @@ def validate_expert_slot_sync_header(
         dirty_masks[layer_nm] = norm_hex
         digest_items.append(f"{layer_nm}:{int(g.num_experts)}:{ver}:{norm_hex}:{g.backing_store_kind}")
     digest_items.sort()
+    if expected_versions is not None:
+        from .delta_math import AnchorFullSyncRequired
+
+        for layer_nm, exp_v in expected_versions.items():
+            if layer_nm not in slot_versions:
+                raise AnchorFullSyncRequired(
+                    f"missing_expert_slot_guard:{layer_nm}",
+                    worker_ver=-1,
+                    target_ver=int(exp_v),
+                )
     return {
         "count": len(slot_versions),
         "slot_versions": slot_versions,

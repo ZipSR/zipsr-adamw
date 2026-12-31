@@ -12,13 +12,14 @@ from .dirty_requant_layouts import (  # fmt: skip
     FP4_E2M1_MAX, FP8_E4M3FN_MAX, HYSTERESIS_MAX, HYSTERESIS_MIN,
     MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE, NVFP4_MAX, SUPPORTED_LAYOUT_KINDS,
     DirtyBlockMaskResult, DirtyRequantTelemetry, LayerRequantSpec, NVFP4HysteresisState,
-    ProbeVerificationResult, QuantLayoutKind, RequantFormat, check_layout_supported,
-    decode_block_ids, derive_dirty_block_ids, get_tma_aligned_size,
-    init_nvfp4_hysteresis_state, materialize_dirty_block_mask, pack_4xe8m0_to_u32_mn_major,
-    patch_deepgemm_ue8m0_bytes_, quantize_mxfp8_block32_ref, quantize_mxfp8_full_ref,
-    quantize_nvfp4_block16_ref, quantize_nvfp4_full_ref, require_fp8_e4m3fn,
-    run_layout_index_probe, swizzle_128x4_5d_tensor, swizzle_128x4_flat_index,
-    swizzle_128x4_flat_indices, unswizzle_128x4_flat_index, validate_logical_shape,
+    ProbeVerificationResult, QuantLayoutKind, RequantFormat, assert_finite_blocks,
+    check_layout_supported, copy_1byte_scale_bits_, decode_block_ids, derive_dirty_block_ids,
+    get_tma_aligned_size, init_nvfp4_hysteresis_state, materialize_dirty_block_mask,
+    pack_4xe8m0_to_u32_mn_major, patch_deepgemm_ue8m0_bytes_, quantize_mxfp8_block32_ref,
+    quantize_mxfp8_full_ref, quantize_nvfp4_block16_ref, quantize_nvfp4_full_ref,
+    require_fp8_e4m3fn, run_layout_index_probe, swizzle_128x4_5d_tensor,
+    swizzle_128x4_flat_index, swizzle_128x4_flat_indices, unswizzle_128x4_flat_index,
+    validate_logical_shape,
 )
 from .dirty_requant_triton import (  # fmt: skip
     LAYOUT_DEEPGEMM_MN_U32, LAYOUT_FLASHINFER_5D, LAYOUT_ROW_MAJOR,
@@ -54,25 +55,16 @@ def _acquire_slice_guard(
     expected_from_ver: int | None = None,
     target_to_ver: int | None = None,
     expected_physical_slot_id: int | None = None,
+    sync_device: torch.device | None = None,
 ) -> Any:
     if slice_guard_table is None:
         return nullcontext()
-    if (
-        slice_key is None
-        or expected_epoch is None
-        or expected_from_ver is None
-        or target_to_ver is None
-        or expected_physical_slot_id is None
-    ):
+    if slice_key is None or expected_epoch is None or expected_from_ver is None or target_to_ver is None or expected_physical_slot_id is None:
         raise AnchorFullSyncRequired("slice_guard_incomplete_args")
-    return slice_guard_table.locked_slice_apply(
-        slice_key,
-        epoch_token=int(expected_epoch),
-        physical_slot_id=int(expected_physical_slot_id),
-        data_ptr=int(data_ptr),
-        from_ver=int(expected_from_ver),
-        to_ver=int(target_to_ver),
-    )
+    kw: dict[str, Any] = {"epoch_token": int(expected_epoch), "physical_slot_id": int(expected_physical_slot_id), "data_ptr": int(data_ptr), "from_ver": int(expected_from_ver), "to_ver": int(target_to_ver)}
+    if sync_device is not None:
+        kw["sync_device"] = sync_device
+    return slice_guard_table.locked_slice_apply(slice_key, **kw)
 def _validate_scale_buffer(
     target_s: torch.Tensor,
     layout_kind: QuantLayoutKind,
@@ -91,8 +83,9 @@ def _validate_scale_buffer(
                 f"deepgemm_mn_major_u32 scale shape/stride mismatch: {tuple(v3.shape)}"
             )
         return
-    if not target_s.is_contiguous() or target_s.element_size() != 1:
-        raise ValueError(f"{layout_kind} scale buffer must be contiguous 1-byte dtype")
+    allowed_1b = {dt for dt in (torch.uint8, getattr(torch, "float8_e8m0fnu", None), getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)) if dt is not None}
+    if not target_s.is_contiguous() or target_s.element_size() != 1 or target_s.dtype not in allowed_1b:
+        raise ValueError(f"{layout_kind} scale buffer must be contiguous uint8/fp8/e8m0 1-byte dtype, got {target_s.dtype}")
     if layout_kind == "row_major":
         exp = b * m * k_s
         if target_s.numel() != exp:
@@ -141,14 +134,14 @@ def _patch_mxfp8_scales_(
     if layout_kind == "deepgemm_mn_major_u32":
         return _patch_deepgemm_mxfp8_scales_(target_scale_buf, coords, new_exp)
     if layout_kind == "row_major":
-        s3 = target_scale_buf.view(*dims)
+        s3 = target_scale_buf.view(torch.uint8).view(*dims)
         unch = s3[coords] == new_exp
         chg = ~unch
         if bool(chg.any().item()):
             s3[coords[0][chg], coords[1][chg], coords[2][chg]] = new_exp[chg]
         return int(unch.sum().item()), int(chg.sum().item())
     flat_phys = swizzle_128x4_flat_indices(coords[0], coords[1], coords[2], dims[1], dims[2])
-    s_flat = target_scale_buf.view(-1)
+    s_flat = target_scale_buf.view(torch.uint8).view(-1)
     unch = s_flat[flat_phys] == new_exp
     chg = ~unch
     if bool(chg.any().item()):
@@ -251,11 +244,9 @@ def dirty_requant_mxfp8_inplace_(
     ):
         raise ValueError("canonical_scale_u8 shape/dtype/device/contiguity mismatch")
     dm = derive_dirty_block_ids(changed_flat_indices, tuple(w_bf16_new.shape), MXFP8_BLOCK_SIZE)
-    guard_ctx = _acquire_slice_guard(
-        slice_guard_table, slice_key, expected_epoch, int(target_q_fp8.data_ptr()),
-        expected_from_ver=expected_from_ver, target_to_ver=target_to_ver,
-        expected_physical_slot_id=expected_physical_slot_id,
-    )
+    if dm.n_dirty_blocks > 0:
+        assert_finite_blocks(w_bf16_new.view(*dims, MXFP8_BLOCK_SIZE)[decode_block_ids(dm.dirty_block_ids, dims[1], dims[2])], "w_dirty")
+    guard_ctx = _acquire_slice_guard(slice_guard_table, slice_key, expected_epoch, int(target_q_fp8.data_ptr()), expected_from_ver=expected_from_ver, target_to_ver=target_to_ver, expected_physical_slot_id=expected_physical_slot_id, sync_device=target_q_fp8.device)
     with guard_ctx:
         if dm.n_dirty_blocks == 0:
             return _empty_telemetry("mxfp8", layout_kind, dm.n_total_blocks)
@@ -289,7 +280,12 @@ def _refresh_nvfp4_alphas_(
         return
     alpha_val = float(input_scale_2) * float(new_s2)
     if target_alpha is not None:
-        target_alpha.data.fill_(alpha_val)
+        if expert_idx is not None:
+            if target_alpha.ndim == 0:
+                raise ValueError("target_alpha must have ndim >= 1 when expert_idx is specified")
+            target_alpha.data[expert_idx].fill_(alpha_val)
+        else:
+            target_alpha.data.fill_(alpha_val)
     g1_a, g1_up_a, g2_a = moe_alphas
     if expert_idx is not None:
         if g1_a is not None:
@@ -313,6 +309,7 @@ def _apply_nvfp4_full_rescale_(
     expert_idx: int | None,
     up_weight_scale_2: float | None,
 ) -> int:
+    assert_finite_blocks(w_bf16_new, "w_bf16_new")
     full_amax = float(w_bf16_new.to(torch.float32).abs().amax().item())
     hyst_state.amax_ref = full_amax
     if full_amax > 0.0:
@@ -325,18 +322,8 @@ def _apply_nvfp4_full_rescale_(
     hyst_state.full_fallback_count += 1
     q_full, s_full = quantize_nvfp4_full_ref(w_bf16_new, hyst_state.weight_scale_2)
     target_q_u8.copy_(q_full)
-    target_scale_swizzled.copy_(
-        swizzle_128x4_5d_tensor(s_full) if layout_kind == "flashinfer_128x4_5d" else s_full
-    )
-    _refresh_nvfp4_alphas_(
-        hyst_state.weight_scale_2,
-        input_scale_2,
-        target_weight_scale_2,
-        target_alpha,
-        moe_alphas,
-        expert_idx,
-        up_weight_scale_2,
-    )
+    copy_1byte_scale_bits_(target_scale_swizzled, swizzle_128x4_5d_tensor(s_full) if layout_kind == "flashinfer_128x4_5d" else s_full)
+    _refresh_nvfp4_alphas_(hyst_state.weight_scale_2, input_scale_2, target_weight_scale_2, target_alpha, moe_alphas, expert_idx, up_weight_scale_2)
     return int(q_full.numel() + target_scale_swizzled.numel())
 def _patch_nvfp4_scales_(
     layout_kind: QuantLayoutKind,
@@ -514,16 +501,10 @@ def dirty_requant_nvfp4_inplace_(
         raise ValueError("w_bf16_new and target_q_u8 must be contiguous and on the same device")
     _validate_scale_buffer(target_scale_swizzled, layout_kind, dims, target_q_u8.device)
     dm = derive_dirty_block_ids(changed_flat_indices, tuple(w_bf16_new.shape), NVFP4_BLOCK_SIZE)
-    opts = {
-        "ws2": target_weight_scale_2, "alpha": target_alpha, "in_s2": input_scale_2,
-        "moe_alphas": moe_alphas, "expert_idx": expert_idx, "up_s2": up_weight_scale_2,
-        "use_triton": use_triton,
-    }
-    guard_ctx = _acquire_slice_guard(
-        slice_guard_table, slice_key, expected_epoch, int(target_q_u8.data_ptr()),
-        expected_from_ver=expected_from_ver, target_to_ver=target_to_ver,
-        expected_physical_slot_id=expected_physical_slot_id,
-    )
+    if dm.n_dirty_blocks > 0:
+        assert_finite_blocks(w_bf16_new.view(*dims, NVFP4_BLOCK_SIZE)[decode_block_ids(dm.dirty_block_ids, dims[1], dims[2])], "w_dirty")
+    opts = {"ws2": target_weight_scale_2, "alpha": target_alpha, "in_s2": input_scale_2, "moe_alphas": moe_alphas, "expert_idx": expert_idx, "up_s2": up_weight_scale_2, "use_triton": use_triton}
+    guard_ctx = _acquire_slice_guard(slice_guard_table, slice_key, expected_epoch, int(target_q_u8.data_ptr()), expected_from_ver=expected_from_ver, target_to_ver=target_to_ver, expected_physical_slot_id=expected_physical_slot_id, sync_device=target_q_u8.device)
     with guard_ctx:
         return _run_nvfp4_guarded_(
             w_bf16_new, dm, target_q_u8, target_scale_swizzled,

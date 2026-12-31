@@ -223,6 +223,19 @@ def _compute_mxfp8_inv_scale(
     inv_s = torch.where(exp_i == 254, torch.full_like(inv_norm, E8M0_MIN_SCALE), inv_norm)
     inv_s = torch.where(is_sub & ~is_zero, torch.full_like(inv_norm, F32_POW2_127), inv_s)
     return torch.where(is_zero, torch.zeros_like(inv_norm), inv_s)
+def copy_1byte_scale_bits_(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Bit-preserving copy between contiguous 1-byte scale buffers (`REQ-03`)."""
+    if not dst.is_contiguous() or not src.is_contiguous():
+        raise ValueError("1-byte scale buffers must be contiguous for bit-preserving copy")
+    if dst.element_size() != 1 or src.element_size() != 1:
+        raise TypeError(f"Expected 1-byte scale dtypes, got dst={dst.dtype}, src={src.dtype}")
+    if dst.numel() != src.numel():
+        raise ValueError(f"1-byte scale numel mismatch: dst={dst.numel()} != src={src.numel()}")
+    dst.reshape(-1).view(torch.uint8).copy_(src.reshape(-1).view(torch.uint8))
+def assert_finite_blocks(t: torch.Tensor, label: str = "w_dirty") -> None:
+    """Reject NaN/Inf values before any in-place requantization mutation (`REQ-06`)."""
+    if t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
+        raise ValueError(f"{label} contains non-finite (NaN/Inf) values; refusing in-place requantization")
 def _mxfp8_dtype_max(fp8_dtype: torch.dtype | None) -> tuple[torch.dtype, float]:
     fn_dt, fnuz_dt = require_fp8_e4m3fn(), getattr(torch, "float8_e4m3fnuz", None)
     if fp8_dtype is None or fp8_dtype == fn_dt:
@@ -240,6 +253,7 @@ def quantize_mxfp8_block32_ref(
         raise ValueError(f"Expected last dim {MXFP8_BLOCK_SIZE}, got {blocks_f32.shape[-1]}")
     fp8_dt, fp8_max = _mxfp8_dtype_max(fp8_dtype)
     blocks_f32 = blocks_f32.to(dtype=torch.float32)
+    assert_finite_blocks(blocks_f32, "mxfp8_blocks")
     amax = blocks_f32.abs().amax(dim=-1)
     is_zero, raw_s = amax == 0.0, amax / fp8_max
     is_sub = raw_s <= E8M0_MIN_SCALE
@@ -347,6 +361,7 @@ def quantize_nvfp4_block16_ref(
     if not math.isfinite(s2) or s2 <= 0.0:
         raise ValueError(f"weight_scale_2 must be finite and > 0, got {weight_scale_2}")
     v = blocks_f32.to(dtype=torch.float32)
+    assert_finite_blocks(v, "nvfp4_blocks")
     amax = v.abs().amax(dim=-1)
     s_blk = torch.clamp((amax / FP4_E2M1_MAX) / s2, min=0.0, max=FP8_E4M3FN_MAX).to(fp8_dt)
     denom = s_blk.to(dtype=torch.float32) * s2

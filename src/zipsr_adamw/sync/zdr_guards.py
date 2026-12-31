@@ -15,9 +15,20 @@ def check_zdr_v3_header_versions(
     target_tp_topology_hash: str | None,
     error_cls: Callable[..., RuntimeError],
 ) -> None:
-    """Validate TP topology hash and speculative draft model version parity."""
+    """Validate TP topology hash, EPLB epoch, and speculative draft model version parity."""
     if target_tp_topology_hash is not None and header_sig.get("tp_topology_hash") != target_tp_topology_hash:
         raise error_cls("tp_topology_changed")
+    if expected_eplb_epoch is not None:
+        exp_ep = int(expected_eplb_epoch)
+        top_ep = header_sig.get("eplb_epoch", header_sig.get("phys2log_epoch"))
+        if top_ep is not None:
+            if int(top_ep) != exp_ep:
+                raise error_cls("eplb_stale_phys2log", worker_ver=int(top_ep), target_ver=exp_ep)
+        elif (s_guards := header_sig.get("slice_guards")):
+            for g in s_guards:
+                check_slice_guard_eplb_epoch(g, expected_eplb_epoch=exp_ep, error_cls=error_cls)
+        else:
+            raise error_cls("eplb_epoch_missing", worker_ver=-1, target_ver=exp_ep)
     tgt_ver = header_sig.get("target_version")
     draft_ver = header_sig.get("draft_model_version")
     if draft_ver is not None or bool(header_sig.get("speculative_active", False)):
@@ -56,10 +67,12 @@ def detect_shared_storage_aliases(source: Any) -> tuple[bool, str]:
         return False, ""
     ptr_owner: dict[int, str] = {}
     for raw_name, tensor in items:
-        if not isinstance(tensor, torch.Tensor) or tensor.numel() == 0:
+        if not isinstance(tensor, torch.Tensor) or tensor.numel() == 0 or bool(getattr(tensor, "is_meta", False)):
+            continue
+        ptr = int(tensor.untyped_storage().data_ptr())
+        if ptr == 0:
             continue
         name = str(raw_name)
-        ptr = int(tensor.untyped_storage().data_ptr())
         prev = ptr_owner.get(ptr)
         if prev is not None and prev != name:
             return True, f"shared_storage_alias:{prev}=={name}"
