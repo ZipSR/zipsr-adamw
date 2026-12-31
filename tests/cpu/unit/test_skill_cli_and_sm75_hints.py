@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import REPO_ROOT
+from zipsr_adamw import __version__
 from zipsr_adamw.cli.doctor import _build_sm75_finding
 from zipsr_adamw.cli.main import main as cli_main
 from zipsr_adamw.cli.skill import export_skill_bundle, print_skill_markdown
@@ -20,7 +21,7 @@ def test_zipsr_skill_print_and_export_safe(tmp_path: Path, capsys: pytest.Captur
     out = capsys.readouterr().out
     assert out == print_skill_markdown()
     assert "name: zipsr-adamw" in out
-    assert 'version: "0.3.1"' in out
+    assert f'version: "{__version__}"' in out
 
     dest = tmp_path / "exported_skill"
     written = export_skill_bundle(dest)

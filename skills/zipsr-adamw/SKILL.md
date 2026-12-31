@@ -5,7 +5,7 @@ license: Apache-2.0
 compatibility: Python >=3.10, PyTorch >=2.4, zipsr-adamw >=0.3.0 (core dependency torch>=2.4 only; optional triton, safetensors, frameworks).
 metadata:
   author: A2O Labs
-  version: "0.3.1"
+  version: "0.3.2"
   repository: https://github.com/a2o-labs/zipsr-adamw
   documentation: https://a2o-labs.github.io/zipsr-adamw/
 ---

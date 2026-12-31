@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="ZipSR-AdamW v0.3.1 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
+  <img alt="ZipSR-AdamW v0.3.2 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 
 [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Intel XPU](docs/intel_xpu.md) · [FAQ](docs/FAQ.md) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
 
-### At a Glance (`v0.3.1`)
+### At a Glance (`v0.3.2`)
 
 | Stack / Target | Status | Headline Capability / Footprint | Key Evidence / Pending Gate |
 | :--- | :--- | :--- | :--- |
@@ -38,8 +38,8 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 ## Quickstart
 
 ```bash
-pip install zipsr-adamw==0.3.1 # Core (PyTorch >= 2.4, zero C++ / numpy)
-pip install "zipsr-adamw[triton]==0.3.1" # Linux x86_64 CUDA only (keep bundled Triton on ROCm & aarch64)
+pip install zipsr-adamw==0.3.2 # Core (PyTorch >= 2.4, zero C++ / numpy)
+pip install "zipsr-adamw[triton]==0.3.2" # Linux x86_64 CUDA only (keep bundled Triton on ROCm & aarch64)
 ```
 
 ```python

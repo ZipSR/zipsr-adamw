@@ -95,7 +95,7 @@ def test_gqa_swiglu_awareness_and_calibrated_4p25x_multiplier_and_guard_signatur
     assert p_mha.estimated_dynamic_peak_bytes > p_gqa.estimated_dynamic_peak_bytes
     assert p_mha.ac_off_headroom_bytes < p_gqa.ac_off_headroom_bytes
 
-    # W2-Batch-5 calibration (Ruling #87): worst-case copy square 4.1250x + 0.125x margin = 4.25x.
+    # W2-Batch-5 calibration: worst-case copy square 4.1250x + 0.125x margin = 4.25x.
     assert MUON_ORTHO_PEAK_MULTIPLIER == 4.25
     p_256 = plan_memory(gqa, optimizer="muon", vram_budget_gb=192.0, max_ortho_bucket_bytes=256 * MIB)
     p_512 = plan_memory(gqa, optimizer="muon", vram_budget_gb=192.0, max_ortho_bucket_bytes=512 * MIB)

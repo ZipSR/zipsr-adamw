@@ -76,8 +76,8 @@ def test_headroom_aware_auto_bucket_tiers_positive_and_negative() -> None:
         resolve_max_ortho_bucket_bytes("auto", 192 * GIB, free_vram_bytes=True)
 
 
-def test_planner_deducts_full_128mib_baseline_and_keeps_8x_multiplier() -> None:
-    """32.76B@191.69G locks 128 MiB, 14.25B@191.69G unlocks 1 GiB, 7B@80G unlocks 512 MiB, and 8x multiplier holds."""
+def test_planner_deducts_full_128mib_baseline_and_keeps_4p25x_multiplier() -> None:
+    """32.76B@191.69G locks 128 MiB, 14.25B@191.69G unlocks 1 GiB, 7B@80G unlocks 512 MiB, and 4.25x multiplier holds."""
     s7 = _build_transformer_spec(32, 4096, 11008, 32, 32, 32000, "7B")
     s14 = _build_transformer_spec(40, 5120, 13824, 40, 40, 152064, "14.25B")
     s32 = _build_transformer_spec(64, 5120, 27648, 40, 8, 152064, "32.76B")
@@ -102,10 +102,10 @@ def test_planner_deducts_full_128mib_baseline_and_keeps_8x_multiplier() -> None:
     assert p32.breakdown["muon_ortho_transient"] == 128 * MIB
     assert 170.5053 <= p32.safe_reserved_upper_bound_gib <= 191.69
 
-    # Verify the empirically calibrated 8x transient multiplier is preserved exactly on dynamic peak delta.
+    # Verify the empirically calibrated 4.25x transient multiplier is preserved exactly on dynamic peak delta.
     p14_256m = plan_memory(s14, vram_budget_gb=191.69, max_ortho_bucket_bytes=256 * MIB, **common)
     p14_2g = plan_memory(s14, vram_budget_gb=191.69, max_ortho_bucket_bytes=2 * 1024**3, **common)
-    assert p14_2g.estimated_dynamic_peak_bytes - p14_256m.estimated_dynamic_peak_bytes == 8 * (2 * 1024**3 - 256 * MIB)
+    assert p14_2g.estimated_dynamic_peak_bytes - p14_256m.estimated_dynamic_peak_bytes == int(4.25 * (2 * 1024**3 - 256 * MIB))
 
     # Verify PUBLIC_ABI.json stays untouched (resolve_max_ortho_bucket_bytes not in top-level ABI lock).
     abi = json.loads((REPO_ROOT / "docs" / "PUBLIC_ABI.json").read_text(encoding="utf-8"))
