@@ -162,6 +162,10 @@ def _bwd_expert_grads(
     return gx, gtw, gw
 
 
+class _ActiveStackToken:
+    """Autograd-lifetime token so unconsumed graphs auto-prune from `active_stack`."""
+
+
 class _SplitPassMoEFn(torch.autograd.Function):
     """Split-Pass forward (hot hit overlap + async H2D misses) & exact backward prefetch."""
 
@@ -174,32 +178,64 @@ class _SplitPassMoEFn(torch.autograd.Function):
         pager: Any,
         layer_idx: int,
     ) -> torch.Tensor:
-        active, hits, misses = pager.prepare_forward_layer(layer_idx, topk_ids, x.device)
-        partial: dict[tuple[int, int], torch.Tensor] = {}
-        ev_h2d = pager.start_async_h2d(layer_idx, misses, x.device) if misses else None
-        if hits:
-            hit_w = pager.get_resident_weights(layer_idx, hits, x.device)
-            partial.update(_apply_expert_group_fwd(x, topk_ids, hit_w, hits))
-        if misses:
-            miss_w = pager.await_staged_weights(layer_idx, misses, ev_h2d, x.device)
-            partial.update(_apply_expert_group_fwd(x, topk_ids, miss_w, misses))
-        pager.finish_forward_layer(layer_idx, active, hits, misses)
+        pushed_tok: _ActiveStackToken | None = None
+        try:
+            active, hits, misses = pager.prepare_forward_layer(layer_idx, topk_ids, x.device)
+            partial: dict[tuple[int, int], torch.Tensor] = {}
+            ev_h2d = pager.start_async_h2d(layer_idx, misses, x.device) if misses else None
+            if hits:
+                partial.update(_apply_expert_group_fwd(x, topk_ids, pager.get_resident_weights(layer_idx, hits, x.device), hits))
+            if misses:
+                partial.update(_apply_expert_group_fwd(x, topk_ids, pager.await_staged_weights(layer_idx, misses, ev_h2d, x.device), misses))
+            out = _reduce_deterministic_tk(x, topk_ids, topk_weights, partial, pager.layer_out_dim(layer_idx))
+            track = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[2])
+            tok = _ActiveStackToken() if track else None
+            if pager.finish_forward_layer(layer_idx, active, hits, misses, track_backward=track, token=tok):
+                pushed_tok = tok
+        except Exception:
+            pager._abort_forward_layer(layer_idx, token=pushed_tok)
+            raise
         ctx.save_for_backward(x, topk_ids, topk_weights)
         ctx.pager = pager
         ctx.layer_idx = int(layer_idx)
-        return _reduce_deterministic_tk(x, topk_ids, topk_weights, partial, pager.layer_out_dim(layer_idx))
+        ctx.active_experts = list(active)
+        ctx._active_token = pushed_tok
+        return out
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
         x, topk_ids, topk_weights = ctx.saved_tensors
         pager, layer_idx = ctx.pager, ctx.layer_idx
-        active = pager.pop_active_for_backward(layer_idx)
+        active = pager.pop_active_for_backward(layer_idx, token=getattr(ctx, "_active_token", None)) or list(ctx.active_experts)
         if layer_idx > 0:
             pager.prefetch_prev_layer_backward(layer_idx - 1, grad_out.device)
-        w_map = pager.fetch_for_backward(layer_idx, active, grad_out.device)
-        gx, gtw, gw_map = _bwd_expert_grads(x, topk_ids, topk_weights, grad_out, w_map)
+        gx, gtw, gw_map = _bwd_expert_grads(x, topk_ids, topk_weights, grad_out, pager.fetch_for_backward(layer_idx, active, grad_out.device))
         pager.commit_backward_grads(layer_idx, gw_map)
+        ctx._active_token = None
         return gx, None, gtw, None, None
+
+
+def _run_split_pass_eager_nograd(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    pager: Any,
+    layer_idx: int,
+) -> torch.Tensor:
+    try:
+        active, hits, misses = pager.prepare_forward_layer(layer_idx, topk_ids, x.device)
+        partial: dict[tuple[int, int], torch.Tensor] = {}
+        ev_h2d = pager.start_async_h2d(layer_idx, misses, x.device) if misses else None
+        if hits:
+            partial.update(_apply_expert_group_fwd(x, topk_ids, pager.get_resident_weights(layer_idx, hits, x.device), hits))
+        if misses:
+            partial.update(_apply_expert_group_fwd(x, topk_ids, pager.await_staged_weights(layer_idx, misses, ev_h2d, x.device), misses))
+        out = _reduce_deterministic_tk(x, topk_ids, topk_weights, partial, pager.layer_out_dim(layer_idx))
+        pager.finish_forward_layer(layer_idx, active, hits, misses, track_backward=False)
+        return out
+    except Exception:
+        pager._abort_forward_layer(layer_idx)
+        raise
 
 
 def run_split_pass_moe_linear(
@@ -210,7 +246,10 @@ def run_split_pass_moe_linear(
     layer_idx: int,
 ) -> torch.Tensor:
     """Execute one paged sparse MoE layer with Split-Pass forward and exact backward prefetch."""
-    return _SplitPassMoEFn.apply(x, topk_ids, topk_weights, pager, int(layer_idx))
+    li = int(layer_idx)
+    if not (torch.is_grad_enabled() and (x.requires_grad or topk_weights.requires_grad)):
+        return _run_split_pass_eager_nograd(x, topk_ids, topk_weights, pager, li)
+    return _SplitPassMoEFn.apply(x, topk_ids, topk_weights, pager, li)
 
 
 def sync_stream_wait(src_device: torch.device, stream: Any, event: Any) -> None:
