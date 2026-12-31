@@ -147,13 +147,13 @@ def test_memory_bounds_mi300x_poda_r3_four_arms_zero_underestimation() -> None:
 
     assert p14_auto.safe_reserved_upper_bound_gib >= 81.7295
     assert p14_auto.recommended_tier == "resident"
-    assert p14_2g.safe_reserved_upper_bound_gib >= 97.2882
+    assert p14_2g.safe_reserved_upper_bound_gib >= 91.3176
     assert p14_2g.recommended_tier == "resident"
     assert 170.5053 <= p32_auto.safe_reserved_upper_bound_gib <= 191.69
     assert p32_2g.safe_reserved_upper_bound_gib >= 189.9897
     assert p32_2g.safe_reserved_upper_bound_gib > 191.69
 
-    # Verify cap>=1 single-matrix floor (270 MiB > 128 MiB tight auto bucket) drives 8x eff_ortho_b.
+    # Verify cap>=1 single-matrix floor (270 MiB > 128 MiB tight auto bucket) drives 4.25x eff_ortho_b.
     p_adamw_32 = plan_memory(s32, optimizer="zipsr_adamw", vram_budget_gb=191.69, batch_size=1, seq_len=512, gradient_checkpointing=True)
     assert p32_auto.estimated_dynamic_peak_bytes > p_adamw_32.estimated_dynamic_peak_bytes
     single_270m = 5120 * 27648 * 2
@@ -172,7 +172,7 @@ def test_memory_bounds_mi300x_poda_r3_four_arms_zero_underestimation() -> None:
         gradient_checkpointing=True,
     )
     assert p_one_tight.breakdown["muon_ortho_transient"] == 128 * MIB
-    assert p_one_tight.estimated_dynamic_peak_bytes >= 8 * single_270m
+    assert p_one_tight.estimated_dynamic_peak_bytes >= int(4.25 * single_270m)
     p_one_wide = plan_memory(
         one_spec,
         optimizer="muon",
@@ -183,4 +183,4 @@ def test_memory_bounds_mi300x_poda_r3_four_arms_zero_underestimation() -> None:
         gradient_checkpointing=True,
     )
     assert p_one_wide.breakdown["muon_ortho_transient"] == single_270m
-    assert p_one_wide.estimated_dynamic_peak_bytes >= 8 * single_270m
+    assert p_one_wide.estimated_dynamic_peak_bytes >= int(4.25 * single_270m)

@@ -104,7 +104,7 @@ def should_use_triton_syrk(
     m_dim, n_dim = int(x.shape[1]), int(x.shape[2])
     s_dim, k_dim = (n_dim, m_dim) if tall else (m_dim, n_dim)
     min_s = SYRK_CROSSOVER_MIN_S_BY_FAMILY.get(fam, SYRK_CROSSOVER_MIN_S_BY_FAMILY["cuda"])
-    return s_dim >= min_s and k_dim >= 64
+    return s_dim >= min_s and k_dim >= 64 and (fam != "cuda" or k_dim <= 2 * s_dim)
 
 
 @_triton_jit

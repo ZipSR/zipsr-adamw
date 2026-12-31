@@ -132,6 +132,13 @@ def test_syrk_symmetry_polar_express_gate_and_varlen_high_bit_ptrs() -> None:
         assert should_use_triton_syrk(x_pe, force_available=True, device_family="cuda") is False
         assert should_use_triton_syrk(mid_cuda, force_available=True, device_family="cuda") is False
         assert should_use_triton_syrk(big_cuda, force_available=True, device_family="cuda") is True
+        ffn_wide = torch.empty((1, 4096, 14336), dtype=torch.bfloat16, device="meta")
+        ffn_tall = torch.empty((1, 14336, 4096), dtype=torch.bfloat16, device="meta")
+        sq_4k = torch.empty((1, 4096, 4096), dtype=torch.bfloat16, device="meta")
+        assert should_use_triton_syrk(ffn_wide, tall=False, force_available=True, device_family="cuda") is False
+        assert should_use_triton_syrk(ffn_tall, tall=True, force_available=True, device_family="cuda") is False
+        assert should_use_triton_syrk(sq_4k, tall=False, force_available=True, device_family="cuda") is True
+        assert should_use_triton_syrk(ffn_wide, tall=False, force_available=True, device_family="rocm") is True
         assert should_use_triton_syrk(torch.empty((1, 512, 128), dtype=torch.bfloat16), force_available=True, device_family="xpu") is True
     with pytest.raises(ValueError, match="ZIPSR_MUON_SYRK_MODE"):
         resolve_syrk_mode("invalid_mode")

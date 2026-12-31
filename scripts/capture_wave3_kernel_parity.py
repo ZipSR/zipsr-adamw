@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 from pathlib import Path
 
@@ -25,7 +26,7 @@ FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "kernel_parity"
 
 
 def _load_collectors() -> dict[str, object]:
-    path = REPO_ROOT / "tests" / "gpu" / "test_wave3_kernel_bitwise_parity.py"
+    path = REPO_ROOT / "tests" / "gpu" / "test_kernel_bitwise_parity_gpu.py"
     spec = importlib.util.spec_from_file_location("wave3_parity_mod", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -33,15 +34,43 @@ def _load_collectors() -> dict[str, object]:
     return dict(mod.COLLECTORS)
 
 
+def _preserve_moe3d_4slot_monitor(data: dict[str, dict[str, torch.Tensor]]) -> dict[str, dict[str, torch.Tensor]]:
+    # Preserve the legacy 4-slot monitor_row/monitor_cnt fixture contract (GUARD-W2B5-FIX-03 Option A).
+    out: dict[str, dict[str, torch.Tensor]] = {}
+    for case_name, case_tensors in data.items():
+        new_case: dict[str, torch.Tensor] = {}
+        for tname, t in case_tensors.items():
+            if tname in ("monitor_row", "monitor_cnt") and t.ndim == 1 and t.shape[0] > 4:
+                new_case[tname] = t[:4].clone()
+            else:
+                new_case[tname] = t
+        out[case_name] = new_case
+    return out
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Capture GPU kernel parity fixtures.")
+    ap.add_argument(
+        "--suites",
+        default="",
+        help="Comma-separated suite names to capture (default: all).",
+    )
+    args = ap.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("ERROR: GPU required to capture Wave 3 kernel parity fixtures.")
     dev = torch.device("cuda", 0)
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
     collectors = _load_collectors()
+    wanted = [s.strip() for s in args.suites.split(",") if s.strip()] if args.suites else list(collectors.keys())
+    unknown = [s for s in wanted if s not in collectors]
+    if unknown:
+        raise SystemExit(f"ERROR: unknown suites {unknown}; expected subset of {list(collectors.keys())}")
     total_bytes = 0
-    for name, fn in collectors.items():
+    for name in wanted:
+        fn = collectors[name]
         data = fn(dev)  # type: ignore[operator]
+        if name == "triton_moe3d":
+            data = _preserve_moe3d_4slot_monitor(data)
         out_path = FIXTURE_DIR / f"{name}.pt"
         torch.save(data, out_path)
         sz = out_path.stat().st_size

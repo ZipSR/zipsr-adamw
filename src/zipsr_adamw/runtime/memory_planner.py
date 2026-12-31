@@ -28,7 +28,7 @@ from .memory_bounds import (
     resolve_max_ortho_bucket_bytes,
     solve_auto_ac_off_ladder,
 )
-MUON_ORTHO_PEAK_MULTIPLIER: float = 8.0
+MUON_ORTHO_PEAK_MULTIPLIER: float = 4.25
 from .memory_spec import (
     MemoryPlan, ModelMemorySpec, TensorMemoryEntry, _ceil_div, _dtype_itemsize,
     _normalize_spec, spec_from_hf_config, spec_from_module,

@@ -86,8 +86,8 @@ def test_auto_ac_off_monotonic_across_scales_and_dp_world_sizes() -> None:
                 assert margin >= MIN_SAFETY_HEADROOM_FRACTION - 1e-6
 
 
-def test_gqa_swiglu_awareness_and_fixed_8x_multiplier_and_guard_signature() -> None:
-    """Positive/Negative: GQA/SwiGLU shape changes dynamic bytes, multiplier stays 8.0, kwargs kept."""
+def test_gqa_swiglu_awareness_and_calibrated_4p25x_multiplier_and_guard_signature() -> None:
+    """Positive/Negative: GQA/SwiGLU shape changes dynamic bytes, multiplier calibrated to 4.25x, kwargs kept."""
     gqa = _model_cfg(4096, 16, 32, 4, 11008, 32000)
     mha = _model_cfg(4096, 16, 32, 32, 16384, 32000)
     p_gqa = plan_memory(gqa, vram_budget_gb=80.0, batch_size=2, seq_len=1024, auto_ac_off=False)
@@ -95,11 +95,11 @@ def test_gqa_swiglu_awareness_and_fixed_8x_multiplier_and_guard_signature() -> N
     assert p_mha.estimated_dynamic_peak_bytes > p_gqa.estimated_dynamic_peak_bytes
     assert p_mha.ac_off_headroom_bytes < p_gqa.ac_off_headroom_bytes
 
-    # Deferred calibration lock: multiplier MUST stay 8.0 during W2-Batch-1.
-    assert MUON_ORTHO_PEAK_MULTIPLIER == 8.0
+    # W2-Batch-5 calibration (Ruling #87): worst-case copy square 4.1250x + 0.125x margin = 4.25x.
+    assert MUON_ORTHO_PEAK_MULTIPLIER == 4.25
     p_256 = plan_memory(gqa, optimizer="muon", vram_budget_gb=192.0, max_ortho_bucket_bytes=256 * MIB)
     p_512 = plan_memory(gqa, optimizer="muon", vram_budget_gb=192.0, max_ortho_bucket_bytes=512 * MIB)
-    assert p_512.estimated_dynamic_peak_bytes - p_256.estimated_dynamic_peak_bytes == 8 * (256 * MIB)
+    assert p_512.estimated_dynamic_peak_bytes - p_256.estimated_dynamic_peak_bytes == int(4.25 * (256 * MIB))
 
     # [GUARD-W2-FIX-03]: Wave 1B Batch-6 resolve_max_ortho_bucket_bytes kwargs remain exact.
     assert resolve_max_ortho_bucket_bytes("auto", 192 * GIB, free_vram_bytes=115 * GIB) == 1024 * MIB
