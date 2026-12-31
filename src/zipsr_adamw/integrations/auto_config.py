@@ -393,10 +393,18 @@ def _build_fsdp2_handle(
     fully_shard_fn = kwargs.pop("fully_shard_fn", None)
     ctrl_kwargs = dict(kwargs.pop("fsdp2_controller_kwargs", None) or {})
     if not (hasattr(model, "set_requires_gradient_sync") and hasattr(model, "set_post_optim_event")):
+        fp_dtypes = {p.dtype for p in model.parameters() if p.is_floating_point()}
+        if len(fp_dtypes) > 1:
+            raise ValueError(
+                f"Root-level fully_shard requires uniform floating-point parameter dtypes, got {sorted(map(str, fp_dtypes))}; "
+                "apply per-block fully_shard before auto_zipsr(..., fsdp2=True) or pass a uniform-dtype model."
+            )
         if fully_shard_fn is None:
             from torch.distributed.fsdp import fully_shard as _default_fully_shard
             fully_shard_fn = _default_fully_shard
         fully_shard_fn(model)
+        kwargs.setdefault("promote_embeddings", False)
+        kwargs.setdefault("promote_norms", False)
     from ..runtime.builder import build_zipsr_adamw
 
     bundle = build_zipsr_adamw(

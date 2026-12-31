@@ -254,3 +254,30 @@ def test_zero3_gas32_comm_dtype_swamping_guard_and_transient_fp32_accum() -> Non
     host_ok._optimizer_step(0)
     assert br_ok.transient_grad_bytes() == 0
     assert br_ok.last_reduce_scatter_grad_dtype == "fp32"
+
+
+def test_fsdp2_root_shard_mixed_dtype_guard_and_uniform_defaults() -> None:
+    """Negative/Positive: root fully_shard rejects mixed-dtype models & disables promote_* by default."""
+    mixed = nn.Sequential(nn.Linear(32, 32, bias=False))
+    mixed[0].weight.data = mixed[0].weight.data.to(torch.bfloat16)
+    mixed.add_module("norm", nn.LayerNorm(32))  # float32
+    with pytest.raises(ValueError, match="uniform floating-point parameter dtypes"):
+        auto_zipsr(mixed, backend="cpu", fsdp2=True, fully_shard_fn=lambda _m: None)
+
+    uniform = nn.Sequential(nn.Embedding(32, 16), nn.Linear(16, 16, bias=False), nn.LayerNorm(16)).to(torch.bfloat16)
+    seen_shard: list[bool] = []
+    def _attach_fsdp2_attrs(m: nn.Module) -> None:
+        seen_shard.append(True)
+        m.__dict__["set_requires_gradient_sync"] = lambda _v: None
+        m.__dict__["set_post_optim_event"] = lambda _e: None
+
+    handle = auto_zipsr(
+        uniform,
+        backend="cpu",
+        fsdp2=True,
+        use_triton=False,
+        fully_shard_fn=_attach_fsdp2_attrs,
+    )
+    assert seen_shard == [True]
+    assert all(p.dtype == torch.bfloat16 for p in uniform.parameters())
+    assert handle.tier == "fsdp2"

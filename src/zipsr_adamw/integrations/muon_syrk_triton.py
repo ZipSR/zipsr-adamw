@@ -13,6 +13,7 @@ import math
 import os
 import re
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 
@@ -23,7 +24,7 @@ from ..kernels.dispatch_mt import _ptr_to_i64
 VALID_SYRK_MODES: tuple[str, ...] = ("auto", "syrk", "matmul")
 SYRK_CROSSOVER_MIN_S_BY_FAMILY: dict[str, int] = {
     "cuda": 1024,
-    "rocm": 512,
+    "rocm": 2048,
     "xpu": 512,
     "cpu": 1 << 30,
 }
@@ -146,14 +147,14 @@ def _syrk_dot_and_mirror(
         a_tile = tl.load(x_base_ptr + a_off, mask=r_ok[:, None] & k_ok[None, :], other=0.0)
         b_tile = a_tile if tr == tc else tl.load(x_base_ptr + b_off, mask=c_ok[:, None] & k_ok[None, :], other=0.0)
         acc = tl.dot(a_tile, tl.trans(b_tile), acc=acc)
-    if tr == tc:
-        acc = tl.where(r_idx[:, None] <= c_idx[None, :], acc, tl.trans(acc))
     out_val = acc.to(g_base_ptr.dtype.element_ty)
     rc_mask = r_ok[:, None] & c_ok[None, :]
-    tl.store(g_base_ptr + r_idx[:, None] * s_dim + c_idx[None, :], out_val, mask=rc_mask)
-    if tr < tc:
-        cr_mask = c_ok[:, None] & r_ok[None, :]
-        tl.store(g_base_ptr + c_idx[:, None] * s_dim + r_idx[None, :], tl.trans(out_val), mask=cr_mask)
+    if tr == tc:
+        tl.store(g_base_ptr + r_idx[:, None] * s_dim + c_idx[None, :], out_val, mask=rc_mask & (r_idx[:, None] <= c_idx[None, :]))
+        tl.store(g_base_ptr + c_idx[None, :] * s_dim + r_idx[:, None], out_val, mask=rc_mask & (r_idx[:, None] < c_idx[None, :]))
+    else:
+        tl.store(g_base_ptr + r_idx[:, None] * s_dim + c_idx[None, :], out_val, mask=rc_mask)
+        tl.store(g_base_ptr + c_idx[None, :] * s_dim + r_idx[:, None], out_val, mask=rc_mask)
 
 
 @_triton_jit
@@ -237,6 +238,19 @@ def syrk_ref_symmetric(
     return g
 
 
+def _syrk_launch_kwargs(
+    dev: torch.device, *, num_warps: int | None, grf_mode: str | None, kernel_fn: Any
+) -> dict[str, Any]:
+    is_rocm_auto = num_warps is None and _detect_silicon_family(dev) == "rocm"
+    return triton_launch_kwargs(
+        dev,
+        num_warps=(8 if is_rocm_auto else num_warps),
+        num_stages=(1 if is_rocm_auto else None),
+        grf_mode=grf_mode,
+        kernel_fn=kernel_fn,
+    )
+
+
 def syrk_gram(
     x: torch.Tensor,
     *,
@@ -261,7 +275,7 @@ def syrk_gram(
         _syrk_upper_tri_kernel[(int(x.shape[0]) * upper_triangle_tile_count(n_tiles),)](
             x, g, int(x.shape[1]), int(x.shape[2]), s_dim, int(x.shape[1] if tall else x.shape[2]), n_tiles,
             TALL=bool(tall), BM=_SYRK_DEFAULT_BM, BK=_SYRK_DEFAULT_BK, debug=False,
-            **triton_launch_kwargs(x.device, num_warps=num_warps, grf_mode=grf_mode, kernel_fn=_syrk_upper_tri_kernel),
+            **_syrk_launch_kwargs(x.device, num_warps=num_warps, grf_mode=grf_mode, kernel_fn=_syrk_upper_tri_kernel),
         )
         return g
     if eff_mode == "syrk":
@@ -335,7 +349,7 @@ def zipsr_syrk_batched_varlen(
     if can_triton:
         desc = pack_varlen_syrk_descriptors(mats, outs, tall=tall)
         total_tiles = int(desc["tile_prefix"][-1].item())
-        lkw = triton_launch_kwargs(mats[0].device, num_warps=num_warps, grf_mode=grf_mode, kernel_fn=_syrk_batched_varlen_kernel)
+        lkw = _syrk_launch_kwargs(mats[0].device, num_warps=num_warps, grf_mode=grf_mode, kernel_fn=_syrk_batched_varlen_kernel)
         _syrk_batched_varlen_kernel[(total_tiles,)](
             desc["x_ptrs_i64"], desc["g_ptrs_i64"], desc["m_dims"], desc["n_dims"], desc["tile_prefix"],
             len(mats), TALL=bool(tall), BM=_SYRK_DEFAULT_BM, BK=_SYRK_DEFAULT_BK, debug=False, **lkw,

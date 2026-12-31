@@ -77,6 +77,24 @@ class WarmTailDecision:
     release_residual_now: bool = False
     zero_prealloc_slot_now: bool = False
     graph_invalidate_on_deescalation: bool = False
+def _resolve_reduce_device_for_backend(
+    backend: str, *, cuda_available: bool, cuda_device: int = 0, xpu_available: bool = False, xpu_device: int = 0
+) -> torch.device:
+    b = backend.lower()
+    if b == "nccl" and cuda_available:
+        return torch.device("cuda", int(cuda_device))
+    if b == "xccl" and xpu_available:
+        return torch.device("xpu", int(xpu_device))
+    return torch.device("cpu")
+def _resolve_reduce_device(dist: Any, group: Any) -> torch.device:
+    xpu_ok = hasattr(torch, "xpu") and bool(torch.xpu.is_available())
+    return _resolve_reduce_device_for_backend(
+        str(dist.get_backend(group)),
+        cuda_available=bool(torch.cuda.is_available()),
+        cuda_device=int(torch.cuda.current_device()) if torch.cuda.is_available() else 0,
+        xpu_available=xpu_ok,
+        xpu_device=int(torch.xpu.current_device()) if xpu_ok else 0,
+    )
 def reduce_global_ulp_snr(
     local_snr: float | torch.Tensor, *, group: Any | None = None,
     reduce_max_fn: Callable[[float], float] | None = None, op: str = "max",
@@ -90,7 +108,7 @@ def reduce_global_ulp_snr(
     import torch.distributed as dist
     if group is None or not (dist.is_available() and dist.is_initialized()) or dist.get_world_size(group=group) <= 1:
         return val
-    buf = torch.tensor([val], dtype=torch.float64)
+    buf = torch.tensor([val], dtype=torch.float64, device=_resolve_reduce_device(dist, group))
     dist.all_reduce(buf, op=(dist.ReduceOp.MAX if op == "max" else dist.ReduceOp.MIN), group=group)
     return float(buf.item())
 class WarmTailEscalationLatch:

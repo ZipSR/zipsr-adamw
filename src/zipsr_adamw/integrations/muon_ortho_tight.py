@@ -120,6 +120,20 @@ def _alloc_pe_reuse_slots(
     return cur_tmp, g_slot, b_slot
 
 
+def _combine_gram_poly_inplace(b_slot: torch.Tensor, cur_g: torch.Tensor, bk: float, ck: float) -> None:
+    """In-place `b_slot = bk * cur_g + ck * b_slot` with row-chunked FP32 for BF16 (`<= 0.125*r*B`)."""
+    if b_slot.dtype == torch.float32:
+        b_slot.mul_(ck).add_(cur_g, alpha=bk)
+        return
+    s_dim = int(b_slot.shape[1])
+    chunk = max(16, s_dim // 32)
+    for r0 in range(0, s_dim, chunk):
+        r1 = min(s_dim, r0 + chunk)
+        acc = cur_g[:, r0:r1, :].to(torch.float32)
+        acc.mul_(bk).add_(b_slot[:, r0:r1, :].to(torch.float32), alpha=ck)
+        b_slot[:, r0:r1, :].copy_(acc.to(dtype=b_slot.dtype))
+
+
 def pe_loop_reuse_gram0(
     x: torch.Tensor,
     gram0: torch.Tensor | None,
@@ -137,10 +151,7 @@ def pe_loop_reuse_gram0(
     for idx, (ak, bk, ck) in enumerate(coeffs):
         cur_g = gram0 if (idx == 0 and gram0 is not None) else syrk_gram(cur_x, tall=False, mode=syrk_mode, out=g_slot)
         syrk_gram(cur_g, tall=False, mode=syrk_mode, out=b_slot)
-        if w_dt == torch.float32:
-            b_slot.mul_(ck).add_(cur_g, alpha=bk)
-        else:
-            b_slot.copy_((bk * cur_g.to(torch.float32) + ck * b_slot.to(torch.float32)).to(dtype=w_dt))
+        _combine_gram_poly_inplace(b_slot, cur_g, bk, ck)
         torch.baddbmm(cur_x, b_slot, cur_x, beta=ak, alpha=1.0, out=cur_tmp)
         cur_x, cur_tmp = cur_tmp, cur_x
     return cur_x

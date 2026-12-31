@@ -246,3 +246,13 @@ def test_switch_mode_folds_kahan_i8_via_philox_sr_noncap_and_cap_prealloc() -> N
     assert int(k_cap.data_ptr()) == ptr_before
     assert int(k_cap.abs().sum().item()) == 0
     assert not torch.equal(p_cap.detach(), w_cap_before)
+
+
+def test_reduce_global_ulp_snr_backend_device_selection() -> None:
+    """Unit: pure backend-to-device mapping picks CUDA/XPU for NCCL/XCCL and CPU for Gloo."""
+    from zipsr_adamw.core import warm_tail as wt_mod
+
+    assert wt_mod._resolve_reduce_device_for_backend("nccl", cuda_available=True, cuda_device=1) == torch.device("cuda", 1)
+    assert wt_mod._resolve_reduce_device_for_backend("nccl", cuda_available=False, cuda_device=0) == torch.device("cpu")
+    assert wt_mod._resolve_reduce_device_for_backend("xccl", cuda_available=False, xpu_available=True, xpu_device=0) == torch.device("xpu", 0)
+    assert wt_mod._resolve_reduce_device_for_backend("gloo", cuda_available=True, cuda_device=0, xpu_available=True) == torch.device("cpu")
