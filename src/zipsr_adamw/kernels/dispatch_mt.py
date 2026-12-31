@@ -101,6 +101,8 @@ def build_or_get_mt_bucket(
     uniform_ctas = ctas_list[0] if (ctas_list and all(c == ctas_list[0] for c in ctas_list)) else 0
     elem_offs = [int(it.get("elem_offset", 0)) for it in items]
     has_elem_offsets = any(o != 0 for o in elem_offs)
+    if is_cap and has_elem_offsets:
+        raise ValueError("capturable=True does not support non-zero param_elem_offsets.")
     if has_elem_offsets:
         for it, off in zip(items, elem_offs, strict=True):
             if off != 0:
@@ -180,6 +182,8 @@ def _try_dispatch_plugin_mt(
     stream_key: int,
 ) -> bool:
     first = m_items[0]
+    if any(int(it.get("elem_offset", 0)) != 0 for it in m_items):
+        return False
     bk = _mt_shared()._resolve_plugin_for_call(
         optimizer,
         dev=dev,

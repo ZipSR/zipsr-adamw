@@ -434,8 +434,9 @@ def run_layout_index_probe(
     probe_in = probe_log.squeeze(0) if len(shape) == 2 else probe_log
     probe_phys = transform_fn(probe_in)
     mm, reason = _compare_probe_layout(layout_kind, probe_in, probe_log, probe_phys)
+    from .safetensors_stream import tensor_raw_bytes_view
     h = hashlib.sha256(f"{layout_kind}|{tuple(shape)}|{w13_order}|{mm}".encode())
-    h.update(probe_phys.detach().cpu().contiguous().numpy().tobytes())
+    h.update(tensor_raw_bytes_view(probe_phys))
     return ProbeVerificationResult(
         mm == 0, str(layout_kind), tuple(int(d) for d in shape), mm, h.hexdigest()[:16], reason
     )

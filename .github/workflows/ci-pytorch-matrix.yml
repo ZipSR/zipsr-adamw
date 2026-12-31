@@ -67,6 +67,14 @@ jobs:
             extra_pip: "--prerelease=allow"
             pytest_cmd: "tests/cpu/"
             allow_fail: true
+          - name: py311-latest-no-numpy
+            python: "3.11"
+            index_url: "https://download.pytorch.org/whl/cpu"
+            torch_spec: "torch"
+            extra_pip: ""
+            no_numpy: true
+            pytest_cmd: "tests/cpu/unit/test_zero_numpy_byte_views.py"
+            allow_fail: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,6 +93,7 @@ jobs:
           INDEX_URL: ${{ matrix.index_url }}
           TORCH_SPEC: ${{ matrix.torch_spec }}
           EXTRA_PIP: ${{ matrix.extra_pip }}
+          NO_NUMPY: ${{ matrix.no_numpy || false }}
         run: |
           uv venv .venv-mat
           extra_args=()
@@ -92,8 +101,16 @@ jobs:
             read -r -a extra_args <<< "${EXTRA_PIP}"
           fi
           uv pip install --python .venv-mat/bin/python "${extra_args[@]}" --index-url "${INDEX_URL}" "${TORCH_SPEC}"
-          uv pip install --python .venv-mat/bin/python "numpy>=1.26" "pytest-rerunfailures>=14.0" "pytest>=8.0" "ruff>=0.6" "mypy>=1.11" "safetensors>=0.4" "z3-solver>=4.12"
+          if [ "${NO_NUMPY}" = "true" ]; then
+            uv pip install --python .venv-mat/bin/python "pytest-rerunfailures>=14.0" "pytest>=8.0"
+          else
+            uv pip install --python .venv-mat/bin/python "numpy>=1.26" "pytest-rerunfailures>=14.0" "pytest>=8.0" "ruff>=0.6" "mypy>=1.11" "safetensors>=0.4" "z3-solver>=4.12"
+          fi
           uv pip install --python .venv-mat/bin/python --no-deps -e .
+
+      - name: Verify numpy is absent for zero-numpy matrix leg
+        if: matrix.no_numpy == true
+        run: .venv-mat/bin/python -c 'import importlib.util; assert importlib.util.find_spec("numpy") is None, "numpy must be absent"'
 
       - name: Run CPU matrix test suite
         env:

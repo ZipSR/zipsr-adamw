@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from ..core.primitives import is_xpu_available, unwrap_local
 from ..core.state_subclass import ZipSRState4Bit
+from ..sync.safetensors_stream import tensor_raw_bytes_view
 
 
 def compute_tensor_bit_hash_u64(tensor: torch.Tensor) -> int:
@@ -20,12 +21,12 @@ def compute_tensor_bit_hash_u64(tensor: torch.Tensor) -> int:
     h = hashlib.blake2b(digest_size=8, person=b"zipsr-hsdp-chk")
     if isinstance(loc, ZipSRState4Bit):
         h.update(b"4bit")
-        h.update(loc.codes.detach().cpu().contiguous().numpy().tobytes())
-        h.update(loc.scale.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        h.update(tensor_raw_bytes_view(loc.codes))
+        h.update(tensor_raw_bytes_view(loc.scale))
         return int.from_bytes(h.digest(), "little", signed=False)
     h.update(str(loc.dtype).encode("utf-8"))
     h.update(str(tuple(int(d) for d in loc.shape)).encode("utf-8"))
-    h.update(loc.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    h.update(tensor_raw_bytes_view(loc))
     return int.from_bytes(h.digest(), "little", signed=False)
 
 
