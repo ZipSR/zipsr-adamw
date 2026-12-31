@@ -17,12 +17,13 @@ Enforced automatically by `tests/cpu/contracts/test_ast_layer_boundaries.py` wit
 
 *Table above reflects the `v0.2.8.7` modular refactor baseline (`116` files); `v0.3.0` totaled `164` Python files, and `v0.3.1` totals **`173` Python files** under `src/zipsr_adamw/` (adding `cli/skill.py`, `runtime/memory_bounds.py`, `integrations/openrlhf_guard.py`, `integrations/verl_guard.py`, `integrations/mxfp4_tetraback.py`, `integrations/fsdp2_split_mxfp8.py`, `integrations/masterless_2p5bp.py`, and `integrations/deepspeed_zero3/split_mxfp8_{gather,reclaim}.py` with `0-diff` on `core/`, `kernels/`, and `docs/PUBLIC_ABI.json`).*
 
-### Governance & Static-Budget Metrics (Integrated-Head `942e1c987f57`)
+### Governance & Static-Budget Metrics (Wave-1B Integrated `f2b6ff4`)
 
-- **`core_non_kernels_loc`:** `7,223` (hard ceiling `< 8,000`) — `core/` + `grouping.py` + `quant.py` + `optim.py`, excluding `kernels/`.
-- **`core_total_loc`:** `15,030` (hard ceiling `<= 16,000`) — Layer 0 + Layer 1 total (`Δcore = (0, 0)` across `v0.3.0-miles`).
-- **`a2o-checkpatch` ratchet:** `198` total soft warnings (`A2O-W01=0`, `A2O-W02=25`, `A2O-W03=173`, **`A2O-E* = 0`**).
-- **CI/Formal gates (`942e1c987f57`):** `pytest tests/cpu/` `572 passed, 63 skipped`, `mypy 2.5.0` `0/165` source files, `verify_triton_formal.py` `12/12 PASS` (IEEE `div_rn` `v_rcp_f32` macro-block guard), `verify_tla_trace_refinement.py` `3/3 PASS` (`AsyncDeltaSync.tla`, `AsyncDCP.tla`, `ZeRO3ZipSR.tla`), `safetensors_stream.py` offset/empty-tensor guards.
+- **`core_non_kernels_loc`:** `7,414` (hard ceiling `< 8,000`) — `core/` + `grouping.py` + `quant.py` + `optim.py`, excluding `kernels/`.
+- **`core_total_loc`:** `15,410` (hard ceiling `<= 16,000`) — Layer 0 + Layer 1 total.
+- **`a2o-checkpatch` ratchet:** `193` total soft warnings (`A2O-W01=0`, `A2O-W02=25`, `A2O-W03=168`, **`A2O-E* = 0`**).
+- **CI/Formal gates (`f2b6ff4` + Wave-1B `Batch-7`):** `pytest tests/cpu/` `727 passed, 65 skipped`, `mypy 2.5.0` `0/174` source files, `verify_triton_formal.py` `12/12 PASS` (IEEE `div_rn` `v_rcp_f32` macro-block guard, zero pending exemptions), `verify_tla_trace_refinement.py` `3/3 PASS` (`AsyncDeltaSync.tla`, `AsyncDCP.tla`, `ZeRO3ZipSR.tla`), `safetensors_stream.py` offset/empty-tensor guards.
+- **Default pretraining & formal tooling guardrails:** from-scratch pretraining defaults to the `3.06 B/p` (`3.0625 B/p`) `bf16_sr_noeco` main path (`enable_masterless_2p5bp_*` `2.5 B/p` is strictly explicit opt-in only, `QUALIFICATION_STATUS="EXPERIMENTAL_SFT_RLVR_PREFERRED"`, enforced by `tests/cpu/contracts/test_masterless_default_guardrail.py`). Upstream `soasme/manyan` has released `v0.38.4` closing symlink security defects `#1653`/`#1699`/`#1698`, but performance regression `#1621` relative to `v0.37.7` remains `open`, so `MANYAN_AUTO_ENABLED=False` remains on `HOLD`.
 - **Public ABI (`docs/PUBLIC_ABI.json`):** `18` curated top-level `__all__` exports, `0-Diff` compatibility lock (`[project.dependencies] == ["torch>=2.4"]`).
 - **`v0.3.0-miles` RL plugin (`integrations/miles/`, `54afad4bc686`, `Δcore = 0`):** PEP 562 lazy exports (`config_and_guards.py`, `optimizer_plugin.py`, `rdma_delta_bridge.py`), `EPILOGUE=4` `DeltaBuffers` overflow fail-closed (`AnchorFullSyncRequired`), `Split-MXFP8` RDMA bridge, and `TOP_INCOMPATIBLE` guard; projected `+35.7–40.8 GiB/GPU` KV-cache savings remains **`ESTIMATE_PENDING_SILICON`**.
 - **Placement invariants:** `runtime/telemetry/` sits in Layer 3 (because `monitor.py` depends on `runtime.host_dma`); `kernels/optim_step.py` sits in Layer 1 (keeping `core/` free of kernel imports).

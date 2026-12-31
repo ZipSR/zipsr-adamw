@@ -86,12 +86,9 @@
     "A2O-W03|integrations/muon_ops.py|fn_locals_soft:_all_gather_and_ortho": 1,
     "A2O-W03|integrations/muon_ops.py|fn_locals_soft:_quant_buf_to_int8": 1,
     "A2O-W03|integrations/muon_ops.py|fn_locals_soft:convert_loaded_muon_entry": 1,
-    "A2O-W03|integrations/muon_ops.py|fn_locals_soft:newton_schulz_5": 1,
     "A2O-W03|integrations/rlvr.py|fn_locals_hard:_build_verl_tagged_groups": 1,
     "A2O-W03|integrations/rlvr.py|fn_locals_soft:__init__": 1,
-    "A2O-W03|integrations/trainers.py|fn_loc_soft:make_zipsr_factory": 1,
     "A2O-W03|integrations/trainers.py|fn_locals_soft:on_step_end": 1,
-    "A2O-W03|integrations/trainers.py|fn_locals_soft:resolve_base_and_lm_head": 1,
     "A2O-W03|kernels/backend.py|fn_locals_soft:advance_step_and_validate_lr": 1,
     "A2O-W03|kernels/backend.py|fn_locals_soft:scan_kernel_spills": 1,
     "A2O-W03|kernels/dispatch.py|fn_locals_hard:_fill_plugin_scalars": 1,
@@ -190,17 +187,15 @@
     "A2O-W03|sync/delta_artifact.py|fn_locals_soft:pack_ulp_diff_bytes": 1,
     "A2O-W03|sync/delta_math.py|fn_locals_soft:_coalesce_one_signed_group": 1,
     "A2O-W03|sync/delta_math.py|fn_locals_soft:coalesce_signed_delta_patches": 1,
-    "A2O-W03|sync/ring_slice_table.py|fn_loc_hard:set_guard": 1,
     "A2O-W03|sync/ring_slice_table.py|fn_loc_soft:release_guard": 1,
-    "A2O-W03|sync/ring_slice_table.py|fn_locals_soft:set_guard": 1,
     "A2O-W03|sync/rlvr.py|fn_loc_soft:__init__": 1,
     "A2O-W03|sync/rlvr.py|fn_locals_hard:push_weights": 1,
     "A2O-W03|sync/rlvr.py|fn_locals_soft:_send_colocate_sglang": 1
   },
   "rule_counts": {
     "A2O-W02": 25,
-    "A2O-W03": 173
+    "A2O-W03": 168
   },
   "schema_version": 1,
-  "total_findings": 198
+  "total_findings": 193
 }

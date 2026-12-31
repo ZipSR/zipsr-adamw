@@ -76,10 +76,10 @@ def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> An
             create_step_controller=_resolve_step_controller_flag(grad_accum, z_kw.get("use_transient_fp32_grad", "auto"), cfg.create_step_controller),
             **z_kw,
         )
+        opt: Any = bundle.optimizer
         if bundle.controller is not None:
             trainer.zipsr_controller = bundle.controller
-            bundle.optimizer.step_controller = bundle.controller
-        opt: Any = bundle.optimizer
+            opt.step_controller = bundle.controller
         if cfg.cpu_offload:
             if (bool(cfg.expert_paged) if cfg.expert_paged is not None else bool(opt.expert_chunked_3d)):
                 opt = get_expert_pager_cls()(opt, model=trainer.model, page_mode=cfg.page_mode, hot_cache_experts=int(cfg.hot_cache_experts))
@@ -299,8 +299,8 @@ class ZipSRVerlAdamW(ZipSRAdamW):
             final_params: Any = raw_items
         else:
             staged = [get_staged_param_tags(p) for p in raw_items]
-            if raw_items and all(t is not None for t in staged):
-                final_params = _build_verl_tagged_groups(raw_items, staged, exempt_ids=exempt_ids, pats=tuple(exempt_cautious_patterns), mode=mode_res, promote_embeddings=promote_embeddings, promote_norms=promote_norms, cast_2d_to_bf16=cast_2d_to_bf16, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, eff_emb_fp32=eff_emb_fp32, canon_emb_mode=canon_emb_mode)
+            if raw_items and all(isinstance(p, torch.Tensor) for p in raw_items) and all(t is not None for t in staged):
+                final_params = _build_verl_tagged_groups([p for p in raw_items if isinstance(p, torch.Tensor)], staged, exempt_ids=exempt_ids, pats=tuple(exempt_cautious_patterns), mode=mode_res, promote_embeddings=promote_embeddings, promote_norms=promote_norms, cast_2d_to_bf16=cast_2d_to_bf16, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, eff_emb_fp32=eff_emb_fp32, canon_emb_mode=canon_emb_mode)
             else:
                 if eff_use_cautious and require_param_names_for_cautious:
                     raise ValueError("ZipSRVerlAdamW received untagged parameters with use_cautious=True. Call tag_verl_model_for_zipsr(model) before build_optimizer, or pass use_cautious=False (Tier-0) / require_param_names_for_cautious=False.")

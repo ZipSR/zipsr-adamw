@@ -177,7 +177,7 @@ def resolve_base_and_lm_head(model: nn.Module) -> tuple[nn.Module, nn.Linear] | 
     oe = get_oe() if callable(get_oe) else None
     lm_head = oe if isinstance(oe, nn.Module) else (getattr(inner, "lm_head", None) or getattr(inner, "embed_out", None))
     backbone = getattr(inner, "model", None) or getattr(inner, "transformer", None) or getattr(inner, "gpt_neox", None) or getattr(inner, "decoder", None)
-    if backbone is None or lm_head is None or not _is_plain_linear(lm_head) or getattr(type(lm_head), "forward", None) is not nn.Linear.forward or "forward" in getattr(lm_head, "__dict__", {}):
+    if backbone is None or lm_head is None or not isinstance(lm_head, nn.Linear) or not _is_plain_linear(lm_head) or getattr(type(lm_head), "forward", None) is not nn.Linear.forward or "forward" in getattr(lm_head, "__dict__", {}):
         return None
     if _is_dtensor(lm_head.weight):
         return None
@@ -281,7 +281,8 @@ def make_zipsr_factory(
     eff_ctrl = _resolve_step_controller_flag(grad_accum, use_transient_fp32_grad, create_step_controller)
     bundle = build_zipsr_adamw(model, promote_embeddings=promote_embeddings, promote_norms=promote_norms, cast_2d_to_bf16=cast_2d_to_bf16, exempt_cautious_patterns=exempt_cautious_patterns, grad_accum=grad_accum, use_transient_fp32_grad=use_transient_fp32_grad, scale_grads_by_inv_ga=scale_grads_by_inv_ga, create_step_controller=eff_ctrl, **kwargs)
     if bundle.controller is not None:
-        bundle.optimizer.step_controller = bundle.controller
+        opt_any: Any = bundle.optimizer
+        opt_any.step_controller = bundle.controller
     return bundle.optimizer
 class ZipSROptimizerFactory:
     """Axolotl / custom-builder double-call factory (`cls()(model, training_args, **kwargs)`)."""
@@ -302,7 +303,8 @@ class ZipSROptimizerFactory:
         eff_ctrl = _resolve_step_controller_flag(int(grad_accum), cfg.get("use_transient_fp32_grad", "auto"), raw_ctrl)
         bundle = build_zipsr_adamw(model, lr=float(lr), weight_decay=float(weight_decay), betas=(float(betas[0]), float(betas[1])), eps=float(eps), grad_accum=int(grad_accum), create_step_controller=eff_ctrl, **cfg)
         if bundle.controller is not None:
-            bundle.optimizer.step_controller = bundle.controller
+            opt_any: Any = bundle.optimizer
+            opt_any.step_controller = bundle.controller
         return bundle.optimizer
 if TYPE_CHECKING:
     class _BaseTrainerCallback:

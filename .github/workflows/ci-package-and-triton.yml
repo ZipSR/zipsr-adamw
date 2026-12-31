@@ -144,10 +144,9 @@ jobs:
             )
           done
 
-      - name: Check release snapshot sync (enforced blocking after Batch-7 doc refresh)
-        continue-on-error: true
+      - name: Check release snapshot sync (blocking)
+        continue-on-error: false
         run: |
-          # TODO(Batch-7): flip continue-on-error to false once Batch-7 refreshes llms.txt / docs/architecture.md / README.md.
           python3 -B scripts/check_release_snapshot_sync.py --measure-loc
 
   triton-offline-compile:

@@ -51,13 +51,6 @@ _PLANT_FAULTS: frozenset[str] = frozenset(
         "router_quantized_bypass",
     }
 )
-# Pending parallel Batch-3 fix in sync/dirty_requant_triton.py ([F-P2-01] part B).
-_BATCH3_PENDING_PID_SITES: frozenset[tuple[str, int]] = frozenset(
-    {
-        ("src/zipsr_adamw/sync/dirty_requant_triton.py", 118),
-        ("src/zipsr_adamw/sync/dirty_requant_triton.py", 188),
-    }
-)
 _SCALAR_KERNEL_ARGS: frozenset[str] = frozenset(
     {
         "base_seed", "base_seed_u64", "expert_numel", "blocks_per_expert",
@@ -277,7 +270,7 @@ def _is_int64_widened(node: ast.AST, parents: dict[int, ast.AST]) -> bool:
     return False
 
 
-def _audit_ast_tree_int64(tree: ast.AST, rel: str, text: str, *, allow_batch3_pending: bool) -> list[str]:
+def _audit_ast_tree_int64(tree: ast.AST, rel: str, text: str) -> list[str]:
     violations: list[str] = []
     parents: dict[int, ast.AST] = {}
     for p in ast.walk(tree):
@@ -287,11 +280,8 @@ def _audit_ast_tree_int64(tree: ast.AST, rel: str, text: str, *, allow_batch3_pe
         if not isinstance(fn, ast.FunctionDef):
             continue
         for node in ast.walk(fn):
-            if _is_program_id_call(node):
-                if allow_batch3_pending and (rel, node.lineno) in _BATCH3_PENDING_PID_SITES:
-                    continue
-                if not _is_int64_widened(node, parents):
-                    violations.append(f"{rel}:{node.lineno}: un-widened tl.program_id in {fn.name}")
+            if _is_program_id_call(node) and not _is_int64_widened(node, parents):
+                violations.append(f"{rel}:{node.lineno}: un-widened tl.program_id in {fn.name}")
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "to" and node.args and isinstance(node.args[0], ast.Attribute):
                 if node.args[0].attr in ("int64", "uint64") and isinstance(node.func.value, ast.Name) and node.func.value.id in _SCALAR_KERNEL_ARGS:
                     violations.append(f"{rel}:{node.lineno}: bare scalar {node.func.value.id}.to(tl.{node.args[0].attr}) in {fn.name}")
@@ -307,16 +297,16 @@ def _audit_int64_offsets(plant_fault: str | None) -> dict[str, Any]:
         text = path.read_text(encoding="utf-8")
         rel = path.relative_to(REPO_ROOT).as_posix()
         tree = ast.parse(text, filename=rel)
-        violations.extend(_audit_ast_tree_int64(tree, rel, text, allow_batch3_pending=True))
+        violations.extend(_audit_ast_tree_int64(tree, rel, text))
         for lineno, line in enumerate(text.splitlines(), start=1):
             if "delta_idx_ptr + _bd + _lp" in line:
                 violations.append(f"{rel}:{lineno}: un-widened delta_idx_ptr + _bd + _lp")
     if plant_fault == "int32_offset_overflow":
         snippet = "def _f():\n    pid = tl.program_id(0)\n    return p + pid * 128\n"
-        violations.extend(_audit_ast_tree_int64(ast.parse(snippet), "planted_fault", snippet, allow_batch3_pending=False))
+        violations.extend(_audit_ast_tree_int64(ast.parse(snippet), "planted_fault", snippet))
     if plant_fault == "scalar_bare_to":
         snippet = "def _f(expert_numel):\n    return expert_numel.to(tl.int64)\n"
-        violations.extend(_audit_ast_tree_int64(ast.parse(snippet), "planted_fault", snippet, allow_batch3_pending=False))
+        violations.extend(_audit_ast_tree_int64(ast.parse(snippet), "planted_fault", snippet))
     return {"check": "audit_int64_offsets", "verdict": "PASS" if not violations else "FAIL", "violations": violations}
 
 

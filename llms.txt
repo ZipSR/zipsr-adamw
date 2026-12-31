@@ -18,14 +18,16 @@
 - Optional Sleek backend plugin: `ologan-sleek>=0.2.3` (`BSD-3-Clause`; skip yanked `0.2.2`, never install unrelated PyPI `sleek==0.0.1`).
 
 ## Architecture & Governance (`v0.3.1`)
-- 6-layer unidirectional AST DAG (`164` Python files under `src/zipsr_adamw/`, `0` upward edges; refactored from `116`-file baseline):
+- 6-layer unidirectional AST DAG (`173` Python files under `src/zipsr_adamw/`, `0` upward edges; refactored from `116`-file baseline):
   - Layer 0 `core`: `core/` + `grouping.py`, `quant.py` (includes `core/warm_tail.py`)
   - Layer 1 `kernels`: `kernels/` + `optim.py` (includes `kernels/optim_step.py`, `kernels/triton_adamw/{quant_helpers,block_step,tile2d_step}.py`, `kernels/nv_noftz_math.py`, `kernels/rocm_launch.py`)
   - Layer 2 `losses` & `sync`: `losses/`, `sync/` (includes `sync/zdr_guards.py`)
   - Layer 3 `runtime` & `distributed`: `runtime/`, `distributed/`, `anchor.py`, `controller.py`, `monitor.py` (includes `runtime/telemetry/`, `runtime/activation_offload.py`, `distributed/dcp_block128.py`, `distributed/hsdp_resync.py`)
   - Layer 4 `integrations`: `muon*.py`, `dion*.py`, `split_mxfp8.py`, `megatron_bridge.py`, `moe_grouped.py`, `te_v3.py`, `rlvr.py`, `lerobot.py`, `trainers.py`
   - Layer 5 `cli`: `convert.py`, `convert_io.py`, `export_delta.py`, `plan_memory.py`
-- Governance metrics (Integrated-Head `942e1c987f57`): `core_non_kernels_loc=7223` (`< 8000`), `core_total_loc=15030` (`<= 16000`), `a2o-checkpatch=198` (`A2O-W01=0`, `A2O-E*=0`), `pytest tests/cpu/` `572 passed, 63 skipped`, `mypy 2.5.0` `0/165`, `12/12` formal, `3/3` TLA+, `PUBLIC_ABI_DIFF=0`.
+- Governance metrics (Wave-1B Integrated `f2b6ff4`): `core_non_kernels_loc=7414` (`< 8000`), `core_total_loc=15410` (`<= 16000`), `a2o-checkpatch=193` (`A2O-W01=0`, `A2O-E*=0`), `pytest tests/cpu/` `727 passed, 65 skipped`, `mypy 2.5.0` `0/174`, `12/12` formal, `3/3` TLA+, `PUBLIC_ABI_DIFF=0`.
+- Default pretraining guardrail (`EXT-GAP-3`): from-scratch pretraining defaults to the `3.06 B/p` (`3.0625 B/p`) `bf16_sr_noeco` main path; `enable_masterless_2p5bp_*` (`2.5 B/p`, `QUALIFICATION_STATUS="EXPERIMENTAL_SFT_RLVR_PREFERRED"`) is strictly explicit opt-in only.
+- Formal tooling status (`GUARD-W1B-FIX-03`): upstream `soasme/manyan` has released `v0.38.4` closing symlink security defects `#1653`/`#1699`/`#1698`, while performance regression `#1621` relative to `v0.37.7` remains `open`; `MANYAN_AUTO_ENABLED=False` remains on `HOLD`.
 - Curated top-level `__all__` (`18` exports, `docs/PUBLIC_ABI.json`): `HostAnchorW0`, `HostPolyakEMA`, `LayerPagedZipSR`, `MuonWithZipSRAux`, `ZipSRAdamW`, `ZipSRBundle`, `ZipSRMonitor`, `ZipSRMuon`, `ZipSRState4Bit`, `__version__`, `apply_zipsr_delta`, `build_zipsr_adamw`, `build_zipsr_preset`, `chunked_linear_cross_entropy`, `enable_fast_full_ft`, `export_zipsr_delta`, `split_zipsr_param_groups`, `swap_zipsr_delta`.
 
 ## Key `v0.3.1` Capabilities
@@ -37,7 +39,7 @@
 - Streaming `ZipSR-Muon` (`integrations/muon.py`): bucketed `prepare -> ortho -> writeback` (`0-bit` parity, `1 all_reduce/step` steady state), `free_grad_in_step=False` default (hard-exempts `use_main_grad=True`), `128 MiB` `memory_planner.py` cap.
 - Plugin backend ABI: `ologan-sleek>=0.2.3` compatible (`ZIPSR_KERNEL_BACKEND`, opt-in only; unset env never scans `entry_points`).
 - Sparse RLVR weight sync positioning (building beyond prior sparse BF16 RL sync work): credits `PULSE` (`arXiv:2602.03839v2`) and `vime v0.4.0` (`Apache-2.0`) as prior art; anchors `ZipSR` strictly on (a) zero-FP32-master / zero-snapshot online kernel `carry-flip` emission (`EPILOGUE_DIRTY_XOR_DELTA = 4`, `0 B/p` `W_old`), (b) quantized `Split-MXFP8` dirty-block rollout reload (`PLUS-4a`, `1024` steps, `0 B` mismatch, `COO 2.7512x` / `bitmask 5.0294x`, `peak_resv=5.3945 GiB`), and (c) `numdiff-kit` cross-precision error-budget auditing.
-- `v0.3.0-miles` plugin (`integrations/miles/`, `54afad4bc686`, merged into `942e1c987f57`, `Delta core=0`): PEP 562 lazy exports, `EPILOGUE=4` `DeltaBuffers` overflow fail-closed, `Split-MXFP8` RDMA bridge, `TOP_INCOMPATIBLE` guard; `+35.7-40.8 GiB/GPU` KV-cache savings marked `ESTIMATE_PENDING_SILICON`.
+- `v0.3.0-miles` plugin (`integrations/miles/`, `54afad4bc686`, merged in `v0.3.0`, `Delta core=0`): PEP 562 lazy exports, `EPILOGUE=4` `DeltaBuffers` overflow fail-closed, `Split-MXFP8` RDMA bridge, `TOP_INCOMPATIBLE` guard; `+35.7-40.8 GiB/GPU` KV-cache savings marked `ESTIMATE_PENDING_SILICON`.
 
 ## Verified First-Party Numbers (`bm_registry.jsonl`, `150` records / `26` suites)
 - `A100-SXM4-80GB` `GPT-2 774M` (`1,000` steps): `ZipSR` `8.45 / 10.32 GiB`, `25.07 ktok/s`, val `5.5858` vs FP32 `15.12 / 20.44 GiB`, `24.52 ktok/s`, val `5.7560` vs `bnb 8-bit` `5.7682`.

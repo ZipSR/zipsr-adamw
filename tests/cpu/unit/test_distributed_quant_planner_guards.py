@@ -59,7 +59,7 @@ def _hsdp_subgroup_worker(rank: int, port: int) -> None:
         g13 = dist.new_group(ranks=[1, 3])
         grp = g02 if rank in (0, 2) else g13
         w = torch.full((16,), float(rank + 1), dtype=torch.float32)
-        rep = HSDPReplicaHashGuard(check_every=1, src_rank=0).check_and_resync(
+        rep = HSDPReplicaHashGuard(check_every=1, src_rank=(0 if rank in (0, 2) else 1)).check_and_resync(
             {"w": w}, replicate_group=grp, step=1, force=True
         )
         assert rep.drift_detected and rep.resynced and rep.post_resync_hashes_match
@@ -71,6 +71,13 @@ def _hsdp_subgroup_worker(rank: int, port: int) -> None:
         )
         assert rep2.resynced and rep2.post_resync_hashes_match
         assert torch.allclose(w2, torch.full_like(w2, 12.0 if rank in (0, 2) else 13.0))
+        # Out-of-group src_rank=0 must fail closed on subgroup [1, 3] (DISTSYNC-11).
+        if rank in (1, 3):
+            w_bad = torch.full((16,), float(rank + 20), dtype=torch.float32)
+            with pytest.raises(ValueError, match="src_rank"):
+                HSDPReplicaHashGuard(check_every=1, src_rank=0).check_and_resync(
+                    {"w": w_bad}, replicate_group=grp, step=3, force=True
+                )
         assert _gather_hash_matrix([], 2, grp) == []
     finally:
         dist.destroy_process_group()

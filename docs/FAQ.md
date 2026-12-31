@@ -67,4 +67,4 @@ As the Runpod blog [`gpu-memory-math-tuning-sizing`](https://www.runpod.io/blog/
 
 ---
 
-*Note: All Runpod SKU specs above are quoted from `2026-12-31` public `runpod.io/pricing` and `runpod.io/blog/gpu-memory-math-tuning-sizing`. Projected `Miles` KV-cache savings (`+35.7–40.8 GiB/GPU`) remain tagged `ESTIMATE_PENDING_SILICON`.*
+*Note: From-scratch pretraining defaults to the `3.06 B/p` (`3.0625 B/p`) `bf16_sr_noeco` main path; `enable_masterless_2p5bp_*` (`2.5 B/p`, `QUALIFICATION_STATUS="EXPERIMENTAL_SFT_RLVR_PREFERRED"`) is strictly explicit opt-in only. All Runpod SKU specs above are quoted from `2026-12-31` public `runpod.io/pricing` and `runpod.io/blog/gpu-memory-math-tuning-sizing`. Projected `Miles` KV-cache savings (`+35.7–40.8 GiB/GPU`) remain tagged `ESTIMATE_PENDING_SILICON`.*
