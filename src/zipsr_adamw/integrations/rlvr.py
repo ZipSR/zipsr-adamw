@@ -30,7 +30,7 @@ from ..grouping import (
 from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..optim import ZipSRAdamW
 from ..runtime.builder import build_zipsr_adamw
-from .trainers import compute_chunked_ce_loss, resolve_base_and_lm_head
+from .trainers import compute_chunked_ce_loss, has_unbypassable_dist_wrapper, resolve_base_and_lm_head
 @dataclass
 class ZipSRTRLConfig:
     """Optimizer and chunked-loss knobs forwarded to TRL trainer subclasses."""
@@ -132,7 +132,12 @@ def make_zipsr_sft_trainer_cls(base_cls: type[Any]) -> type[Any]:
             return_outputs: bool = False,
             num_items_in_batch: Any = None,
         ) -> Any:
-            if self._zipsr_cfg.use_chunked_ce and not return_outputs and "labels" in inputs:
+            if (
+                self._zipsr_cfg.use_chunked_ce
+                and not return_outputs
+                and "labels" in inputs
+                and not has_unbypassable_dist_wrapper(model)
+            ):
                 loss = compute_chunked_ce_loss(
                     model,
                     inputs,
@@ -180,7 +185,12 @@ def make_zipsr_grpo_trainer_cls(base_cls: type[Any]) -> type[Any]:
             return _create_zipsr_optimizer_for_trainer(self, self._zipsr_cfg)
         def _get_per_token_logps_and_entropies(self, model: Any, input_ids: torch.Tensor, attention_mask: torch.Tensor | None, logits_to_keep: int, batch_size: int | None = None, compute_entropy: bool = False, pixel_values: Any = None, image_grid_thw: Any = None, num_images: Any = None, pixel_attention_mask: Any = None, image_sizes: Any = None, token_type_ids: Any = None, mm_token_type_ids: Any = None, sampling_mask: Any = None) -> tuple[torch.Tensor, torch.Tensor | None]:
             extras = (sampling_mask, pixel_values, image_grid_thw, num_images, pixel_attention_mask, image_sizes, mm_token_type_ids)
-            resolved = resolve_base_and_lm_head(model) if (self._zipsr_cfg.use_chunked_ce and all(x is None for x in extras)) else None
+            can_chunk = (
+                self._zipsr_cfg.use_chunked_ce
+                and all(x is None for x in extras)
+                and not has_unbypassable_dist_wrapper(model)
+            )
+            resolved = resolve_base_and_lm_head(model) if can_chunk else None
             if resolved is None:
                 return super()._get_per_token_logps_and_entropies(model, input_ids, attention_mask, logits_to_keep, batch_size=batch_size, compute_entropy=compute_entropy, pixel_values=pixel_values, image_grid_thw=image_grid_thw, num_images=num_images, pixel_attention_mask=pixel_attention_mask, image_sizes=image_sizes, token_type_ids=token_type_ids, mm_token_type_ids=mm_token_type_ids, sampling_mask=sampling_mask)
             return _run_chunked_grpo_logps(resolved[0], resolved[1], input_ids, attention_mask, token_type_ids, logits_to_keep, batch_size, float(getattr(self, "temperature", 1.0)), bool(compute_entropy), self._zipsr_cfg.chunk_size)

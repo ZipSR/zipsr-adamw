@@ -94,8 +94,49 @@ class AccelerateZipSRBridge:
             self.controller.release_transient_grads(clear_native_grads=set_to_none)
         return True
 _WARNED_SOFTCAP_FALLBACK: set[int] = set()
+_WARNED_DIST_WRAPPER_FALLBACK: set[int] = set()
+def _dist_wrapper_types() -> tuple[type[Any], ...]:
+    types: list[type[Any]] = [nn.DataParallel, nn.parallel.DistributedDataParallel]
+    try:
+        from torch.distributed.fsdp import FullyShardedDataParallel
+        types.append(FullyShardedDataParallel)
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from torch.distributed.fsdp import FSDPModule
+        types.append(FSDPModule)
+    except (ImportError, AttributeError):
+        try:
+            from torch.distributed._composable.fsdp import FSDPModule as _CompFSDP
+            types.append(_CompFSDP)
+        except (ImportError, AttributeError):
+            pass
+    return tuple(types)
+def has_unbypassable_dist_wrapper(model: nn.Module) -> bool:
+    """Return True if `model` (or a nested `.module`) is wrapped by DDP/FSDP/DataParallel."""
+    wrapper_types = _dist_wrapper_types()
+    cur: Any = model
+    for _ in range(8):
+        if isinstance(cur, wrapper_types):
+            return True
+        nxt = getattr(cur, "module", None)
+        if not isinstance(nxt, nn.Module) or nxt is cur:
+            break
+        cur = nxt
+    return False
 def resolve_base_and_lm_head(model: nn.Module) -> tuple[nn.Module, nn.Linear] | None:
-    """Unwrap DDP/FSDP2/PEFT wrappers to locate `(backbone, lm_head)` without allocating ..."""
+    """Unwrap PEFT/non-sync wrappers to locate `(backbone, lm_head)`; refuse DDP/FSDP bypass."""
+    if has_unbypassable_dist_wrapper(model):
+        mid = id(model)
+        if mid not in _WARNED_DIST_WRAPPER_FALLBACK:
+            _WARNED_DIST_WRAPPER_FALLBACK.add(mid)
+            warnings.warn(
+                "resolve_base_and_lm_head: refusing to unwrap DDP/FSDP/DataParallel wrapper; "
+                "failing closed to standard model forward.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return None
     raw = model.module if hasattr(model, "module") else model
     if hasattr(raw, "get_base_model") and callable(raw.get_base_model):
         inner = raw.get_base_model()
