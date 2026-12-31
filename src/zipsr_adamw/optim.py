@@ -70,6 +70,7 @@ from .core.schema import (
 from .core.schema import (
     validate_group_hparams as _validate_group_hparams,
 )
+from .core.schema_meta import warn_weight_mode_risks as _warn_weight_mode_risks
 from .core.step_cpu import (
     apply_cautious_block128 as _apply_cautious_block128,
 )
@@ -261,6 +262,8 @@ class ZipSRAdamW(Optimizer):
         self._rebuild_param_index_cache()
         for g in self.param_groups:
             _validate_group_hparams(g)
+        self._warned_mode_risks: set[str] = set()
+        _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
         warn_mps_fallback_once(self)
         emit_startup_summary(
             self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary)
@@ -297,6 +300,7 @@ class ZipSRAdamW(Optimizer):
         elif has_named_groups and "param_names" in pg_in:
             self.param_groups[-1]["param_names"] = list(pg_in["param_names"])
         self._rebuild_param_index_cache()
+        _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
         warn_mps_fallback_once(self)
         self._fp32_state_decision_cache.clear()
         self._mt_cache.clear()
@@ -346,7 +350,9 @@ class ZipSRAdamW(Optimizer):
     def switch_mode(self, mode: str) -> dict[str, Any]:
         """Hot-switch quantized BF16 mode between `'bf16_sr_noeco'` and `'bf16_int8_kahan'`."""
         from .kernels.optim_step import run_switch_mode
-        return run_switch_mode(self, mode, is_capturing_fn=_is_cuda_capturing)
+        out = run_switch_mode(self, mode, is_capturing_fn=_is_cuda_capturing)
+        _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
+        return out
     def register_plugin(self, plugin: ZipSRPlugin) -> None:
         if not isinstance(plugin, ZipSRPlugin):
             raise TypeError(f"Expected a ZipSRPlugin instance, got {type(plugin).__name__}")

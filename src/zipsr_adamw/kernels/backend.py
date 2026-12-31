@@ -99,6 +99,21 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3])  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
+def validate_dirty_bitmap(
+    dirty_bitmap: torch.Tensor, n_el: int, dev: torch.device, block_size: int = 128,
+) -> int:
+    """Validate `dirty_bitmap` dtype, device, contiguity, and word capacity (fail-closed)."""
+    if dirty_bitmap.dtype != torch.uint32:
+        raise TypeError(f"dirty_bitmap must have dtype torch.uint32, got {dirty_bitmap.dtype}.")
+    if dirty_bitmap.device != dev:
+        raise ValueError(f"dirty_bitmap device mismatch: expected {dev}, got {dirty_bitmap.device}.")
+    if not dirty_bitmap.is_contiguous():
+        raise ValueError("dirty_bitmap must be contiguous.")
+    n_blk = (int(n_el) + int(block_size) - 1) // int(block_size)
+    req_words = (n_blk + 31) // 32
+    if dirty_bitmap.numel() < req_words:
+        raise ValueError(f"dirty_bitmap numel={dirty_bitmap.numel()} < required {req_words}.")
+    return req_words
 def _supports_hip_launch_kwarg(
     kernel_fn: Any,
     name: str,

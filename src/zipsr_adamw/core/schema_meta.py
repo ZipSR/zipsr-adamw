@@ -2,6 +2,8 @@
 """Schema v2 constants, metadata builders, and group-hyperparameter validators."""
 from __future__ import annotations
 import dataclasses
+import math
+import warnings
 from typing import Any
 import torch
 import torch.distributed as dist
@@ -57,23 +59,52 @@ def validate_group_hparams(group: dict[str, Any]) -> None:
     if isinstance(lr, torch.Tensor):
         if lr.numel() != 1:
             raise ValueError(f"Tensor lr must be scalar (0-D/1-elem), got shape={tuple(lr.shape)}")
-        if not bool(group.get("capturable", False)) and not is_xla_device(lr.device) and float(lr.item()) < 0.0:  # fmt: skip
-            raise ValueError(f"Invalid learning rate: {float(lr.item())}")
-    elif float(lr) < 0.0:
-        raise ValueError(f"Invalid learning rate: {lr}")
-    b1, b2 = group["betas"]
-    if not (0.0 <= float(b1) < 1.0):
-        raise ValueError(f"Invalid beta parameter at index 0: {b1}")
-    if not (0.0 <= float(b2) < 1.0):
-        raise ValueError(f"Invalid beta parameter at index 1: {b2}")
-    if float(group["eps"]) < 0.0:
+        if not bool(group.get("capturable", False)) and not is_xla_device(lr.device):
+            lr_val = float(lr.item())
+            if not math.isfinite(lr_val) or lr_val < 0.0:
+                raise ValueError(f"Invalid learning rate: {lr_val}")
+    else:
+        lr_val = float(lr)
+        if not math.isfinite(lr_val) or lr_val < 0.0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+    b1, b2 = float(group["betas"][0]), float(group["betas"][1])
+    if not (math.isfinite(b1) and 0.0 <= b1 < 1.0):
+        raise ValueError(f"Invalid beta parameter at index 0: {group['betas'][0]}")
+    if not (math.isfinite(b2) and 0.0 <= b2 < 1.0):
+        raise ValueError(f"Invalid beta parameter at index 1: {group['betas'][1]}")
+    eps_val = float(group["eps"])
+    if not (math.isfinite(eps_val) and eps_val >= 0.0):
         raise ValueError(f"Invalid epsilon value: {group['eps']}")
-    if float(group["weight_decay"]) < 0.0:
+    wd_val = float(group["weight_decay"])
+    if not (math.isfinite(wd_val) and wd_val >= 0.0):
         raise ValueError(f"Invalid weight_decay value: {group['weight_decay']}")
+    for bad_key in ("maximize", "amsgrad", "differentiable", "fused"):
+        if group.get(bad_key):
+            raise ValueError(f"Unsupported ZipSRAdamW param group option {bad_key}=True.")
     if "mode" in group and group["mode"] is not None and str(group["mode"]) not in SUPPORTED_MODES:
         raise ValueError(
             f"Unsupported per-group mode={group['mode']!r}; expected one of {SUPPORTED_MODES}"
         )
+def warn_weight_mode_risks(
+    param_groups: list[dict[str, Any]], default_mode: str, seen: set[str],
+) -> None:
+    """Emit one-time `UserWarning`s for RTN/experimental weight modes (CORE-11/15/16)."""
+    def _once(key: str, msg: str) -> None:
+        if key not in seen:
+            seen.add(key)
+            warnings.warn(msg, UserWarning, stacklevel=3)
+    if default_mode == "bf16_rtn_eco050":
+        _once("eco050", "mode='bf16_rtn_eco050' is experimental and can overshoot or drift in sub-half-ULP LR regimes; prefer 'bf16_sr_noeco' or 'bf16_int8_kahan'.")
+    for g in param_groups:
+        gm = str(g["mode"]) if g.get("mode") is not None else default_mode
+        if gm == "bf16_rtn_eco050":
+            _once("eco050", "mode='bf16_rtn_eco050' is experimental and can overshoot or drift in sub-half-ULP LR regimes; prefer 'bf16_sr_noeco' or 'bf16_int8_kahan'.")
+        for p in g.get("params", ()):
+            dt = unwrap_local(p).dtype
+            if dt == torch.float16:
+                _once("fp16_rtn", "torch.float16 parameter detected in masterless RTN path (no FP32 master copy); updates may stall. Prefer bfloat16+SR or float32 with GradScaler.")
+            elif gm == "fp32_master" and dt == torch.bfloat16:
+                _once("fp32m_bf16", "mode='fp32_master' with bfloat16 parameter keeps no FP32 master copy (RTN path); use 'bf16_sr_noeco' or 'bf16_int8_kahan' for bfloat16 weights.")
 def resolve_logical_param_shape(p: torch.Tensor) -> tuple[int, ...]:
     """Resolve local logical shape, honoring sentinel logical-shape registry metadata."""
     p_local = unwrap_local(p)

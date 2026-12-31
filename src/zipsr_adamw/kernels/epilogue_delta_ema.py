@@ -2,6 +2,7 @@
 """Unified single-pass delta (`EPILOGUE=4`) and Target-EMA (`EPILOGUE=3`) epilogue launchers."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -34,6 +35,7 @@ from .backend import (
     resolve_backend_profile,
     triton,
     triton_launch_kwargs,
+    validate_dirty_bitmap,
     validate_triton_kernel_dtypes,
 )
 from .rocm_launch import iter_rocm_cta_chunks
@@ -56,6 +58,7 @@ DELTA_MODE_XOR_U16: int = 1
 DELTA_MODE_MONO_TRIT_1ULP: int = 2
 _I32_MAX: int = (1 << 31) - 1
 _VALID_DELTA_MODES: frozenset[int] = frozenset({DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16})
+_MAX_DESC_CACHE_ENTRIES: int = 32
 @dataclass
 class DeltaBuffers:
     """Preallocated static buffers for CUDAGraph-safe bounded sparse delta emission."""
@@ -66,7 +69,7 @@ class DeltaBuffers:
     max_entries: int
     cnt_b_u8: torch.Tensor | None = None
     e_base: int = 120
-    _desc_cache: dict[tuple[int, ...], torch.Tensor] = field(default_factory=dict, init=False, repr=False)
+    _desc_cache: OrderedDict[tuple[int, ...], torch.Tensor] = field(default_factory=OrderedDict, init=False, repr=False)
     def reset(self) -> None:
         self.cursor_i32.zero_()
         self.overflow_i32.zero_()
@@ -95,9 +98,13 @@ def pack_delta_descriptor(
     cache = delta_buffers._desc_cache
     hit = cache.get(key)
     if hit is not None and hit.device == delta_buffers.idx_i32.device:
+        cache.move_to_end(key)
         return hit
     desc = torch.tensor(key, dtype=torch.int64, device=delta_buffers.idx_i32.device)
     cache[key] = desc
+    cache.move_to_end(key)
+    while len(cache) > _MAX_DESC_CACHE_ENTRIES:
+        cache.popitem(last=False)
     return desc
 @dataclass
 class MultiTensorDeltaBuffers:
@@ -346,6 +353,8 @@ def launch_zipsr_delta_epilogue_step(
         p, g, state, weight_mode, allow_sharded_dtensor
     )
     dev = p_plain.device
+    if dirty_bitmap is not None:
+        validate_dirty_bitmap(dirty_bitmap, n_el, dev, ADAMW4BIT_BLOCK_SIZE)
     cap = _check_delta_buffers(delta_buffers, dev)
     if reset_buffers:
         delta_buffers.reset()

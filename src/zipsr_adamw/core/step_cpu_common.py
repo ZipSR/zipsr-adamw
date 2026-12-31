@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 import math
+import warnings
 from typing import Any
 import torch
 from ..quant import (
@@ -17,6 +18,19 @@ from ..quant import (
     philox4x32,
 )
 from .primitives import is_xla_device, unwrap_local
+
+_WARNED_INVALID_CPU_LR: bool = False
+
+
+def _warn_invalid_cpu_lr_once(lr_val: float) -> None:
+    global _WARNED_INVALID_CPU_LR
+    if not _WARNED_INVALID_CPU_LR:
+        _WARNED_INVALID_CPU_LR = True
+        warnings.warn(
+            f"Skipping optimizer step due to invalid non-finite or out-of-range lr={lr_val!r}.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def is_zero_lr(lr: float | torch.Tensor) -> bool:
@@ -132,10 +146,12 @@ def resolve_cpu_step_schedule(
             and not isinstance(lr, torch.Tensor)
             and not (math.isfinite(float(lr)) and 0.0 <= float(lr) < FP32_MAX)
         ):
+            _warn_invalid_cpu_lr_once(float(lr))
             return None
         return _resolve_tensor_step(lr, lr_sc_dev, st, b1, b2, dev)
     lr_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
     if not (math.isfinite(lr_f) and 0.0 <= lr_f < FP32_MAX):
+        _warn_invalid_cpu_lr_once(lr_f)
         return None
     prev_step = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
     step_next = prev_step + 1
