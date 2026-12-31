@@ -238,3 +238,43 @@ def test_warm_tail_reset_calm_step_filter_and_engram_hook_guards() -> None:
     slots, valid = compute_engram_slots(toks, nfkc_map=nfkc, head_seeds=seeds, cu_seqlens=torch.tensor([0, 3, 5]), suppress_mask=suppress)
     assert not bool(valid[2].any().item()) and int(slots[2].abs().sum().item()) == 0
     assert not bool(valid[3].any().item())  # doc boundary pos=0 stays masked
+
+
+def test_weight_version_zero_and_inspect_signature_typeerror_propagation() -> None:
+    class _LegacyZeroArgEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def finish_weight_update(self) -> None:
+            self.calls += 1
+
+    class _RaisingVersionedEngine:
+        def finish_weight_update(self, *, weight_version: int) -> None:
+            raise TypeError(f"internal_type_bug:{weight_version}")
+
+    # VLLMSplitMXFP8DeltaAdapter: weight_version=0 works, dup ignored, negative raises ValueError.
+    eng0 = _VersionedEngine()
+    ad = VLLMSplitMXFP8DeltaAdapter(eng0, transport=lambda _d: None)  # type: ignore[arg-type]
+    assert ad.last_weight_version == -1
+    assert ad.sync_deltas([], weight_version=0) == 1
+    assert ad.last_weight_version == 0 and eng0.versions == [0]
+    assert ad.sync_deltas([], weight_version=0) == 1
+    assert ad.ignored_stale_versions == 1
+    with pytest.raises(ValueError, match="non-negative"):
+        ad.sync_deltas([], weight_version=-1)
+
+    # Legacy 0-arg engine works cleanly without catching TypeError.
+    w_a = {"w": torch.ones(4, dtype=torch.bfloat16)}
+    legacy_vllm = _LegacyZeroArgEngine()
+    ad_leg = VLLMSplitMXFP8DeltaAdapter(legacy_vllm, transport=lambda _d: None)  # type: ignore[arg-type]
+    assert ad_leg.sync_deltas([], weight_version=0) == 1 and legacy_vllm.calls == 1
+    legacy_rlhf = _LegacyZeroArgEngine()
+    assert finalize_openrlhf_weight_sync(legacy_rlhf, w_a, w_a, weight_version=0, env={"VLLM_RELOAD_MODE": "direct"})
+    assert legacy_rlhf.calls == 1
+
+    # Versioned engine raising internal TypeError must propagate (never swallowed).
+    ad_err = VLLMSplitMXFP8DeltaAdapter(_RaisingVersionedEngine(), transport=lambda _d: None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="internal_type_bug:0"):
+        ad_err.sync_deltas([], weight_version=0, max_retries=0)
+    with pytest.raises(TypeError, match="internal_type_bug:0"):
+        finalize_openrlhf_weight_sync(_RaisingVersionedEngine(), w_a, w_a, weight_version=0, env={"VLLM_RELOAD_MODE": "direct"})

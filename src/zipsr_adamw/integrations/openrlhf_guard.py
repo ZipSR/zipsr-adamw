@@ -2,6 +2,7 @@
 """Thin OpenRLHF `F-PT-06` guard (`<= 120 L`, zero framework imports, `WBF-POL-01`)."""
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -32,6 +33,19 @@ def validate_openrlhf_vllm_sync(
         raise ValueError("OpenRLHF engine must expose callable finish_weight_update().")
 
 
+def _accepts_weight_version(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "weight_version" and param.kind != inspect.Parameter.POSITIONAL_ONLY:
+            return True
+    return False
+
+
 def finalize_openrlhf_weight_sync(
     engine: Any,
     train_weights: Mapping[str, torch.Tensor],
@@ -43,11 +57,8 @@ def finalize_openrlhf_weight_sync(
 ) -> str:
     """Invoke `finish_weight_update()` and fail-closed verify canonical `weights_sha256`."""
     validate_openrlhf_vllm_sync(offload_group_size=offload_group_size, env=env, engine=engine)
-    if weight_version is not None:
-        try:
-            engine.finish_weight_update(weight_version=int(weight_version))
-        except TypeError:
-            engine.finish_weight_update()
+    if weight_version is not None and _accepts_weight_version(engine.finish_weight_update):
+        engine.finish_weight_update(weight_version=int(weight_version))
     else:
         engine.finish_weight_update()
     exp_sha = compute_canonical_weights_sha256(train_weights)

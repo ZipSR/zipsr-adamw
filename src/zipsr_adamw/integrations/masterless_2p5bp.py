@@ -64,7 +64,9 @@ def _assemble_masterless(
     dist_allgather_fn: Any = None, multi_handle_cls: Any = None, status_enum: Any = None,
     ag_handle_cls: Any = None,
 ) -> Masterless2p5BPBundle:
-    if backend not in ("zero3", "fsdp2"):
+    if backend == "fsdp2":
+        raise NotImplementedError("Use pack_fsdp2_split_mxfp8_model(...) directly for FSDP2 Split-MXFP8 wrapping.")
+    if backend != "zero3":
         raise ValueError(f"Unsupported backend={backend!r}; expected 'zero3' or 'fsdp2'.")
     pairs = list(named_params) if named_params is not None else list(model.named_parameters())
     ws = int(world_size if world_size is not None else getattr(z3_opt, "dp_world_size", 1))

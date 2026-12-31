@@ -167,3 +167,35 @@ def test_tetraback_e2m1_round_even_and_ue8m0_no_ff() -> None:
     assert bool(active.item()) and torch.isfinite(s_g).all() and float(s_g.item()) == 2.0 ** 127
     s_f32, _sp32, act32 = _pow2_ceil_ue8m0(torch.tensor([[1e38]], dtype=torch.float32), 1e-12)
     assert bool(act32.item()) and torch.isfinite(s_f32).all() and float(s_f32.item()) == 2.0 ** 124
+
+
+@pytest.mark.parametrize("tie_mode", ["first", "split"])
+def test_tetraback_nan_and_inf_passthrough_and_grad_isolation(tie_mode: str) -> None:
+    torch.manual_seed(42)
+    cfg = TetraBackConfig(enabled=True, tie_mode=tie_mode)  # type: ignore[arg-type]
+    base = torch.randn(4, 32, dtype=torch.float32)
+    fin_ref_x = base[0:1].clone().requires_grad_(True)
+    fin_ref_y = mxfp4_tetraback_quantize(fin_ref_x, cfg)
+
+    x_data = base.clone()
+    x_data[1, 3] = float("nan")
+    x_data[2, 5] = float("inf")
+    x_data[3, 7] = float("-inf")
+    g_out = torch.randn(4, 32, dtype=torch.float32)
+
+    fin_ref_y.backward(g_out[0:1])
+    x_leaf = x_data.clone().requires_grad_(True)
+    y = mxfp4_tetraback_quantize(x_leaf, cfg)
+
+    # Finite group matches standalone execution bit-for-bit.
+    assert torch.equal(y[0:1].detach(), fin_ref_y.detach())
+    # Non-finite groups pass through raw values without turning NaN->0.0 or +/-Inf->+/-6.0.
+    assert torch.isnan(y[1, 3]) and torch.equal(y[1, :3], x_data[1, :3]) and torch.equal(y[1, 4:], x_data[1, 4:])
+    assert float(y[2, 5].item()) == float("inf") and torch.equal(y[2, :5], x_data[2, :5])
+    assert float(y[3, 7].item()) == float("-inf") and torch.equal(y[3, :7], x_data[3, :7])
+
+    y.backward(g_out)
+    assert x_leaf.grad is not None and fin_ref_x.grad is not None
+    assert torch.equal(x_leaf.grad[0:1], fin_ref_x.grad)
+    assert torch.isfinite(x_leaf.grad[1:]).all()
+    assert torch.equal(x_leaf.grad[1:], g_out[1:])

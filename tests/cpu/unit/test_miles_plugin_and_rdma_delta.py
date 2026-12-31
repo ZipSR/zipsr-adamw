@@ -197,10 +197,13 @@ def test_split_mxfp8_delta_scale_refresh_and_stale_epoch_guards() -> None:
     assert layer.quant_method.calls == 1
     assert layer.weight.data_ptr() == w_ptr and layer.weight_scale_inv.data_ptr() == s_ptr
 
-    # Stale epoch and SHA mismatch must fail closed and set invalidated=True.
+    # Stale epoch and SHA mismatch must fail closed and set invalidated=True / quarantined=True.
     with pytest.raises(RuntimeError, match="mismatch"):
         br.end_weight_update(expected_sha256="aaa", actual_sha256="bbb")
-    assert br.invalidated is True
+    assert br.invalidated is True and br.quarantined is True
+    with pytest.raises(RuntimeError, match="quarantined/invalidated"):
+        br.begin_weight_update(2)
+    br.reset_after_full_reload()
     with pytest.raises(ValueError, match="Stale"):
         br.begin_weight_update(0)
 
@@ -232,3 +235,50 @@ def test_torchtitan_backend_device_homogeneity_and_recipe_cli() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert '"loopback_0bit_parity": true' in proc.stdout
+
+
+def test_miles_bridge_quarantine_stale_epoch_safety_and_version_zero() -> None:
+    w = {"w": torch.ones(4, dtype=torch.bfloat16)}
+    tr = _LoopbackTransport({})
+    br = MilesDeltaBridge(tr, audit_every_n_steps=1)
+
+    # First sync with weight_version=0 succeeds; duplicate is ignored; negative raises ValueError.
+    assert br.last_weight_version == -1
+    br.begin_weight_update(1)
+    assert br.finish_weight_update(w, w, weight_version=0) == 1
+    assert br.last_weight_version == 0
+    assert br.finish_weight_update(w, w, weight_version=0) == 0
+    assert br.ignored_stale_versions == 1
+    with pytest.raises(ValueError, match="non-negative"):
+        br.finish_weight_update(w, w, weight_version=-1)
+
+    # Advance to version 1, then send stale version 0 during active epoch 3: epoch 3 must remain intact.
+    br.begin_weight_update(2)
+    assert br.finish_weight_update(w, w, weight_version=1) == 2
+    br.begin_weight_update(3)
+    assert br.finish_weight_update(w, w, weight_version=0) == 1
+    assert br._active_epoch == 3
+    assert br.finish_weight_update(w, w, weight_version=2) == 3
+    assert br.last_applied_epoch == 3 and br.last_weight_version == 2
+
+    # Quarantine blocks all four lifecycle methods until reset_after_full_reload().
+    w_bad = {"w": torch.zeros(4, dtype=torch.bfloat16)}
+    with pytest.raises(RuntimeError, match="quarantined"):
+        br.audit_rollout_weights_sha256(1, w, w_bad)
+    buf = allocate_delta_buffers(2, "cpu")
+    q = quantize_split_mxfp8(torch.randn(32, 32, dtype=torch.float32), base_seed=1)
+    d_mask = torch.zeros((32, 32), dtype=torch.bool)
+    s_mask = torch.zeros((32, 1), dtype=torch.bool)
+    with pytest.raises(RuntimeError, match="quarantined/invalidated"):
+        br.begin_weight_update(4)
+    with pytest.raises(RuntimeError, match="quarantined/invalidated"):
+        br.send_bf16_from_buffers("w", (4,), buf)
+    with pytest.raises(RuntimeError, match="quarantined/invalidated"):
+        br.send_split_mxfp8_from_masks("w", q, d_mask, s_mask)
+    with pytest.raises(RuntimeError, match="quarantined/invalidated"):
+        br.end_weight_update(w, w, weight_version=3)
+
+    br.reset_after_full_reload()
+    assert br.quarantined is False and br.invalidated is False
+    br.begin_weight_update(4)
+    assert br.finish_weight_update(w, w, weight_version=3) == 4

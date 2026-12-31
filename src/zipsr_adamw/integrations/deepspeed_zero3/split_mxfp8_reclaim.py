@@ -114,6 +114,56 @@ def _step_one_smx_shard(
     )
 
 
+_TensorMeta = tuple[tuple[int, ...], torch.dtype, torch.device]
+
+
+def _dequant_param_shard(sh: SplitMXFP8Shard, meta: _TensorMeta) -> torch.Tensor:
+    smx = SplitMXFP8Tensor(
+        sh.e4m3_u8.view(torch.float8_e4m3fn), sh.ue8m0_u8,
+        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape,
+    )
+    return dequantize_split_mxfp8(smx, dtype=meta[1]).to(device=meta[2]).reshape(meta[0])
+
+
+def _restore_one_subgroup_backup(
+    z3_opt: Any, sg: int, f16: torch.Tensor, f32: torch.Tensor,
+    orig_ds: Mapping[int, torch.Tensor],
+) -> None:
+    z3_opt.fp16_partitioned_groups_flat[sg] = f16
+    z3_opt.fp32_partitioned_groups_flat[sg] = f32
+    for p in z3_opt.fp16_groups[sg]:
+        pid = int(p.ds_id)
+        if pid in orig_ds:
+            p.ds_tensor = orig_ds[pid]
+
+
+def _rebuild_subgroup_from_registry(
+    z3_opt: Any,
+    sg: int,
+    registry: SplitMXFP8AllGatherRegistry,
+    flat16_meta: Mapping[int, _TensorMeta],
+    flat32_meta: Mapping[int, _TensorMeta],
+    ds_meta: Mapping[int, _TensorMeta],
+) -> None:
+    f16_meta = flat16_meta[sg]
+    f32_meta = flat32_meta[sg]
+    parts: list[torch.Tensor] = []
+    for p in z3_opt.fp16_groups[sg]:
+        pid = int(p.ds_id)
+        rebuilt = _dequant_param_shard(registry.shards[pid], ds_meta[pid])
+        p.ds_tensor = rebuilt
+        parts.append(rebuilt.to(dtype=f16_meta[1], device=f16_meta[2]).reshape(-1))
+    flat16 = torch.zeros(f16_meta[0], dtype=f16_meta[1], device=f16_meta[2])
+    if parts:
+        cat_1d = torch.cat(parts)
+        flat16.reshape(-1)[: cat_1d.numel()].copy_(cat_1d)
+    z3_opt.fp16_partitioned_groups_flat[sg] = flat16
+    z3_opt.fp32_partitioned_groups_flat[sg] = (
+        flat16 if f32_meta == f16_meta
+        else flat16.to(dtype=f32_meta[1], device=f32_meta[2]).reshape(f32_meta[0])
+    )
+
+
 class PhaseBReclaimController:
     """Bypass `_prepare_sub_group` & `_reassign_*` for pure `smx_2d` subgroups to free `2.0 B/p`."""
 
@@ -129,6 +179,10 @@ class PhaseBReclaimController:
         self._orig_flats16: dict[int, torch.Tensor] = {}
         self._orig_flats32: dict[int, torch.Tensor] = {}
         self._orig_ds_tensors: dict[int, torch.Tensor] = {}
+        self._flat16_meta: dict[int, _TensorMeta] = {}
+        self._flat32_meta: dict[int, _TensorMeta] = {}
+        self._ds_tensor_meta: dict[int, _TensorMeta] = {}
+        self._registry: SplitMXFP8AllGatherRegistry | None = None
         self._z3_opt: Any = None
 
     def _validate_shards_finite(self, z3_opt: Any, sg: int, registry: SplitMXFP8AllGatherRegistry) -> None:
@@ -162,16 +216,25 @@ class PhaseBReclaimController:
         z3_opt._prepare_sub_group = _wrapped_prepare
         z3_opt._reassign_or_swap_out_partitioned_parameters = _wrapped_reassign
 
-    def _reclaim_one_subgroup(self, z3_opt: Any, sg: int, registry: SplitMXFP8AllGatherRegistry) -> int:
-        self._validate_shards_finite(z3_opt, sg, registry)
+    def _reclaim_one_subgroup(
+        self, z3_opt: Any, sg: int, *, keep_restore_backup: bool = False,
+    ) -> int:
         f16 = z3_opt.fp16_partitioned_groups_flat[sg]
-        self._orig_flats16[sg], self._orig_flats32[sg] = f16, z3_opt.fp32_partitioned_groups_flat[sg]
+        f32 = z3_opt.fp32_partitioned_groups_flat[sg]
+        self._flat16_meta[sg] = (tuple(f16.shape), f16.dtype, f16.device)
+        self._flat32_meta[sg] = (tuple(f32.shape), f32.dtype, f32.device)
+        if keep_restore_backup:
+            self._orig_flats16[sg], self._orig_flats32[sg] = f16, f32
         empty_ph = torch.empty(0, dtype=f16.dtype, device=f16.device)
         z3_opt.fp16_partitioned_groups_flat[sg] = empty_ph
         z3_opt.fp32_partitioned_groups_flat[sg] = empty_ph
         for p in z3_opt.fp16_groups[sg]:
-            self._orig_ds_tensors[int(p.ds_id)] = p.ds_tensor
-            p.ds_tensor = torch.empty(0, dtype=p.ds_tensor.dtype, device=p.ds_tensor.device)
+            pid = int(p.ds_id)
+            dt = p.ds_tensor
+            self._ds_tensor_meta[pid] = (tuple(dt.shape), dt.dtype, dt.device)
+            if keep_restore_backup:
+                self._orig_ds_tensors[pid] = dt
+            p.ds_tensor = torch.empty(0, dtype=dt.dtype, device=dt.device)
         return int(f16.numel() * f16.element_size())
 
     def _fallback_phase_a(self, reason: str) -> dict[str, Any]:
@@ -181,7 +244,7 @@ class PhaseBReclaimController:
     def reclaim_flat_buffers(
         self, z3_opt: Any, registry: SplitMXFP8AllGatherRegistry,
         *, deepspeed_version: str | None = None, ds_config: Mapping[str, Any] | None = None,
-        status_enum: Any = None,
+        status_enum: Any = None, keep_restore_backup: bool = False,
     ) -> dict[str, Any]:
         """Reclaim `2.0 B/2D-p` flat BF16 buffers for pure `smx_2d` subgroups (auto fallback to Phase A)."""
         cfg_chk = _phase_b_config_ok(ds_config, z3_opt)
@@ -193,11 +256,26 @@ class PhaseBReclaimController:
         pure, pur_rsn = check_subgroup_purity(z3_opt, registry)
         if not pure:
             return self._fallback_phase_a(pur_rsn)
-        self._z3_opt, self.smx_subgroups = z3_opt, pure
-        reclaimed = sum(self._reclaim_one_subgroup(z3_opt, sg, registry) for sg in sorted(pure))
+        sorted_pure = sorted(pure)
+        for sg in sorted_pure:
+            self._validate_shards_finite(z3_opt, sg, registry)
+        self._orig_flats16.clear()
+        self._orig_flats32.clear()
+        self._orig_ds_tensors.clear()
+        self._flat16_meta.clear()
+        self._flat32_meta.clear()
+        self._ds_tensor_meta.clear()
+        self._z3_opt = z3_opt
+        self._registry = registry
+        self.smx_subgroups = set(sorted_pure)
+        keep_bak = bool(keep_restore_backup)
+        reclaimed = sum(
+            self._reclaim_one_subgroup(z3_opt, sg, keep_restore_backup=keep_bak)
+            for sg in sorted_pure
+        )
         self._install_bypass_hooks(z3_opt, status_enum)
         self.reclaimed_bytes, self.phase_active, self.reason = reclaimed, "phase_b", hook_chk[1]
-        return {"phase_active": "phase_b", "reason": hook_chk[1], "reclaimed_bytes": reclaimed, "smx_subgroups": sorted(pure)}
+        return {"phase_active": "phase_b", "reason": hook_chk[1], "reclaimed_bytes": reclaimed, "smx_subgroups": sorted_pure}
 
     def step_reclaimed_subgroup(
         self,
@@ -233,19 +311,34 @@ class PhaseBReclaimController:
         self._step_counts[sg] = step_int
         return updated
 
-    def restore(self) -> None:
+    def restore(self, registry: SplitMXFP8AllGatherRegistry | None = None) -> None:
         if self._z3_opt is None:
             return
         if self._orig_prep is not None:
             self._z3_opt._prepare_sub_group = self._orig_prep
         if self._orig_reassign is not None:
             self._z3_opt._reassign_or_swap_out_partitioned_parameters = self._orig_reassign
-        for sg, f16 in self._orig_flats16.items():
-            self._z3_opt.fp16_partitioned_groups_flat[sg] = f16
-            self._z3_opt.fp32_partitioned_groups_flat[sg] = self._orig_flats32[sg]
-            for p in self._z3_opt.fp16_groups[sg]:
-                if int(p.ds_id) in self._orig_ds_tensors:
-                    p.ds_tensor = self._orig_ds_tensors[int(p.ds_id)]
+        if self._orig_flats16:
+            for sg, f16 in self._orig_flats16.items():
+                _restore_one_subgroup_backup(
+                    self._z3_opt, sg, f16, self._orig_flats32[sg], self._orig_ds_tensors
+                )
+        elif self._flat16_meta:
+            reg = registry if registry is not None else self._registry
+            if reg is None:
+                raise ValueError("restore() requires registry when keep_restore_backup=False.")
+            for sg in sorted(self._flat16_meta):
+                _rebuild_subgroup_from_registry(
+                    self._z3_opt, sg, reg,
+                    self._flat16_meta, self._flat32_meta, self._ds_tensor_meta,
+                )
+        self._orig_flats16.clear()
+        self._orig_flats32.clear()
+        self._orig_ds_tensors.clear()
+        self._flat16_meta.clear()
+        self._flat32_meta.clear()
+        self._ds_tensor_meta.clear()
+        self.smx_subgroups = set()
         self.phase_active, self.reclaimed_bytes = "phase_a", 0
 
 

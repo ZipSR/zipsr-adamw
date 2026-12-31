@@ -16,7 +16,14 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw.cli.bench import _resolve_bench_device, _vram_metrics
-from zipsr_adamw.cli.doctor import _classify_xpu_arch, _detect_backend, _env_disables_gpu, _probe_devices
+from zipsr_adamw.cli import doctor as doctor_mod
+from zipsr_adamw.cli.doctor import (
+    _classify_xpu_arch,
+    _collect_environment,
+    _detect_backend,
+    _env_disables_gpu,
+    _probe_devices,
+)
 from zipsr_adamw.core.primitives import is_triton_device
 from zipsr_adamw.distributed.hsdp_resync import _resolve_hash_gather_device
 from zipsr_adamw.integrations.auto_config import _resolve_backend, auto_zipsr
@@ -119,20 +126,35 @@ def test_scan_kernel_spills_skips_spv_bytes_and_parses_zebin() -> None:
 def test_doctor_xpu_detection_dict_capability_and_env_selectors() -> None:
     kind, ver, findings = _detect_backend(hip_version=None, cuda_version=None, xpu_available=True)
     assert kind == "xpu" and ver is not None
-    assert any(f["code"] == "XPU_BACKEND_DETECTED" for f in findings)
+    xpu_f = [f for f in findings if f["code"] == "XPU_BACKEND_DETECTED"]
+    assert len(xpu_f) == 1
+    assert "until live XPU hardware validation" not in xpu_f[0]["remediation"]
+    for tok in ("python3.10-dev", "intel-ocloc", "oneCCL"):
+        assert tok in xpu_f[0]["remediation"]
     fam, cap_s, cvt_rs, route, cap_f = _classify_xpu_arch(0, {"arch": "pvc", "name": "Max 1550"})
     assert (fam, cap_s, cvt_rs, route) == ("xpu_intel", "pvc", False, "unsupported_xpu")
     assert cap_f[0]["code"] == "XPU_CAPABILITY_GUARD"
     assert _classify_xpu_arch(1, (12, 60))[1] == "xpu_12_60"
     meta = _XpuDeviceMeta(name="Intel Data Center GPU Max 1100", total_memory=48 * 1024**3)
-    with _temp_env(CUDA_VISIBLE_DEVICES=None, HIP_VISIBLE_DEVICES=None, ROCR_VISIBLE_DEVICES=None, ZE_AFFINITY_MASK=None, ONEAPI_DEVICE_SELECTOR=None):
-        devs, dev_f = _probe_devices(False, xpu_probe_entries=[{"cap": {"arch": "pvc"}, "props": meta, "bf16_supported": True}])
+    with _temp_env(CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES=None, ROCR_VISIBLE_DEVICES=None, ZE_AFFINITY_MASK=None, ONEAPI_DEVICE_SELECTOR=None):
+        assert _env_disables_gpu("cuda") is True
+        assert _env_disables_gpu("xpu") is False
+        devs, dev_f = _probe_devices(False, backend_kind="xpu", xpu_probe_entries=[{"cap": {"arch": "pvc"}, "props": meta, "bf16_supported": True}])
         assert len(devs) == 1 and devs[0]["arch_family"] == "xpu_intel" and devs[0]["bf16_supported"] is True
         assert devs[0]["cvt_rs_bf16x2_supported"] is False and dev_f[0]["code"] == "XPU_CAPABILITY_GUARD"
     with _temp_env(ZE_AFFINITY_MASK=""):
         assert _env_disables_gpu() is True
+        assert _env_disables_gpu("xpu") is True
     with _temp_env(ZE_AFFINITY_MASK=None, ONEAPI_DEVICE_SELECTOR=""):
         assert _env_disables_gpu() is True
+        assert _env_disables_gpu("xpu") is True
+    orig_xpu_avail = doctor_mod.is_xpu_available
+    try:
+        doctor_mod.is_xpu_available = lambda: (_ for _ in ()).throw(AssertionError("xpu probed under cpu_only"))
+        env_cpu, _ = _collect_environment(cpu_only=True)
+        assert env_cpu["backend_kind"] in ("cpu", "cuda", "rocm")
+    finally:
+        doctor_mod.is_xpu_available = orig_xpu_avail
 
 
 def test_auto_config_bench_telemetry_and_mxfp8_xpu_routes() -> None:

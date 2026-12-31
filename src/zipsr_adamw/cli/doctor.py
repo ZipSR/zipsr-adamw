@@ -14,6 +14,9 @@ import torch
 from .. import __version__
 from ..core.primitives import is_xpu_available, is_xpu_bf16_supported
 
+_CUDA_ENV_KEYS = ("CUDA_VISIBLE_DEVICES",)
+_ROCM_ENV_KEYS = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+_XPU_ENV_KEYS = ("ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR")
 _EMPTY_GPU_ENV_KEYS = (
     "CUDA_VISIBLE_DEVICES",
     "HIP_VISIBLE_DEVICES",
@@ -33,8 +36,16 @@ def _finding(code: str, severity: str, detail: str, remediation: str) -> dict[st
     }
 
 
-def _env_disables_gpu() -> bool:
-    for key in _EMPTY_GPU_ENV_KEYS:
+def _env_disables_gpu(backend_kind: str | None = None) -> bool:
+    if backend_kind == "xpu":
+        keys: tuple[str, ...] = _XPU_ENV_KEYS
+    elif backend_kind == "cuda":
+        keys = _CUDA_ENV_KEYS
+    elif backend_kind == "rocm":
+        keys = _ROCM_ENV_KEYS
+    else:
+        keys = _EMPTY_GPU_ENV_KEYS
+    for key in keys:
         val = os.environ.get(key)
         if val is not None and val.strip() == "":
             return True
@@ -72,6 +83,7 @@ def _detect_backend(
     hip_version: Any = _UNSET,
     cuda_version: Any = _UNSET,
     xpu_available: bool | None = None,
+    cpu_only: bool = False,
 ) -> tuple[str, str | None, list[dict[str, str]]]:
     hip_ver = getattr(torch.version, "hip", None) if hip_version is _UNSET else hip_version
     cuda_ver = getattr(torch.version, "cuda", None) if cuda_version is _UNSET else cuda_version
@@ -86,21 +98,22 @@ def _detect_backend(
         ]
     if cuda_ver is not None:
         return "cuda", str(cuda_ver), []
-    if is_xpu_available() if xpu_available is None else bool(xpu_available):
+    probe_xpu = (not cpu_only and is_xpu_available()) if xpu_available is None else bool(xpu_available)
+    if probe_xpu:
         xpu_ver = getattr(torch.version, "xpu", None)
         return "xpu", (str(xpu_ver) if xpu_ver is not None else "xpu"), [
             _finding(
                 "XPU_BACKEND_DETECTED",
                 "info",
                 "Intel XPU build detected; CUDA/Blackwell and ROCm paths remain guarded.",
-                "Keep conservative XPU Triton profile defaults until live XPU hardware validation.",
+                "Install python3.10-dev, driver-matched intel-ocloc, and oneCCL (xccl) for native Triton-XPU.",
             )
         ]
     return "cpu", None, []
 
 
-def _collect_environment() -> tuple[dict[str, Any], list[dict[str, str]]]:
-    backend_kind, accel_ver, findings = _detect_backend()
+def _collect_environment(*, cpu_only: bool = False) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    backend_kind, accel_ver, findings = _detect_backend(cpu_only=cpu_only)
     triton_ok, triton_ver = _probe_triton_meta()
     torch_ver = str(torch.__version__)
     if _parse_torch_pair(torch_ver) < (2, 4):
@@ -237,11 +250,16 @@ def _probe_single_xpu(
 
 
 def _probe_devices(
-    cpu_only: bool, *, xpu_probe_entries: Sequence[dict[str, Any]] | None = None
+    cpu_only: bool,
+    *,
+    backend_kind: str | None = None,
+    xpu_probe_entries: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    if cpu_only or _env_disables_gpu():
+    if cpu_only:
         return [], []
     if xpu_probe_entries is not None:
+        if _env_disables_gpu("xpu"):
+            return [], []
         devices: list[dict[str, Any]] = []
         findings: list[dict[str, str]] = []
         for idx, entry in enumerate(xpu_probe_entries):
@@ -254,8 +272,8 @@ def _probe_devices(
             devices.append(rec)
             findings.extend(dev_findings)
         return devices, findings
-    if torch.cuda.is_available():
-        is_hip = getattr(torch.version, "hip", None) is not None
+    is_hip = getattr(torch.version, "hip", None) is not None
+    if backend_kind != "xpu" and not _env_disables_gpu("rocm" if is_hip else "cuda") and torch.cuda.is_available():
         count = int(torch.cuda.device_count())
         devices, findings = [], []
         for idx in range(count):
@@ -263,7 +281,7 @@ def _probe_devices(
             devices.append(rec)
             findings.extend(dev_findings)
         return devices, findings
-    if is_xpu_available():
+    if backend_kind not in ("cuda", "rocm") and not _env_disables_gpu("xpu") and is_xpu_available():
         count = int(torch.xpu.device_count())
         devices, findings = [], []
         for idx in range(count):
@@ -306,8 +324,8 @@ def _run_cpu_smoke_step() -> tuple[bool, list[dict[str, str]]]:
 
 def run_doctor(*, cpu_only: bool = False) -> dict[str, Any]:
     """Run privacy-safe diagnostics and return the RFC 8259 JSON report dict."""
-    env_info, findings = _collect_environment()
-    devices, dev_findings = _probe_devices(cpu_only=cpu_only)
+    env_info, findings = _collect_environment(cpu_only=cpu_only)
+    devices, dev_findings = _probe_devices(cpu_only=cpu_only, backend_kind=str(env_info["backend_kind"]))
     findings.extend(dev_findings)
     smoke_ok, smoke_findings = _run_cpu_smoke_step()
     findings.extend(smoke_findings)
@@ -331,7 +349,7 @@ def run_doctor(*, cpu_only: bool = False) -> dict[str, Any]:
         "status": status,
         "findings": findings,
         "capabilities": {
-            "cpu_only_mode": bool(cpu_only or _env_disables_gpu()),
+            "cpu_only_mode": bool(cpu_only or _env_disables_gpu(str(env_info["backend_kind"]))),
             "triton_available": bool(env_info["triton_available"]),
             "gpu_count": len(devices),
             "bf16_cpu_smoke": bool(smoke_ok),

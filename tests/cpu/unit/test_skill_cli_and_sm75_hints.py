@@ -34,6 +34,10 @@ def test_zipsr_skill_print_and_export_safe(tmp_path: Path, capsys: pytest.Captur
 
 
 def test_zipsr_skill_export_rejects_traversal_nul_and_symlink(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="empty or whitespace"):
+        export_skill_bundle("")
+    with pytest.raises(ValueError, match="empty or whitespace"):
+        export_skill_bundle("   \t ")
     with pytest.raises(ValueError, match="parent traversal"):
         export_skill_bundle(tmp_path / ".." / "escape")
     with pytest.raises(ValueError, match="NUL byte"):

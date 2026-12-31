@@ -50,8 +50,10 @@ class TetraBackConfig:
 
 def _pow2_ceil_ue8m0(m_g: torch.Tensor, eps_zero: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return `(s_g, s_pos, active)` with `UE8M0` exponent clamped away from `0x00`/`0xFF`."""
-    active = m_g > eps_zero
-    raw_s = torch.clamp(m_g / MXFP4_E2M1_MAX, min=2.0 ** MXFP4_UE8M0_MIN_EXP)
+    finite = torch.isfinite(m_g)
+    active = finite & (m_g > eps_zero)
+    safe_m = torch.where(finite, m_g, torch.zeros_like(m_g))
+    raw_s = torch.clamp(safe_m / MXFP4_E2M1_MAX, min=2.0 ** MXFP4_UE8M0_MIN_EXP)
     mant, exp_raw = torch.frexp(raw_s)
     ceil_exp = torch.where(mant > 0.5, exp_raw, exp_raw - 1)
     biased = torch.clamp(ceil_exp + 127, 1, 254).to(dtype=torch.int32)
@@ -84,10 +86,13 @@ def _tetraback_grad(
     saved: tuple[torch.Tensor, ...], g_out: torch.Tensor, div: float, tie_mode: str,
 ) -> torch.Tensor:
     g_w = g_out.to(dtype=saved[0].dtype).reshape(-1, MXFP4_GROUP_SIZE)
-    dot_g = (g_w * (saved[1] - saved[0])).sum(dim=-1, keepdim=True)
-    valid = saved[6] & (saved[4] > 0.0)
-    coeff = torch.where(valid, dot_g / torch.where(valid, div * saved[5], torch.ones_like(saved[5])), torch.zeros_like(dot_g))
-    return g_w + _tie_weight_mask(saved[2], saved[3], tie_mode) * torch.sign(saved[0]) * coeff
+    valid = torch.isfinite(saved[3]) & saved[6] & (saved[4] > 0.0)
+    diff = torch.where(valid, saved[1] - saved[0], torch.zeros_like(saved[0]))
+    dot_g = (g_w * diff).sum(dim=-1, keepdim=True)
+    denom = torch.where(valid, div * saved[5], torch.ones_like(saved[5]))
+    coeff = torch.where(valid, dot_g / denom, torch.zeros_like(dot_g))
+    corr = _tie_weight_mask(saved[2], saved[3], tie_mode) * torch.sign(saved[0]) * coeff
+    return torch.where(valid, g_w + corr, g_w)
 
 
 class _MXFP4TetraBackFn(torch.autograd.Function):
@@ -99,9 +104,11 @@ class _MXFP4TetraBackFn(torch.autograd.Function):
         xg = x.detach().to(dtype=work_dt).reshape(-1, MXFP4_GROUP_SIZE)
         abs_x = xg.abs()
         m_g = abs_x.amax(dim=-1, keepdim=True)
+        nonfinite_g = ~torch.isfinite(m_g)
         s_g, s_pos, active = _pow2_ceil_ue8m0(m_g, eps_zero)
         q_mag = _e2m1_round_even_mag(abs_x / s_pos)
         x_hat = torch.where(active, torch.sign(xg) * q_mag * s_pos, torch.zeros_like(xg))
+        x_hat = torch.where(nonfinite_g, xg, x_hat)
         ctx.save_for_backward(xg, x_hat, abs_x, m_g, s_g, s_pos, active)
         ctx.meta = (float(surrogate_divisor), tie_mode, x.dtype, x.shape)
         return x_hat.reshape(x.shape).to(dtype=x.dtype)

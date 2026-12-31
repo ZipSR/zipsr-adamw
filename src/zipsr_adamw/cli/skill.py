@@ -66,6 +66,8 @@ def export_skill_bundle(dest_dir: str | Path) -> list[Path]:
 
     raw = str(dest_dir)
     _check_no_nul(raw)
+    if not raw.strip():
+        raise ValueError("Refusing empty or whitespace-only export destination path.")
     base = _validate_safe_path(Path(raw), "skill export directory")
     base.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []

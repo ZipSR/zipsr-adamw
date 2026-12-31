@@ -186,7 +186,7 @@ class MilesDeltaBridge:
         self.max_commit_retries = max(0, int(max_commit_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.last_applied_epoch: int = 0
-        self.last_weight_version: int = 0
+        self.last_weight_version: int = -1
         self.invalidated: bool = False
         self.quarantined: bool = False
         self.bytes_sent_total: int = 0
@@ -195,7 +195,18 @@ class MilesDeltaBridge:
         self.commit_retry_count: int = 0
         self._active_epoch: int | None = None
 
+    def _require_not_quarantined(self) -> None:
+        if self.quarantined or self.invalidated:
+            raise RuntimeError("worker is quarantined/invalidated; full reload required")
+
+    def reset_after_full_reload(self) -> None:
+        """Clear quarantine/invalidation state after an out-of-band full weight reload."""
+        self.invalidated = False
+        self.quarantined = False
+        self._active_epoch = None
+
     def begin_weight_update(self, sync_epoch: int | None) -> int:
+        self._require_not_quarantined()
         epoch = validate_sync_epoch_and_digest(sync_epoch, self.last_applied_epoch, require_sha256=False)
         self._active_epoch = epoch
         return epoch
@@ -208,6 +219,7 @@ class MilesDeltaBridge:
         *,
         delta_mode: int = DELTA_MODE_OVERWRITE_U16,
     ) -> int:
+        self._require_not_quarantined()
         if self._active_epoch is None:
             raise RuntimeError("Call begin_weight_update(sync_epoch) before sending deltas.")
         pkt = pack_bf16_delta_from_buffers(name, shape, delta_buffers, delta_mode=delta_mode)
@@ -228,6 +240,7 @@ class MilesDeltaBridge:
         *,
         fp8_dtype_tag: str = "e4m3fn",
     ) -> int:
+        self._require_not_quarantined()
         if self._active_epoch is None:
             raise RuntimeError("Call begin_weight_update(sync_epoch) before sending deltas.")
         pkt = pack_split_mxfp8_delta(name, tensor, data_dirty_mask, scale_dirty_mask, fp8_dtype_tag=fp8_dtype_tag)
@@ -302,13 +315,17 @@ class MilesDeltaBridge:
         train_logprobs: torch.Tensor | None = None,
         rollout_logprobs: torch.Tensor | None = None,
     ) -> int:
-        if weight_version is not None and int(weight_version) < self.last_weight_version:
-            self.ignored_stale_versions += 1
-            self._active_epoch = None
-            return self.last_weight_version
-        if weight_version is not None and int(weight_version) == self.last_weight_version and self._active_epoch is None:
-            self.ignored_stale_versions += 1
-            return self.last_weight_version
+        self._require_not_quarantined()
+        if weight_version is not None:
+            if isinstance(weight_version, bool) or int(weight_version) < 0:
+                raise ValueError(f"weight_version must be a non-negative int, got {weight_version!r}.")
+            wv = int(weight_version)
+            if wv < self.last_weight_version:
+                self.ignored_stale_versions += 1
+                return self.last_weight_version
+            if wv == self.last_weight_version and self._active_epoch is None:
+                self.ignored_stale_versions += 1
+                return self.last_weight_version
         if self._active_epoch is None:
             raise RuntimeError("No active weight update epoch to finalize.")
         epoch = self._active_epoch

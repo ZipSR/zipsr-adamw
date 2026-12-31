@@ -82,6 +82,7 @@ jobs:
               PYTHONPATH="${GITHUB_WORKSPACE}/tools/zipsr_calc" "${VENV}/bin/python" -B -m zipsr_calc.calc --model modernllama-3.48b --gpu 24g --format json >/dev/null
               "${VENV}/bin/zipsr-convert" --help >/dev/null
               "${VENV}/bin/zipsr-export-delta" --help >/dev/null
+              "${VENV}/bin/zipsr" skill --print >/dev/null
             )
           done
 

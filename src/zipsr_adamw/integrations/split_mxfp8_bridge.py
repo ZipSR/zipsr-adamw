@@ -2,6 +2,7 @@
 """High-level `SplitMXFP8Tensor` delta adapters for vLLM & SGLang (`WBF-P4-1..4`)."""
 from __future__ import annotations
 
+import inspect
 from collections.abc import Sequence
 from typing import Any
 
@@ -50,6 +51,19 @@ def emit_split_mxfp8_delta_from_masks(
     return extractor.emit_from_masks(name, data_u8, scale_u8, data_dirty_mask, scale_dirty_mask)
 
 
+def _accepts_weight_version(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "weight_version" and param.kind != inspect.Parameter.POSITIONAL_ONLY:
+            return True
+    return False
+
+
 class VLLMSplitMXFP8DeltaAdapter:
     """Push linear `vec32` carry-flip deltas to a vLLM duck engine and invoke `finish_weight_update()`."""
 
@@ -70,17 +84,14 @@ class VLLMSplitMXFP8DeltaAdapter:
         self.engine = engine
         self.transport = transport
         self.sync_count: int = 0
-        self.last_weight_version: int = 0
+        self.last_weight_version: int = -1
         self.ignored_stale_versions: int = 0
 
     @staticmethod
     def _invoke_finish(engine: Any, weight_version: int | None) -> None:
-        if weight_version is None:
-            engine.finish_weight_update()
-            return
-        try:
+        if weight_version is not None and _accepts_weight_version(engine.finish_weight_update):
             engine.finish_weight_update(weight_version=int(weight_version))
-        except TypeError:
+        else:
             engine.finish_weight_update()
 
     def _finish_engine_with_retry(
@@ -108,9 +119,12 @@ class VLLMSplitMXFP8DeltaAdapter:
         backoff_s: float = 0.0,
     ) -> int:
         """Scatter sparse carry-flip deltas with monotonic `weight_version` idempotency and retry."""
-        if weight_version is not None and int(weight_version) <= self.last_weight_version:
-            self.ignored_stale_versions += 1
-            return self.sync_count
+        if weight_version is not None:
+            if isinstance(weight_version, bool) or int(weight_version) < 0:
+                raise ValueError(f"weight_version must be a non-negative int, got {weight_version!r}.")
+            if int(weight_version) <= self.last_weight_version:
+                self.ignored_stale_versions += 1
+                return self.sync_count
         for delta in deltas:
             transmit_carry_delta(delta, self.transport)
         self._finish_engine_with_retry(weight_version, max_retries, backoff_s)

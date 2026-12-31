@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import gc
 import json
 from pathlib import Path
 import struct
 from typing import Any
+import weakref
 
 import pytest
 import torch
@@ -377,3 +379,76 @@ def test_phase_b_reclaim_fallback_bpp_ledger_fsdp2_and_ast_hygiene() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
                 assert not node.attr.startswith("_zipsr_") and node.attr != "ds_quant_scale", f"Bad attr write {node.attr} in {path}"
+
+
+def test_phase_b_atomic_validation_weakref_gc_restore_and_fsdp2_fail_closed() -> None:
+    torch.manual_seed(42)
+    # 1. Atomic pre-validation across all pure subgroups before mutation.
+    p0 = _ZeroParam(101, (256, 64), torch.randn(64, 64, dtype=torch.bfloat16) * 0.2)
+    p1 = _ZeroParam(102, (256, 64), torch.randn(64, 64, dtype=torch.bfloat16) * 0.2)
+    opt_bad = _DSOptHarness([[p0], [p1]], version="0.20.4", world_size=4, rank=0)
+    reg_bad = SplitMXFP8AllGatherRegistry()
+    reg_bad.install(
+        None, opt_bad,
+        named_params=[("layers.2.self_attn.q_proj.weight", p0), ("layers.3.self_attn.q_proj.weight", p1)],
+        status_enum=_Status, multi_handle_cls=_MultiHandle, ag_handle_cls=_AgHandle, num_layers=8,
+    )
+    reg_bad.shards[102].ue8m0_u8.fill_(0xFF)
+    ctrl_bad = PhaseBReclaimController()
+    with pytest.raises(ValueError, match="E8M0 NaN"):
+        ctrl_bad.reclaim_flat_buffers(opt_bad, reg_bad, deepspeed_version="0.20.4")
+    assert ctrl_bad.phase_active == "phase_a"
+    assert opt_bad.fp16_partitioned_groups_flat[0].numel() == 64 * 64
+    assert p0.ds_tensor.numel() == 64 * 64
+
+    # 2. Default keep_restore_backup=False frees original tensors (weakref -> None) and rebuilds on restore().
+    p_gc = _ZeroParam(103, (256, 64), torch.randn(64, 64, dtype=torch.bfloat16) * 0.2)
+    opt_gc = _DSOptHarness([[p_gc]], version="0.20.4", world_size=4, rank=0)
+    reg_gc = SplitMXFP8AllGatherRegistry()
+    reg_gc.install(
+        None, opt_gc, named_params=[("layers.2.self_attn.q_proj.weight", p_gc)],
+        status_enum=_Status, multi_handle_cls=_MultiHandle, ag_handle_cls=_AgHandle, num_layers=8,
+    )
+    orig_ds_ref = weakref.ref(p_gc.ds_tensor)
+    orig_flat_ref = weakref.ref(opt_gc.fp16_partitioned_groups_flat[0])
+    orig_shape = tuple(p_gc.ds_tensor.shape)
+    orig_dtype = p_gc.ds_tensor.dtype
+    orig_device = p_gc.ds_tensor.device
+    orig_vals = p_gc.ds_tensor.clone()
+
+    ctrl_gc = PhaseBReclaimController()
+    rep_gc = ctrl_gc.reclaim_flat_buffers(opt_gc, reg_gc, deepspeed_version="0.20.4")
+    assert rep_gc["phase_active"] == "phase_b"
+    assert ctrl_gc._orig_flats16 == {} and ctrl_gc._orig_ds_tensors == {}
+    gc.collect()
+    assert orig_ds_ref() is None
+    assert orig_flat_ref() is None
+
+    ctrl_gc.restore(reg_gc)
+    assert ctrl_gc.phase_active == "phase_a"
+    assert tuple(p_gc.ds_tensor.shape) == orig_shape
+    assert p_gc.ds_tensor.dtype == orig_dtype and p_gc.ds_tensor.device == orig_device
+    assert opt_gc.fp16_partitioned_groups_flat[0].numel() == 64 * 64
+    torch.testing.assert_close(p_gc.ds_tensor.float(), orig_vals.float(), rtol=2e-2, atol=2e-2)
+
+    # 3. Explicit keep_restore_backup=True retains exact original tensor identity.
+    p_bak = _ZeroParam(104, (256, 64), torch.randn(64, 64, dtype=torch.bfloat16) * 0.2)
+    opt_bak = _DSOptHarness([[p_bak]], version="0.20.4", world_size=4, rank=0)
+    reg_bak = SplitMXFP8AllGatherRegistry()
+    reg_bak.install(
+        None, opt_bak, named_params=[("layers.2.self_attn.q_proj.weight", p_bak)],
+        status_enum=_Status, multi_handle_cls=_MultiHandle, ag_handle_cls=_AgHandle, num_layers=8,
+    )
+    saved_flat = opt_bak.fp16_partitioned_groups_flat[0]
+    saved_ds = p_bak.ds_tensor
+    ctrl_bak = PhaseBReclaimController()
+    ctrl_bak.reclaim_flat_buffers(opt_bak, reg_bak, deepspeed_version="0.20.4", keep_restore_backup=True)
+    ctrl_bak.restore()
+    assert opt_bak.fp16_partitioned_groups_flat[0] is saved_flat
+    assert p_bak.ds_tensor is saved_ds
+
+    # 4. FSDP2 backend fails closed instead of returning an empty 0.0 B/p bundle.
+    with pytest.raises(NotImplementedError, match="pack_fsdp2_split_mxfp8_model"):
+        enable_masterless_2p5bp_muon(None, backend="fsdp2", named_params=[("layers.2.q.weight", p_bak)], world_size=4)
+    with pytest.raises(NotImplementedError, match="pack_fsdp2_split_mxfp8_model"):
+        enable_masterless_2p5bp_adamw(None, backend="fsdp2", named_params=[("layers.2.q.weight", p_bak)], world_size=4)

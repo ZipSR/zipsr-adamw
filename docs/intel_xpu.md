@@ -27,7 +27,7 @@ Use upstream native `torch.xpu` (`torch 2.14.1+xpu`) + `triton-xpu 3.8.0` + `one
        use_triton=True,
    )
    ```
-5. **Upstream `2898b82ab1ff` XPU fixes (already merged into `feat/v031-rc-integrated`):**
+5. **Upstream `2898b82ab1ff` XPU fixes (included in `v0.3.1`):**
    - `53c13562631a` (`dispatch_mt.py`, `epilogue_delta_ema.py`): `_ptr_to_i64` folds unsigned 64-bit Level-Zero USM pointers (`>= 2^63`, e.g. `0xff00ffffffc00000`) to two's-complement `int64` before packing into `torch.int64` descriptor tensors; identity zero-overhead transform for CUDA/ROCm pointers `< 2^63`.
    - `2898b82ab1ff` (`scripts/verify_triton_formal.py`): `_SPV_FORBIDDEN_FP_FAST_MATH_MASK = 0x2001e` continues hard-blocking `OpExecutionMode DenormFlushToZero (4460)` and `NotInf | NSZ | AllowRecip | Fast | AllowReassocINTEL`, while permitting LLVM IEEE FMA `AllowContractFastINTEL (0x10000)` and `NotNaN (0x1)` emitted by `triton-xpu 3.8.0`.
 

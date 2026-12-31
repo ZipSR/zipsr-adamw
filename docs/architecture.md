@@ -1,6 +1,6 @@
-# ZipSR-AdamW v0.3.0 Architecture & Layer Specification
+# ZipSR-AdamW v0.3.1 Architecture & Layer Specification
 
-This document describes the modular 6-layer architecture, numerical formats, distributed protocols, and governance invariants of `zipsr-adamw` `v0.3.0` (frozen baseline commit `12f13fb0df66`).
+This document describes the modular 6-layer architecture, numerical formats, distributed protocols, and governance invariants of `zipsr-adamw` `v0.3.1` (built on the frozen `v0.3.0` baseline commit `12f13fb0df66`).
 
 ## 6-Layer Unidirectional AST DAG
 
@@ -15,7 +15,7 @@ Enforced automatically by `tests/cpu/contracts/test_ast_layer_boundaries.py` wit
 | **Layer 4 · `integrations`** | `integrations/` | Layers `0–4` | `18` | `6,115` | `muon.py`, `muon_asm.py`, `muon_ortho.py`, `muon_int8_triton.py`, **`muon_graph_ops.py`**, `dion.py`, `dion_helpers.py`, `dion_asm.py`, `dion_ops.py`, **`split_mxfp8.py`**, **`megatron_bridge.py`**, **`moe_grouped.py`**, **`te_v3.py`**, `rlvr.py`, `lerobot.py`, `trainers.py` |
 | **Layer 5 · `cli`** | `cli/` | Layers `0–5` | `5` | `1,400` | `convert.py`, `convert_io.py`, `export_delta.py`, `plan_memory.py` |
 
-*Table above reflects the `v0.2.8.7` modular refactor baseline (`116` files); `v0.3.0` totals **`164` Python files** under `src/zipsr_adamw/` (adding `integrations/deepspeed_zero3/`, `integrations/engram/`, `integrations/miles/`, `cli/tri_silicon.py`, `sync/safetensors_stream.py`, and split `muon_*` helpers).*
+*Table above reflects the `v0.2.8.7` modular refactor baseline (`116` files); `v0.3.0` totaled `164` Python files, and `v0.3.1` totals **`173` Python files** under `src/zipsr_adamw/` (adding `cli/skill.py`, `runtime/memory_bounds.py`, `integrations/openrlhf_guard.py`, `integrations/verl_guard.py`, `integrations/mxfp4_tetraback.py`, `integrations/fsdp2_split_mxfp8.py`, `integrations/masterless_2p5bp.py`, and `integrations/deepspeed_zero3/split_mxfp8_{gather,reclaim}.py` with `0-diff` on `core/`, `kernels/`, and `docs/PUBLIC_ABI.json`).*
 
 ### Governance & Static-Budget Metrics (Integrated-Head `942e1c987f57`)
 
@@ -35,7 +35,7 @@ Enforced automatically by `tests/cpu/contracts/test_ast_layer_boundaries.py` wit
 | **`bf16_rtn_eco050`** | BF16 RTN | `4-bit` `m/v` + bounded error feedback (`eco_ef_cap=0.15`) | **`3.0625`** | Zero master weights |
 | **`bf16_int8_kahan`** | BF16 + INT8 residual | `4-bit` `m/v` + FP32 scales + signed INT8 Kahan | **`4.0625`** | Sub-ULP residual tracking |
 | **`fp32_master`** | FP32 | `4-bit` `m/v` + FP32 scales | **`5.0625`** | Full 23-bit mantissa |
-| **`ZipSR-Muon` (`int8_block128`)** | BF16 + Philox-SR | Row-wise INT8 momentum + `UE8M0` scale | **`3.0078`** | Streaming buckets, `128 MiB` planner cap |
+| **`ZipSR-Muon` (`int8_block128`)** | BF16 + Philox-SR | Row-wise INT8 momentum + `UE8M0` scale | **`3.0078`** | Streaming buckets, `max_ortho_bucket_bytes='auto'` (`128 MiB` cap) |
 | **`Split-MXFP8` (`integrations/split_mxfp8.py`)** | `E4M3` + `s4` residual | Shared `2D 32×32` `UE8M0` scale (`440.0` cap) | **`1.5000`** (weights) | Zero FP32 master & zero FP8 weight shadow |
 
 1D parameters, tensors with `numel < 4096`, and tensors not divisible by `128` automatically fall back to FP32 state. Embeddings can optionally use `emb_state_mode="row_v_int8_m"` (`1.032 B/p` optimizer state).
