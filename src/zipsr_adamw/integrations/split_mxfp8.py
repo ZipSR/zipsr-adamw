@@ -16,10 +16,15 @@ from ..quant import philox4x32
 MXFP8_TILE_DIM: int = 32
 MXFP8_SWIZZLE_ROW_ALIGN: int = 128
 MXFP8_SWIZZLE_COL_ALIGN: int = 4
-MXFP8_E4M3_SAFE_MAX: float = 440.0
+MXFP8_E4M3_LEGACY_SAFE_MAX: float = 440.0
+MXFP8_E4M3_SAFE_MAX: float = 448.0
 MXFP8_E8M0_NAN: int = 0xFF
 MXFP8_E8M0_MAX_FINITE: int = 0xFE
 MXFP8_VEC32_META_OVERHEAD_PCT: float = 3.125
+MXFP8_S4_SCALE_DEFAULT: float = 16.0
+MXFP8_S4_SCALE_UNBIASED: float = 14.0
+SUPPORTED_S4_SCALES: tuple[float, ...] = (MXFP8_S4_SCALE_UNBIASED, MXFP8_S4_SCALE_DEFAULT)
+SUPPORTED_RHT_BLOCK_SIZES: tuple[int, ...] = (0, 32, 64)
 
 
 @dataclass(frozen=True)
@@ -88,9 +93,23 @@ def _unpack_signed_i4(packed: torch.Tensor, numel: int) -> torch.Tensor:
     return torch.stack((lo, hi), dim=-1).reshape(-1)[:numel].to(dtype=torch.float32)
 
 
-def _compute_tile_ue8m0(tiled: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _validate_s4_scale(s4_scale: float) -> float:
+    sc = float(s4_scale)
+    if sc not in SUPPORTED_S4_SCALES:
+        raise ValueError(f"Unsupported s4_scale={s4_scale!r}; expected one of {SUPPORTED_S4_SCALES}.")
+    return sc
+
+
+def _compute_tile_ue8m0(
+    tiled: torch.Tensor, *, max_finite: float = MXFP8_E4M3_SAFE_MAX
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute round-up `UE8M0` scale with `[GUARD-W2-FIX-04]` `<= 0xFE` clamp before `eff` recompute."""
+    cap = float(max_finite)
     amax = tiled.abs().amax(dim=(-2, -1))
-    exp_u8, _rcp = f32_to_e8m0_rceil_ref(amax, max_finite=MXFP8_E4M3_SAFE_MAX)
+    exp_u8, _rcp = f32_to_e8m0_rceil_ref(amax, max_finite=cap)
+    eff = torch.ldexp(torch.ones_like(amax, dtype=torch.float32), exp_u8.to(dtype=torch.int32) - 127)
+    bump = (amax > cap * eff).to(dtype=torch.int32)
+    exp_u8 = torch.clamp(exp_u8.to(dtype=torch.int32) + bump, min=0, max=MXFP8_E8M0_MAX_FINITE).to(dtype=torch.uint8)
     eff = torch.ldexp(torch.ones_like(amax, dtype=torch.float32), exp_u8.to(dtype=torch.int32) - 127)
     return exp_u8, eff
 
@@ -130,6 +149,7 @@ class SplitMXFP8Tensor:
     orig_shape: tuple[int, int]
     padded_shape: tuple[int, int]
     tile_dim: int = MXFP8_TILE_DIM
+    s4_scale: float = MXFP8_S4_SCALE_DEFAULT
 
     def fp8_weight_shadow_bytes(self) -> int:
         """Strictly zero duplicate FP8 weight transpose/copy shadow buffer."""
@@ -171,35 +191,119 @@ def quantize_split_mxfp8(
     step_counter: int = 0,
     philox_rounds: int = 7,
     global_elem_offset: int = 0,
+    max_finite: float = MXFP8_E4M3_SAFE_MAX,
+    s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
 ) -> SplitMXFP8Tensor:
-    """Quantize a 2D weight tensor into isotropic 32x32 `E4M3 + UE8M0 + s4` (`440.0` cap)."""
+    """Quantize a 2D weight tensor into isotropic 32x32 `E4M3 + UE8M0 + s4` (`448.0` unbiased cap)."""
     if weight.ndim != 2:
         raise ValueError(f"Split-MXFP8 expects a 2D tensor, got shape {tuple(weight.shape)}")
     if not bool(torch.isfinite(weight).all()):
         raise ValueError("Split-MXFP8 requires finite weights; got NaN/Inf.")
     if int(global_elem_offset) < 0:
         raise ValueError(f"global_elem_offset must be >= 0, got {int(global_elem_offset)}.")
+    s4_sc = _validate_s4_scale(s4_scale)
     tiled, orig_shape, padded_shape = _tile_pad_2d(weight)
-    exp_u8, eff = _compute_tile_ue8m0(tiled)
-    w_norm = torch.clamp(tiled / eff.unsqueeze(-1).unsqueeze(-1), -MXFP8_E4M3_SAFE_MAX, MXFP8_E4M3_SAFE_MAX)
+    exp_u8, eff = _compute_tile_ue8m0(tiled, max_finite=float(max_finite))
+    w_norm = torch.clamp(tiled / eff.unsqueeze(-1).unsqueeze(-1), -float(max_finite), float(max_finite))
     e4_t = w_norm.to(dtype=torch.float8_e4m3fn)
-    res_scaled = ((w_norm - e4_t.to(dtype=torch.float32)) / _sub_e4m3_ulp_step(e4_t.to(dtype=torch.float32))) * 16.0
-    lin_offs = _tiled_linear_offsets(padded_shape, global_elem_offset, weight.device)
-    s4_q = _sr_quant_s4(res_scaled.reshape(-1), base_seed, step_counter, philox_rounds, elem_offsets=lin_offs)
-    return SplitMXFP8Tensor(e4_t.permute(0, 2, 1, 3).reshape(padded_shape).contiguous(), exp_u8.contiguous(), _pack_signed_i4(s4_q), orig_shape, padded_shape)
+    res_scaled = ((w_norm - e4_t.to(dtype=torch.float32)) / _sub_e4m3_ulp_step(e4_t.to(dtype=torch.float32))) * s4_sc
+    s4_q = _sr_quant_s4(
+        res_scaled.reshape(-1), base_seed, step_counter, philox_rounds,
+        elem_offsets=_tiled_linear_offsets(padded_shape, global_elem_offset, weight.device),
+    )
+    return SplitMXFP8Tensor(
+        e4_t.permute(0, 2, 1, 3).reshape(padded_shape).contiguous(),
+        exp_u8.contiguous(), _pack_signed_i4(s4_q), orig_shape, padded_shape, MXFP8_TILE_DIM, s4_sc,
+    )
 
 
-def dequantize_split_mxfp8(tensor: SplitMXFP8Tensor, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+def dequantize_split_mxfp8(
+    tensor: SplitMXFP8Tensor, *, dtype: torch.dtype = torch.float32, s4_scale: float | None = None,
+) -> torch.Tensor:
     """Reconstruct 2D tensor from isotropic `SplitMXFP8Tensor` (rejects `E8M0 == 0xFF`)."""
     _validate_no_e8m0_nan(tensor.shared_ue8m0)
     _validate_no_e4m3_nan(tensor.e4m3_data)
+    s4_sc = _validate_s4_scale(tensor.s4_scale if s4_scale is None else s4_scale)
     pr, pc = tensor.padded_shape
     td = tensor.tile_dim
     e4_f = tensor.e4m3_data.to(dtype=torch.float32)
-    w_norm = e4_f + (_expand_s4_2d(tensor) / 16.0) * _sub_e4m3_ulp_step(e4_f)
+    w_norm = e4_f + (_expand_s4_2d(tensor) / s4_sc) * _sub_e4m3_ulp_step(e4_f)
     eff = torch.ldexp(torch.ones_like(tensor.shared_ue8m0, dtype=torch.float32), tensor.shared_ue8m0.to(dtype=torch.int32) - 127)
     w_tiled = w_norm.view(pr // td, td, pc // td, td).permute(0, 2, 1, 3) * eff.unsqueeze(-1).unsqueeze(-1)
     return w_tiled.permute(0, 2, 1, 3).reshape(pr, pc)[: tensor.orig_shape[0], : tensor.orig_shape[1]].to(dtype=dtype)
+
+
+def _walsh_hadamard_matrix(block_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    h = torch.ones((1, 1), device=device, dtype=torch.float32)
+    while h.shape[0] < block_size:
+        h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+    return (h * (1.0 / math.sqrt(float(block_size)))).to(dtype=dtype)
+
+
+def _rht_sign_vector(n_dim: int, *, seed: int, step_counter: int, device: torch.device) -> torch.Tensor:
+    offs = torch.arange(n_dim, dtype=torch.int64, device=device)
+    r0 = philox4x32(int(seed), offs, step_counter=int(step_counter), n_rounds=7)[0]
+    return torch.where((r0 & 1) == 0, torch.ones(n_dim, device=device), -torch.ones(n_dim, device=device))
+
+
+def _check_rht_args(x: torch.Tensor, rht_block_size: int, dim: int) -> tuple[int, int]:
+    bs = int(rht_block_size)
+    if bs not in SUPPORTED_RHT_BLOCK_SIZES:
+        raise ValueError(f"Unsupported rht_block_size={rht_block_size!r}; expected one of {SUPPORTED_RHT_BLOCK_SIZES}.")
+    d = dim if dim >= 0 else x.ndim + dim
+    if bs > 0 and x.shape[d] % bs != 0:
+        raise ValueError(f"Dimension {d} size {x.shape[d]} must be divisible by rht_block_size={bs}.")
+    return bs, d
+
+
+def apply_contraction_rht(
+    x: torch.Tensor, *, rht_block_size: int = 0, seed: int = 0, step_counter: int = 0, dim: int = -1,
+) -> torch.Tensor:
+    """Apply transient block Walsh-Hadamard transform `x @ (D H^T)` along contraction `dim`."""
+    bs, d = _check_rht_args(x, rht_block_size, dim)
+    if bs == 0:
+        return x
+    work = x.movedim(d, -1)
+    n_dim = int(work.shape[-1])
+    h_mat = _walsh_hadamard_matrix(bs, work.device, torch.float32)
+    signs = _rht_sign_vector(n_dim, seed=seed, step_counter=step_counter, device=work.device)
+    rot = (work.to(dtype=torch.float32) * signs).reshape(*work.shape[:-1], n_dim // bs, bs)
+    out = (rot @ h_mat.t()).reshape(work.shape).to(dtype=x.dtype)
+    return out.movedim(-1, d)
+
+
+def inverse_contraction_rht(
+    x_rot: torch.Tensor, *, rht_block_size: int = 0, seed: int = 0, step_counter: int = 0, dim: int = -1,
+) -> torch.Tensor:
+    """Exact inverse of `apply_contraction_rht`: `(x_rot @ H) * D` (`H` symmetric orthogonal)."""
+    bs, d = _check_rht_args(x_rot, rht_block_size, dim)
+    if bs == 0:
+        return x_rot
+    work = x_rot.movedim(d, -1)
+    n_dim = int(work.shape[-1])
+    h_mat = _walsh_hadamard_matrix(bs, work.device, torch.float32)
+    signs = _rht_sign_vector(n_dim, seed=seed, step_counter=step_counter, device=work.device)
+    unrot = (work.to(dtype=torch.float32).reshape(*work.shape[:-1], n_dim // bs, bs) @ h_mat).reshape(work.shape)
+    return (unrot * signs).to(dtype=x_rot.dtype).movedim(-1, d)
+
+
+def split_mxfp8_linear_forward(
+    x: torch.Tensor, weight_smx: SplitMXFP8Tensor, *,
+    rht_block_size: int = 0, rht_seed: int = 0, step_counter: int = 0,
+) -> torch.Tensor:
+    """Forward matmul using transient contraction-axis RHT; never mutates stored canonical weights."""
+    _validate_no_e8m0_nan(weight_smx.shared_ue8m0)
+    _validate_no_e4m3_nan(weight_smx.e4m3_data)
+    pr, pc = weight_smx.padded_shape
+    td = weight_smx.tile_dim
+    eff = torch.ldexp(torch.ones_like(weight_smx.shared_ue8m0, dtype=torch.float32), weight_smx.shared_ue8m0.to(dtype=torch.int32) - 127)
+    w_t = weight_smx.e4m3_data.to(dtype=torch.float32).view(pr // td, td, pc // td, td).permute(0, 2, 1, 3) * eff.unsqueeze(-1).unsqueeze(-1)
+    w_fwd = w_t.permute(0, 2, 1, 3).reshape(pr, pc)[: weight_smx.orig_shape[0], : weight_smx.orig_shape[1]]
+    x_f = x.to(dtype=torch.float32)
+    if int(rht_block_size) > 0:
+        x_f = apply_contraction_rht(x_f, rht_block_size=rht_block_size, seed=rht_seed, step_counter=step_counter, dim=-1)
+        w_fwd = apply_contraction_rht(w_fwd, rht_block_size=rht_block_size, seed=rht_seed, step_counter=step_counter, dim=-1)
+    return (x_f @ w_fwd.t()).to(dtype=x.dtype)
 
 
 def _swizzle_128x4_u8(scale_2d: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
@@ -240,16 +344,24 @@ def derive_vec32_swizzled_scales(
 
 __all__ = [
     "MXFP8HardwareRoute",
+    "MXFP8_E4M3_LEGACY_SAFE_MAX",
     "MXFP8_E4M3_SAFE_MAX",
     "MXFP8_E8M0_MAX_FINITE",
     "MXFP8_E8M0_NAN",
+    "MXFP8_S4_SCALE_DEFAULT",
+    "MXFP8_S4_SCALE_UNBIASED",
     "MXFP8_SWIZZLE_COL_ALIGN",
     "MXFP8_SWIZZLE_ROW_ALIGN",
     "MXFP8_TILE_DIM",
     "MXFP8_VEC32_META_OVERHEAD_PCT",
+    "SUPPORTED_RHT_BLOCK_SIZES",
+    "SUPPORTED_S4_SCALES",
     "SplitMXFP8Tensor",
+    "apply_contraction_rht",
     "dequantize_split_mxfp8",
     "derive_vec32_swizzled_scales",
+    "inverse_contraction_rht",
     "probe_mxfp8_hardware_route",
     "quantize_split_mxfp8",
+    "split_mxfp8_linear_forward",
 ]

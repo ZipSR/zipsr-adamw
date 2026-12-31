@@ -114,7 +114,13 @@ def validate_fp8_epilogue_shape(mode: str, shape: tuple[int, ...]) -> None:
                 f"mxfp8_ue8m0_dual requires R % {MXFP8_BLOCK_SIZE} == 0 and "
                 f"C % {ADAMW4BIT_BLOCK_SIZE} == 0, got shape={shape}"
             )
-def quantize_mxfp8_ue8m0_rowwise_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _apply_valid_mask_f32(w_f32: torch.Tensor, valid_mask: torch.Tensor | None) -> torch.Tensor:
+    if valid_mask is None:
+        return w_f32
+    if valid_mask.dtype != torch.bool:
+        raise TypeError(f"valid_mask must be bool, got {valid_mask.dtype}")
+    return torch.where(valid_mask.to(device=w_f32.device).expand_as(w_f32), w_f32, torch.zeros_like(w_f32))
+def quantize_mxfp8_ue8m0_rowwise_ref(w_bf16: torch.Tensor, *, valid_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize `[..., C]` (`C % 32 == 0`) BF16/FP32 tensor to MXFP8 `(float8_e4m3fn, uint8)`."""
     fp8_dt = _require_fp8_e4m3fn()
     if w_bf16.ndim < 1 or w_bf16.shape[-1] % MXFP8_BLOCK_SIZE != 0:
@@ -122,7 +128,7 @@ def quantize_mxfp8_ue8m0_rowwise_ref(w_bf16: torch.Tensor) -> tuple[torch.Tensor
             f"quantize_mxfp8_ue8m0_rowwise_ref requires last dim % {MXFP8_BLOCK_SIZE} == 0, "
             f"got shape={tuple(w_bf16.shape)}"
         )
-    w_f32 = w_bf16.to(dtype=torch.float32)
+    w_f32 = _apply_valid_mask_f32(w_bf16.to(dtype=torch.float32), valid_mask)
     orig_shape = w_f32.shape
     w_blk = w_f32.reshape(*orig_shape[:-1], orig_shape[-1] // MXFP8_BLOCK_SIZE, MXFP8_BLOCK_SIZE)
     e8m0_u8, rcp_fp32 = f32_to_e8m0_rceil_ref(w_blk.abs().amax(dim=-1))
@@ -135,14 +141,13 @@ def _validate_fp8_buffer_dtype(name: str, buf: torch.Tensor | None, fp8_dt: torc
             f"(reinterpret raw uint8 buffers with .view({fp8_dt}) before dispatch)."
         )
 def quantize_mxfp8_ue8m0_dual_ref(
-    w_bf16: torch.Tensor,
-    *,
-    col_transposed: bool = True,
+    w_bf16: torch.Tensor, *, col_transposed: bool = True, valid_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize 2D `[R, C]` (`R % 32 == 0`, `C % 128 == 0`) to rowwise & colwise MXFP8."""
     validate_fp8_epilogue_shape("mxfp8_ue8m0_dual", tuple(int(d) for d in w_bf16.shape))
-    row_data, row_scale = quantize_mxfp8_ue8m0_rowwise_ref(w_bf16)
-    col_data, col_scale = quantize_mxfp8_ue8m0_rowwise_ref(w_bf16.transpose(0, 1).contiguous())
+    row_data, row_scale = quantize_mxfp8_ue8m0_rowwise_ref(w_bf16, valid_mask=valid_mask)
+    cm = valid_mask.to(device=w_bf16.device).expand_as(w_bf16).transpose(0, 1).contiguous() if valid_mask is not None else None
+    col_data, col_scale = quantize_mxfp8_ue8m0_rowwise_ref(w_bf16.transpose(0, 1).contiguous(), valid_mask=cm)
     if not col_transposed:
         return (
             row_data,

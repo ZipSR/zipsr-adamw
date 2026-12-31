@@ -10,10 +10,11 @@ Kept as a submodule export so `docs/PUBLIC_ABI.json` stays `0-diff` (`Δcore = 0
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 import importlib
-from typing import Any
+from typing import Any, Literal
+import warnings
 
 from .deepspeed_zero3.split_mxfp8_gather import SplitMXFP8AllGatherRegistry
 from .deepspeed_zero3.split_mxfp8_reclaim import (
@@ -30,6 +31,44 @@ BPP_OPT_ADAMW_TAIL_VROW: float = 0.5 + 1.0 / 16.0 + 1.0 / 1024.0
 QUALIFICATION_STATUS: str = "EXPERIMENTAL_SFT_RLVR_PREFERRED"
 WIRE_REDUCTION_2D_PCT: float = -49.95
 WIRE_REDUCTION_MIXED_RANGE_PCT: tuple[float, float] = (-27.7, -30.4)
+_WARNED_MASTERLESS_ENTRYPOINTS: set[tuple[str, str]] = set()
+
+
+def reset_masterless_2p5bp_warnings() -> None:
+    """Clear one-shot `EXPERIMENTAL_SFT_RLVR_PREFERRED` warning latch (test helper)."""
+    _WARNED_MASTERLESS_ENTRYPOINTS.clear()
+
+
+def enforce_masterless_2p5bp_workload_guard(
+    *,
+    workload: Literal["sft_rlvr", "pretrain"] = "sft_rlvr",
+    allow_experimental_pretrain: bool = False,
+    entrypoint: str = "enable_masterless_2p5bp",
+) -> str:
+    """Fail-closed guard blocking default `workload='pretrain'` under `EXPERIMENTAL_SFT_RLVR_PREFERRED`."""
+    wl = str(workload).strip().lower()
+    if wl not in ("sft_rlvr", "pretrain"):
+        raise ValueError(f"Unsupported workload={workload!r}; expected 'sft_rlvr' or 'pretrain'.")
+    if not isinstance(allow_experimental_pretrain, bool):
+        raise TypeError(
+            f"allow_experimental_pretrain must be a bool, got {type(allow_experimental_pretrain).__name__}."
+        )
+    if wl == "pretrain" and not allow_experimental_pretrain:
+        raise ValueError(
+            f"{entrypoint}(workload='pretrain') is blocked under QUALIFICATION_STATUS="
+            f"{QUALIFICATION_STATUS!r}; default from-scratch pretraining remains 3.0625 B/p "
+            "(bf16_sr_noeco). Pass allow_experimental_pretrain=True to explicitly opt in."
+        )
+    latch_key = (str(entrypoint), wl)
+    if latch_key not in _WARNED_MASTERLESS_ENTRYPOINTS:
+        _WARNED_MASTERLESS_ENTRYPOINTS.add(latch_key)
+        warnings.warn(
+            f"{entrypoint} uses Split-MXFP8 with QUALIFICATION_STATUS={QUALIFICATION_STATUS!r} "
+            f"(workload={wl!r}); not promoted to default from-scratch pretraining (3.0625 B/p).",
+            UserWarning,
+            stacklevel=3,
+        )
+    return wl
 
 
 @dataclass
@@ -63,14 +102,27 @@ def _assemble_masterless(
     deepspeed_version: str | None = None, num_layers: int | None = None,
     dist_allgather_fn: Any = None, multi_handle_cls: Any = None, status_enum: Any = None,
     ag_handle_cls: Any = None,
+    workload: Literal["sft_rlvr", "pretrain"] = "sft_rlvr",
+    allow_experimental_pretrain: bool = False,
+    sensitivity_policy: str = "legacy",
+    bf16_floor_names: Collection[str] | None = None,
+    bf16_floor_meta: Mapping[str, Any] | None = None,
+    s4_scale: float = 16.0,
 ) -> Masterless2p5BPBundle:
     if backend == "fsdp2":
         raise NotImplementedError("Use pack_fsdp2_split_mxfp8_model(...) directly for FSDP2 Split-MXFP8 wrapping.")
     if backend != "zero3":
         raise ValueError(f"Unsupported backend={backend!r}; expected 'zero3' or 'fsdp2'.")
+    entrypoint = "enable_masterless_2p5bp_muon" if "muon" in optimizer_family else "enable_masterless_2p5bp_adamw"
+    enforce_masterless_2p5bp_workload_guard(
+        workload=workload, allow_experimental_pretrain=allow_experimental_pretrain, entrypoint=entrypoint,
+    )
     pairs = list(named_params) if named_params is not None else list(model.named_parameters())
     ws = int(world_size if world_size is not None else getattr(z3_opt, "dp_world_size", 1))
-    pgroups = build_split_mxfp8_param_groups(pairs, ws, num_layers=num_layers)
+    pgroups = build_split_mxfp8_param_groups(
+        pairs, ws, num_layers=num_layers,
+        sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
+    )
     reg = SplitMXFP8AllGatherRegistry()
     reclaim: PhaseBReclaimController | None = None
     rec_rep: dict[str, Any] = {"phase_active": "phase_a", "reclaimed_bytes": 0, "reason": "disabled"}
@@ -80,6 +132,8 @@ def _assemble_masterless(
             dist_allgather_fn=dist_allgather_fn, multi_handle_cls=multi_handle_cls,
             status_enum=status_enum, ag_handle_cls=ag_handle_cls,
             deepspeed_version=deepspeed_version, ds_config=ds_config, num_layers=num_layers,
+            sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
+            bf16_floor_meta=bf16_floor_meta, s4_scale=s4_scale,
         )
         if phase_b_reclaim:
             reclaim = PhaseBReclaimController()
@@ -140,4 +194,5 @@ __all__ = [
     "BPP_OPT_MUON_INT8", "BPP_WEIGHT_SPLIT_MXFP8", "Masterless2p5BPBundle",
     "QUALIFICATION_STATUS", "WIRE_REDUCTION_2D_PCT", "WIRE_REDUCTION_MIXED_RANGE_PCT",
     "audit_persistent_bpp", "enable_masterless_2p5bp_adamw", "enable_masterless_2p5bp_muon",
+    "enforce_masterless_2p5bp_workload_guard", "reset_masterless_2p5bp_warnings",
 ]

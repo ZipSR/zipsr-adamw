@@ -2,7 +2,7 @@
 """Phase B subgroup isolation & `2.0 B/2D-p` flat buffer reclaim (`EXP-2`, `<= 260 L`)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +37,7 @@ class SplitMXFP8ParamGroup:
 
 def build_split_mxfp8_param_groups(
     named_params: Iterable[tuple[str, Any]], world_size: int, *, num_layers: int | None = None,
+    sensitivity_policy: str = "legacy", bf16_floor_names: Collection[str] | None = None,
 ) -> SplitMXFP8ParamGroup:
     """Partition model parameters into `smx_2d`, `bf16_sensitive`, and `fp32_1d`."""
     smx, sens, fp1d = [], [], []
@@ -44,7 +45,10 @@ def build_split_mxfp8_param_groups(
         fsh = tuple(int(d) for d in getattr(p, "ds_shape", p.shape))
         if len(fsh) < 2 or "norm" in name.lower() or "bias" in name.lower():
             fp1d.append((name, p))
-        elif is_split_mxfp8_eligible(name, fsh, world_size, num_layers=num_layers):
+        elif is_split_mxfp8_eligible(
+            name, fsh, world_size, num_layers=num_layers,
+            sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
+        ):
             smx.append((name, p))
         else:
             sens.append((name, p))
@@ -96,17 +100,18 @@ def _step_one_smx_shard(
     base_seed: int,
     step_int: int,
     philox_rounds: int,
+    s4_scale: float = 16.0,
 ) -> SplitMXFP8Shard:
     smx = SplitMXFP8Tensor(
         sh.e4m3_u8.view(torch.float8_e4m3fn), sh.ue8m0_u8,
-        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape,
+        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape, s4_scale=float(s4_scale),
     )
     w_f32 = dequantize_split_mxfp8(smx, dtype=torch.float32)
     w_next = update_fn(w_f32, g_raw.reshape(sh.orig_shard_shape).to(dtype=torch.float32))
     g_off = sh.rank * sh.orig_shard_shape[0] * sh.orig_shard_shape[1]
     q = quantize_split_mxfp8(
         w_next, base_seed=int(base_seed), step_counter=int(step_int),
-        philox_rounds=int(philox_rounds), global_elem_offset=g_off,
+        philox_rounds=int(philox_rounds), global_elem_offset=g_off, s4_scale=float(s4_scale),
     )
     return SplitMXFP8Shard(
         q.e4m3_data.view(torch.uint8).contiguous(), q.shared_ue8m0.contiguous(),
@@ -286,6 +291,7 @@ class PhaseBReclaimController:
         base_seed: int = 0,
         step_counter: int | None = None,
         philox_rounds: int = 7,
+        s4_scale: float = 16.0,
     ) -> int:
         """Step reclaimed pure `smx_2d` subgroup directly from `captured_grads` (`NOTE-MODA-WAVE2-01`)."""
         sg = int(sub_group_id)
@@ -304,6 +310,7 @@ class PhaseBReclaimController:
                 registry.shards[pid] = _step_one_smx_shard(
                     registry.shards[pid], g_raw, update_fn=update_fn,
                     base_seed=base_seed, step_int=step_int, philox_rounds=philox_rounds,
+                    s4_scale=s4_scale,
                 )
                 updated += 1
         finally:

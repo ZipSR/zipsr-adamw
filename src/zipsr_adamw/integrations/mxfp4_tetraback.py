@@ -95,32 +95,63 @@ def _tetraback_grad(
     return torch.where(valid, g_w + corr, g_w)
 
 
+def _normalize_valid_mask(x: torch.Tensor, valid_mask: torch.Tensor | None) -> torch.Tensor | None:
+    if valid_mask is None:
+        return None
+    if valid_mask.dtype != torch.bool:
+        raise TypeError(f"valid_mask must have dtype torch.bool, got {valid_mask.dtype}.")
+    try:
+        return valid_mask.to(device=x.device).expand_as(x)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"valid_mask shape {tuple(valid_mask.shape)} is not broadcastable to {tuple(x.shape)}."
+        ) from exc
+
+
 class _MXFP4TetraBackFn(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx: Any, x: torch.Tensor, surrogate_divisor: float, tie_mode: str, eps_zero: float,
+        ctx: Any,
+        x: torch.Tensor,
+        surrogate_divisor: float,
+        tie_mode: str,
+        eps_zero: float,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        work_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
-        xg = x.detach().to(dtype=work_dt).reshape(-1, MXFP4_GROUP_SIZE)
+        xg = x.detach().to(dtype=(torch.float64 if x.dtype == torch.float64 else torch.float32)).reshape(-1, MXFP4_GROUP_SIZE)
+        m_blk = valid_mask.reshape(-1, MXFP4_GROUP_SIZE) if valid_mask is not None else None
+        if m_blk is not None:
+            xg = torch.where(m_blk, xg, torch.zeros_like(xg))
         abs_x = xg.abs()
         m_g = abs_x.amax(dim=-1, keepdim=True)
-        nonfinite_g = ~torch.isfinite(m_g)
         s_g, s_pos, active = _pow2_ceil_ue8m0(m_g, eps_zero)
-        q_mag = _e2m1_round_even_mag(abs_x / s_pos)
-        x_hat = torch.where(active, torch.sign(xg) * q_mag * s_pos, torch.zeros_like(xg))
-        x_hat = torch.where(nonfinite_g, xg, x_hat)
-        ctx.save_for_backward(xg, x_hat, abs_x, m_g, s_g, s_pos, active)
-        ctx.meta = (float(surrogate_divisor), tie_mode, x.dtype, x.shape)
+        x_hat = torch.where(active, torch.sign(xg) * _e2m1_round_even_mag(abs_x / s_pos) * s_pos, torch.zeros_like(xg))
+        x_hat = torch.where(~torch.isfinite(m_g), xg, x_hat)
+        if m_blk is not None:
+            x_hat = torch.where(m_blk, x_hat, torch.zeros_like(x_hat))
+            ctx.save_for_backward(xg, x_hat, abs_x, m_g, s_g, s_pos, active, m_blk)
+        else:
+            ctx.save_for_backward(xg, x_hat, abs_x, m_g, s_g, s_pos, active)
+        ctx.meta = (float(surrogate_divisor), tie_mode, x.dtype, x.shape, m_blk is not None)
         return x_hat.reshape(x.shape).to(dtype=x.dtype)
 
     @staticmethod
-    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
-        div, tie_mode, orig_dt, orig_shape = ctx.meta
-        gx = _tetraback_grad(ctx.saved_tensors, grad_outputs[0], div, tie_mode)
-        return gx.reshape(orig_shape).to(dtype=orig_dt), None, None, None
+    def backward(ctx: Any, *grad_outputs: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
+        div, tie_mode, orig_dt, orig_shape, has_mask = ctx.meta
+        saved = ctx.saved_tensors
+        g_in = grad_outputs[0]
+        if has_mask:
+            m_blk = saved[7]
+            g_in = torch.where(m_blk.reshape(orig_shape), g_in, torch.zeros_like(g_in))
+        gx = _tetraback_grad(saved[:7], g_in, div, tie_mode)
+        if has_mask:
+            gx = torch.where(saved[7], gx, torch.zeros_like(gx))
+        return gx.reshape(orig_shape).to(dtype=orig_dt), None, None, None, None
 
 
-def mxfp4_tetraback_quantize(x: torch.Tensor, cfg: TetraBackConfig) -> torch.Tensor:
+def mxfp4_tetraback_quantize(
+    x: torch.Tensor, cfg: TetraBackConfig, *, valid_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Quantize activations with MXFP4 (`group=32`, `UE8M0`) + TetraBack MidSTE backward."""
     if not isinstance(cfg, TetraBackConfig):
         raise TypeError(f"cfg must be a TetraBackConfig, got {type(cfg).__name__}.")
@@ -132,7 +163,10 @@ def mxfp4_tetraback_quantize(x: torch.Tensor, cfg: TetraBackConfig) -> torch.Ten
         )
     if x.numel() == 0:
         return x
-    return _MXFP4TetraBackFn.apply(x, float(cfg.surrogate_divisor), cfg.tie_mode, float(cfg.eps_zero))
+    norm_mask = _normalize_valid_mask(x, valid_mask)
+    return _MXFP4TetraBackFn.apply(
+        x, float(cfg.surrogate_divisor), cfg.tie_mode, float(cfg.eps_zero), norm_mask
+    )
 
 
 def attach_tetraback_activation_hooks(

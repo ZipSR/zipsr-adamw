@@ -18,9 +18,17 @@ from ..grouping import (
 from ..quant import ADAMW4BIT_BLOCK_SIZE, ADAMW4BIT_MIN_NUMEL
 from .host_dma import HostMemoryBudget
 from .memory_bounds import (
-    DEFAULT_MUON_ORTHO_BUCKET_BYTES, GIB as _GIB, compute_memory_bounds,
-    estimate_dynamic_bytes_raw, resolve_max_ortho_bucket_bytes,
+    DEFAULT_MUON_ORTHO_BUCKET_BYTES,
+    DEFAULT_VRAM_RESERVE_FRACTION,
+    GIB as _GIB,
+    MIN_SAFETY_HEADROOM_FRACTION,
+    AutoACOffDecision,
+    compute_memory_bounds,
+    estimate_dynamic_bytes_raw,
+    resolve_max_ortho_bucket_bytes,
+    solve_auto_ac_off_ladder,
 )
+MUON_ORTHO_PEAK_MULTIPLIER: float = 8.0
 from .memory_spec import (
     MemoryPlan, ModelMemorySpec, TensorMemoryEntry, _ceil_div, _dtype_itemsize,
     _normalize_spec, spec_from_hf_config, spec_from_module,
@@ -238,6 +246,19 @@ def _cap_budget_to_physical_vram(model_or_spec: Any, budget_gb: float | None) ->
     except Exception:
         return eff
 
+def _sharded_bytes(n_bytes: int, dp_world_size: int) -> int:
+    dp_w = max(1, int(dp_world_size))
+    return int(n_bytes) if dp_w == 1 else _ceil_div(int(n_bytes), dp_w)
+
+
+def _single_layer_param_bytes(per_entry: Sequence[tuple[TensorMemoryEntry, int, int]]) -> int:
+    layer_b: dict[int, int] = {}
+    for ent, wb, _sb in per_entry:
+        if ent.layer_idx is not None:
+            layer_b[ent.layer_idx] = layer_b.get(ent.layer_idx, 0) + int(wb)
+    return max(layer_b.values(), default=0)
+
+
 def _estimate_dynamic_bytes(
     spec: ModelMemorySpec,
     per_entry: Sequence[tuple[TensorMemoryEntry, int, int]],
@@ -247,11 +268,18 @@ def _estimate_dynamic_bytes(
     gradient_checkpointing: bool,
     step_in_backward: bool,
     grad_accum: int = 1,
+    ac_mode: str | None = None,
+    dp_world_size: int = 1,
+    single_layer_param_bytes: int = 0,
 ) -> int:
     grad_b = max((wb for ent, wb, _ in per_entry if ent.requires_grad), default=0) if (step_in_backward and int(grad_accum) == 1) else sum(wb for ent, wb, _ in per_entry if ent.requires_grad)
+    dp_w = max(1, int(dp_world_size))
+    grad_s = _sharded_bytes(grad_b, dp_w)
     return estimate_dynamic_bytes_raw(
-        spec.hidden_size, spec.num_layers, spec.vocab_size, grad_b,
+        spec.hidden_size, spec.num_layers, spec.vocab_size, grad_s,
         batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=gradient_checkpointing,
+        q_dim=spec.q_dim, kv_dim=spec.kv_dim, intermediate_size=spec.intermediate_size,
+        ac_mode=ac_mode, dp_world_size=dp_w, single_layer_param_bytes=single_layer_param_bytes,
     )
 
 def _group_moe_layer_bytes(
@@ -379,7 +407,7 @@ def _estimate_muon_ortho_transient_bytes(
     if bd is not None:
         bd["muon_ortho_transient"] = b_nom
     eff_ortho_b = int(min(tot, max(max(mats, default=0), b_nom)))
-    return 8 * eff_ortho_b
+    return int(MUON_ORTHO_PEAK_MULTIPLIER * eff_ortho_b)
 
 def _resolve_plan_ortho_bucket(
     spec: ModelMemorySpec,
@@ -403,77 +431,98 @@ def _resolve_plan_ortho_bucket(
     )
 
 
-def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
-    sw, ss, bd, pe = _compute_static_ledger(spec, emb_state_mode=cfg["emb"], **cfg["lkw"])
-    ss_rv = _compute_static_ledger(spec, emb_state_mode="row_v_int8_m", **cfg["lkw"])[1]
-    ortho_bkt = _resolve_plan_ortho_bucket(spec, pe, sw, ss, cfg)
-    ns5_scratch_b = _estimate_muon_ortho_transient_bytes(
-        pe, optimizer=cfg["lkw"]["optimizer"], max_ortho_bucket_bytes=ortho_bkt, bd=bd,
+def _solve_plan_ac_decision(
+    spec: ModelMemorySpec, pe: Sequence[tuple[TensorMemoryEntry, int, int]],
+    sw_s: int, ss_s: int, ns5_b: int, cfg: dict[str, Any],
+) -> AutoACOffDecision:
+    dyn_cfg = cfg["dyn"]
+    def _dyn_for(policy: str) -> int:
+        return _estimate_dynamic_bytes(
+            spec, pe, batch_size=dyn_cfg["batch_size"], seq_len=dyn_cfg["seq_len"],
+            gradient_checkpointing=(policy != "full_ac_off"),
+            step_in_backward=dyn_cfg["step_in_backward"], grad_accum=dyn_cfg["grad_accum"],
+            ac_mode=policy, dp_world_size=dyn_cfg["dp_world_size"],
+            single_layer_param_bytes=dyn_cfg["single_layer_param_bytes"],
+        ) + ns5_b
+    return solve_auto_ac_off_ladder(
+        sw_s + ss_s, total_vram_bytes=cfg["total_vram_b"],
+        usable_vram_bytes=cfg["vram"], dyn_by_policy_fn=_dyn_for,
     )
-    dyn_b = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + ns5_scratch_b
-    bounds = compute_memory_bounds(sw + ss, dyn_b)
-    tier_t = _select_tier(
-        spec, pe, static_w=sw, static_s=ss, static_s_rowv=ss_rv,
-        usable_vram=cfg["vram"], usable_host=cfg["host"], extra_dyn_bytes=ns5_scratch_b, **cfg["dyn"],
-    )
+
+
+def _finalize_plan_obj(
+    spec: ModelMemorySpec, cfg: dict[str, Any], sharded: tuple[int, int, int],
+    bd: dict[str, int], dyn_b: int, ac_dec: AutoACOffDecision, tier_t: tuple[str, dict[str, Any], int, str],
+) -> MemoryPlan:
+    sw_s, ss_s = sharded[0], sharded[1]
+    bounds = compute_memory_bounds(sw_s + ss_s, dyn_b)
+    rec_kw = dict(tier_t[1])
+    if cfg["auto_ac_off"]:
+        rec_kw.update({"ac_policy": ac_dec.policy, "gradient_checkpointing": ac_dec.gradient_checkpointing, "selective_ac_fraction": ac_dec.selective_ac_fraction, "activation_offload": ac_dec.activation_offload})
+    ac_pol = ac_dec.policy if cfg["auto_ac_off"] else ("full_ac" if cfg["dyn"]["gradient_checkpointing"] else "full_ac_off")
     return MemoryPlan(
         label=spec.label, optimizer=cfg["lkw"]["optimizer"], mode=cfg["lkw"]["mode"], emb_state_mode=cfg["emb"],
-        static_weight_bytes=int(sw), static_optimizer_state_bytes=int(ss),
-        static_persistent_bytes=int(sw + ss), estimated_dynamic_peak_bytes=int(dyn_b),
-        estimated_total_peak_bytes=int(sw + ss + dyn_b), usable_vram_bytes=cfg["vram"],
-        usable_host_bytes=cfg["host"], recommended_tier=tier_t[0], recommended_kwargs=tier_t[1],
+        static_weight_bytes=int(sw_s), static_optimizer_state_bytes=int(ss_s),
+        static_persistent_bytes=int(sw_s + ss_s), estimated_dynamic_peak_bytes=int(dyn_b),
+        estimated_total_peak_bytes=int(sw_s + ss_s + dyn_b), usable_vram_bytes=cfg["vram"],
+        usable_host_bytes=cfg["host"], recommended_tier=tier_t[0], recommended_kwargs=rec_kw,
         shortfall_bytes=int(tier_t[2]), reason=tier_t[3], breakdown=bd, transient_q_cache_bytes=0,
-        theoretical_alloc_gib=bounds.theoretical_alloc_gib,
-        safe_reserved_upper_bound_gib=bounds.safe_reserved_upper_bound_gib,
+        theoretical_alloc_gib=bounds.theoretical_alloc_gib, safe_reserved_upper_bound_gib=bounds.safe_reserved_upper_bound_gib,
+        dp_world_size=int(cfg["dp_world_size"]), ac_policy=ac_pol,
+        ac_off_headroom_bytes=int(ac_dec.ac_off_headroom_bytes), ac_off_headroom_fraction=float(ac_dec.ac_off_headroom_fraction),
     )
+
+
+def _assemble_plan(spec: ModelMemorySpec, cfg: dict[str, Any]) -> MemoryPlan:
+    sw, ss, bd, pe = _compute_static_ledger(spec, emb_state_mode=cfg["emb"], **cfg["lkw"])
+    sh = (_sharded_bytes(sw, cfg["dp_world_size"]), _sharded_bytes(ss, cfg["dp_world_size"]), _sharded_bytes(_compute_static_ledger(spec, emb_state_mode="row_v_int8_m", **cfg["lkw"])[1], cfg["dp_world_size"]))
+    cfg["dyn"]["single_layer_param_bytes"] = _single_layer_param_bytes(pe) if int(cfg["dp_world_size"]) > 1 else 0
+    ns5_b = _estimate_muon_ortho_transient_bytes(pe, optimizer=cfg["lkw"]["optimizer"], max_ortho_bucket_bytes=_resolve_plan_ortho_bucket(spec, pe, sh[0], sh[1], cfg), bd=bd)
+    ac_dec = _solve_plan_ac_decision(spec, pe, sh[0], sh[1], ns5_b, cfg)
+    eff_dyn_cfg = {**cfg["dyn"], "gradient_checkpointing": ac_dec.gradient_checkpointing} if cfg["auto_ac_off"] else cfg["dyn"]
+    dyn_b = ac_dec.estimated_dynamic_bytes if (cfg["auto_ac_off"] and ac_dec.policy != "layer_pager") else (_estimate_dynamic_bytes(spec, pe, **eff_dyn_cfg) + ns5_b)
+    return _finalize_plan_obj(spec, cfg, sh, bd, dyn_b, ac_dec, _select_tier(
+        spec, pe, static_w=sh[0], static_s=sh[1], static_s_rowv=sh[2],
+        usable_vram=cfg["vram"], usable_host=cfg["host"], extra_dyn_bytes=ns5_b,
+        batch_size=eff_dyn_cfg["batch_size"], seq_len=eff_dyn_cfg["seq_len"],
+        gradient_checkpointing=eff_dyn_cfg["gradient_checkpointing"],
+        step_in_backward=eff_dyn_cfg["step_in_backward"], grad_accum=eff_dyn_cfg["grad_accum"],
+    ))
 
 def plan_memory(
     model_or_spec: nn.Module | ModelMemorySpec | Mapping[str, Any] | Any,
     *,
-    optimizer: str = "zipsr_adamw",
-    mode: str = "bf16_sr_noeco",
-    emb_state_mode: str = "4bit",
-    vram_budget_gb: float | None = None,
-    host_ram_budget_gb: float | None = None,
-    vram_reserve_fraction: float = 0.12,
-    batch_size: int = 1,
-    seq_len: int = 512,
-    gradient_checkpointing: bool = False,
-    step_in_backward: bool = False,
-    grad_accum: int = 1,
-    min_numel: int = ADAMW4BIT_MIN_NUMEL,
-    expert_chunked_3d: bool = False,
-    muon_momentum_mode: str = "fp32",
-    muon_scale_dtype: str = "e8m0",
-    use_normuon: bool = False,
-    normuon_dtype: str = "float32",
-    dion_rank: int | None = None,
-    dion_rank_fraction: float = 0.125,
-    max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
-    profile: str = "default",
-    check_host_ram: bool = False,
-    promote_embeddings: bool | None = None,
-    cast_2d_to_bf16: bool = False,
-    promote_dtypes: bool | None = None,
+    optimizer: str = "zipsr_adamw", mode: str = "bf16_sr_noeco", emb_state_mode: str = "4bit",
+    vram_budget_gb: float | None = None, host_ram_budget_gb: float | None = None,
+    vram_reserve_fraction: float = DEFAULT_VRAM_RESERVE_FRACTION,
+    batch_size: int = 1, seq_len: int = 512, gradient_checkpointing: bool = False,
+    step_in_backward: bool = False, grad_accum: int = 1, min_numel: int = ADAMW4BIT_MIN_NUMEL,
+    expert_chunked_3d: bool = False, muon_momentum_mode: str = "fp32", muon_scale_dtype: str = "e8m0",
+    use_normuon: bool = False, normuon_dtype: str = "float32", dion_rank: int | None = None,
+    dion_rank_fraction: float = 0.125, max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
+    profile: str = "default", check_host_ram: bool = False, promote_embeddings: bool | None = None,
+    cast_2d_to_bf16: bool = False, promote_dtypes: bool | None = None,
+    dp_world_size: int = 1, auto_ac_off: bool = False,
 ) -> MemoryPlan:
     """Compute exact 0-byte persistent static memory ledger and deterministic execution tier."""
+    dp_w = int(dp_world_size)
+    if dp_w < 1:
+        raise ValueError(f"dp_world_size must be >= 1, got {dp_world_size}.")
+    if auto_ac_off and float(vram_reserve_fraction) < MIN_SAFETY_HEADROOM_FRACTION:
+        raise ValueError(f"auto_ac_off requires vram_reserve_fraction >= {MIN_SAFETY_HEADROOM_FRACTION}, got {vram_reserve_fraction}.")
     eff_emb, _ = normalize_emb_state_mode(emb_state_mode)
     spec = _normalize_spec(model_or_spec, profile=profile, promote_embeddings=promote_embeddings)
     lkw: dict[str, Any] = {
         "optimizer": _norm_opt_name(optimizer), "mode": mode, "min_numel": int(min_numel),
-        "expert_chunked_3d": bool(expert_chunked_3d),
-        "muon_momentum_mode": muon_momentum_mode, "muon_scale_dtype": muon_scale_dtype,
-        "use_normuon": bool(use_normuon), "normuon_dtype": normuon_dtype,
+        "expert_chunked_3d": bool(expert_chunked_3d), "muon_momentum_mode": muon_momentum_mode,
+        "muon_scale_dtype": muon_scale_dtype, "use_normuon": bool(use_normuon), "normuon_dtype": normuon_dtype,
         "dion_rank": dion_rank, "dion_rank_fraction": float(dion_rank_fraction),
-        "cast_2d_to_bf16": bool(cast_2d_to_bf16),
-        "promote_dtypes": promote_dtypes,
-        "promote_embeddings": promote_embeddings,
+        "cast_2d_to_bf16": bool(cast_2d_to_bf16), "promote_dtypes": promote_dtypes, "promote_embeddings": promote_embeddings,
     }
     eff_budget_gb = _cap_budget_to_physical_vram(model_or_spec, vram_budget_gb)
     eff_vram_b = None if eff_budget_gb is None else int(eff_budget_gb * _GIB)
     u_vram = None if eff_budget_gb is None else max(0, int(eff_budget_gb * _GIB * (1.0 - float(vram_reserve_fraction))))
-    u_host = _resolve_host_limit(host_ram_budget_gb, check_host_ram)
-    dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward, "grad_accum": max(1, int(grad_accum))}
-    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "total_vram_b": eff_vram_b, "host": u_host, "dyn": dyn_cfg, "ortho_bucket_req": max_ortho_bucket_bytes})
+    dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward, "grad_accum": max(1, int(grad_accum)), "dp_world_size": dp_w, "single_layer_param_bytes": 0}
+    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "total_vram_b": eff_vram_b, "host": _resolve_host_limit(host_ram_budget_gb, check_host_ram), "dyn": dyn_cfg, "ortho_bucket_req": max_ortho_bucket_bytes, "dp_world_size": dp_w, "auto_ac_off": bool(auto_ac_off)})
 
-__all__ = ["MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory", "spec_from_hf_config", "spec_from_module"]
+__all__ = ["MUON_ORTHO_PEAK_MULTIPLIER", "MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory", "spec_from_hf_config", "spec_from_module"]

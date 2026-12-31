@@ -6,7 +6,7 @@ import re
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 import torch
 import torch.distributed as dist
@@ -28,21 +28,42 @@ from .mt_bucket import (
     scale_grad_inv_fp32,
     validate_grad_dtype,
 )
-from .version_guards import assert_zero_copy_alias, probe_unverified_deepspeed_alias
+from .version_guards import (
+    assert_zero_copy_alias,
+    probe_unverified_deepspeed_alias,
+    validate_reduce_scatter_grad_dtype,
+)
 BLOCK_SIZE = 128
 _FP32_ISLAND_TOKEN_RE = re.compile(
-    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk_?)?norm|ln_[0-9]+|ln_f|bias|router)(?:$|[._])"
+    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk|q|k)_?norm|norm|ln_[0-9]+|ln_f|bias|router)(?:$|[._])"
 )
 _NO_DECAY_TOKEN_RE = re.compile(
-    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk_?)?norm|ln_[0-9]+|ln_f|bias)(?:$|[._])"
+    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk|q|k)_?norm|norm|ln_[0-9]+|ln_f|bias)(?:$|[._])"
 )
+_NORM_1D_TOKEN_RE = re.compile(
+    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk|q|k)_?norm|norm|ln_[0-9]+|ln_f)(?:$|[._])"
+)
+
+
+def is_1d_norm_param(name: str, orig_shape: tuple[int, ...]) -> bool:
+    """Return True iff parameter is a 1D LayerNorm/RMSNorm/QK-Norm vector (`GINV-13`)."""
+    return len(orig_shape) == 1 and _NORM_1D_TOKEN_RE.search(name.lower()) is not None
+
 
 def classify_zero3_param(
     name: str, orig_shape: tuple[int, ...], ds_numel: int, world_size: int,
     *, min_numel: int = 4096, emb_state_mode: str = "4bit",
     exclude_modules: tuple[str, ...] = (),
+    param_dtype: torch.dtype | None = None,
+    enforce_fp32_norm_weights: bool = False,
 ) -> str:
     """Route ZeRO-3 param to `'trunk_4bit'`, `'emb_rowv'`, or `'fp32_island'`."""
+    if is_1d_norm_param(name, orig_shape):
+        if enforce_fp32_norm_weights and param_dtype is not None and param_dtype != torch.float32:
+            raise ValueError(
+                f"GINV-13: 1D LayerNorm/RMSNorm param {name!r} must remain float32 (got {param_dtype})."
+            )
+        return "fp32_island"
     low = name.lower()
     if exclude_modules and any((tok := t.strip().lower()) and tok in low for t in exclude_modules):
         return "fp32_island"
@@ -247,13 +268,22 @@ def _alias_fp32_subgroups(z3_optimizer: Any) -> int:
 class ZipSRDeepSpeedZero3Bridge:
     """Zero-fork bridge handling Gap A aliasing, Stage3 subgroup hooks, and shard stepping."""
 
-    def __init__(self, *, global_seed: int = 0, min_numel: int = 4096, allow_bf16_grads: bool = False, exclude_modules: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self, *, global_seed: int = 0, min_numel: int = 4096, allow_bf16_grads: bool = False,
+        exclude_modules: tuple[str, ...] = (), gradient_accumulation_steps: int = 1,
+        ack_bf16_grad_swamping: bool = False, enforce_fp32_norm_weights: bool = False,
+    ) -> None:
         self.allow_bf16_grads = check_allow_bf16_bool(allow_bf16_grads, ctx="ZipSRDeepSpeedZero3Bridge")
         self.global_seed, self.min_numel = int(global_seed), int(min_numel)
+        self.gradient_accumulation_steps = max(1, int(gradient_accumulation_steps))
+        self.ack_bf16_grad_swamping = bool(ack_bf16_grad_swamping)
+        self.enforce_fp32_norm_weights = bool(enforce_fp32_norm_weights)
         self.exclude_modules: tuple[str, ...] = tuple(str(t) for t in exclude_modules if str(t).strip())
         self.states: dict[str, dict[str, Any]] = {}
         self.captured_fp32_grads: dict[int, torch.Tensor] = {}
         self._captured_param_grads: dict[int, list[torch.Tensor | None]] = {}
+        self._transient_fp32_grads: dict[int, list[torch.Tensor | None]] = {}
+        self._transient_microsteps: dict[int, int] = {}
         self._param_meta: dict[int, list[tuple[str, tuple[int, ...], int]]] = {}
         self._param_sr_tails: dict[str, bytes] = {}
         self._mt_cache: OrderedDict[Any, Any] = OrderedDict()
@@ -267,6 +297,59 @@ class ZipSRDeepSpeedZero3Bridge:
         self.last_reduce_scatter_grad_dtype = "unknown"
         self.grad_dtype_observed: set[str] = set()
 
+    def _resolve_gas(self) -> int:
+        z3_ga = int(getattr(self._z3_optimizer, "gradient_accumulation_steps", 1) or 1)
+        return max(self.gradient_accumulation_steps, z3_ga)
+
+    def _observe_and_guard_rs_dtype(self, tensors: Sequence[torch.Tensor | None]) -> str:
+        present = [t for t in tensors if t is not None]
+        obs = "bf16" if any(t.dtype == torch.bfloat16 for t in present) else ("fp32" if present else "none")
+        self.last_reduce_scatter_grad_dtype = obs
+        validate_reduce_scatter_grad_dtype(
+            obs, gradient_accumulation_steps=self._resolve_gas(),
+            ack_bf16_grad_swamping=self.ack_bf16_grad_swamping,
+        )
+        return obs
+
+    def accumulate_microstep_grad(
+        self, sub_group_idx: int, grads: Sequence[torch.Tensor | None], *, scale: float = 1.0,
+    ) -> int:
+        """Accumulate micro-step grads in transient FP32 buffers (`0 B/p` persistent)."""
+        sg = int(sub_group_idx)
+        sc = float(scale)
+        acc = self._transient_fp32_grads.get(sg)
+        if acc is None:
+            acc = [None] * len(grads)
+            self._transient_fp32_grads[sg] = acc
+        for idx, g in enumerate(grads):
+            if g is None:
+                continue
+            g_f32 = g.detach().to(dtype=torch.float32)
+            term = g_f32 if sc == 1.0 else (g_f32 * sc)
+            cur = acc[idx]
+            acc[idx] = term.clone() if cur is None else cur.add_(term)
+        cnt = self._transient_microsteps.get(sg, 0) + 1
+        self._transient_microsteps[sg] = cnt
+        return cnt
+
+    def transient_grad_bytes(self) -> int:
+        """Return total live bytes held in transient micro-step FP32 accumulators."""
+        return sum(
+            int(t.numel() * t.element_size())
+            for items in self._transient_fp32_grads.values()
+            for t in items if t is not None
+        )
+
+    def clear_transient_grads(self, sub_group_idx: int | None = None) -> None:
+        """Release transient micro-step FP32 accumulator buffers immediately."""
+        if sub_group_idx is None:
+            self._transient_fp32_grads.clear()
+            self._transient_microsteps.clear()
+        else:
+            sg = int(sub_group_idx)
+            self._transient_fp32_grads.pop(sg, None)
+            self._transient_microsteps.pop(sg, None)
+
     def _capture_subgroup_param_grads(self, z3_opt: Any, sg: int) -> list[torch.Tensor | None]:
         avg_map = getattr(z3_opt, "averaged_gradients", None)
         entry = avg_map.get(sg) if isinstance(avg_map, Mapping) else None
@@ -277,6 +360,7 @@ class ZipSRDeepSpeedZero3Bridge:
             if t is not None:
                 validate_grad_dtype(t, allow_bf16_grads=self.allow_bf16_grads, ctx=f"subgroup {sg} param {j}")
                 self.grad_dtype_observed.add(str(t.dtype))
+        self._observe_and_guard_rs_dtype(items)
         saved: list[torch.Tensor | None] = [t.detach() if t is not None else None for t in items]
         self._captured_param_grads[sg] = saved
         return saved
@@ -327,6 +411,7 @@ class ZipSRDeepSpeedZero3Bridge:
         """Hook target invoked BEFORE `stage3.py:2935` `_prepare_fp32_grad_for_sub_group`."""
         view = capture_fp32_grad_view(z3_optimizer, sub_group_idx, preserve_fp32=(not self.allow_bf16_grads))
         self.grad_dtype_observed.add(str(view.dtype))
+        self._observe_and_guard_rs_dtype([view])
         self.captured_fp32_grads[int(sub_group_idx)] = view
         return view
     def get_or_init_4bit_state(self, param_name: str, valid_numel: int, p_ds: torch.Tensor) -> dict[str, Any]:
@@ -351,7 +436,11 @@ class ZipSRDeepSpeedZero3Bridge:
             return
         validate_grad_dtype(g_raw, allow_bf16_grads=self.allow_bf16_grads, ctx=name)
         g_sc = (scale_grad_inv_fp32 if (opts["use_triton"] and TRITON_ZIPSR_AVAILABLE and is_triton_device(p_ds.device)) else scale_grad_fp32)(g_raw, valid_n, self._active_combined_scale)  # fmt: skip
-        if classify_zero3_param(name, orig_shape, ds_numel, world, min_numel=self.min_numel, exclude_modules=self.exclude_modules) == "fp32_island":
+        if classify_zero3_param(
+            name, orig_shape, ds_numel, world, min_numel=self.min_numel,
+            exclude_modules=self.exclude_modules, param_dtype=p_ds.dtype,
+            enforce_fp32_norm_weights=self.enforce_fp32_norm_weights,
+        ) == "fp32_island":
             st = self.get_or_init_fp32_state(name, valid_n, p_ds)
             step_fp32_island_partition(
                 p_ds, g_sc, st, valid_numel=valid_n, lr=opts["lr"], b1=opts["b1"], b2=opts["b2"],
@@ -373,6 +462,7 @@ class ZipSRDeepSpeedZero3Bridge:
 
     def _classify_param(self, name: str, orig_shape: tuple[int, ...], ds_numel: int, world_size: int, **kw: Any) -> str:
         kw.setdefault("exclude_modules", self.exclude_modules)
+        kw.setdefault("enforce_fp32_norm_weights", self.enforce_fp32_norm_weights)
         return classify_zero3_param(name, orig_shape, ds_numel, world_size, **kw)
 
     def _collect_mt_or_step_pairs(
@@ -387,12 +477,23 @@ class ZipSRDeepSpeedZero3Bridge:
     def record_ds_post_step_ms(self, ms: float) -> None:
         self.last_ds_post_step_ms = float(ms)
 
+    def _consume_subgroup_grads(self, sg: int) -> list[torch.Tensor | None]:
+        t_grads = self._transient_fp32_grads.get(sg)
+        if t_grads is None:
+            return self._captured_param_grads.get(sg) or self._capture_subgroup_param_grads(self._z3_optimizer, sg)
+        n_ms = max(1, int(self._transient_microsteps.get(sg, 1)))
+        if n_ms == 1:
+            return list(t_grads)
+        inv_n = 1.0 / float(n_ms)
+        return [g * inv_n if g is not None else None for g in t_grads]
+
     def step_active_subgroup(self, *, lr: float, b1: float, b2: float, eps: float, wd: float, use_cautious: bool, use_triton: bool) -> int:
         """Step every sharded param inside active Stage3 subgroup (`EXP-1`, `V31-Z3`)."""
         if not self.attached or self._z3_optimizer is None or self._active_sg is None:
             raise RuntimeError("ZipSRDeepSpeedOptimizer.step() requires an attached Stage3 active subgroup.")
         t0, sg = time.perf_counter(), self._active_sg
-        grads = self._captured_param_grads.get(sg) or self._capture_subgroup_param_grads(self._z3_optimizer, sg)
+        grads = self._consume_subgroup_grads(sg)
+        self._observe_and_guard_rs_dtype(grads)
         opts: dict[str, Any] = {"lr": float(lr), "b1": float(b1), "b2": float(b2), "eps": float(eps), "wd": float(wd), "use_cautious": bool(use_cautious), "use_triton": bool(use_triton)}  # fmt: skip
         pairs = [(p, m, g) for p, m, g in zip(self._z3_optimizer.fp16_groups[sg], self._param_meta[sg], grads, strict=True) if g is not None]
         try:
@@ -403,10 +504,12 @@ class ZipSRDeepSpeedZero3Bridge:
         finally:
             self._captured_param_grads.pop(sg, None)
             self.captured_fp32_grads.pop(sg, None)
+            self._transient_fp32_grads.pop(sg, None)
+            self._transient_microsteps.pop(sg, None)
             self.last_combined_scale, self.last_use_cautious = float(self._active_combined_scale), bool(opts["use_cautious"])
             self.last_stale_g_refs, self.last_opt_ms = count_stale_mt_grad_refs(self._mt_cache), (time.perf_counter() - t0) * 1000.0
 __all__ = [
     "BLOCK_SIZE", "ZipSRDeepSpeedZero3Bridge", "capture_fp32_grad_view",
-    "classify_zero3_param", "step_fp32_island_partition", "step_zero3_partition",
-    "wrap_partition_view_2d",
+    "classify_zero3_param", "is_1d_norm_param", "step_fp32_island_partition",
+    "step_zero3_partition", "wrap_partition_view_2d",
 ]

@@ -1,9 +1,10 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Zero-fork ZeRO-3 Split-MXFP8 half-bandwidth AllGather (`EXP-2` Phase A, `<= 340 L`)."""
 from __future__ import annotations
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -21,8 +22,196 @@ from ..split_mxfp8 import (
 from .version_guards import probe_split_mxfp8_phase_a_hooks
 
 SMX_CKPT_SCHEMA: str = "zipsr_zero3_split_mxfp8_v1"
+MAX_BF16_FLOOR_PARAM_FRACTION: float = 0.10
+MAX_BF16_FLOOR_DELTA_BPP: float = 0.05
+DEFAULT_CREST_PROBE_STEPS: int = 50
 _SENSITIVE_SEGS: tuple[str, ...] = ("embed", "lm_head", "wte", "o_proj", "down_proj", "norm", "bias", "router")
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)\.")
+_TIER1_TOKEN_RE = re.compile(
+    r"(?:^|[._])(?:(?:rms|layer|group|batch|qk|q|k)_?norm|norm|ln_[0-9]+|ln_f|bias|router|shared_expert_gate|gate(?!_proj)|embed|lm_head|wte)(?:$|[._])"
+)
+_ENDPOINT_PROJ_RE = re.compile(r"(?:^|[._])(?:o_proj|down_proj)(?:$|[._])")
+
+
+@dataclass(frozen=True)
+class ThreeTierFloorSelection:
+    """Three-tier `<= 10%` (`<= +0.05 B/p`) BF16 floor selection persisted in `zipsr_meta`."""
+
+    tier1_names: tuple[str, ...]
+    tier2_names: tuple[str, ...]
+    tier3_names: tuple[str, ...]
+    bf16_floor_names: frozenset[str]
+    smx_eligible_names: frozenset[str]
+    bf16_floor_params: int
+    total_params: int
+    bf16_floor_fraction: float
+    delta_persist_bpp: float
+
+    def to_zipsr_meta(self) -> dict[str, Any]:
+        return {
+            "policy": "tiered_a2",
+            "tier1_names": list(self.tier1_names),
+            "tier2_names": list(self.tier2_names),
+            "tier3_names": list(self.tier3_names),
+            "bf16_floor_params": int(self.bf16_floor_params),
+            "total_params": int(self.total_params),
+            "bf16_floor_fraction": float(self.bf16_floor_fraction),
+            "delta_persist_bpp": float(self.delta_persist_bpp),
+        }
+
+
+def is_tier1_bf16_floor_param(name: str, full_shape: tuple[int, ...]) -> bool:
+    """Tier 1 (`< 0.2%`): norm, qk_norm, bias, router, gate, shared_expert_gate, embed/lm_head."""
+    return len(full_shape) < 2 or _TIER1_TOKEN_RE.search(name.lower()) is not None
+
+
+def is_tier2_endpoint_proj(name: str, num_layers: int | None) -> bool:
+    """Tier 2: layer `0` and layer `L-1` `o_proj`/`down_proj` only (no global middle exclusion)."""
+    low = name.lower()
+    if _ENDPOINT_PROJ_RE.search(low) is None:
+        return False
+    match = _LAYER_IDX_RE.search(low)
+    if match is None:
+        return False
+    idx = int(match.group(1))
+    return idx == 0 or (num_layers is not None and idx == int(num_layers) - 1)
+
+
+def compute_block32_crest_factor(x: torch.Tensor, *, eps: float = 1e-8) -> torch.Tensor:
+    """Device-side zero-sync mean 32-element block Crest Factor `max(|x|) / (rms(x) + eps)`."""
+    flat = x.detach().to(dtype=torch.float32).reshape(-1)
+    rem = flat.numel() % MXFP8_TILE_DIM
+    if rem != 0:
+        flat = torch.nn.functional.pad(flat, (0, MXFP8_TILE_DIM - rem))
+    blocks = flat.view(-1, MXFP8_TILE_DIM)
+    amax = blocks.abs().amax(dim=-1)
+    rms = torch.sqrt(blocks.square().mean(dim=-1))
+    return (amax / (rms + float(eps))).mean()
+
+
+def _partition_floor_tiers(
+    named_shapes: Sequence[tuple[str, tuple[int, ...]]],
+    num_layers: int | None,
+    budget_p: int,
+) -> tuple[list[str], list[str], list[tuple[str, int]], int]:
+    t1: list[str] = []
+    t2: list[str] = []
+    rest: list[tuple[str, int]] = []
+    used = 0
+    for name, sh in named_shapes:
+        n_el = math.prod(int(d) for d in sh)
+        if is_tier1_bf16_floor_param(name, sh):
+            t1.append(name)
+            used += n_el
+        elif is_tier2_endpoint_proj(name, num_layers) and used + n_el <= budget_p:
+            t2.append(name)
+            used += n_el
+        else:
+            rest.append((name, n_el))
+    return t1, t2, rest, used
+
+
+def _pick_tier3_names(
+    rest: list[tuple[str, int]],
+    crest_scores: Mapping[str, float] | None,
+    used: int,
+    budget_p: int,
+) -> tuple[list[str], int]:
+    score_map = crest_scores or {}
+    cands = [(float(score_map.get(name, 0.0)), name, n_el) for name, n_el in rest]
+    picked: list[str] = []
+    for sc, name, n_el in sorted(cands, key=lambda it: (-it[0], it[1])):
+        if sc > 0.0 and used + n_el <= budget_p:
+            picked.append(name)
+            used += n_el
+    return picked, used
+
+
+def _build_floor_selection(
+    named_shapes: Sequence[tuple[str, tuple[int, ...]]],
+    tiers: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+    used: int,
+    total_p: int,
+) -> ThreeTierFloorSelection:
+    floor_set = frozenset(tiers[0] + tiers[1] + tiers[2])
+    frac = (float(used) / float(total_p)) if total_p > 0 else 0.0
+    return ThreeTierFloorSelection(
+        tiers[0], tiers[1], tiers[2], floor_set,
+        frozenset(name for name, _ in named_shapes if name not in floor_set),
+        int(used), int(total_p), frac, frac * 0.50,
+    )
+
+
+def _select_tiers_with_budget(
+    named_shapes: Sequence[tuple[str, tuple[int, ...]]],
+    num_layers: int | None,
+    crest_scores: Mapping[str, float] | None,
+    budget_p: int,
+) -> tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], int]:
+    t1, t2, rest, used = _partition_floor_tiers(named_shapes, num_layers, budget_p)
+    t3, used = _pick_tier3_names(rest, crest_scores, used, budget_p)
+    return (tuple(t1), tuple(t2), tuple(t3)), used
+
+
+def select_three_tier_bf16_floor(
+    named_shapes: Sequence[tuple[str, tuple[int, ...]]],
+    *,
+    num_layers: int | None = None,
+    crest_scores: Mapping[str, float] | None = None,
+    max_param_fraction: float = MAX_BF16_FLOOR_PARAM_FRACTION,
+) -> ThreeTierFloorSelection:
+    """Select Tier-1/2/3 BF16 floor strictly bounded by `<= 10%` params (`<= +0.05 B/p`)."""
+    total_p = sum(math.prod(int(d) for d in sh) for _, sh in named_shapes)
+    budget_p = int(math.floor(total_p * min(MAX_BF16_FLOOR_PARAM_FRACTION, max(0.0, float(max_param_fraction)))))
+    tiers, used = _select_tiers_with_budget(named_shapes, num_layers, crest_scores, budget_p)
+    return _build_floor_selection(named_shapes, tiers, used, total_p)
+
+
+class CrestFactorFloorProbe:
+    """50-step device-scalar Crest Factor probe (`< 16 KB`); releases accumulators on freeze."""
+
+    def __init__(self, *, probe_steps: int = DEFAULT_CREST_PROBE_STEPS) -> None:
+        self.probe_steps = max(1, int(probe_steps))
+        self.steps_recorded: int = 0
+        self.frozen: bool = False
+        self._accum: dict[str, torch.Tensor] = {}
+        self._counts: dict[str, int] = {}
+
+    def observe(self, name: str, tensor: torch.Tensor) -> None:
+        if self.frozen or tensor.numel() == 0:
+            return
+        cf = compute_block32_crest_factor(tensor)
+        cur = self._accum.get(name)
+        self._accum[name] = cf if cur is None else (cur + cf)
+        self._counts[name] = self._counts.get(name, 0) + 1
+
+    def step_complete(self) -> bool:
+        if not self.frozen:
+            self.steps_recorded += 1
+        return self.steps_recorded >= self.probe_steps
+
+    def finalize_and_freeze(
+        self,
+        named_shapes: Sequence[tuple[str, tuple[int, ...]]],
+        *,
+        num_layers: int | None = None,
+        process_group: Any = None,
+        max_param_fraction: float = MAX_BF16_FLOOR_PARAM_FRACTION,
+    ) -> ThreeTierFloorSelection:
+        scores: dict[str, float] = {}
+        names = sorted(self._accum)
+        if names:
+            vec = torch.stack([self._accum[k] / float(max(1, self._counts[k])) for k in names])
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size(process_group) > 1:
+                dist.all_reduce(vec, op=dist.ReduceOp.MAX, group=process_group)
+            scores = {k: float(v) for k, v in zip(names, vec.detach().cpu().tolist(), strict=True)}
+        self._accum.clear()
+        self._counts.clear()
+        self.frozen = True
+        return select_three_tier_bf16_floor(
+            named_shapes, num_layers=num_layers, crest_scores=scores,
+            max_param_fraction=max_param_fraction,
+        )
 class _FallbackStatus:
     NOT_AVAILABLE, INFLIGHT, AVAILABLE = 0, 1, 2
 class _FallbackMultiHandle:
@@ -59,11 +248,23 @@ def _is_sensitive_name(name: str, num_layers: int | None) -> bool:
 def is_split_mxfp8_eligible(
     name: str, full_shape: tuple[int, ...], world_size: int,
     *, num_layers: int | None = None, partition_numel: int | None = None,
+    sensitivity_policy: str = "legacy",
+    bf16_floor_names: Collection[str] | None = None,
 ) -> bool:
     """Double-alignment admission: non-sensitive 2D, `R%(32*W)==0`, `C%32==0`, `part%128==0`."""
     w = int(world_size)
-    if len(full_shape) != 2 or w <= 0 or _is_sensitive_name(name, num_layers):
+    if len(full_shape) != 2 or w <= 0:
         return False
+    if bf16_floor_names is not None and name in bf16_floor_names:
+        return False
+    if sensitivity_policy == "tiered_a2":
+        if is_tier1_bf16_floor_param(name, full_shape) or is_tier2_endpoint_proj(name, num_layers):
+            return False
+    elif sensitivity_policy == "legacy":
+        if _is_sensitive_name(name, num_layers):
+            return False
+    else:
+        raise ValueError(f"Unsupported sensitivity_policy={sensitivity_policy!r}; expected 'legacy' or 'tiered_a2'.")
     r, c = int(full_shape[0]), int(full_shape[1])
     if r <= 0 or c <= 0 or (r % (MXFP8_TILE_DIM * w)) != 0 or (c % MXFP8_TILE_DIM) != 0:
         return False
@@ -181,9 +382,15 @@ def _pack_smx_group(
     handle = dist_fn(loc, flat_u8, getattr(smx_params[0], "ds_process_group", None))
     return SplitMXFP8AllGatherHandle(smx_params, flat_u8, layouts, parts[0].world_size, handle, status_enum)
 
-def _quantize_local_shard(p: Any, full_shape: tuple[int, int], world: int, rank: int) -> SplitMXFP8Shard:
+def _quantize_local_shard(
+    p: Any, full_shape: tuple[int, int], world: int, rank: int, *, s4_scale: float = 16.0,
+) -> SplitMXFP8Shard:
     r_loc = full_shape[0] // world
-    q = quantize_split_mxfp8(p.ds_tensor.reshape(r_loc, full_shape[1]), global_elem_offset=rank * r_loc * full_shape[1])
+    q = quantize_split_mxfp8(
+        p.ds_tensor.reshape(r_loc, full_shape[1]),
+        global_elem_offset=rank * r_loc * full_shape[1],
+        s4_scale=s4_scale,
+    )
     return SplitMXFP8Shard(
         q.e4m3_data.view(torch.uint8).contiguous(), q.shared_ue8m0.contiguous(),
         q.s4_residual.contiguous(), (r_loc, full_shape[1]), full_shape, world, rank,
@@ -192,13 +399,18 @@ def _quantize_local_shard(p: Any, full_shape: tuple[int, int], world: int, rank:
 def _register_pairs(
     reg: SplitMXFP8AllGatherRegistry, pairs: Sequence[tuple[str, Any]],
     ws: int, rk: int, num_layers: int | None,
+    *, sensitivity_policy: str = "legacy", bf16_floor_names: Collection[str] | None = None,
+    s4_scale: float = 16.0,
 ) -> None:
     for name, p in pairs:
         pid = int(p.ds_id)
         reg.param_refs[pid], reg.param_names[pid], reg.orig_fns[pid] = p, name, p.all_gather_coalesced
         fsh = tuple(int(d) for d in getattr(p, "ds_shape", p.shape))
-        if is_split_mxfp8_eligible(name, fsh, ws, num_layers=num_layers, partition_numel=int(p.ds_tensor.numel())):
-            reg.shards[pid] = _quantize_local_shard(p, (fsh[0], fsh[1]), ws, rk)
+        if is_split_mxfp8_eligible(
+            name, fsh, ws, num_layers=num_layers, partition_numel=int(p.ds_tensor.numel()),
+            sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
+        ):
+            reg.shards[pid] = _quantize_local_shard(p, (fsh[0], fsh[1]), ws, rk, s4_scale=s4_scale)
 
 class SplitMXFP8AllGatherRegistry:
     """External state registry attaching one shared pure closure to all ZeRO-3 params."""
@@ -207,6 +419,7 @@ class SplitMXFP8AllGatherRegistry:
         self.orig_fns: dict[int, Callable[..., Any]] = {}
         self.param_refs: dict[int, Any] = {}
         self.param_names: dict[int, str] = {}
+        self.bf16_floor_meta: dict[str, Any] | None = None
         self.wire_bytes_sent = self.bf16_equiv_wire_bytes = self.s4_bytes_on_wire = 0
         self.installed = False
     def uninstall(self) -> int:
@@ -238,7 +451,9 @@ class SplitMXFP8AllGatherRegistry:
         world_size: int | None = None, rank: int | None = None, dist_allgather_fn: Any = None,
         multi_handle_cls: Any = None, status_enum: Any = None, ag_handle_cls: Any = None,
         deepspeed_version: str | None = None, ds_config: Mapping[str, Any] | None = None,
-        num_layers: int | None = None,
+        num_layers: int | None = None, sensitivity_policy: str = "legacy",
+        bf16_floor_names: Collection[str] | None = None,
+        bf16_floor_meta: Mapping[str, Any] | None = None, s4_scale: float = 16.0,
     ) -> int:
         pairs = list(named_params) if named_params is not None else list(model.named_parameters())
         st_enum = _FallbackStatus if status_enum is None else status_enum
@@ -252,7 +467,11 @@ class SplitMXFP8AllGatherRegistry:
             )
             ws = int(world_size if world_size is not None else getattr(z3_opt, "dp_world_size", 1))
             rk = int(rank if rank is not None else getattr(z3_opt, "dp_rank", 0))
-            _register_pairs(self, pairs, ws, rk, num_layers)
+            _register_pairs(
+                self, pairs, ws, rk, num_layers,
+                sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names, s4_scale=s4_scale,
+            )
+            self.bf16_floor_meta = dict(bf16_floor_meta) if bf16_floor_meta is not None else None
         except Exception:
             self.uninstall()
             raise
@@ -272,7 +491,10 @@ def export_split_mxfp8_ckpt(registry: SplitMXFP8AllGatherRegistry) -> dict[str, 
         }
         for pid, s in registry.shards.items()
     }
-    return {"schema": SMX_CKPT_SCHEMA, "shards": items}
+    out: dict[str, Any] = {"schema": SMX_CKPT_SCHEMA, "shards": items}
+    if registry.bf16_floor_meta is not None:
+        out["zipsr_meta"] = dict(registry.bf16_floor_meta)
+    return out
 
 def _slice_one_param_ckpt(
     rank_ckpts: Sequence[Mapping[str, Any]], name: str, shape: tuple[int, int], old_w: int, new_w: int,
@@ -333,4 +555,12 @@ def export_split_mxfp8_safetensors(
             stream_tensor_to_file(fh, tensors[k])
     atomic_stream_write(safe_out, _emit, prefix=f".{safe_out.name}.tmp.")
     return {"out_path": str(safe_out), "mode": mode, "tensor_count": len(tensors), "zero_numpy": True}
-__all__ = ["MXFP8_E8M0_NAN", "SMX_CKPT_SCHEMA", "SplitMXFP8AllGatherHandle", "SplitMXFP8AllGatherRegistry", "SplitMXFP8LocalHandle", "SplitMXFP8Shard", "dequantize_e4m3_ue8m0", "export_split_mxfp8_ckpt", "export_split_mxfp8_safetensors", "is_split_mxfp8_eligible", "reshard_split_mxfp8_ckpt"]
+__all__ = [
+    "CrestFactorFloorProbe", "DEFAULT_CREST_PROBE_STEPS", "MAX_BF16_FLOOR_DELTA_BPP",
+    "MAX_BF16_FLOOR_PARAM_FRACTION", "MXFP8_E8M0_NAN", "SMX_CKPT_SCHEMA",
+    "SplitMXFP8AllGatherHandle", "SplitMXFP8AllGatherRegistry", "SplitMXFP8LocalHandle",
+    "SplitMXFP8Shard", "ThreeTierFloorSelection", "compute_block32_crest_factor",
+    "dequantize_e4m3_ue8m0", "export_split_mxfp8_ckpt", "export_split_mxfp8_safetensors",
+    "is_split_mxfp8_eligible", "is_tier1_bf16_floor_param", "is_tier2_endpoint_proj",
+    "reshard_split_mxfp8_ckpt", "select_three_tier_bf16_floor",
+]
