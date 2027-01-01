@@ -63,7 +63,7 @@ def test_default_optimizers_and_presets_keep_3p06_masterless_path() -> None:
 
     assert "enable_masterless_2p5bp_muon" not in zipsr_adamw.__all__
     assert "enable_masterless_2p5bp_adamw" not in zipsr_adamw.__all__
-    assert masterless_2p5bp.QUALIFICATION_STATUS == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
+    assert masterless_2p5bp.QUALIFICATION_STATUS == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
 
 
 def test_masterless_default_guardrail_docs_and_negative_control() -> None:

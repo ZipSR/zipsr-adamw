@@ -344,9 +344,9 @@ def test_phase_b_reclaim_fallback_bpp_ledger_fsdp2_and_ast_hygiene() -> None:
     assert abs((BPP_WEIGHT_SPLIT_MXFP8 + BPP_OPT_ADAMW_4BIT) - 2.5634765625) < 1e-9
     assert abs((BPP_WEIGHT_SPLIT_MXFP8 + BPP_OPT_ADAMW_TAIL_VROW) - 2.064453125) < 1e-9
     assert b_muon.reclaim is not None
-    assert QUALIFICATION_STATUS == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
-    assert b_muon.qualification_status == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
-    assert b_adam.qualification_status == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
+    assert QUALIFICATION_STATUS == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
+    assert b_muon.qualification_status == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
+    assert b_adam.qualification_status == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
     b_muon.reclaim.restore()
 
     # 4. FSDP2 Layer-3 parity with ZeRO-3 (0-bit) + wire/persistent bytes.

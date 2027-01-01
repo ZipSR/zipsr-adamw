@@ -169,11 +169,14 @@ def test_s4_scale_default_sync_and_fsdp2_zero3_parity(tmp_path: Path) -> None:
     assert reg_z3.shards[7].s4_scale == 14.0
     assert verify_fsdp2_zero3_parity(fl, reg_z3.shards[7]) is True
 
-    # Masterless assembly defaults to 14.0 and keeps pretrain fail-closed.
+    # Masterless assembly defaults to 14.0; pretrain + pure e4m3 fails closed.
     p_ml = _ShardParam(8, (128, 64), w_full[:32].clone())
     opt_ml = _Zero3OptHarness([[p_ml]], world_size=4, rank=0)
-    with pytest.raises(ValueError, match="EXPERIMENTAL_SFT_RLVR_PREFERRED"):
-        enable_masterless_2p5bp_muon(None, z3_opt=opt_ml, named_params=[(name, p_ml)], world_size=4, workload="pretrain")
+    with pytest.raises(ValueError, match="PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"):
+        enable_masterless_2p5bp_muon(
+            None, z3_opt=opt_ml, named_params=[(name, p_ml)], world_size=4,
+            workload="pretrain", forward_materialize="e4m3",
+        )
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         bundle = enable_masterless_2p5bp_muon(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Sequence
 from typing import Any
 
@@ -460,13 +461,17 @@ class MuonDamped4BitState:
     def configure_damped_4bit(
         self, opt: Any, enabled: bool = True, *, scale_dtype: str = "e8m0",
         c_lambda: float = MUON_DAMPED_DEFAULT_C_LAMBDA, damped_solver: str = "xaug_bf16",
+        allow_experimental_4bit_ema: bool = False,
     ) -> None:
         if not bool(enabled):
             self.damped_4bit_enabled = False
             return
-        sd, cl, sv = validate_damped_4bit_config(
-            scale_dtype=scale_dtype, c_lambda=c_lambda, damped_solver=damped_solver, ortho_method=opt.ortho_method,
-        )
+        sd, cl, sv = validate_damped_4bit_config(scale_dtype=scale_dtype, c_lambda=c_lambda, damped_solver=damped_solver, ortho_method=opt.ortho_method)
+        if not isinstance(allow_experimental_4bit_ema, bool):
+            raise TypeError(f"allow_experimental_4bit_ema must be a bool, got {type(allow_experimental_4bit_ema).__name__}.")
+        if not allow_experimental_4bit_ema:
+            raise ValueError("4-bit Muon momentum EMA is fail-closed by default (0/256 phase-transition failure audit); pass allow_experimental_4bit_ema=True to opt in.")
+        warnings.warn("4-bit Muon momentum EMA is experimental (0/256 phase-transition failure audit).", UserWarning, stacklevel=2)
         self.damped_4bit_enabled, self.scale_dtype_4bit, self.c_lambda, self.damped_solver = True, sd, cl, sv
 
     def begin_step(self) -> None:
@@ -567,26 +572,13 @@ class MuonDamped4BitState:
 
 
 __all__ = [
-    "MUON2F_MAX_GAIN_DEFAULT",
-    "MUON2F_REL_VAR_FLOOR_DEFAULT",
-    "MUON_4BIT_BLOCK_SIZE",
-    "MUON_4BIT_QMAX",
-    "MUON_DAMPED_DEFAULT_C_LAMBDA",
-    "MuonDamped4BitState",
-    "VALID_4BIT_SCALE_DTYPES",
-    "VALID_DAMPED_SOLVERS",
-    "VALID_NORMUON_MODES",
-    "apply_bi_normuon_post_ortho_local",
-    "apply_clamped_muon2f_pre_ortho",
-    "compute_bi_normuon_col_allreduce_bytes",
-    "compute_bi_normuon_extra_bytes_per_param",
-    "compute_muon_4bit_bytes_per_param",
-    "damped_polar_express_2d",
-    "damped_polar_express_3d",
-    "dequantize_muon_4bit_block128",
-    "estimate_mp_noise_radius_from_scales",
-    "muon_4bit_momentum_prepare",
-    "quantize_muon_4bit_block128",
-    "validate_damped_4bit_config",
-    "validate_normuon_mode_config",
+    "MUON2F_MAX_GAIN_DEFAULT", "MUON2F_REL_VAR_FLOOR_DEFAULT", "MUON_4BIT_BLOCK_SIZE",
+    "MUON_4BIT_QMAX", "MUON_DAMPED_DEFAULT_C_LAMBDA", "MuonDamped4BitState",
+    "VALID_4BIT_SCALE_DTYPES", "VALID_DAMPED_SOLVERS", "VALID_NORMUON_MODES",
+    "apply_bi_normuon_post_ortho_local", "apply_clamped_muon2f_pre_ortho",
+    "compute_bi_normuon_col_allreduce_bytes", "compute_bi_normuon_extra_bytes_per_param",
+    "compute_muon_4bit_bytes_per_param", "damped_polar_express_2d", "damped_polar_express_3d",
+    "dequantize_muon_4bit_block128", "estimate_mp_noise_radius_from_scales",
+    "muon_4bit_momentum_prepare", "quantize_muon_4bit_block128",
+    "validate_damped_4bit_config", "validate_normuon_mode_config",
 ]

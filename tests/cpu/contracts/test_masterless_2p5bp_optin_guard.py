@@ -25,63 +25,100 @@ SEED_BASE = 4201
 
 
 def test_masterless_2p5bp_optin_and_fsdp2_workload_guards() -> None:
-    """Positive `sft_rlvr` warns once; Negative `workload='pretrain'` fails closed across all 3 entrypoints."""
+    """Positive `pretrain+w_rec` passes directly; Negative `pretrain+e4m3` fails closed on all 3 entrypoints."""
     torch.manual_seed(SEED_BASE)
     reset_masterless_2p5bp_warnings()
-    assert QUALIFICATION_STATUS == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
+    assert QUALIFICATION_STATUS == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
 
     w = torch.randn(128, 64, dtype=torch.bfloat16) * 0.1
     named = [("layers.2.self_attn.q_proj.weight", w)]
 
-    # Negative: workload="pretrain" fails closed by default on all 3 entrypoints.
-    with pytest.raises(ValueError, match="EXPERIMENTAL_SFT_RLVR_PREFERRED"):
-        enable_masterless_2p5bp_muon(None, named_params=named, world_size=4, workload="pretrain")
-    with pytest.raises(ValueError, match="EXPERIMENTAL_SFT_RLVR_PREFERRED"):
-        enable_masterless_2p5bp_adamw(None, named_params=named, world_size=4, workload="pretrain")
-    with pytest.raises(ValueError, match="EXPERIMENTAL_SFT_RLVR_PREFERRED"):
-        pack_fsdp2_split_mxfp8_model(named, world_size=4, rank=0, num_layers=8, workload="pretrain")
+    # Negative: workload="pretrain" + forward_materialize="e4m3" fails closed across all 3 entrypoints.
+    with pytest.raises(ValueError, match=r"\+0\.003247 nats"):
+        enable_masterless_2p5bp_muon(
+            None, named_params=named, world_size=4, workload="pretrain", forward_materialize="e4m3"
+        )
+    with pytest.raises(ValueError, match=r"\+0\.003247 nats"):
+        enable_masterless_2p5bp_adamw(
+            None, named_params=named, world_size=4, workload="pretrain", forward_materialize="e4m3"
+        )
+    with pytest.raises(ValueError, match=r"\+0\.003247 nats"):
+        pack_fsdp2_split_mxfp8_model(
+            named, world_size=4, rank=0, num_layers=8, workload="pretrain", forward_materialize="e4m3"
+        )
 
-    # Negative: invalid workload / non-bool allow flag fail closed.
+    # Negative: invalid workload / forward_materialize / non-bool allow flag fail closed.
     with pytest.raises(ValueError, match="Unsupported workload"):
         pack_fsdp2_split_mxfp8_model(named, world_size=4, rank=0, num_layers=8, workload="eval")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported forward_materialize"):
+        enable_masterless_2p5bp_adamw(
+            None, named_params=named, world_size=4, workload="pretrain", forward_materialize="fp8"  # type: ignore[arg-type]
+        )
     with pytest.raises(TypeError, match="bool"):
         enable_masterless_2p5bp_adamw(
             None, named_params=named, world_size=4,
             workload="pretrain", allow_experimental_pretrain="yes",  # type: ignore[arg-type]
         )
 
-    # Positive: default workload="sft_rlvr" works and emits one-shot UserWarning per entrypoint.
+    # Positive: workload="pretrain" with default forward_materialize="w_rec" passes without secondary flag.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        b_muon = enable_masterless_2p5bp_muon(None, named_params=named, world_size=4, workload="sft_rlvr")
-        enable_masterless_2p5bp_muon(None, named_params=named, world_size=4, workload="sft_rlvr")
-        b_adam = enable_masterless_2p5bp_adamw(None, named_params=named, world_size=4, workload="sft_rlvr")
-        layers, _reg = pack_fsdp2_split_mxfp8_model(named, world_size=4, rank=0, num_layers=8, workload="sft_rlvr")
-    assert b_muon.qualification_status == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
-    assert b_adam.qualification_status == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
-    assert layers["layers.2.self_attn.q_proj.weight"].qualification_status == "EXPERIMENTAL_SFT_RLVR_PREFERRED"
+        b_muon = enable_masterless_2p5bp_muon(None, named_params=named, world_size=4, workload="pretrain")
+        enable_masterless_2p5bp_muon(None, named_params=named, world_size=4, workload="pretrain")
+        b_adam = enable_masterless_2p5bp_adamw(None, named_params=named, world_size=4, workload="pretrain")
+        layers, _reg = pack_fsdp2_split_mxfp8_model(named, world_size=4, rank=0, num_layers=8, workload="pretrain")
+    assert b_muon.qualification_status == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
+    assert b_adam.qualification_status == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
+    assert b_muon.forward_materialize == "w_rec" and b_adam.forward_materialize == "w_rec"
+    assert layers["layers.2.self_attn.q_proj.weight"].qualification_status == "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
+    assert layers["layers.2.self_attn.q_proj.weight"].forward_materialize == "w_rec"
     msgs = [str(x.message) for x in caught if issubclass(x.category, UserWarning)]
     assert len(msgs) == 3
-    assert all("EXPERIMENTAL_SFT_RLVR_PREFERRED" in m for m in msgs)
+    assert all("PRETRAIN_QUALIFIED_WITH_WREC_EXPORT" in m for m in msgs)
 
-    # Positive: explicit allow_experimental_pretrain=True unlocks opt-in pretrain experimentation.
+    # Positive: explicit allow_experimental_pretrain=True unlocks opt-in pure e4m3 pretrain experimentation.
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         layers_pt, _ = pack_fsdp2_split_mxfp8_model(
             named, world_size=4, rank=0, num_layers=8,
-            workload="pretrain", allow_experimental_pretrain=True,
+            workload="pretrain", forward_materialize="e4m3", allow_experimental_pretrain=True,
         )
-    assert "layers.2.self_attn.q_proj.weight" in layers_pt
+    assert layers_pt["layers.2.self_attn.q_proj.weight"].forward_materialize == "e4m3"
 
 
 def test_default_entrypoints_and_public_abi_never_expose_split_mxfp8() -> None:
-    """Negative: `auto_zipsr(preset='max_memory')` & `build_zipsr_adamw()` stay on `3.0625 B/p` path."""
+    """Negative: `auto_zipsr(preset='max_memory')` & `build_zipsr_adamw()` stay on `3.0625 B/p` path; `pretrain_2p5bp` is explicit."""
     torch.manual_seed(SEED_BASE + 1)
     model = nn.Sequential(nn.Linear(128, 128, bias=False))
     plan = auto_zipsr(model, preset="max_memory", backend="cpu", dry_run=True)
     assert plan.mode == "bf16_sr_noeco"
     bundle = build_zipsr_adamw(model, use_triton=False)
     assert bundle.optimizer.mode == "bf16_sr_noeco"
+
+    # Layer-3 explicit preset="pretrain_2p5bp" plans Split-MXFP8 bytes and fails closed on layer_pager / e4m3.
+    plan_2p5 = auto_zipsr(model, preset="pretrain_2p5bp", backend="cpu", dry_run=True)
+    assert plan_2p5.mode == "split_mxfp8_wrec"
+    assert "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT" in plan_2p5.reason
+    assert plan_2p5.static_weight_bytes <= plan.static_weight_bytes
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        h_2p5 = auto_zipsr(model, preset="pretrain_2p5bp", backend="cpu", dry_run=False)
+    assert h_2p5.tier == "split_mxfp8"
+    assert h_2p5.raw.forward_materialize == "w_rec"
+    with pytest.raises(ValueError, match=r"\+0\.003247 nats"):
+        auto_zipsr(model, preset="pretrain_2p5bp", backend="cpu", forward_materialize="e4m3", dry_run=False)
+    with pytest.raises(MemoryError, match="infeasible"):
+        auto_zipsr(model, preset="pretrain_2p5bp", backend="cpu", vram_budget_gb=0.00001, dry_run=False)
+    layered = nn.Module()
+    layered.layers = nn.ModuleList([nn.Linear(256, 256, bias=False) for _ in range(8)])
+    lp_budget = 0.002
+    lp_plan = auto_zipsr(layered, preset="pretrain_2p5bp", backend="cpu", vram_budget_gb=lp_budget, dry_run=True)
+    if lp_plan.recommended_tier != "layer_pager":
+        lp_budget = float(lp_plan.estimated_total_peak_bytes) / float(1024**3) * 0.65
+        lp_plan = auto_zipsr(layered, preset="pretrain_2p5bp", backend="cpu", vram_budget_gb=lp_budget, dry_run=True)
+    assert lp_plan.recommended_tier == "layer_pager", lp_plan.reason
+    with pytest.raises(NotImplementedError, match="layer_pager"):
+        auto_zipsr(layered, preset="pretrain_2p5bp", backend="cpu", vram_budget_gb=lp_budget, dry_run=False)
 
     for sym in ("enable_masterless_2p5bp_muon", "enable_masterless_2p5bp_adamw", "pack_fsdp2_split_mxfp8_model"):
         assert sym not in zipsr_adamw.__all__

@@ -29,14 +29,15 @@ BPP_OPT_MUON_INT8: float = 1.0 + 1.0 / 128.0
 BPP_OPT_MUON_ASM_4BIT: float = 0.5 + 1.0 / 16.0
 BPP_OPT_ADAMW_4BIT: float = 1.0 + 1.0 / 16.0
 BPP_OPT_ADAMW_TAIL_VROW: float = 0.5 + 1.0 / 16.0 + 1.0 / 1024.0
-QUALIFICATION_STATUS: str = "EXPERIMENTAL_SFT_RLVR_PREFERRED"
+QUALIFICATION_STATUS: str = "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
+FORWARD_MATERIALIZE_MODES: tuple[str, ...] = ("w_rec", "e4m3")
 WIRE_REDUCTION_2D_PCT: float = -49.95
 WIRE_REDUCTION_MIXED_RANGE_PCT: tuple[float, float] = (-27.7, -30.4)
-_WARNED_MASTERLESS_ENTRYPOINTS: set[tuple[str, str]] = set()
+_WARNED_MASTERLESS_ENTRYPOINTS: set[tuple[str, str, str]] = set()
 
 
 def reset_masterless_2p5bp_warnings() -> None:
-    """Clear one-shot `EXPERIMENTAL_SFT_RLVR_PREFERRED` warning latch (test helper)."""
+    """Clear one-shot `PRETRAIN_QUALIFIED_WITH_WREC_EXPORT` warning latch (test helper)."""
     _WARNED_MASTERLESS_ENTRYPOINTS.clear()
 
 
@@ -44,9 +45,10 @@ def enforce_masterless_2p5bp_workload_guard(
     *,
     workload: Literal["sft_rlvr", "pretrain"] = "sft_rlvr",
     allow_experimental_pretrain: bool = False,
+    forward_materialize: Literal["w_rec", "e4m3"] = "w_rec",
     entrypoint: str = "enable_masterless_2p5bp",
 ) -> str:
-    """Fail-closed guard blocking default `workload='pretrain'` under `EXPERIMENTAL_SFT_RLVR_PREFERRED`."""
+    """Allow `pretrain` + default `w_rec` directly; fail-closed on pure `e4m3` pretraining."""
     wl = str(workload).strip().lower()
     if wl not in ("sft_rlvr", "pretrain"):
         raise ValueError(f"Unsupported workload={workload!r}; expected 'sft_rlvr' or 'pretrain'.")
@@ -54,18 +56,24 @@ def enforce_masterless_2p5bp_workload_guard(
         raise TypeError(
             f"allow_experimental_pretrain must be a bool, got {type(allow_experimental_pretrain).__name__}."
         )
-    if wl == "pretrain" and not allow_experimental_pretrain:
+    fm = str(forward_materialize).strip().lower()
+    if fm not in FORWARD_MATERIALIZE_MODES:
         raise ValueError(
-            f"{entrypoint}(workload='pretrain') is blocked under QUALIFICATION_STATUS="
-            f"{QUALIFICATION_STATUS!r}; default from-scratch pretraining remains 3.0625 B/p "
-            "(bf16_sr_noeco). Pass allow_experimental_pretrain=True to explicitly opt in."
+            f"Unsupported forward_materialize={forward_materialize!r}; expected {FORWARD_MATERIALIZE_MODES}."
         )
-    latch_key = (str(entrypoint), wl)
+    if wl == "pretrain" and fm == "e4m3" and not allow_experimental_pretrain:
+        raise ValueError(
+            f"{entrypoint}(workload='pretrain', forward_materialize='e4m3') is blocked under "
+            f"QUALIFICATION_STATUS={QUALIFICATION_STATUS!r} (+0.003247 nats degradation vs w_rec: "
+            "3.226920 -> 3.230167 > 3.228658). Use default forward_materialize='w_rec' or pass "
+            "allow_experimental_pretrain=True to explicitly opt in."
+        )
+    latch_key = (str(entrypoint), wl, fm)
     if latch_key not in _WARNED_MASTERLESS_ENTRYPOINTS:
         _WARNED_MASTERLESS_ENTRYPOINTS.add(latch_key)
         warnings.warn(
             f"{entrypoint} uses Split-MXFP8 with QUALIFICATION_STATUS={QUALIFICATION_STATUS!r} "
-            f"(workload={wl!r}); not promoted to default from-scratch pretraining (3.0625 B/p).",
+            f"(workload={wl!r}, forward_materialize={fm!r}); bare default pretraining remains 3.0625 B/p.",
             UserWarning,
             stacklevel=3,
         )
@@ -85,6 +93,7 @@ class Masterless2p5BPBundle:
     reclaim_report: dict[str, Any]
     tetraback_handles: list[Any]
     qualification_status: str = QUALIFICATION_STATUS
+    forward_materialize: str = "w_rec"
 
 
 def _maybe_attach_tetraback(model: Any, enabled: bool, tetraback_cfg: Any) -> list[Any]:
@@ -105,6 +114,7 @@ def _assemble_masterless(
     ag_handle_cls: Any = None,
     workload: Literal["sft_rlvr", "pretrain"] = "sft_rlvr",
     allow_experimental_pretrain: bool = False,
+    forward_materialize: Literal["w_rec", "e4m3"] = "w_rec",
     sensitivity_policy: str = "legacy",
     bf16_floor_names: Collection[str] | None = None,
     bf16_floor_meta: Mapping[str, Any] | None = None,
@@ -116,7 +126,10 @@ def _assemble_masterless(
         raise ValueError(f"Unsupported backend={backend!r}; expected 'zero3' or 'fsdp2'.")
     entrypoint = "enable_masterless_2p5bp_muon" if "muon" in optimizer_family else "enable_masterless_2p5bp_adamw"
     enforce_masterless_2p5bp_workload_guard(
-        workload=workload, allow_experimental_pretrain=allow_experimental_pretrain, entrypoint=entrypoint,
+        workload=workload,
+        allow_experimental_pretrain=allow_experimental_pretrain,
+        forward_materialize=forward_materialize,
+        entrypoint=entrypoint,
     )
     pairs = list(named_params) if named_params is not None else list(model.named_parameters())
     ws = int(world_size if world_size is not None else getattr(z3_opt, "dp_world_size", 1))
@@ -143,7 +156,11 @@ def _assemble_masterless(
                 ds_config=ds_config, status_enum=status_enum,
             )
     tb_handles = _maybe_attach_tetraback(model, enable_tetraback, tetraback_cfg)
-    return Masterless2p5BPBundle(backend, optimizer_family, float(opt_bpp), reg, pgroups, reclaim, rec_rep, tb_handles)
+    fm = str(forward_materialize).strip().lower()
+    return Masterless2p5BPBundle(
+        backend, optimizer_family, float(opt_bpp), reg, pgroups, reclaim, rec_rep, tb_handles,
+        QUALIFICATION_STATUS, fm,
+    )
 
 
 def enable_masterless_2p5bp_muon(
@@ -190,10 +207,101 @@ def audit_persistent_bpp(
     }
 
 
+def plan_pretrain_2p5bp_bytes(
+    model: Any,
+    mem_plan: Any,
+    *,
+    world_size: int = 1,
+    bf16_floor_names: Collection[str] | None = None,
+) -> tuple[int, int, int, str]:
+    """Compute Split-MXFP8 `1.500977 B/2D-p` weight bytes for Layer-3 `auto_zipsr(preset='pretrain_2p5bp')`."""
+    ws = max(1, int(world_size))
+    pgroups = build_split_mxfp8_param_groups(
+        list(model.named_parameters()), ws, bf16_floor_names=bf16_floor_names,
+    )
+    smx_elems = sum(int(p.numel()) for _, p in pgroups.smx_2d)
+    saved_bytes = int(round(smx_elems * (2.0 - BPP_WEIGHT_SPLIT_MXFP8)))
+    new_sw = max(0, int(mem_plan.static_weight_bytes) - saved_bytes)
+    new_peak = max(new_sw, int(mem_plan.estimated_total_peak_bytes) - saved_bytes)
+    note = (
+        f"Split-MXFP8 opt-in preset='pretrain_2p5bp' (QUALIFICATION_STATUS={QUALIFICATION_STATUS}, "
+        f"forward_materialize='w_rec', {BPP_WEIGHT_SPLIT_MXFP8:.6f} B/2D-p weights replacing 2.0 B/p BF16; "
+        f"eligible_smx_2d_params={smx_elems}, saved_bytes={saved_bytes}, Probe D-1e public seed=42)"
+    )
+    return new_sw, int(mem_plan.static_optimizer_state_bytes), new_peak, note
+
+
+def maybe_adjust_auto_plan_for_2p5bp(
+    model: Any, key: str, mem_plan: Any, *, dp_world_size: int = 1,
+) -> tuple[int, int, int, str]:
+    """Return `(static_weight_bytes, static_opt_bytes, peak_bytes, reason)` with 2.5bp adjustment."""
+    if key != "pretrain_2p5bp":
+        return int(mem_plan.static_weight_bytes), int(mem_plan.static_optimizer_state_bytes), int(mem_plan.estimated_total_peak_bytes), str(mem_plan.reason)
+    sw_b, ss_b, pk_b, smx_note = plan_pretrain_2p5bp_bytes(model, mem_plan, world_size=dp_world_size)
+    return sw_b, ss_b, pk_b, f"{mem_plan.reason}; {smx_note}"
+
+
+def assemble_auto_pretrain_2p5bp(
+    model: Any,
+    plan: Any,
+    *,
+    clean_excl: tuple[str, ...],
+    kwargs: dict[str, Any],
+    handle_cls: Any,
+) -> Any:
+    """Assemble real Split-MXFP8 `w_rec` bundle for `auto_zipsr(..., preset='pretrain_2p5bp')`."""
+    tier_name = str(plan.recommended_tier)
+    if tier_name == "infeasible":
+        raise MemoryError(f"auto_zipsr(preset='pretrain_2p5bp') plan infeasible: {plan.reason}")
+    if tier_name == "layer_pager":
+        raise NotImplementedError(
+            "auto_zipsr(preset='pretrain_2p5bp') does not support layer_pager; "
+            "use resident/fsdp2/zero3 or explicit preset='max_memory' (3.0625 B/p)."
+        )
+    fm = kwargs.pop("forward_materialize", "w_rec")
+    allow_exp = bool(kwargs.pop("allow_experimental_pretrain", False))
+    z3_opt = kwargs.pop("z3_opt", None)
+    if plan.fsdp2:
+        fsdp_mod = importlib.import_module(".fsdp2_split_mxfp8", __package__)
+        layers, reg = fsdp_mod.pack_fsdp2_split_mxfp8_model(
+            list(model.named_parameters()),
+            world_size=max(1, int(plan.dp_world_size)),
+            rank=int(kwargs.pop("rank", 0)),
+            num_layers=kwargs.pop("num_layers", None),
+            workload="pretrain",
+            allow_experimental_pretrain=allow_exp,
+            forward_materialize=fm,
+            sensitivity_policy=kwargs.pop("sensitivity_policy", "legacy"),
+            bf16_floor_names=kwargs.pop("bf16_floor_names", None),
+            bf16_floor_meta=kwargs.pop("bf16_floor_meta", None),
+            s4_scale=kwargs.pop("s4_scale", MXFP8_S4_SCALE_DEFAULT),
+        )
+        return handle_cls(
+            (layers, reg), optimizer=z3_opt, backend=plan.backend,
+            tier="fsdp2_split_mxfp8", plan=plan, protected_params=plan.protected_params,
+        )
+    bundle = enable_masterless_2p5bp_adamw(
+        model,
+        z3_opt=z3_opt,
+        world_size=max(1, int(plan.dp_world_size)),
+        workload="pretrain",
+        allow_experimental_pretrain=allow_exp,
+        forward_materialize=fm,
+        **kwargs,
+    )
+    tier = "split_mxfp8_zero3" if z3_opt is not None else "split_mxfp8"
+    return handle_cls(
+        bundle, optimizer=z3_opt, backend=plan.backend,
+        tier=tier, plan=plan, protected_params=plan.protected_params,
+    )
+
+
 __all__ = [
     "BPP_OPT_ADAMW_4BIT", "BPP_OPT_ADAMW_TAIL_VROW", "BPP_OPT_MUON_ASM_4BIT",
-    "BPP_OPT_MUON_INT8", "BPP_WEIGHT_SPLIT_MXFP8", "Masterless2p5BPBundle",
-    "QUALIFICATION_STATUS", "WIRE_REDUCTION_2D_PCT", "WIRE_REDUCTION_MIXED_RANGE_PCT",
+    "BPP_OPT_MUON_INT8", "BPP_WEIGHT_SPLIT_MXFP8", "FORWARD_MATERIALIZE_MODES",
+    "Masterless2p5BPBundle", "QUALIFICATION_STATUS", "WIRE_REDUCTION_2D_PCT",
+    "WIRE_REDUCTION_MIXED_RANGE_PCT", "assemble_auto_pretrain_2p5bp",
     "audit_persistent_bpp", "enable_masterless_2p5bp_adamw", "enable_masterless_2p5bp_muon",
-    "enforce_masterless_2p5bp_workload_guard", "reset_masterless_2p5bp_warnings",
+    "enforce_masterless_2p5bp_workload_guard", "plan_pretrain_2p5bp_bytes",
+    "reset_masterless_2p5bp_warnings",
 ]

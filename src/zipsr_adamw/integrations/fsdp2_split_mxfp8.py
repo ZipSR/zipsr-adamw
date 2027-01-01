@@ -46,6 +46,7 @@ class FSDP2SplitMXFP8Layer:
         sensitivity_policy: str = "legacy",
         bf16_floor_names: Collection[str] | None = None,
         s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
+        forward_materialize: Literal["w_rec", "e4m3"] = "w_rec",
     ) -> None:
         if not is_split_mxfp8_eligible(
             name, full_shape, world_size, num_layers=num_layers,
@@ -59,6 +60,7 @@ class FSDP2SplitMXFP8Layer:
         self.base_seed = int(base_seed)
         self.s4_scale = float(s4_scale)
         self.qualification_status: str = QUALIFICATION_STATUS
+        self.forward_materialize: str = str(forward_materialize).strip().lower()
         r_loc = self.full_shape[0] // self.world_size
         self.local_shape = (r_loc, self.full_shape[1])
         self.global_elem_offset = self.rank * r_loc * self.full_shape[1]
@@ -135,15 +137,17 @@ def pack_fsdp2_split_mxfp8_model(
     base_seed: int = 0, num_layers: int | None = None,
     workload: Literal["sft_rlvr", "pretrain"] = "sft_rlvr",
     allow_experimental_pretrain: bool = False,
+    forward_materialize: Literal["w_rec", "e4m3"] = "w_rec",
     sensitivity_policy: str = "legacy",
     bf16_floor_names: Collection[str] | None = None,
     bf16_floor_meta: Mapping[str, Any] | None = None,
     s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
 ) -> tuple[dict[str, FSDP2SplitMXFP8Layer], SplitMXFP8AllGatherRegistry]:
-    """Wrap eligible 2D layers under `[GUARD-W2-FIX-04]` `pretrain` fail-closed guard."""
+    """Wrap eligible 2D layers under `pretrain` `e4m3` fail-closed guard (`w_rec` allowed directly)."""
     enforce_masterless_2p5bp_workload_guard(
         workload=workload,
         allow_experimental_pretrain=allow_experimental_pretrain,
+        forward_materialize=forward_materialize,
         entrypoint="pack_fsdp2_split_mxfp8_model",
     )
     reg = SplitMXFP8AllGatherRegistry()
@@ -162,7 +166,7 @@ def pack_fsdp2_split_mxfp8_model(
             name, w_loc, full_shape=fsh, world_size=world_size, rank=rank,
             base_seed=base_seed + idx, registry=reg, ds_id=idx, num_layers=num_layers,
             sensitivity_policy=sensitivity_policy, bf16_floor_names=bf16_floor_names,
-            s4_scale=s4_scale,
+            s4_scale=s4_scale, forward_materialize=forward_materialize,
         )
     return wrapped, reg
 

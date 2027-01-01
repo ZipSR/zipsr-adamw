@@ -299,11 +299,9 @@ class MuonWithZipSRAux(Optimizer):
     ) -> None:
         """Configure bidirectional NorMuon / clamped Muon^2-F whitening (0-Diff PUBLIC_ABI.json)."""
         self._r12.configure_normuon(self, mode, beta2=beta2, rel_floor=rel_floor, max_gain=max_gain, dtype=dtype)
-    def configure_damped_4bit(
-        self, enabled: bool = True, *, scale_dtype: str = "e8m0", c_lambda: float = 1.5, damped_solver: str = "xaug_bf16",
-    ) -> None:
-        """Enable/disable 4-bit block-128 momentum with spectral-damped Polar Express (0-Diff PUBLIC_ABI.json)."""
-        self._r12.configure_damped_4bit(self, enabled, scale_dtype=scale_dtype, c_lambda=c_lambda, damped_solver=damped_solver)
+    def configure_damped_4bit(self, enabled: bool = True, *, scale_dtype: str = "e8m0", c_lambda: float = 1.5, damped_solver: str = "xaug_bf16", allow_experimental_4bit_ema: bool = False) -> None:
+        """Enable/disable experimental 4-bit block-128 momentum EMA (fail-closed by default)."""
+        self._r12.configure_damped_4bit(self, enabled, scale_dtype=scale_dtype, c_lambda=c_lambda, damped_solver=damped_solver, allow_experimental_4bit_ema=allow_experimental_4bit_ema)
     def invalidate_asm_norm_cache(self, params: Sequence[torch.Tensor] | None = None) -> None:
         self._asm.invalidate(params)
     def _sync_asm_w_sq_all_reduce(self) -> None:

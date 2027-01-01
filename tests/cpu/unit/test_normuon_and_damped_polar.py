@@ -306,7 +306,13 @@ def test_muon_optimizer_damped_4bit_and_bi_normuon_end_to_end_and_meta_guards() 
             polar_express_variant="paper_v5_1p01_unbuffered_last",
             use_triton=False,
         )
-        opt.configure_damped_4bit(enabled=True, scale_dtype=scale_dtype, c_lambda=1.5, damped_solver=solver)
+        with pytest.raises(ValueError, match="0/256"):
+            opt.configure_damped_4bit(enabled=True, scale_dtype=scale_dtype, c_lambda=1.5, damped_solver=solver)
+        with pytest.warns(UserWarning, match="0/256"):
+            opt.configure_damped_4bit(
+                enabled=True, scale_dtype=scale_dtype, c_lambda=1.5, damped_solver=solver,
+                allow_experimental_4bit_ema=True,
+            )
         opt.configure_normuon_mode(nm_mode)
         for _ in range(3):
             for p in net.parameters():

@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="ZipSR-AdamW v0.3.2 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
+  <img alt="ZipSR-AdamW v0.3.3 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
 </p>
 
 <p align="center">
@@ -14,12 +14,12 @@
 # ZipSR-AdamW
 
 **Masterless low-bit optimizers in pure Python + Triton (`torch>=2.4`, zero C++ build, zero `numpy`) across CUDA, Blackwell, ROCm, Intel XPU, and Apple Silicon.**
-Default `ZipSR-AdamW` cuts 2D persistent memory to **`3.0625 B/p`** (`3.06 B/p`, `4×` smaller than FP32 master AdamW) — from-scratch pretraining defaults to this `3.06 B/p` main path; `enable_masterless_2p5bp_*` (`2.5 B/p`, `EXPERIMENTAL_SFT_RLVR_PREFERRED`) is strictly explicit opt-in only. `v0.3.0` adds streaming **`3.008 B/2D-p` `ZipSR-Muon + ASM`**, decoupled **`ZipSR-Dion`**, **`1.5 B/p` zero-shadow `Split-MXFP8`**, dual-tier non-FTZ CUDA math, Block-128 elastic DCP (`N → N-k`), and `HSDPReplicaHashGuard` drift patrol.
+Default `ZipSR-AdamW` cuts 2D persistent memory to **`3.0625 B/p`** (`3.06 B/p`, `4×` smaller than FP32 master AdamW) — from-scratch pretraining defaults to this `3.06 B/p` main path; explicit opt-in submodule entrypoints `enable_masterless_2p5bp_*` (`2.56 B/2D-p`, `PRETRAIN_QUALIFIED_WITH_WREC_EXPORT`, `auto_zipsr(preset="pretrain_2p5bp")`) pass `workload="pretrain"` directly under `forward_materialize="w_rec"` (while `e4m3` pretraining stays fail-closed citing `+0.003247 nats` regression, and `S1-s2-wrap4` remains `EXPERIMENTAL_SUB2BP_SFT_RLVR`). `v0.3.3` also locks `R4 knee_c1(k=3.5)` (`+5.04%..+5.64%` eager fallback, `tanh` `ABLATION_ONLY`), `R1-Pre bi_pre` opt-in (`0.50B` `not_checked`, `bi_post` `ABLATION_ONLY`), fail-closed `4-bit` Muon EMA (`0/256` audit), and sealed `K-2 r2`/`K-3 r2`/`Burst-1..4` results.
 Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Metal) · [zipsr-silicon](https://github.com/a2o-labs/zipsr-silicon) (FPGA / ASIC RTL).
 
-[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Intel XPU](docs/intel_xpu.md) · [FAQ](docs/FAQ.md) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
+[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Cloud Recipes](docs/cloud_recipes.md) · [Intel XPU](docs/intel_xpu.md) · [FAQ](docs/FAQ.md) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
 
-### At a Glance (`v0.3.2`)
+### At a Glance (`v0.3.3`)
 
 | Stack / Target | Status | Headline Capability / Footprint | Key Evidence / Pending Gate |
 | :--- | :--- | :--- | :--- |
@@ -31,6 +31,7 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 | **`Miles` RL Plugin (`v0.3.0-miles`)** | Merged (`54afad4bc686`) | `integrations/miles/` lazy PEP 562 plugin (`Δcore=0`), `EPILOGUE=4` `DeltaBuffers` + `Split-MXFP8` RDMA bridge; **`+35.7–40.8 GiB/GPU`** KV-cache savings (**`ESTIMATE_PENDING_SILICON`**) | merged in `v0.3.0` |
 | **`Apple Silicon MLX`** (`zipsr-mlx`) | Verified (`M4 16GB`) | Metal `row_v_int8_m` (`4.40 / 9.23 GiB`, `53.20–72.49 GB/s` BW, `1.40%–1.83%` planner err) | Separate companion repo |
 | **`Ologan + Sleek`** (`BSD-3-Clause`) | External replication | Zero-PyTorch Blackwell CuTe DSL (`ologan-sleek>=0.2.3`); **strictly separate stack**, never pooled into native PyTorch/Triton tables | See [Ecosystem & Independent Verification](#ecosystem--independent-verification) |
+| **`v0.3.3` Free Multi-Silicon (`K-2/K-3 r2` & `Burst-1..4`)** | Verified (`$0.00`, `20d1c33d802c0da2` / `e81c1a4ca12bd451`) | `K-2 r2` (`T4×2 sm_75 FP16`): `KS-S4=PASS` (`-0.012629 nats`, `0.536458 B/p`, `1.018286` Zipf MSE); `K-3 r2`: `KS-R3=KILL` (`+0.265754 nats`, `rho_perp=0.38613` vs `350M -0.007883`). `Colab G4 sm_120`: `Gate_M_CUDA` `5/5+20/20` `0-bit`, `7B/14B` `2.1425×/3.3236×` vs `gram_fp32` (`0.7825×/0.7608×` vs undamped), `14B Track Y1` **`1.2115×`** (`3243.25 tok/s`), `Split-MXFP8 84.2627 GiB` (`-5.7266 GiB`, zero-shadow `w_rec +2.6561%`), `7B` RLVR KV `71.5128/74.7062 GiB` (`single_gpu_blackwell_sm120_only`, `EPILOGUE=4` `4.62×`, `DELTA_MODE=3` `196/196 0-ULP`), `NT-1 7B 16K` `31.8564 GiB` | See [`docs/cloud_recipes.md`](docs/cloud_recipes.md) (`UPSTREAM_API_DRAFTED_PENDING_LIVE_CLOUD` vs `SILICON_VERIFIED`) |
 
 <p align="center">
   <img alt="Cross-Hardware Peak Memory and Throughput Ladder" src="docs/assets/fig1_cross_hw_memory_throughput.png" width="880">
@@ -39,8 +40,8 @@ Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Me
 ## Quickstart
 
 ```bash
-pip install zipsr-adamw==0.3.2 # Core (PyTorch >= 2.4, zero C++ / numpy)
-pip install "zipsr-adamw[triton]==0.3.2" # Linux x86_64 CUDA only (keep bundled Triton on ROCm & aarch64)
+pip install zipsr-adamw==0.3.3 # Core (PyTorch >= 2.4, zero C++ / numpy)
+pip install "zipsr-adamw[triton]==0.3.3" # Linux x86_64 CUDA only (keep bundled Triton on ROCm & aarch64)
 ```
 
 ```python
@@ -172,7 +173,7 @@ See [`docs/FAQ.md`](docs/FAQ.md) for the full four-layer breakdown and Runpod SK
 
 ## Documentation & Verification
 
-- **Architecture & 6-Layer DAG:** [`docs/architecture.md`](docs/architecture.md) · **Related Work & Landscape:** [`docs/related_work.md`](docs/related_work.md) · **FAQ (CPU Offload vs `16 B/p`):** [`docs/FAQ.md`](docs/FAQ.md)
+- **Architecture & 6-Layer DAG:** [`docs/architecture.md`](docs/architecture.md) · **Cloud Recipes:** [`docs/cloud_recipes.md`](docs/cloud_recipes.md) · **Related Work & Landscape:** [`docs/related_work.md`](docs/related_work.md) · **FAQ (CPU Offload vs `16 B/p`):** [`docs/FAQ.md`](docs/FAQ.md)
 - **Machine-Readable Summary:** [`docs/llms.txt`](docs/llms.txt) · **Release History:** [`CHANGELOG.md`](CHANGELOG.md) · **Examples:** [`examples/`](examples/)
 - **Interactive Calculator & CLIs:** [VRAM & RL Fleet Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) (`zipsr-calc`, `zipsr-convert`, `zipsr-export-delta`)
 

@@ -173,7 +173,7 @@ def _emb_row_v_fp32_m_int8_kernel(
     wd_f, eps_f = wd.to(tl.float32), eps.to(tl.float32)
     # Exact cold-row guard: prevents FP32 g^2/v_1 underflow, beta2<beta1, load_state_dict, eps=0 mismatch.
     is_cold = (sum_g2 == 0.0) & (max_abs_g == 0.0) & (wd_f == 0.0) & (v_prev == 0.0) & (eps_f > 0.0)
-    if (not ROW_V_ONLY) and is_cold and (not is_first_rt):
+    if ((not ROW_V_ONLY) and is_cold) and (not is_first_rt):
         for sb in range(0, n_blk):
             sv = tl.load(m_scale_ptr + s_row_base + (tl.zeros((), dtype=tl.int64) + sb)).to(
                 tl.float32

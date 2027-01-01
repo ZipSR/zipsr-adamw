@@ -3,6 +3,32 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] - 2027-01-02
+
+### Acknowledgments
+- Continued thanks to the **Ologan team** for external review feedback and to the **Dory** collaboration track for shared evaluation discipline across long-horizon ablations. Previously published releases remain available on PyPI (not yanked).
+
+### Added & Changed
+- **`Split-MXFP8 w_rec` zero-friction pretraining promotion & Layer-3 `auto_zipsr(preset="pretrain_2p5bp")` (`GUARD-V033-5B-01A`):**
+  - Promoted `masterless_2p5bp.QUALIFICATION_STATUS` from `"EXPERIMENTAL_SFT_RLVR_PREFERRED"` to **`"PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"`**. Explicit opt-in submodule entrypoints (`enable_masterless_2p5bp_{muon,adamw}`, `pack_fsdp2_split_mxfp8_model`, `auto_zipsr(preset="pretrain_2p5bp")`) now pass `workload="pretrain"` directly under default `forward_materialize="w_rec"` without requiring `allow_experimental_pretrain=True`, while `workload="pretrain"` + explicit `forward_materialize="e4m3"` stays fail-closed raising `ValueError` (citing **`+0.003247 nats`**: `3.226920 -> 3.230167 > 3.228658`).
+  - Added Layer-3 `auto_zipsr(model, preset="pretrain_2p5bp", ...)` backed by `masterless_2p5bp.py` byte planning (`1.500977 B/2D-p` weights) and real `Split-MXFP8 w_rec` assembly (fail-closed `NotImplementedError` on `layer_pager` and `MemoryError` on `infeasible`). `runtime/presets.py`, `zipsr_adamw.__all__`, and `docs/PUBLIC_ABI.json` remain **`0-diff`**; bare defaults (`ZipSRAdamW()`, `build_zipsr_adamw()`, `auto_zipsr(model)`, `preset="max_memory"`) remain **`3.0625 B/p`** (`bf16_sr_noeco`). `S1-s2-wrap4` remains **`"EXPERIMENTAL_SUB2BP_SFT_RLVR"`**.
+- **`R4` `knee_c1(k=3.5)` default soft limiter & honest eager disclosure (`GUARD-V033-5B-02`):** GPU Triton writeback enables `knee_c1(k=3.5)` inline by default (matching `Batch-5A`); eager fallback overhead is honestly disclosed at **`+5.04%..+5.64%`**, and the `tanh` variant is marked **`ABLATION_ONLY`**.
+- **`R1-Pre` `bi_pre` recommended opt-in (`GUARD-V033-5B-03`):** `normuon_mode="bi_pre"` remains recommended opt-in (`use_normuon=False` default unchanged) and strictly mutually exclusive with `ortho_precond="aurora_diag"`. `0.50B` scale remains **`not_checked`**, and `bi_post` is marked **`ABLATION_ONLY`**.
+- **`4-bit` Muon momentum EMA fail-closed (`GUARD-V033-5B-04`):** `configure_damped_4bit` now raises `ValueError` by default (citing the **`0/256`** phase-transition failure audit) unless `allow_experimental_4bit_ema=True` is explicitly passed (emitting a `UserWarning`). `_VALID_MUON_MOMENTUM_MODES` in `integrations/muon_state.py` is unchanged (`0-diff`).
+- **Triton AST formal guardrail fix (`GUARD-V033-5B-05A`):** split the single 3-operand chained `BoolOp` at `src/zipsr_adamw/kernels/emb_rowv.py:176` into binary `if ((not ROW_V_ONLY) and is_cold) and (not is_first_rt):` (`+1/-1`, zero semantic change), resolving the sole pre-existing `tests/cpu/` failure (`test_triton_formal_and_tla_refinement.py`).
+- **Cloud recipes index (`docs/cloud_recipes.md`):** separated **`STATUS: UPSTREAM_API_DRAFTED_PENDING_LIVE_CLOUD`** templates (Modal, Lambda Cloud, SkyPilot) from **`STATUS: SILICON_VERIFIED`** recipes (Hot Aisle, phoenixNAP, Runpod, Blackwell `sm_120`, `Kaggle T4×2`).
+- **Formal tooling (`soasme/manyan`):** continues on **`HOLD`** (`MANYAN_AUTO_ENABLED=False`).
+
+### Post-Silicon Verification (`v0.3.3` — `$0.00` Free Multi-Silicon)
+- **Free `Kaggle T4×2` (`sm_75`, `20d1c33d802c0da2`, `USD 0.00`, `FP16` autocast + dynamic GradScaler — no native BF16 Tensor Core step-time claim):**
+  - **`K-2 r2` (`KS-S4 = PASS`):** `s4a_emb4b` (`row_v_4bit_m_fp32s`) achieved `val@2289 = 3.83619` vs `s4_base_int8 = 3.848819` (**`-0.012629 nats`**), `emb_state_bpp_measured = 0.536458` (`14B` theory `0.532031`), `zipf_tail_mse_ratio_s4a = 1.018286`, `0` NaN / `0` skips.
+  - **`K-3 r2` (`KS-R3 = KILL`):** `r3a_dion` (`r/8`) hit `val@2289 = 4.117276` vs `muon_ctrl = 3.851522` (**`+0.265754 nats`**), `bpp_all = 3.290198` (`bpp_2d = 3.403646`), `rho_perp_final.mean = 0.38613` (narrow-width `r/8` drag, contrasted with `350M` Holdout **`-0.007883 nats`**).
+- **Free `Colab G4` `RTX PRO 6000 Blackwell` `94.9708 GiB` (`sm_120`, `Burst-1..4`, `e81c1a4ca12bd451`, `USD 0.00`):**
+  - **`Burst-1` (`Gate_M_CUDA`):** `INT8-UE8M0 5/5` + `BF16-SR+CWD 20/20` `0-bit`, `0` spills; `7B` `damped_pe_loop_reuse_gram0` **`2.1425×`** vs `gram_fp32` (undamped ratio `0.7825×`); `14B` **`3.3236×`** vs `gram_fp32` (undamped ratio `0.7608×`).
+  - **`Burst-2` (`isomorphic_random_init_14b_dense`, `95 GiB`, zero offload, `50` steps):** `Track Y1` `AC-OFF` vs `AC-ON` **`1.2115×`** (`3243.25` vs `2677.11 tok/s`); `Split-MXFP8 + s4_14 + knee_c1(3.5)` `driver_peak = 84.2627 GiB` (**`-5.7266 GiB`** vs `89.9893 GiB`), zero-shadow transient `w_rec` overhead **`+2.6561%`** (`1450.346` vs `1412.82 ms`, honestly higher than `< 1%` persistent-shadow mode).
+  - **`Burst-3` (`single_gpu_blackwell_sm120_only`, `7B` RLVR):** usable BF16 KV `71.5128 GiB` (`ZipSR-AdamW`) and `74.7062 GiB` (`Split-MXFP8`); `EPILOGUE=4` `133.108 ms` (`4.62×` compression, `0 B` `W_old`); `DELTA_MODE=3` `196/196` layers **`0-ULP`** + `0` argmax flips.
+  - **`Burst-4` (`NT-1` `7B` `16K` cleanroom shared KV smoke):** `driver_peak = 31.8564 GiB`, `0` NaN / `0` spills.
+
 ## [0.3.2] - 2027-01-01
 
 ### Acknowledgments
