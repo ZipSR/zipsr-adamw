@@ -2,6 +2,7 @@
 """Conservative VRAM upper-bound estimator and adaptive Muon bucket sizing (`L3 runtime`)."""
 from __future__ import annotations
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -18,6 +19,8 @@ DRIVER_PAD_FLOOR_BYTES: int = 1536 * MIB
 DRIVER_PAD_CAP_BYTES: int = 4 * 1024**3
 DEFAULT_MUON_ORTHO_BUCKET_BYTES: int = 128 * MIB
 MAX_AUTO_MUON_ORTHO_BUCKET_BYTES: int = 1024 * MIB
+MIN_AUTO_MUON_ORTHO_BUCKET_MIB: int = 128
+MAX_AUTO_MUON_ORTHO_BUCKET_ENV_MIB: int = 4096
 MUON_AUTO_VRAM_THRESHOLD_BYTES: int = 24 * 1024**3
 MUON_AUTO_VRAM_FRACTION: float = 0.08
 MUON_AUTO_HEADROOM_TIER1_BYTES: int = 16 * 1024**3
@@ -65,16 +68,36 @@ def _validate_nonneg_bytes(val: int | float | None, name: str) -> int | None:
     return int(fval)
 
 
-def _resolve_headroom_bucket_bytes(headroom: int) -> int:
+def _resolve_max_auto_ortho_bucket_cap_bytes() -> int:
+    raw = os.environ.get("ZIPSR_MUON_MAX_AUTO_BUCKET_MIB")
+    if raw is None or not raw.strip():
+        return MAX_AUTO_MUON_ORTHO_BUCKET_BYTES
+    try:
+        mib = int(raw.strip(), 10)
+    except ValueError as exc:
+        raise ValueError(
+            f"ZIPSR_MUON_MAX_AUTO_BUCKET_MIB must be an integer in "
+            f"[{MIN_AUTO_MUON_ORTHO_BUCKET_MIB}, {MAX_AUTO_MUON_ORTHO_BUCKET_ENV_MIB}], got {raw!r}."
+        ) from exc
+    if mib < MIN_AUTO_MUON_ORTHO_BUCKET_MIB or mib > MAX_AUTO_MUON_ORTHO_BUCKET_ENV_MIB:
+        raise ValueError(
+            f"ZIPSR_MUON_MAX_AUTO_BUCKET_MIB must be in "
+            f"[{MIN_AUTO_MUON_ORTHO_BUCKET_MIB}, {MAX_AUTO_MUON_ORTHO_BUCKET_ENV_MIB}], got {mib}."
+        )
+    return mib * MIB
+
+
+def _resolve_headroom_bucket_bytes(headroom: int, cap_bytes: int | None = None) -> int:
+    cap = _resolve_max_auto_ortho_bucket_cap_bytes() if cap_bytes is None else cap_bytes
     if headroom < MUON_AUTO_HEADROOM_TIER1_BYTES:
         return DEFAULT_MUON_ORTHO_BUCKET_BYTES
     if headroom < MUON_AUTO_HEADROOM_TIER2_BYTES:
-        return 256 * MIB
+        return min(cap, 256 * MIB)
     if headroom < MUON_AUTO_HEADROOM_TIER3_BYTES:
-        return 512 * MIB
+        return min(cap, 512 * MIB)
     scaled = int(MUON_AUTO_VRAM_FRACTION * float(headroom))
     aligned = (scaled // DEFAULT_MUON_ORTHO_BUCKET_BYTES) * DEFAULT_MUON_ORTHO_BUCKET_BYTES
-    return min(MAX_AUTO_MUON_ORTHO_BUCKET_BYTES, max(512 * MIB, aligned))
+    return min(cap, max(min(cap, 512 * MIB), aligned))
 
 
 def resolve_max_ortho_bucket_bytes(
@@ -88,13 +111,14 @@ def resolve_max_ortho_bucket_bytes(
     if isinstance(bucket_bytes, str):
         if bucket_bytes.strip().lower() != "auto":
             raise ValueError(f"Unsupported max_ortho_bucket_bytes={bucket_bytes!r}; expected positive int or 'auto'.")
+        cap = _resolve_max_auto_ortho_bucket_cap_bytes()
         total_b = _validate_nonneg_bytes(total_vram_bytes, "total_vram_bytes")
         free_b = _validate_nonneg_bytes(free_vram_bytes, "free_vram_bytes")
         static_b = _validate_nonneg_bytes(static_estimate_bytes, "static_estimate_bytes")
         if free_b is not None:
-            return _resolve_headroom_bucket_bytes(free_b)
+            return _resolve_headroom_bucket_bytes(free_b, cap)
         if total_b is not None and static_b is not None:
-            return _resolve_headroom_bucket_bytes(max(0, total_b - static_b))
+            return _resolve_headroom_bucket_bytes(max(0, total_b - static_b), cap)
         return DEFAULT_MUON_ORTHO_BUCKET_BYTES
     if isinstance(bucket_bytes, bool):
         raise TypeError("max_ortho_bucket_bytes must be a positive int or 'auto', not bool.")

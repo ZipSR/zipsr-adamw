@@ -11,7 +11,7 @@ from typing import Any, Literal
 import torch
 import torch.distributed as dist
 
-from ..runtime.memory_bounds import resolve_max_ortho_bucket_bytes
+from ..runtime.memory_bounds import DEFAULT_MUON_ORTHO_BUCKET_BYTES, resolve_max_ortho_bucket_bytes
 from .muon_ortho_tight import (
     pe_loop_reuse_gram0,
     resolve_polar_express_coeffs_strict,
@@ -210,6 +210,33 @@ def _placement_sig(p: torch.Tensor) -> str:
     if hasattr(p, "placements"):
         return ",".join(repr(pl) for pl in p.placements)
     return "local"
+def resolve_effective_ortho_batch(
+    req_bucket_bytes: int | Literal["auto"],
+    requested_batch: int,
+    resolved_bucket_bytes: int,
+) -> int:
+    """Auto-promote legacy `16` batch default to `64` when `"auto"` unlocks `> 128 MiB`."""
+    if (
+        isinstance(req_bucket_bytes, str)
+        and int(requested_batch) == 16
+        and int(resolved_bucket_bytes) > DEFAULT_MUON_ORTHO_BUCKET_BYTES
+    ):
+        return DEFAULT_MAX_BUCKET_BATCH
+    return int(requested_batch)
+def _resolve_auto_bucket_limit(
+    max_bucket_bytes: int | Literal["auto"],
+    free_vram_bytes: int | float | None,
+    sample_tensor: torch.Tensor | None,
+) -> int:
+    eff_free = free_vram_bytes
+    if (
+        eff_free is None
+        and sample_tensor is not None
+        and isinstance(max_bucket_bytes, str)
+        and max_bucket_bytes.strip().lower() == "auto"
+    ):
+        eff_free = probe_groups_free_vram_bytes([{"params": [sample_tensor]}])
+    return resolve_max_ortho_bucket_bytes(max_bucket_bytes, free_vram_bytes=eff_free)
 def build_ortho_buckets(
     items: list[tuple[torch.Tensor, torch.Tensor]],
     *,
@@ -224,8 +251,7 @@ def build_ortho_buckets(
     """Deterministically group tensors by global shape `(g_rows, g_cols, dtype, device, placement)`.
     Never keys on local shard shape, preventing FSDP2 non-divisible `Shard(0)` deadlocks.
     """
-    eff_max_batch = max(1, min(int(max_batch), DEFAULT_MAX_BUCKET_BATCH))
-    eff_lim = resolve_max_ortho_bucket_bytes(max_bucket_bytes, free_vram_bytes=free_vram_bytes)
+    eff_lim = _resolve_auto_bucket_limit(max_bucket_bytes, free_vram_bytes, items[0][1] if items else None)
     grouped: dict[tuple[Any, ...], list[OrthoBucketItem]] = defaultdict(list)
     for p, upd_local in items:
         bkey = (
@@ -233,12 +259,7 @@ def build_ortho_buckets(
             _placement_sig(p), int(steps), ortho_method, variant,
         )  # fmt: skip
         grouped[bkey].append(OrthoBucketItem(bkey, p, upd_local))
-    chunks: list[list[OrthoBucketItem]] = []
-    elem_bytes = 2 if work_dtype == torch.bfloat16 else 4
-    for bkey in sorted(grouped):
-        cap = max(1, min(eff_max_batch, max(1, eff_lim) // max(1, bkey[0] * bkey[1] * elem_bytes)))  # fmt: skip
-        chunks.extend(grouped[bkey][i : i + cap] for i in range(0, len(grouped[bkey]), cap))
-    return chunks
+    return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, eff_lim, max_batch)
 def _spec_bucket_key(spec: tuple[Any, ...], work_dtype: torch.dtype, ortho_method: str, variant: str) -> tuple[Any, ...]:
     g, p, p_loc = spec[0], spec[2], spec[3]
     return (int(p.shape[0]), int(p.shape[1]), str(work_dtype), str(p_loc.device), _placement_sig(p), int(g.get("ns_steps", 5)), ortho_method, variant)  # fmt: skip
@@ -259,7 +280,7 @@ def build_ortho_spec_buckets(
     grouped: dict[tuple[Any, ...], list[tuple[Any, ...]]] = defaultdict(list)
     for spec in specs:
         grouped[_spec_bucket_key(spec, work_dtype, ortho_method, variant)].append(spec)
-    eff_lim = resolve_max_ortho_bucket_bytes(max_bucket_bytes, free_vram_bytes=free_vram_bytes)
+    eff_lim = _resolve_auto_bucket_limit(max_bucket_bytes, free_vram_bytes, specs[0][3] if specs else None)
     return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, eff_lim, max_batch)
 def alloc_chunk_prepare_buf(opt: Any, chunk: list[tuple[Any, ...]]) -> torch.Tensor | None:
     """Preallocate contiguous `[N, R, C]` BF16 `buf_x` for unsharded `int8_block128` PE chunks."""
@@ -402,7 +423,7 @@ def ortho_batch_polar_express(
     steps: int,
     work_dtype: torch.dtype,
     use_normuon: bool,
-    max_bucket_bytes: int,
+    max_bucket_bytes: int | Literal["auto"],
     max_batch: int,
     ortho_precond: str = "none",
     rms_out: dict[int, float] | None = None,

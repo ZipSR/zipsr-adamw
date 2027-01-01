@@ -52,21 +52,50 @@ def _env_disables_gpu(backend_kind: str | None = None) -> bool:
     return False
 
 
-def _probe_triton_meta() -> tuple[bool, str | None]:
+_TRITON_DIST_NAMES_DEFAULT: tuple[str, ...] = (
+    "triton",
+    "pytorch-triton-xpu",
+    "intel-xpu-backend-for-triton",
+    "triton-xpu",
+    "pytorch-triton-rocm",
+)
+_TRITON_DIST_NAMES_XPU: tuple[str, ...] = (
+    "pytorch-triton-xpu",
+    "intel-xpu-backend-for-triton",
+    "triton-xpu",
+    "triton",
+    "pytorch-triton-rocm",
+)
+
+
+def _lookup_triton_dist_version(names: tuple[str, ...]) -> tuple[str | None, str | None]:
     try:
         import importlib.metadata as meta
-
-        return True, str(meta.version("triton"))
     except Exception:
-        pass
+        return None, None
+    for dist_name in names:
+        try:
+            return str(meta.version(dist_name)), dist_name
+        except meta.PackageNotFoundError:
+            continue
+        except Exception:
+            return None, None
+    return None, None
+
+
+def _probe_triton_meta(backend_kind: str = "cpu") -> tuple[bool, str | None, str | None]:
+    names = _TRITON_DIST_NAMES_XPU if backend_kind == "xpu" else _TRITON_DIST_NAMES_DEFAULT
+    ver, dist_name = _lookup_triton_dist_version(names)
+    if ver is not None:
+        return True, ver, dist_name
     try:
         import importlib.util
 
         if importlib.util.find_spec("triton") is not None:
-            return True, None
+            return True, None, None
     except Exception:
         pass
-    return False, None
+    return False, None, None
 
 
 def _parse_torch_pair(version_str: str) -> tuple[int, int]:
@@ -114,7 +143,7 @@ def _detect_backend(
 
 def _collect_environment(*, cpu_only: bool = False) -> tuple[dict[str, Any], list[dict[str, str]]]:
     backend_kind, accel_ver, findings = _detect_backend(cpu_only=cpu_only)
-    triton_ok, triton_ver = _probe_triton_meta()
+    triton_ok, triton_ver, triton_pkg = _probe_triton_meta(backend_kind)
     torch_ver = str(torch.__version__)
     if _parse_torch_pair(torch_ver) < (2, 4):
         findings.append(
@@ -138,6 +167,7 @@ def _collect_environment(*, cpu_only: bool = False) -> tuple[dict[str, Any], lis
         "python_version": platform.python_version(),
         "torch_version": torch_ver,
         "triton_version": triton_ver,
+        "triton_package": triton_pkg,
         "triton_available": bool(triton_ok),
         "backend_kind": backend_kind,
         "cuda_or_hip_version": accel_ver,
@@ -332,7 +362,7 @@ def _check_xpu_runtime_toolchain(
     if info["ready"]:
         return info, [_finding(
             "XPU_TRITON_READY", "info",
-            "XPU Triton runtime toolchain PASS (Python.h, C compiler, ocloc 25.18).",
+            f"XPU Triton runtime toolchain PASS (Python.h, C compiler, ocloc {info.get('ocloc_version') or 'ok'}).",
             "Native Triton-XPU compilation prerequisites are satisfied.",
         )]
     gen_native = os.environ.get("TRITON_XPU_GEN_NATIVE_CODE", "").strip() == "1"
@@ -352,19 +382,19 @@ def _check_xpu_runtime_toolchain(
     if not info.get("ocloc_ok"):
         out.append(_finding(
             "XPU_OCLOC_MISSING", "fail" if gen_native else "warn",
-            "intel-ocloc (25.18 series) missing or driver-mismatched.",
-            "Install driver-matched intel-ocloc 25.18 series for .zebin native codegen.",
+            f"intel-ocloc (>= 25.18 series) missing or mismatched (detected={info.get('ocloc_version') or 'none'}).",
+            "Install driver-matched intel-ocloc (>= 25.18 series) for .zebin native codegen.",
         ))
     if info.get("driver_init_checked") and not info.get("driver_init_ok"):
         out.append(_finding(
             "XPU_TRITON_DRIVER_INIT_FAIL", "warn",
             f"Triton-XPU driver initialization failed ({info.get('driver_init_error') or 'unavailable'}).",
-            "Verify Level-Zero runtime, oneAPI libraries, and triton-xpu >= 3.9.1.",
+            "Verify Level-Zero runtime, oneAPI libraries, and pytorch-triton-xpu (or intel-xpu-backend-for-triton).",
         ))
     out.append(_finding(
         "XPU_TRITON_MISSING_TOOLCHAIN", "warn",
         f"Missing XPU Triton toolchain items: {', '.join(info['missing'])}; missing Python.h causes silent eager fallback (197.9x slowdown risk).",
-        "Install python3.10-dev, cc/gcc, and driver-matched intel-ocloc (25.18 series); set ZIPSR_XPU_TRITON_STRICT=1 or ZIPSR_TRITON_FAIL_FAST=1 to fail fast.",
+        "Install python3.10-dev, cc/gcc, and driver-matched intel-ocloc (>= 25.18 series); set ZIPSR_XPU_TRITON_STRICT=1 or ZIPSR_TRITON_FAIL_FAST=1 to fail fast.",
     ))
     return info, out
 
@@ -409,6 +439,8 @@ def run_doctor(*, cpu_only: bool = False, check_xpu: bool = False) -> dict[str, 
     xpu_rt: dict[str, Any] | None = None
     if check_xpu or env_info["backend_kind"] == "xpu":
         xpu_rt, xpu_findings = _check_xpu_runtime_toolchain(backend_kind=str(env_info["backend_kind"]), check_xpu=check_xpu)
+        if xpu_rt is not None:
+            xpu_rt["triton_package"] = env_info.get("triton_package")
         findings.extend(xpu_findings)
     smoke_ok, smoke_findings = _run_cpu_smoke_step()
     findings.extend(smoke_findings)

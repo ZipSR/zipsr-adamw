@@ -235,19 +235,41 @@ def supports_cuda_fp_fusion(*, available: bool | None = None) -> bool:
     """True iff CUDA Triton exposes `CUDAOptions.enable_fp_fusion` (INFRA-09; Tier-4 sm_120 INFRA-16)."""
     return _supports_cuda_launch_kwarg("enable_fp_fusion", available=available)
 _WARNED_XPU_EAGER_FALLBACK: bool = False
+_OCLOC_VER_RE = re.compile(r"\b(\d{2})\.(\d{2})(?:\.\d+)*\b")
+_OCLOC_PKG_CMDS: tuple[tuple[str, ...], ...] = (("dpkg-query", "-W", "-f=${Version}\n", "intel-ocloc"), ("rpm", "-q", "--qf", "%{VERSION}\n", "intel-ocloc"))
+def _parse_ocloc_ver(txt: str) -> tuple[str | None, bool]:
+    m = _OCLOC_VER_RE.search(txt)
+    return (m.group(0), (int(m.group(1)), int(m.group(2))) >= (25, 18)) if m else (None, False)
+def _query_ocloc_pkg_ver(timeout_s: float) -> tuple[str | None, bool]:
+    t_lim = min(2.0, max(0.1, float(timeout_s)))
+    for cmd in _OCLOC_PKG_CMDS:
+        if not (exe := shutil.which(cmd[0])):
+            continue
+        try:
+            raw = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, timeout=t_lim, check=False)
+        except Exception:
+            continue
+        if raw.returncode == 0 and (res := _parse_ocloc_ver(f"{raw.stdout} {raw.stderr}".strip()))[0] is not None:
+            return res
+    return None, False
 def _probe_ocloc_25_18(timeout_s: float) -> tuple[str | None, str | None, bool]:
     ocloc = shutil.which("ocloc")
     if not ocloc:
         return None, None, False
     try:
-        raw = subprocess.run([ocloc, "--version"], capture_output=True, text=True, timeout=min(2.0, max(0.1, float(timeout_s))), check=False)
+        raw = subprocess.run([ocloc, "--help"], capture_output=True, text=True, timeout=min(2.0, max(0.1, float(timeout_s))), check=False)
         txt = f"{raw.stdout} {raw.stderr}".strip()
-        hit = re.search(r"\b25\.18(?:\.\d+)*\b", txt)
-        return (ocloc, hit.group(0), True) if hit else (ocloc, next(iter(txt.splitlines()), None), False)
+        ver, ok = _parse_ocloc_ver(txt)
+        if ver is not None:
+            return ocloc, ver, ok
+        if raw.returncode != 0:
+            return ocloc, next(iter(txt.splitlines()), None), False
+        pkg_ver, pkg_ok = _query_ocloc_pkg_ver(timeout_s)
+        return (ocloc, pkg_ver, pkg_ok) if pkg_ver is not None else (ocloc, "unversioned", True)
     except Exception:
         return ocloc, None, False
 def probe_xpu_triton_runtime(*, timeout_s: float = 2.0, probe_driver: bool | None = None) -> dict[str, Any]:
-    """Pure-stdlib probe for Intel XPU Triton toolchain (`Python.h`, `cc`, `ocloc` `25.18`, driver init)."""
+    """Pure-stdlib probe for Intel XPU Triton toolchain (`Python.h`, `cc`, `ocloc >= 25.18`, driver init)."""
     py_h = os.path.join(sysconfig.get_path("include") or "", "Python.h") if sysconfig.get_path("include") else ""
     cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
     ocloc, ocloc_ver, ocloc_ok = _probe_ocloc_25_18(timeout_s)

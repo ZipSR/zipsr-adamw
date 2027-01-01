@@ -229,22 +229,26 @@ def _clamp_budget_bytes(budget_gb: float, total_memory_bytes: int | float) -> fl
     phys_gib = float(total_memory_bytes) / _GIB
     return min(float(budget_gb), phys_gib) if phys_gib > 0.0 else float(budget_gb)
 
+def _probe_module_physical_vram_bytes(model_or_spec: Any) -> int | None:
+    if not isinstance(model_or_spec, nn.Module):
+        return None
+    dev = next((t.device for t in (*model_or_spec.parameters(), *model_or_spec.buffers()) if t.device.type in ("cuda", "xpu")), None)
+    if dev is None:
+        return None
+    props = getattr(torch.xpu if dev.type == "xpu" else torch.cuda, "get_device_properties", None)
+    if not callable(props):
+        return None
+    try:
+        tot = int(props(dev).total_memory)
+        return tot if tot > 0 else None
+    except Exception:
+        return None
+
 def _cap_budget_to_physical_vram(model_or_spec: Any, budget_gb: float | None) -> float | None:
     if budget_gb is None:
         return None
-    eff = float(budget_gb)
-    if not isinstance(model_or_spec, nn.Module):
-        return eff
-    dev = next((t.device for t in (*model_or_spec.parameters(), *model_or_spec.buffers()) if t.device.type in ("cuda", "xpu")), None)
-    if dev is None:
-        return eff
-    props = getattr(torch.xpu if dev.type == "xpu" else torch.cuda, "get_device_properties", None)
-    if not callable(props):
-        return eff
-    try:
-        return _clamp_budget_bytes(eff, props(dev).total_memory)
-    except Exception:
-        return eff
+    phys_b = _probe_module_physical_vram_bytes(model_or_spec)
+    return _clamp_budget_bytes(float(budget_gb), phys_b) if phys_b is not None else float(budget_gb)
 
 def _sharded_bytes(n_bytes: int, dp_world_size: int) -> int:
     dp_w = max(1, int(dp_world_size))
@@ -417,17 +421,18 @@ def _resolve_plan_ortho_bucket(
     cfg: dict[str, Any],
 ) -> int:
     req: Any = cfg["ortho_bucket_req"]
+    free_b = cfg.get("free_vram_b")
     if cfg["lkw"]["optimizer"] != "muon" or not (isinstance(req, str) and req.strip().lower() == "auto"):
-        return resolve_max_ortho_bucket_bytes(req, total_vram_bytes=cfg["total_vram_b"])
+        return resolve_max_ortho_bucket_bytes(req, total_vram_bytes=cfg["total_vram_b"], free_vram_bytes=free_b)
     # Deduct the full 128 MiB baseline conservative safe_reserved_upper_bound_bytes
-    # while preserving the empirically calibrated 8x transient ortho multiplier.
+    # while preserving MUON_ORTHO_PEAK_MULTIPLIER (4.25x).
     base_ns5 = _estimate_muon_ortho_transient_bytes(
         pe, optimizer="muon", max_ortho_bucket_bytes=DEFAULT_MUON_ORTHO_BUCKET_BYTES, bd=None,
     )
     base_dyn = _estimate_dynamic_bytes(spec, pe, **cfg["dyn"]) + base_ns5
     base_safe_b = compute_memory_bounds(sw + ss, base_dyn).safe_reserved_upper_bound_bytes
     return resolve_max_ortho_bucket_bytes(
-        "auto", total_vram_bytes=cfg["total_vram_b"], static_estimate_bytes=base_safe_b,
+        "auto", total_vram_bytes=cfg["total_vram_b"], free_vram_bytes=free_b, static_estimate_bytes=base_safe_b,
     )
 
 
@@ -500,6 +505,7 @@ def plan_memory(
     expert_chunked_3d: bool = False, muon_momentum_mode: str = "fp32", muon_scale_dtype: str = "e8m0",
     use_normuon: bool = False, normuon_dtype: str = "float32", dion_rank: int | None = None,
     dion_rank_fraction: float = 0.125, max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
+    free_vram_bytes: int | float | None = None,
     profile: str = "default", check_host_ram: bool = False, promote_embeddings: bool | None = None,
     cast_2d_to_bf16: bool = False, promote_dtypes: bool | None = None,
     dp_world_size: int = 1, auto_ac_off: bool = False,
@@ -520,9 +526,9 @@ def plan_memory(
         "cast_2d_to_bf16": bool(cast_2d_to_bf16), "promote_dtypes": promote_dtypes, "promote_embeddings": promote_embeddings,
     }
     eff_budget_gb = _cap_budget_to_physical_vram(model_or_spec, vram_budget_gb)
-    eff_vram_b = None if eff_budget_gb is None else int(eff_budget_gb * _GIB)
+    eff_vram_b = _probe_module_physical_vram_bytes(model_or_spec) if eff_budget_gb is None else int(eff_budget_gb * _GIB)
     u_vram = None if eff_budget_gb is None else max(0, int(eff_budget_gb * _GIB * (1.0 - float(vram_reserve_fraction))))
     dyn_cfg = {"batch_size": batch_size, "seq_len": seq_len, "gradient_checkpointing": gradient_checkpointing, "step_in_backward": step_in_backward, "grad_accum": max(1, int(grad_accum)), "dp_world_size": dp_w, "single_layer_param_bytes": 0}
-    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "total_vram_b": eff_vram_b, "host": _resolve_host_limit(host_ram_budget_gb, check_host_ram), "dyn": dyn_cfg, "ortho_bucket_req": max_ortho_bucket_bytes, "dp_world_size": dp_w, "auto_ac_off": bool(auto_ac_off)})
+    return _assemble_plan(spec, {"emb": eff_emb, "lkw": lkw, "vram": u_vram, "total_vram_b": eff_vram_b, "free_vram_b": free_vram_bytes, "host": _resolve_host_limit(host_ram_budget_gb, check_host_ram), "dyn": dyn_cfg, "ortho_bucket_req": max_ortho_bucket_bytes, "dp_world_size": dp_w, "auto_ac_off": bool(auto_ac_off)})
 
 __all__ = ["MUON_ORTHO_PEAK_MULTIPLIER", "MemoryPlan", "ModelMemorySpec", "TensorMemoryEntry", "plan_memory", "spec_from_hf_config", "spec_from_module"]

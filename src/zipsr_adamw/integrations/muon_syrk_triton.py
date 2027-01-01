@@ -19,12 +19,15 @@ import torch
 
 from ..core.primitives import is_triton_device
 from ..kernels.backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl, triton, triton_launch_kwargs
+from ..kernels.backend_profile import _detect_hip_family
 from ..kernels.dispatch_mt import _ptr_to_i64
 
 VALID_SYRK_MODES: tuple[str, ...] = ("auto", "syrk", "matmul")
 SYRK_CROSSOVER_MIN_S_BY_FAMILY: dict[str, int] = {
     "cuda": 2048,
     "rocm": 2048,
+    "rocm_cdna3": 4096,
+    "rocm_cdna4": 4096,
     "xpu": 512,
     "cpu": 1 << 30,
 }
@@ -75,9 +78,12 @@ def resolve_syrk_mode(mode: str | None = None) -> str:
 def _detect_silicon_family(dev: torch.device) -> str:
     if dev.type == "xpu":
         return "xpu"
-    if dev.type == "cuda":
-        return "rocm" if getattr(torch.version, "hip", None) is not None else "cuda"
-    return "cpu"
+    if dev.type != "cuda":
+        return "cpu"
+    if getattr(torch.version, "hip", None) is None:
+        return "cuda"
+    hip_fam = _detect_hip_family(dev)
+    return f"rocm_{hip_fam}" if hip_fam in ("cdna3", "cdna4") else "rocm"
 
 
 def should_use_triton_syrk(
@@ -104,7 +110,8 @@ def should_use_triton_syrk(
     m_dim, n_dim = int(x.shape[1]), int(x.shape[2])
     s_dim, k_dim = (n_dim, m_dim) if tall else (m_dim, n_dim)
     min_s = SYRK_CROSSOVER_MIN_S_BY_FAMILY.get(fam, SYRK_CROSSOVER_MIN_S_BY_FAMILY["cuda"])
-    return s_dim >= min_s and k_dim >= 64 and (fam != "cuda" or k_dim <= 2 * s_dim)
+    enforce_aspect = fam in ("cuda", "rocm_cdna3", "rocm_cdna4")
+    return s_dim >= min_s and k_dim >= 64 and ((not enforce_aspect) or k_dim <= 2 * s_dim)
 
 
 @_triton_jit
@@ -241,7 +248,7 @@ def syrk_ref_symmetric(
 def _syrk_launch_kwargs(
     dev: torch.device, *, num_warps: int | None, grf_mode: str | None, kernel_fn: Any
 ) -> dict[str, Any]:
-    is_gpu_auto = num_warps is None and _detect_silicon_family(dev) in ("rocm", "cuda")
+    is_gpu_auto = num_warps is None and _detect_silicon_family(dev) in ("rocm", "rocm_cdna3", "rocm_cdna4", "cuda")
     return triton_launch_kwargs(
         dev,
         num_warps=(8 if is_gpu_auto else num_warps),
@@ -344,6 +351,7 @@ def zipsr_syrk_batched_varlen(
         eff_mode != "matmul"
         and TRITON_ZIPSR_AVAILABLE
         and is_triton_device(mats[0].device)
+        and (eff_mode == "syrk" or all(should_use_triton_syrk(m.unsqueeze(0), tall=tall, mode=eff_mode) for m in mats))
         and all(m.dtype == torch.bfloat16 and g.dtype == torch.bfloat16 and m.is_contiguous() and g.is_contiguous() for m, g in zip(mats, outs, strict=True))
     )
     if can_triton:

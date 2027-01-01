@@ -59,7 +59,8 @@ from .muon_asm import AsmNormState, build_asm_meta, validate_asm_meta
 from .muon_ortho import (
     alloc_chunk_prepare_buf, apply_normuon_post_ortho_local,
     build_ortho_spec_buckets, ortho_batch_polar_express, prepare_muon_bucket_entry,
-    probe_groups_free_vram_bytes, validate_muon_ortho_steps, wrap_normuon_v_dtensor,
+    probe_groups_free_vram_bytes, resolve_effective_ortho_batch, validate_muon_ortho_steps,
+    wrap_normuon_v_dtensor,
 )
 from .muon_graph_ops import (
     cast_muon_groups_bf16 as _cast_muon_groups_bf16,
@@ -128,6 +129,7 @@ class MuonWithZipSRAux(Optimizer):
         self._max_ortho_bucket_req = max_ortho_bucket_bytes
         self.max_ortho_bucket_bytes = resolve_max_ortho_bucket_bytes(max_ortho_bucket_bytes, total_vram_bytes=probe_groups_total_vram_bytes(muon_groups), free_vram_bytes=probe_groups_free_vram_bytes(muon_groups))
         self.max_ortho_batch = int(max_ortho_batch)
+        self._step_free_vram_bytes: int | float | None = None
         self.ortho_precond = str(ortho_precond)
         self.lazy_expert_step = False
         self.lazy_muon_mode = "inactive_wd_only"
@@ -338,12 +340,14 @@ class MuonWithZipSRAux(Optimizer):
                     f"checkpoint={filled.get(k)!r} vs optimizer={exp_v!r}"
                 )
         validate_asm_meta(self._asm.cfg, meta)
-    def _ortho_and_normuon(self, entries: list[Any], *, prestacked_x: torch.Tensor | None = None) -> list[Any]:
+    def _ortho_and_normuon(self, entries: list[Any], *, prestacked_x: torch.Tensor | None = None, free_vram_bytes: int | float | None = None) -> list[Any]:
         """Run 3D batched Polar Express (global-shape buckets) or NS-5, then post-ortho NorMuon."""
         if not entries:
             return []
+        eff_free = self._step_free_vram_bytes if free_vram_bytes is None else free_vram_bytes
+        eff_lim = resolve_max_ortho_bucket_bytes(self._max_ortho_bucket_req, free_vram_bytes=eff_free) if eff_free is not None else self.max_ortho_bucket_bytes
         rms_out: dict[int, float] | None = {} if self.muon_adjust_lr_mode == "rms_matched" else None
-        pe_map = ortho_batch_polar_express([(e[2], e[4]) for e in entries], variant=self.polar_express_variant, steps=int(entries[0][0].get("ns_steps", 5)), work_dtype=self.ortho_work_dtype, use_normuon=self.use_normuon, max_bucket_bytes=self.max_ortho_bucket_bytes, max_batch=self.max_ortho_batch, ortho_precond=self.ortho_precond, rms_out=rms_out, prestacked_x=prestacked_x) if self.ortho_method == "polar_express" else None  # fmt: skip
+        pe_map = ortho_batch_polar_express([(e[2], e[4]) for e in entries], variant=self.polar_express_variant, steps=int(entries[0][0].get("ns_steps", 5)), work_dtype=self.ortho_work_dtype, use_normuon=self.use_normuon, max_bucket_bytes=self._max_ortho_bucket_req, max_batch=resolve_effective_ortho_batch(self._max_ortho_bucket_req, self.max_ortho_batch, eff_lim), ortho_precond=self.ortho_precond, rms_out=rms_out, prestacked_x=prestacked_x, free_vram_bytes=eff_free) if self.ortho_method == "polar_express" else None  # fmt: skip
         out = [self._finish_ortho_entry(e, pe_map, rms_out) for e in entries]
         self._asm.update_eff_lr(out)
         return out
@@ -438,7 +442,7 @@ class MuonWithZipSRAux(Optimizer):
         if not prepared:
             return
         pre_x = buf_x if (buf_x is not None and len(prepared) == len(chunk)) else None
-        ortho_out = self._ortho_and_normuon(prepared, prestacked_x=pre_x)
+        ortho_out = self._ortho_and_normuon(prepared, prestacked_x=pre_x, free_vram_bytes=self._step_free_vram_bytes)
         del prepared, pre_x, buf_x
         self._asm.zero_written_slots(ortho_out)
         for item in ortho_out:
@@ -451,9 +455,11 @@ class MuonWithZipSRAux(Optimizer):
             mom, nesterov = float(g.get("momentum", 0.95)), bool(g.get("nesterov", True))
             active_specs.extend((g, idx, p, _unwrap_local(p), lr, wd, mom, nesterov) for idx, p in enumerate(g["params"]) if resolve_param_grad(p, use_main_grad=self.use_main_grad) is not None and (lr != 0.0 or wd != 0.0))  # fmt: skip
         self._asm.begin_step(self._muon_groups, active_specs)
-        free_b = probe_groups_free_vram_bytes(self._muon_groups)
-        for chunk in build_ortho_spec_buckets(active_specs, ortho_method=self.ortho_method, variant=self.polar_express_variant, work_dtype=self.ortho_work_dtype, max_bucket_bytes=self._max_ortho_bucket_req, max_batch=self.max_ortho_batch, free_vram_bytes=free_b):  # fmt: skip
+        self._step_free_vram_bytes = probe_groups_free_vram_bytes(self._muon_groups)
+        self.max_ortho_bucket_bytes = resolve_max_ortho_bucket_bytes(self._max_ortho_bucket_req, total_vram_bytes=probe_groups_total_vram_bytes(self._muon_groups), free_vram_bytes=self._step_free_vram_bytes)  # fmt: skip
+        for chunk in build_ortho_spec_buckets(active_specs, ortho_method=self.ortho_method, variant=self.polar_express_variant, work_dtype=self.ortho_work_dtype, max_bucket_bytes=self._max_ortho_bucket_req, max_batch=resolve_effective_ortho_batch(self._max_ortho_bucket_req, self.max_ortho_batch, self.max_ortho_bucket_bytes), free_vram_bytes=self._step_free_vram_bytes):  # fmt: skip
             self._step_muon_bucket(chunk)
+        self._step_free_vram_bytes = None
         self._asm.sync_all_reduce()
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         loss = None
