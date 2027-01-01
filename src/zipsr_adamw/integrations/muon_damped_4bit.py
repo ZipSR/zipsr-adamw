@@ -21,7 +21,12 @@ from .muon_ortho import (
     wrap_normuon_v_col_dtensor,
     wrap_normuon_v_dtensor,
 )
-from .muon_ortho_tight import resolve_polar_express_coeffs_strict, schatten4_prenorm_and_gram0_with_alpha
+from .muon_ortho_tight import (
+    damped_pe_loop_reuse_gram0,
+    pe_loop_reuse_gram0,
+    resolve_polar_express_coeffs_strict,
+    schatten4_prenorm_and_gram0_with_alpha,
+)
 from .muon_state import _wrap_row_state_dtensor
 from .muon_syrk_triton import syrk_gram
 
@@ -262,28 +267,6 @@ def muon_4bit_momentum_prepare(
     return out_bf16, sigma_mp
 
 
-def _damped_pe_xaug_bf16(
-    x0: torch.Tensor,
-    lam_tilde: torch.Tensor,
-    coeffs: tuple[tuple[float, float, float], ...],
-    w_dt: torch.dtype,
-    *,
-    syrk_mode: str | None = None,
-) -> torch.Tensor:
-    """Zero-extra-O(mn)-buffer augmented Polar Express iterating `(X_k, L_k)` with `L_0 = lam * I`."""
-    b_sz, s_dim = int(x0.shape[0]), int(x0.shape[1])
-    inv_z = torch.rsqrt(1.0 + lam_tilde.square())
-    cur_x = (x0.to(torch.float32) * inv_z).to(dtype=w_dt).contiguous()
-    eye = torch.eye(s_dim, dtype=torch.float32, device=x0.device).unsqueeze(0).expand(b_sz, s_dim, s_dim)
-    cur_l = (eye * (lam_tilde * inv_z)).to(dtype=w_dt).contiguous()
-    for c in coeffs:
-        g_k = (syrk_gram(cur_x, tall=False, mode=syrk_mode).to(torch.float32) + syrk_gram(cur_l, tall=False, mode=syrk_mode).to(torch.float32)).to(dtype=w_dt)  # fmt: skip
-        b_mat = (c[1] * g_k.to(torch.float32) + c[2] * syrk_gram(g_k, tall=False, mode=syrk_mode).to(torch.float32)).to(dtype=w_dt)  # fmt: skip
-        cur_x = torch.baddbmm(cur_x, b_mat, cur_x, beta=c[0], alpha=1.0)
-        cur_l = torch.baddbmm(cur_l, b_mat, cur_l, beta=c[0], alpha=1.0)
-    return cur_x
-
-
 def _damped_pe_gram_fp32(
     x0: torch.Tensor,
     lam_tilde: torch.Tensor,
@@ -332,6 +315,28 @@ def _resolve_damped_lambda_tilde(
     return torch.zeros((b_sz, 1, 1), dtype=torch.float32, device=alpha_tot.device)
 
 
+def _dispatch_damped_pe_solver(
+    work: torch.Tensor,
+    raw_lambda: float | torch.Tensor | None,
+    damping_tilde: float | torch.Tensor | None,
+    cl: float,
+    coeffs: tuple[tuple[float, float, float], ...],
+    w_dt: torch.dtype,
+    sv: str,
+    syrk_mode: str | None,
+) -> torch.Tensor:
+    buf_g = torch.empty((int(work.shape[0]), int(work.shape[1]), int(work.shape[1])), dtype=w_dt, device=work.device)
+    x0, g0, alpha_tot = schatten4_prenorm_and_gram0_with_alpha(
+        work, w_dt, is_pe=True, buf_x=torch.empty(work.shape, dtype=w_dt, device=work.device), buf_g=buf_g, syrk_mode=syrk_mode,
+    )
+    if sv == "xaug_bf16" and raw_lambda is None and damping_tilde is None:
+        return pe_loop_reuse_gram0(x0, g0, coeffs, w_dt, buf_g=buf_g, syrk_mode=syrk_mode)
+    lam = _resolve_damped_lambda_tilde(alpha_tot, raw_lambda, damping_tilde, cl)
+    if sv == "xaug_bf16":
+        return damped_pe_loop_reuse_gram0(x0, g0, lam, coeffs, w_dt, buf_g=buf_g, syrk_mode=syrk_mode)
+    return _damped_pe_gram_fp32(x0, lam, coeffs, w_dt, syrk_mode=syrk_mode)
+
+
 def damped_polar_express_3d(
     mats: torch.Tensor,
     *,
@@ -350,13 +355,8 @@ def damped_polar_express_3d(
     _, cl, sv = validate_damped_4bit_config(c_lambda=c_lambda, damped_solver=solver)
     w_dt = validate_ortho_dtype(work_dtype)
     coeffs = resolve_polar_express_coeffs_strict(variant, int(steps), POLAR_EXPRESS_COEFFS)
-    x0, _g0, alpha_tot = schatten4_prenorm_and_gram0_with_alpha(
-        mats.transpose(1, 2) if int(mats.shape[1]) > int(mats.shape[2]) else mats,
-        w_dt, is_pe=True, syrk_mode=syrk_mode,
-    )
-    y = (_damped_pe_xaug_bf16 if sv == "xaug_bf16" else _damped_pe_gram_fp32)(
-        x0, _resolve_damped_lambda_tilde(alpha_tot, raw_lambda, damping_tilde, cl), coeffs, w_dt, syrk_mode=syrk_mode
-    )
+    work = mats.transpose(1, 2) if int(mats.shape[1]) > int(mats.shape[2]) else mats
+    y = _dispatch_damped_pe_solver(work, raw_lambda, damping_tilde, cl, coeffs, w_dt, sv, syrk_mode)
     return (y.transpose(1, 2) if int(mats.shape[1]) > int(mats.shape[2]) else y).to(dtype=mats.dtype).contiguous()
 
 
