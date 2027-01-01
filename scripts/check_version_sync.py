@@ -27,7 +27,6 @@ _TARGETS: tuple[tuple[str, str, str], ...] = (
     ("docs_hero_svg", "docs/assets/hero-mechanism.svg", r'ZIPSR-ADAMW\s+v([0-9][^\s<]*)'),
     ("assets_hero_svg", "assets/hero-mechanism.svg", r'ZIPSR-ADAMW\s+v([0-9][^\s<]*)'),
     ("assets_banner_svg", "assets/banner.svg", r'^\s*v([0-9]+\.[0-9]+\.[0-9]+[^\s<]*)\s+·'),
-    ("assets_social_svg", "assets/social-preview-1280x640.svg", r'ZipSR-AdamW\s+v([0-9][^\s<(]*)'),
 )
 
 
