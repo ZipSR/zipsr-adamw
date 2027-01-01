@@ -161,24 +161,37 @@ def test_f32_ordered_int64_cross_zero_and_sterbenz_guarded_ulp() -> None:
 
     # 2. Sterbenz near-zero cancellation: non-FMA wave32 vs eager differs by tiny max_p_err and
     # small magnitude-guarded ULP (|p| >= 0.01), while unguarded near-zero ULP inflates sharply.
-    gen = torch.Generator(device="cpu").manual_seed(77)
-    w = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.05
-    g = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.02
     lr, beta1, beta2, eps, wd = 1e-3, 0.0, 0.999, 1e-8, 0.01
+    inv_sbc2_f = torch.tensor(1.0 / ((1.0 - beta2) ** 0.5), dtype=torch.float32)
+    eps_f = torch.tensor(eps, dtype=torch.float32)
+    one_f = torch.tensor(1.0, dtype=torch.float32)
 
-    # Engineer a Sterbenz cancellation coordinate on an active v_row-diff row (cross-torch SIMD safe).
-    st_probe = init_emb_rowv_state(w.clone(), capturable=False)
-    w_probe = w.clone()
-    step_emb_rowv_int8_m_eager(
-        w_probe, g, st_probe, lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd, capturable=False
-    )
-    out_probe = mod._c4_emb_rowv_fma_oracle(
-        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=False
-    )
-    v_probe_ulp = (mod._f32_ordered_int64(out_probe["v_row"]) - mod._f32_ordered_int64(st_probe["v_row"])).abs()
-    row_idx = int(v_probe_ulp.argmax().item())
-    assert int(v_probe_ulp[row_idx].item()) >= 1
-    col_idx = int(g[row_idx].abs().argmax().item())
+    # Select a seed and row whose v_row diff survives BOTH sqrt() and 1/den FP32 rounding.
+    chosen: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None = None
+    for probe_seed in range(77, 93):
+        gen = torch.Generator(device="cpu").manual_seed(probe_seed)
+        w_try = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.05
+        g_try = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.02
+        st_probe = init_emb_rowv_state(w_try.clone(), capturable=False)
+        w_probe = w_try.clone()
+        step_emb_rowv_int8_m_eager(
+            w_probe, g_try, st_probe, lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd, capturable=False
+        )
+        out_probe = mod._c4_emb_rowv_fma_oracle(
+            w_try, g_try, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=False
+        )
+        v_probe_ulp = (mod._f32_ordered_int64(out_probe["v_row"]) - mod._f32_ordered_int64(st_probe["v_row"])).abs()
+        v_max = int(v_probe_ulp.max().item())
+        inv_den_w32 = one_f / (torch.sqrt(torch.clamp(out_probe["v_row"], min=0.0)) * inv_sbc2_f + eps_f)
+        inv_den_eg = one_f / (torch.sqrt(torch.clamp(st_probe["v_row"], min=0.0)) * inv_sbc2_f + eps_f)
+        inv_den_diff = (inv_den_w32 - inv_den_eg).abs()
+        r_cand = int(inv_den_diff.argmax().item())
+        if 1 <= v_max <= 6 and float(inv_den_diff[r_cand].item()) > 0.0:
+            c_cand = int(g_try[r_cand].abs().argmax().item())
+            chosen = (w_try, g_try, w_probe, r_cand, c_cand)
+            break
+    assert chosen is not None, "Expected at least one seed in [77, 92] with post-sqrt inv_den diff > 0"
+    w, g, w_probe, row_idx, col_idx = chosen
     upd_rc = float((w[row_idx, col_idx] * (1.0 - lr * wd) - w_probe[row_idx, col_idx]).item())
     w[row_idx, col_idx] = (upd_rc + 3.5e-6) / (1.0 - lr * wd)
 
