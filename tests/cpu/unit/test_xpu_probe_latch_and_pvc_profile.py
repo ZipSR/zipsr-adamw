@@ -55,8 +55,9 @@ class _FakeTargetDriver:
         raise self._exc
 
 
-class _FakeDriverMod:
+class _FakeDriverMod(types.ModuleType):
     def __init__(self, active: _FakeTargetDriver) -> None:
+        super().__init__("triton.runtime.driver")
         self.active = active
 
 
@@ -75,17 +76,23 @@ def _load_formal_module() -> Any:
 
 
 def test_xpu_probe_latch_one_shot_no_paths_and_strict_failfast() -> None:
-    import triton.runtime as triton_rt
-
     fake_drv = _FakeTargetDriver(RuntimeError("dlopen failed at /secret/host/path/libze.so"))
     fake_mod = _FakeDriverMod(fake_drv)
+    prev_triton = sys.modules.get("triton")
+    prev_rt = sys.modules.get("triton.runtime")
     prev_mod = sys.modules.get("triton.runtime.driver")
+    triton_pkg: Any = prev_triton if prev_triton is not None else types.ModuleType("triton")
+    triton_rt: Any = prev_rt if prev_rt is not None else types.ModuleType("triton.runtime")
+    prev_pkg_rt = getattr(triton_pkg, "runtime", None)
     prev_attr = getattr(triton_rt, "driver", None)
     prev_warned = backend._WARNED_XPU_EAGER_FALLBACK
     primitives.reset_xpu_triton_probe_cache()
     backend._WARNED_XPU_EAGER_FALLBACK = False
-    sys.modules["triton.runtime.driver"] = fake_mod  # type: ignore[assignment]
-    triton_rt.driver = fake_mod  # type: ignore[assignment]
+    sys.modules["triton"] = triton_pkg
+    sys.modules["triton.runtime"] = triton_rt
+    sys.modules["triton.runtime.driver"] = fake_mod
+    triton_pkg.runtime = triton_rt
+    triton_rt.driver = fake_mod
     try:
         assert primitives._triton_xpu_probe_ok() is False
         assert primitives._triton_xpu_probe_ok() is False
@@ -118,13 +125,24 @@ def test_xpu_probe_latch_one_shot_no_paths_and_strict_failfast() -> None:
         primitives.reset_xpu_triton_probe_cache()
         backend._WARNED_XPU_EAGER_FALLBACK = prev_warned
         if prev_attr is None:
-            delattr(triton_rt, "driver")
+            if hasattr(triton_rt, "driver"):
+                delattr(triton_rt, "driver")
         else:
             triton_rt.driver = prev_attr
-        if prev_mod is None:
-            sys.modules.pop("triton.runtime.driver", None)
+        if prev_pkg_rt is None:
+            if hasattr(triton_pkg, "runtime"):
+                delattr(triton_pkg, "runtime")
         else:
-            sys.modules["triton.runtime.driver"] = prev_mod
+            triton_pkg.runtime = prev_pkg_rt
+        for key, prev in (
+            ("triton.runtime.driver", prev_mod),
+            ("triton.runtime", prev_rt),
+            ("triton", prev_triton),
+        ):
+            if prev is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = prev
 
 
 def test_doctor_structured_xpu_codes_and_native_codegen_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
