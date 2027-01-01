@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from ..split_mxfp8 import (
+    MXFP8_S4_SCALE_DEFAULT,
     SplitMXFP8Tensor,
     _validate_no_e4m3_nan,
     _validate_no_e8m0_nan,
@@ -100,11 +101,11 @@ def _step_one_smx_shard(
     base_seed: int,
     step_int: int,
     philox_rounds: int,
-    s4_scale: float = 16.0,
+    s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
 ) -> SplitMXFP8Shard:
     smx = SplitMXFP8Tensor(
         sh.e4m3_u8.view(torch.float8_e4m3fn), sh.ue8m0_u8,
-        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape, s4_scale=float(s4_scale),
+        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape, s4_scale=float(sh.s4_scale),
     )
     w_f32 = dequantize_split_mxfp8(smx, dtype=torch.float32)
     w_next = update_fn(w_f32, g_raw.reshape(sh.orig_shard_shape).to(dtype=torch.float32))
@@ -115,7 +116,7 @@ def _step_one_smx_shard(
     )
     return SplitMXFP8Shard(
         q.e4m3_data.view(torch.uint8).contiguous(), q.shared_ue8m0.contiguous(),
-        q.s4_residual.contiguous(), sh.orig_shard_shape, sh.full_shape, sh.world_size, sh.rank,
+        q.s4_residual.contiguous(), sh.orig_shard_shape, sh.full_shape, sh.world_size, sh.rank, q.s4_scale,
     )
 
 
@@ -125,7 +126,7 @@ _TensorMeta = tuple[tuple[int, ...], torch.dtype, torch.device]
 def _dequant_param_shard(sh: SplitMXFP8Shard, meta: _TensorMeta) -> torch.Tensor:
     smx = SplitMXFP8Tensor(
         sh.e4m3_u8.view(torch.float8_e4m3fn), sh.ue8m0_u8,
-        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape,
+        sh.s4_packed_u8, sh.orig_shard_shape, sh.orig_shard_shape, s4_scale=float(sh.s4_scale),
     )
     return dequantize_split_mxfp8(smx, dtype=meta[1]).to(device=meta[2]).reshape(meta[0])
 
@@ -291,7 +292,7 @@ class PhaseBReclaimController:
         base_seed: int = 0,
         step_counter: int | None = None,
         philox_rounds: int = 7,
-        s4_scale: float = 16.0,
+        s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
     ) -> int:
         """Step reclaimed pure `smx_2d` subgroup directly from `captured_grads` (`NOTE-MODA-WAVE2-01`)."""
         sg = int(sub_group_id)

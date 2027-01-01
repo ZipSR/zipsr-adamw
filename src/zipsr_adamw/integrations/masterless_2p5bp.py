@@ -22,6 +22,7 @@ from .deepspeed_zero3.split_mxfp8_reclaim import (
     SplitMXFP8ParamGroup,
     build_split_mxfp8_param_groups,
 )
+from .split_mxfp8 import MXFP8_S4_SCALE_DEFAULT
 
 BPP_WEIGHT_SPLIT_MXFP8: float = 1.0 + 1.0 / 1024.0 + 0.5
 BPP_OPT_MUON_INT8: float = 1.0 + 1.0 / 128.0
@@ -107,7 +108,7 @@ def _assemble_masterless(
     sensitivity_policy: str = "legacy",
     bf16_floor_names: Collection[str] | None = None,
     bf16_floor_meta: Mapping[str, Any] | None = None,
-    s4_scale: float = 16.0,
+    s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
 ) -> Masterless2p5BPBundle:
     if backend == "fsdp2":
         raise NotImplementedError("Use pack_fsdp2_split_mxfp8_model(...) directly for FSDP2 Split-MXFP8 wrapping.")

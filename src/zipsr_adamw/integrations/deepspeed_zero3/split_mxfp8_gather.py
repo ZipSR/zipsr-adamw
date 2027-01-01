@@ -16,7 +16,7 @@ from ...sync.safetensors_stream import (
     stream_tensor_to_file, tensor_nbytes,
 )
 from ..split_mxfp8 import (
-    MXFP8_E8M0_NAN, MXFP8_TILE_DIM, SplitMXFP8Tensor,
+    MXFP8_E8M0_NAN, MXFP8_S4_SCALE_DEFAULT, MXFP8_S4_SCALE_LEGACY, MXFP8_TILE_DIM, SplitMXFP8Tensor,
     _validate_no_e4m3_nan, _validate_no_e8m0_nan, dequantize_split_mxfp8, quantize_split_mxfp8,
 )
 from .version_guards import probe_split_mxfp8_phase_a_hooks
@@ -230,6 +230,7 @@ class SplitMXFP8Shard:
     full_shape: tuple[int, int]
     world_size: int
     rank: int
+    s4_scale: float = MXFP8_S4_SCALE_DEFAULT
     def wire_bytes(self) -> int:
         return int(self.e4m3_u8.numel() + self.ue8m0_u8.numel())
     def persistent_bytes(self) -> int:
@@ -383,7 +384,7 @@ def _pack_smx_group(
     return SplitMXFP8AllGatherHandle(smx_params, flat_u8, layouts, parts[0].world_size, handle, status_enum)
 
 def _quantize_local_shard(
-    p: Any, full_shape: tuple[int, int], world: int, rank: int, *, s4_scale: float = 16.0,
+    p: Any, full_shape: tuple[int, int], world: int, rank: int, *, s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
 ) -> SplitMXFP8Shard:
     r_loc = full_shape[0] // world
     q = quantize_split_mxfp8(
@@ -393,14 +394,14 @@ def _quantize_local_shard(
     )
     return SplitMXFP8Shard(
         q.e4m3_data.view(torch.uint8).contiguous(), q.shared_ue8m0.contiguous(),
-        q.s4_residual.contiguous(), (r_loc, full_shape[1]), full_shape, world, rank,
+        q.s4_residual.contiguous(), (r_loc, full_shape[1]), full_shape, world, rank, q.s4_scale,
     )
 
 def _register_pairs(
     reg: SplitMXFP8AllGatherRegistry, pairs: Sequence[tuple[str, Any]],
     ws: int, rk: int, num_layers: int | None,
     *, sensitivity_policy: str = "legacy", bf16_floor_names: Collection[str] | None = None,
-    s4_scale: float = 16.0,
+    s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
 ) -> None:
     for name, p in pairs:
         pid = int(p.ds_id)
@@ -453,7 +454,7 @@ class SplitMXFP8AllGatherRegistry:
         deepspeed_version: str | None = None, ds_config: Mapping[str, Any] | None = None,
         num_layers: int | None = None, sensitivity_policy: str = "legacy",
         bf16_floor_names: Collection[str] | None = None,
-        bf16_floor_meta: Mapping[str, Any] | None = None, s4_scale: float = 16.0,
+        bf16_floor_meta: Mapping[str, Any] | None = None, s4_scale: float = MXFP8_S4_SCALE_DEFAULT,
     ) -> int:
         pairs = list(named_params) if named_params is not None else list(model.named_parameters())
         st_enum = _FallbackStatus if status_enum is None else status_enum
@@ -487,7 +488,7 @@ def export_split_mxfp8_ckpt(registry: SplitMXFP8AllGatherRegistry) -> dict[str, 
         registry.param_names[pid]: {
             "e4m3_u8": s.e4m3_u8.clone(), "ue8m0_u8": s.ue8m0_u8.clone(),
             "s4_packed_u8": s.s4_packed_u8.clone(), "orig_shard_shape": s.orig_shard_shape,
-            "full_shape": s.full_shape,
+            "full_shape": s.full_shape, "s4_scale": float(s.s4_scale),
         }
         for pid, s in registry.shards.items()
     }
@@ -509,6 +510,7 @@ def _slice_one_param_ckpt(
             "ue8m0_u8": ue[(nr * r_new) // 32 : ((nr + 1) * r_new) // 32].clone(),
             "s4_packed_u8": s4[nr * r_new : (nr + 1) * r_new].reshape(-1).clone(),
             "orig_shard_shape": (r_new, c), "full_shape": (r, c),
+            "s4_scale": float(rank_ckpts[0]["shards"][name].get("s4_scale", MXFP8_S4_SCALE_LEGACY)),
         }
         for nr in range(new_w)
     ]
@@ -526,18 +528,28 @@ def reshard_split_mxfp8_ckpt(
             out[nr][name] = row
     return out
 
-def _build_export_tensors(shards_by_name: Mapping[str, SplitMXFP8Shard], mode: str) -> dict[str, torch.Tensor]:
+def _shard_from_entry(entry: SplitMXFP8Shard | Mapping[str, Any]) -> SplitMXFP8Shard:
+    if isinstance(entry, SplitMXFP8Shard):
+        return entry
+    return SplitMXFP8Shard(
+        entry["e4m3_u8"], entry["ue8m0_u8"], entry["s4_packed_u8"],
+        tuple(entry["orig_shard_shape"]), tuple(entry["full_shape"]), 1, 0,
+        float(entry.get("s4_scale", MXFP8_S4_SCALE_LEGACY)),
+    )
+
+def _build_export_tensors(shards_by_name: Mapping[str, SplitMXFP8Shard | Mapping[str, Any]], mode: str) -> dict[str, torch.Tensor]:
     tensors: dict[str, torch.Tensor] = {}
-    for name, s in sorted(shards_by_name.items()):
+    for name, raw in sorted(shards_by_name.items()):
+        s = _shard_from_entry(raw)
         if mode == "e4m3_ue8m0":
             tensors[f"{name}.e4m3"], tensors[f"{name}.ue8m0"] = s.e4m3_u8, s.ue8m0_u8
         else:
-            smx = SplitMXFP8Tensor(s.e4m3_u8.view(torch.float8_e4m3fn), s.ue8m0_u8, s.s4_packed_u8, s.orig_shard_shape, s.orig_shard_shape)
+            smx = SplitMXFP8Tensor(s.e4m3_u8.view(torch.float8_e4m3fn), s.ue8m0_u8, s.s4_packed_u8, s.orig_shard_shape, s.orig_shard_shape, s4_scale=s.s4_scale)
             tensors[name] = dequantize_split_mxfp8(smx, dtype=torch.bfloat16)
     return tensors
 
 def export_split_mxfp8_safetensors(
-    shards_by_name: Mapping[str, SplitMXFP8Shard], out_path: Path,
+    shards_by_name: Mapping[str, SplitMXFP8Shard | Mapping[str, Any]], out_path: Path,
     *, mode: str = "e4m3_ue8m0", base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Zero-numpy `8 MiB` streaming dual-mode exporter guarded by CVE-2026-65920 checks."""

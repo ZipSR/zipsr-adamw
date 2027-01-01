@@ -21,9 +21,10 @@ MXFP8_E4M3_SAFE_MAX: float = 448.0
 MXFP8_E8M0_NAN: int = 0xFF
 MXFP8_E8M0_MAX_FINITE: int = 0xFE
 MXFP8_VEC32_META_OVERHEAD_PCT: float = 3.125
-MXFP8_S4_SCALE_DEFAULT: float = 16.0
 MXFP8_S4_SCALE_UNBIASED: float = 14.0
-SUPPORTED_S4_SCALES: tuple[float, ...] = (MXFP8_S4_SCALE_UNBIASED, MXFP8_S4_SCALE_DEFAULT)
+MXFP8_S4_SCALE_LEGACY: float = 16.0
+MXFP8_S4_SCALE_DEFAULT: float = MXFP8_S4_SCALE_UNBIASED
+SUPPORTED_S4_SCALES: tuple[float, ...] = (MXFP8_S4_SCALE_DEFAULT, MXFP8_S4_SCALE_LEGACY)
 SUPPORTED_RHT_BLOCK_SIZES: tuple[int, ...] = (0, 32, 64)
 
 
@@ -342,6 +343,30 @@ def derive_vec32_swizzled_scales(
     return swz, meta
 
 
+def apply_split_mxfp8_writeback(
+    weight_smx: SplitMXFP8Tensor,
+    delta_w: torch.Tensor,
+    *,
+    sigma: float | torch.Tensor | None = None,
+    softlim_mode: str = "knee_c1",
+    k: float = 3.5,
+    base_seed: int = 0,
+    step_counter: int = 0,
+    global_elem_offset: int = 0,
+) -> SplitMXFP8Tensor:
+    """Apply optional writeback soft limiter (`+0 B/p`) and re-quantize Split-MXFP8."""
+    from .split_mxfp8_s2 import apply_writeback_soft_limiter
+
+    eff_delta = apply_writeback_soft_limiter(delta_w, sigma=sigma, mode=softlim_mode, k=k)
+    return quantize_split_mxfp8(
+        dequantize_split_mxfp8(weight_smx, dtype=torch.float32) + eff_delta.to(dtype=torch.float32),
+        base_seed=base_seed,
+        step_counter=step_counter,
+        global_elem_offset=global_elem_offset,
+        s4_scale=weight_smx.s4_scale,
+    )
+
+
 __all__ = [
     "MXFP8HardwareRoute",
     "MXFP8_E4M3_LEGACY_SAFE_MAX",
@@ -349,6 +374,7 @@ __all__ = [
     "MXFP8_E8M0_MAX_FINITE",
     "MXFP8_E8M0_NAN",
     "MXFP8_S4_SCALE_DEFAULT",
+    "MXFP8_S4_SCALE_LEGACY",
     "MXFP8_S4_SCALE_UNBIASED",
     "MXFP8_SWIZZLE_COL_ALIGN",
     "MXFP8_SWIZZLE_ROW_ALIGN",
@@ -358,6 +384,7 @@ __all__ = [
     "SUPPORTED_S4_SCALES",
     "SplitMXFP8Tensor",
     "apply_contraction_rht",
+    "apply_split_mxfp8_writeback",
     "dequantize_split_mxfp8",
     "derive_vec32_swizzled_scales",
     "inverse_contraction_rht",

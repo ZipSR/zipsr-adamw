@@ -21,6 +21,7 @@ from zipsr_adamw.integrations.split_mxfp8 import (
     MXFP8_E8M0_MAX_FINITE,
     MXFP8_E8M0_NAN,
     MXFP8_S4_SCALE_DEFAULT,
+    MXFP8_S4_SCALE_LEGACY,
     MXFP8_S4_SCALE_UNBIASED,
     _compute_tile_ue8m0,
     apply_contraction_rht,
@@ -69,12 +70,17 @@ def test_mxfp8_448_sweep_ue8m0_clamp_small_weight_rmse_and_s4_ab() -> None:
     rmse_448 = float((e448 - ref_small).square().mean().sqrt().item())
     assert rmse_448 < rmse_440
 
-    # Optional s4 scale A/B switch (14.0 vs 16.0); invalid scale fails closed.
+    # Unbiased default s4 scale (14.0) with legacy 16.0 compatibility; invalid scale fails closed.
     w_ab = torch.randn(64, 64, dtype=torch.float32) * 0.1
-    q16 = quantize_split_mxfp8(w_ab, s4_scale=MXFP8_S4_SCALE_DEFAULT, base_seed=SEED_BASE)
+    q_default = quantize_split_mxfp8(w_ab, base_seed=SEED_BASE)
     q14 = quantize_split_mxfp8(w_ab, s4_scale=MXFP8_S4_SCALE_UNBIASED, base_seed=SEED_BASE)
-    assert q16.s4_scale == 16.0 and q14.s4_scale == 14.0
+    q16 = quantize_split_mxfp8(w_ab, s4_scale=MXFP8_S4_SCALE_LEGACY, base_seed=SEED_BASE)
+    assert MXFP8_S4_SCALE_DEFAULT == 14.0
+    assert MXFP8_S4_SCALE_UNBIASED == 14.0
+    assert MXFP8_S4_SCALE_LEGACY == 16.0
+    assert q_default.s4_scale == 14.0 and q14.s4_scale == 14.0 and q16.s4_scale == 16.0
     assert torch.isfinite(dequantize_split_mxfp8(q14)).all()
+    assert torch.isfinite(dequantize_split_mxfp8(q16)).all()
     with pytest.raises(ValueError, match="s4_scale"):
         quantize_split_mxfp8(w_ab, s4_scale=12.0)
 
