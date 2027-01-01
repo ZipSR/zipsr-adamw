@@ -12,12 +12,15 @@ from ..quant import philox4x32
 from .split_mxfp8 import (
     MXFP8_E4M3_SAFE_MAX,
     MXFP8_TILE_DIM,
+    SUPPORTED_FORWARD_MATERIALIZE_MODES,
     _compute_tile_ue8m0,
+    _dequantize_e4m3_2d,
     _sub_e4m3_ulp_step,
     _tile_pad_2d,
     _tiled_linear_offsets,
     _validate_no_e4m3_nan,
     _validate_no_e8m0_nan,
+    _write_materialized_out,
 )
 
 SOFTLIM_DEFAULT_K: float = 3.5
@@ -286,6 +289,28 @@ def dequantize_split_mxfp8_s2_wrap4(
     return w_tiled.permute(0, 2, 1, 3).reshape(pr, pc)[: tensor.orig_shape[0], : tensor.orig_shape[1]].to(dtype=dtype)
 
 
+def materialize_split_mxfp8_s2_forward_weight(
+    tensor: SplitMXFP8S2Tensor,
+    *,
+    mode: str = "w_rec",
+    dtype: torch.dtype = torch.bfloat16,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Materialize zero-extra-byte 10-bit `w_rec` or 8-bit `e4m3` forward weight from `SplitMXFP8S2Tensor`."""
+    if mode not in SUPPORTED_FORWARD_MATERIALIZE_MODES:
+        raise ValueError(
+            f"Unsupported forward materialization mode={mode!r}; expected one of {SUPPORTED_FORWARD_MATERIALIZE_MODES}."
+        )
+    if mode == "w_rec":
+        mat = dequantize_split_mxfp8_s2_wrap4(tensor, dtype=dtype)
+    else:
+        validate_s2_residual_spec(tensor.residual_mode, 2)
+        mat = _dequantize_e4m3_2d(
+            tensor.e4m3_data, tensor.shared_ue8m0, tensor.orig_shape, tensor.padded_shape, tensor.tile_dim
+        )
+    return _write_materialized_out(mat, orig_shape=tensor.orig_shape, dtype=dtype, out=out)
+
+
 def apply_split_mxfp8_s2_writeback(
     weight_s2: SplitMXFP8S2Tensor,
     delta_w: torch.Tensor,
@@ -296,16 +321,22 @@ def apply_split_mxfp8_s2_writeback(
     base_seed: int = 0,
     step_counter: int = 0,
     global_elem_offset: int = 0,
+    w_fwd_out: torch.Tensor | None = None,
+    use_wrec_wfwd: bool = False,
 ) -> SplitMXFP8S2Tensor:
-    """Apply writeback soft limiter (`+0 B/p`) and re-quantize to `s2_wrap4` (`1.2509765625 B/p`)."""
+    """Apply writeback soft limiter (`+0 B/p`), re-quantize `s2_wrap4`, and optionally refresh `w_fwd_out`."""
     eff_delta = apply_writeback_soft_limiter(delta_w, sigma=sigma, mode=softlim_mode, k=k)
-    return quantize_split_mxfp8_s2_wrap4(
+    updated = quantize_split_mxfp8_s2_wrap4(
         dequantize_split_mxfp8_s2_wrap4(weight_s2, dtype=torch.float32) + eff_delta.to(dtype=torch.float32),
         base_seed=base_seed,
         step_counter=step_counter,
         global_elem_offset=global_elem_offset,
         residual_mode=weight_s2.residual_mode,
     )
+    if w_fwd_out is not None:
+        fwd_mode = "w_rec" if use_wrec_wfwd else "e4m3"
+        materialize_split_mxfp8_s2_forward_weight(updated, mode=fwd_mode, dtype=w_fwd_out.dtype, out=w_fwd_out)
+    return updated
 
 
 __all__ = [
@@ -325,6 +356,7 @@ __all__ = [
     "apply_split_mxfp8_s2_writeback",
     "apply_writeback_soft_limiter",
     "dequantize_split_mxfp8_s2_wrap4",
+    "materialize_split_mxfp8_s2_forward_weight",
     "pack_s2_u32",
     "pack_s2_u8",
     "quantize_split_mxfp8_s2_wrap4",

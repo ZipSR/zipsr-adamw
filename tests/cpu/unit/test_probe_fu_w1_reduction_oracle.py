@@ -69,38 +69,135 @@ def test_c4_oracle_wave32_exact_match_and_wave64_reduction_tree() -> None:
 
     lr, beta1, beta2, eps, wd = 1e-3, 0.0, 0.999, 1e-8, 0.01
     out_def = mod._c4_emb_rowv_fma_oracle(w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd)
-    out_32 = mod._c4_emb_rowv_fma_oracle(w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32)
-    out_64 = mod._c4_emb_rowv_fma_oracle(w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=64)
+    out_32 = mod._c4_emb_rowv_fma_oracle(
+        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=False
+    )
+    out_64 = mod._c4_emb_rowv_fma_oracle(
+        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=64, use_fma=False
+    )
+    out_32_fma = mod._c4_emb_rowv_fma_oracle(
+        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=True
+    )
+    out_64_fma = mod._c4_emb_rowv_fma_oracle(
+        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=64, use_fma=True
+    )
 
+    # Default matches explicit use_fma=False, reduction_width=32 bit-for-bit.
     for key in out_def:
-        assert torch.equal(_u32_bits(out_def[key]) if out_def[key].dtype == torch.float32 else out_def[key],
-                           _u32_bits(out_32[key]) if out_32[key].dtype == torch.float32 else out_32[key])
+        assert torch.equal(
+            _u32_bits(out_def[key]) if out_def[key].dtype == torch.float32 else out_def[key],
+            _u32_bits(out_32[key]) if out_32[key].dtype == torch.float32 else out_32[key],
+        )
 
-    # Manual independent reference for wave32 vs wave64 on row 1:
-    g_row1 = g[1].to(torch.float32)
-    acc = torch.zeros((128,), dtype=torch.float32)
-    for b in range(2):
-        gv = g_row1[b * 128 : (b + 1) * 128]
-        acc = mod._fma_rn_f32(gv, gv, acc)
-    ws32 = []
-    for wi in range(4):
-        s = acc[wi * 32 : (wi + 1) * 32].clone()
-        for off in (16, 8, 4, 2, 1):
-            s = s + s[torch.arange(32) ^ off]
-        ws32.append(s[0])
-    v32_ref = mod._f32_s(1.0 - beta2) * (((ws32[0] + ws32[2]) + (ws32[1] + ws32[3])) * mod._f32_s(1.0 / 256.0))
-    ws64 = []
-    for wi in range(2):
-        s = acc[wi * 64 : (wi + 1) * 64].clone()
-        for off in (32, 16, 8, 4, 2, 1):
-            s = s + s[torch.arange(64) ^ off]
-        ws64.append(s[0])
-    v64_ref = mod._f32_s(1.0 - beta2) * ((ws64[0] + ws64[1]) * mod._f32_s(1.0 / 256.0))
+    # Both non-FMA and FMA branches must strictly differentiate on general FP32 inputs.
+    assert not torch.equal(_u32_bits(out_32["p"]), _u32_bits(out_32_fma["p"]))
+    assert not torch.equal(_u32_bits(out_64["p"]), _u32_bits(out_64_fma["p"]))
 
-    assert torch.equal(_u32_bits(out_32["v_row"][1:2]), _u32_bits(v32_ref.reshape(1)))
-    assert torch.equal(_u32_bits(out_64["v_row"][1:2]), _u32_bits(v64_ref.reshape(1)))
-    assert not torch.equal(_u32_bits(out_32["v_row"][1:2]), _u32_bits(out_64["v_row"][1:2]))
-    assert float(out_32["v_row"][1].item()) > float(out_64["v_row"][1].item())
+    # Manual independent reference for wave32 vs wave64 on row 1 under both non-FMA and FMA modes:
+    for use_fma, o32, o64 in ((False, out_32, out_64), (True, out_32_fma, out_64_fma)):
+        g_row1 = g[1].to(torch.float32)
+        acc = torch.zeros((128,), dtype=torch.float32)
+        for b in range(2):
+            gv = g_row1[b * 128 : (b + 1) * 128]
+            acc = mod._fma_rn_f32(gv, gv, acc) if use_fma else (acc + gv * gv)
+        ws32 = []
+        for wi in range(4):
+            s = acc[wi * 32 : (wi + 1) * 32].clone()
+            for off in (16, 8, 4, 2, 1):
+                s = s + s[torch.arange(32) ^ off]
+            ws32.append(s[0])
+        v32_ref = mod._f32_s(1.0 - beta2) * (((ws32[0] + ws32[2]) + (ws32[1] + ws32[3])) * mod._f32_s(1.0 / 256.0))
+        ws64 = []
+        for wi in range(2):
+            s = acc[wi * 64 : (wi + 1) * 64].clone()
+            for off in (32, 16, 8, 4, 2, 1):
+                s = s + s[torch.arange(64) ^ off]
+            ws64.append(s[0])
+        v64_ref = mod._f32_s(1.0 - beta2) * ((ws64[0] + ws64[1]) * mod._f32_s(1.0 / 256.0))
+
+        assert torch.equal(_u32_bits(o32["v_row"][1:2]), _u32_bits(v32_ref.reshape(1)))
+        assert torch.equal(_u32_bits(o64["v_row"][1:2]), _u32_bits(v64_ref.reshape(1)))
+        assert not torch.equal(_u32_bits(o32["v_row"][1:2]), _u32_bits(o64["v_row"][1:2]))
+        assert float(o32["v_row"][1].item()) > float(o64["v_row"][1].item())
+
+    # Verify non-FMA branch exact single-step p formula matches non-fused arithmetic at lr=0 and lr>0.
+    out_lr0 = mod._c4_emb_rowv_fma_oracle(w, g, lr=0.0, beta1=beta1, beta2=beta2, eps=eps, wd=wd, use_fma=False)
+    assert torch.equal(_u32_bits(out_lr0["p"]), _u32_bits(w))
 
     with pytest.raises(ValueError, match="Unsupported reduction_width"):
         mod._c4_emb_rowv_fma_oracle(w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=16)
+
+
+def test_f32_ordered_int64_cross_zero_and_sterbenz_guarded_ulp() -> None:
+    """Monotone _f32_ordered_int64 avoids ~2.15e9 cross-zero spike; Sterbenz amplifies near-zero ULP."""
+    from zipsr_adamw.kernels.emb_rowv import init_emb_rowv_state, step_emb_rowv_int8_m_eager
+
+    mod = _load_probe_module()
+
+    # 1. Cross-zero monotonicity: -0.0 and +0.0 both map to 0; +/-min_subnormal are 2 ULP apart.
+    pos_zero = torch.tensor([0.0], dtype=torch.float32)
+    neg_zero = torch.tensor([-0.0], dtype=torch.float32)
+    assert int(mod._f32_ordered_int64(pos_zero).item()) == 0
+    assert int(mod._f32_ordered_int64(neg_zero).item()) == 0
+
+    pos_sub = torch.tensor([0x00000001], dtype=torch.int32).view(torch.float32)
+    neg_sub = torch.tensor([-0x7FFFFFFF], dtype=torch.int32).view(torch.float32)  # 0x80000001
+    mono_sub_ulp = int((mod._f32_ordered_int64(pos_sub) - mod._f32_ordered_int64(neg_sub)).abs().item())
+    naive_sub_ulp = int((pos_sub.view(torch.int32).to(torch.int64) - neg_sub.view(torch.int32).to(torch.int64)).abs().item())
+    assert mono_sub_ulp == 2
+    assert naive_sub_ulp > 2_147_000_000
+
+    # Tiny symmetric cross-zero normals (~ +/-1e-6) must NOT trigger ~2.15e9 sign-bit explosion.
+    pos_tiny = torch.tensor([1e-6], dtype=torch.float32)
+    neg_tiny = torch.tensor([-1e-6], dtype=torch.float32)
+    mono_tiny_ulp = int((mod._f32_ordered_int64(pos_tiny) - mod._f32_ordered_int64(neg_tiny)).abs().item())
+    naive_tiny_ulp = int((pos_tiny.view(torch.int32).to(torch.int64) - neg_tiny.view(torch.int32).to(torch.int64)).abs().item())
+    assert mono_tiny_ulp < 2_000_000_000
+    assert naive_tiny_ulp > 2_147_000_000
+    # Strictly monotone across negative -> zero -> positive ladder.
+    ladder = torch.tensor([-1.0, -1e-6, -0.0, 0.0, 1e-6, 1.0], dtype=torch.float32)
+    ordered = mod._f32_ordered_int64(ladder).tolist()
+    assert ordered[0] < ordered[1] < ordered[2] == ordered[3] < ordered[4] < ordered[5]
+
+    # 2. Sterbenz near-zero cancellation: non-FMA wave32 vs eager differs by tiny max_p_err and
+    # small magnitude-guarded ULP (|p| >= 0.01), while unguarded near-zero ULP inflates sharply.
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    w = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.05
+    g = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.02
+    lr, beta1, beta2, eps, wd = 1e-3, 0.0, 0.999, 1e-8, 0.01
+
+    # Engineer a Sterbenz cancellation coordinate where w_dec ~ lr * upd (~1e-3) cancels to ~1e-6.
+    st_probe = init_emb_rowv_state(w.clone(), capturable=False)
+    w_probe = w.clone()
+    step_emb_rowv_int8_m_eager(
+        w_probe, g, st_probe, lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd, capturable=False
+    )
+    delta_00 = float((w[0, 0] - w_probe[0, 0]).item())
+    w[0, 0] = delta_00 + 3.5e-6
+
+    w_eg = w.clone()
+    st_eg = init_emb_rowv_state(w_eg, capturable=False)
+    step_emb_rowv_int8_m_eager(
+        w_eg, g, st_eg, lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd, capturable=False
+    )
+    out_w32 = mod._c4_emb_rowv_fma_oracle(
+        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=False
+    )
+
+    # Quantized momentum and scales are strictly 0-bit identical under non-FMA.
+    assert torch.equal(out_w32["m_q_i8"], st_eg["m_q_i8"])
+    assert torch.equal(_u32_bits(out_w32["m_scale_i8"]), _u32_bits(st_eg["m_scale_i8"]))
+
+    v_ulp = int((mod._f32_ordered_int64(out_w32["v_row"]) - mod._f32_ordered_int64(st_eg["v_row"])).abs().max().item())
+    assert 1 <= v_ulp <= 6
+    p_err = (out_w32["p"] - w_eg).abs()
+    p_ulp = (mod._f32_ordered_int64(out_w32["p"]) - mod._f32_ordered_int64(w_eg)).abs()
+    max_p_err = float(p_err.max().item())
+    guarded_mask = w_eg.abs() >= 0.01
+    max_guarded_ulp = int(p_ulp[guarded_mask].max().item())
+    near_zero_ulp = int(p_ulp[0, 0].item())
+
+    assert max_p_err <= 1e-7
+    assert max_guarded_ulp <= 32
+    assert near_zero_ulp >= 64
+    assert near_zero_ulp > max_guarded_ulp * 8

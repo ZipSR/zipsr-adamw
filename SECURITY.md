@@ -18,6 +18,8 @@ Instead, report suspected vulnerabilities privately via GitHub Security Advisori
 - PyTorch, Triton, CUDA/ROCm, and Python versions;
 - Minimal reproducible proof-of-concept (PoC) and impact assessment (for example, unsafe deserialization via `torch.load`, out-of-bounds kernel indexing, workflow privilege escalation, or distributed memory corruption).
 
+If GitHub Security Advisories is unavailable, email `security@zipsr.org` (plain text preferred; do not include credentials or private data).
+
 ### Duplicate & AI-Generated Report Triage
 
 - Security advisories are credited to the first valid reporter only.

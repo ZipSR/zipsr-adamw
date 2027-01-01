@@ -185,6 +185,7 @@ def _resolve_wave_size(arch_tag: str, requested: int | None = None) -> int:
 def _c4_emb_rowv_fma_oracle(
     w_c: torch.Tensor, g_c: torch.Tensor, *, lr: float, beta1: float, beta2: float, eps: float, wd: float,
     reduction_width: int = 32,
+    use_fma: bool = False,
 ) -> dict[str, torch.Tensor]:
     if int(reduction_width) not in (32, 64):
         raise ValueError(f"Unsupported reduction_width={reduction_width!r}; expected 32 or 64.")
@@ -208,7 +209,7 @@ def _c4_emb_rowv_fma_oracle(
         acc = torch.zeros((block_c,), dtype=torch.float32)
         for b in range(n_blk):
             gv = g2d[r, b * block_c : (b + 1) * block_c]
-            acc = _fma_rn_f32(gv, gv, acc)
+            acc = _fma_rn_f32(gv, gv, acc) if use_fma else (acc + gv * gv)
         if rw == 32:
             # 4-warp wave32 butterfly reduction: intra-warp shfl_xor(16,8,4,2,1), then (w0+w2)+(w1+w3).
             ws: list[torch.Tensor] = []
@@ -229,7 +230,9 @@ def _c4_emb_rowv_fma_oracle(
             sum_g2 = ws64[0] + ws64[1]
         v_new = omb2 * (sum_g2 * inv_cols)
         v_row[r] = v_new
-        inv_den = _f32_s(1.0) / _fma_rn_f32(torch.sqrt(torch.clamp(v_new, min=0.0)), inv_sbc2_f, eps_f)
+        sqrt_v = torch.sqrt(torch.clamp(v_new, min=0.0))
+        den = _fma_rn_f32(sqrt_v, inv_sbc2_f, eps_f) if use_fma else (sqrt_v * inv_sbc2_f + eps_f)
+        inv_den = _f32_s(1.0) / den
         for b in range(n_blk):
             s = b * block_c
             e = s + block_c
@@ -237,8 +240,11 @@ def _c4_emb_rowv_fma_oracle(
             wv = w2d[r, s:e]
             m_new = omb1 * gv
             upd = (m_new * inv_bc1_f) * inv_den
-            w_dec = _fma_rn_f32(-decay_step, wv, wv)
-            w_out[r, s:e] = _fma_rn_f32(-lr_f, upd, w_dec) if float(lr) != 0.0 else w_dec
+            w_dec = _fma_rn_f32(-decay_step, wv, wv) if use_fma else (wv - decay_step * wv)
+            if float(lr) != 0.0:
+                w_out[r, s:e] = _fma_rn_f32(-lr_f, upd, w_dec) if use_fma else (w_dec - lr_f * upd)
+            else:
+                w_out[r, s:e] = w_dec
             amax = m_new.abs().max()
             is_z = bool((amax == 0.0).item())
             s_new = _f32_s(0.0) if is_z else torch.clamp(amax * _f32_s(1.0 / 127.0), min=1e-35)
@@ -716,7 +722,9 @@ def _run_stage_b_and_c(dev: torch.device, asm_dir: Path, *, is_hip: bool = False
     step_emb_rowv_int8_m_eager(
         w_emb_c, g_emb_c, st_emb_c, lr=lr, beta1=0.0, beta2=0.999, eps=eps, weight_decay=wd, capturable=False
     )
-    fma_c4 = _c4_emb_rowv_fma_oracle(w_emb_in_c, g_emb_c, lr=lr, beta1=0.0, beta2=0.999, eps=eps, wd=wd, reduction_width=wave_size)
+    fma_c4 = _c4_emb_rowv_fma_oracle(
+        w_emb_in_c, g_emb_c, lr=lr, beta1=0.0, beta2=0.999, eps=eps, wd=wd, reduction_width=wave_size, use_fma=is_hip
+    )
     parity.append(
         _compare_tensors(
             "C4_emb_rowv_int8_m",

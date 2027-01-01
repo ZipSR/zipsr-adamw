@@ -26,6 +26,7 @@ MXFP8_S4_SCALE_LEGACY: float = 16.0
 MXFP8_S4_SCALE_DEFAULT: float = MXFP8_S4_SCALE_UNBIASED
 SUPPORTED_S4_SCALES: tuple[float, ...] = (MXFP8_S4_SCALE_DEFAULT, MXFP8_S4_SCALE_LEGACY)
 SUPPORTED_RHT_BLOCK_SIZES: tuple[int, ...] = (0, 32, 64)
+SUPPORTED_FORWARD_MATERIALIZE_MODES: tuple[str, ...] = ("w_rec", "e4m3")
 
 
 @dataclass(frozen=True)
@@ -288,18 +289,77 @@ def inverse_contraction_rht(
     return (unrot * signs).to(dtype=x_rot.dtype).movedim(-1, d)
 
 
+def _dequantize_e4m3_2d(
+    e4m3_data: torch.Tensor,
+    shared_ue8m0: torch.Tensor,
+    orig_shape: tuple[int, int],
+    padded_shape: tuple[int, int],
+    tile_dim: int,
+) -> torch.Tensor:
+    _validate_no_e8m0_nan(shared_ue8m0)
+    _validate_no_e4m3_nan(e4m3_data)
+    pr, pc = padded_shape
+    eff = torch.ldexp(torch.ones_like(shared_ue8m0, dtype=torch.float32), shared_ue8m0.to(dtype=torch.int32) - 127)
+    w_t = (
+        e4m3_data.to(dtype=torch.float32).view(pr // tile_dim, tile_dim, pc // tile_dim, tile_dim).permute(0, 2, 1, 3)
+        * eff.unsqueeze(-1).unsqueeze(-1)
+    )
+    return w_t.permute(0, 2, 1, 3).reshape(pr, pc)[: orig_shape[0], : orig_shape[1]]
+
+
+def _write_materialized_out(
+    values: torch.Tensor,
+    *,
+    orig_shape: tuple[int, int],
+    dtype: torch.dtype,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    casted = values if values.dtype == dtype else values.to(dtype=dtype)
+    if out is None:
+        return casted
+    if tuple(out.shape) != orig_shape:
+        raise ValueError(f"out tensor shape {tuple(out.shape)} must match weight orig_shape {orig_shape}.")
+    if out.dtype != dtype:
+        raise ValueError(f"out tensor dtype {out.dtype} must match requested dtype {dtype}.")
+    if out.device != casted.device:
+        raise ValueError(f"out tensor device {out.device} must match tensor device {casted.device}.")
+    out.copy_(casted)
+    return out
+
+
+def materialize_split_mxfp8_forward_weight(
+    tensor: SplitMXFP8Tensor,
+    *,
+    mode: str = "w_rec",
+    dtype: torch.dtype = torch.bfloat16,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Materialize zero-extra-byte forward weight (`w_rec` 12-bit or `e4m3` 8-bit) with optional in-place `out`."""
+    if mode not in SUPPORTED_FORWARD_MATERIALIZE_MODES:
+        raise ValueError(
+            f"Unsupported forward materialization mode={mode!r}; expected one of {SUPPORTED_FORWARD_MATERIALIZE_MODES}."
+        )
+    if mode == "w_rec":
+        mat = dequantize_split_mxfp8(tensor, dtype=dtype)
+    else:
+        mat = _dequantize_e4m3_2d(
+            tensor.e4m3_data, tensor.shared_ue8m0, tensor.orig_shape, tensor.padded_shape, tensor.tile_dim
+        )
+    return _write_materialized_out(mat, orig_shape=tensor.orig_shape, dtype=dtype, out=out)
+
+
 def split_mxfp8_linear_forward(
     x: torch.Tensor, weight_smx: SplitMXFP8Tensor, *,
     rht_block_size: int = 0, rht_seed: int = 0, step_counter: int = 0,
 ) -> torch.Tensor:
     """Forward matmul using transient contraction-axis RHT; never mutates stored canonical weights."""
-    _validate_no_e8m0_nan(weight_smx.shared_ue8m0)
-    _validate_no_e4m3_nan(weight_smx.e4m3_data)
-    pr, pc = weight_smx.padded_shape
-    td = weight_smx.tile_dim
-    eff = torch.ldexp(torch.ones_like(weight_smx.shared_ue8m0, dtype=torch.float32), weight_smx.shared_ue8m0.to(dtype=torch.int32) - 127)
-    w_t = weight_smx.e4m3_data.to(dtype=torch.float32).view(pr // td, td, pc // td, td).permute(0, 2, 1, 3) * eff.unsqueeze(-1).unsqueeze(-1)
-    w_fwd = w_t.permute(0, 2, 1, 3).reshape(pr, pc)[: weight_smx.orig_shape[0], : weight_smx.orig_shape[1]]
+    w_fwd = _dequantize_e4m3_2d(
+        weight_smx.e4m3_data,
+        weight_smx.shared_ue8m0,
+        weight_smx.orig_shape,
+        weight_smx.padded_shape,
+        weight_smx.tile_dim,
+    )
     x_f = x.to(dtype=torch.float32)
     if int(rht_block_size) > 0:
         x_f = apply_contraction_rht(x_f, rht_block_size=rht_block_size, seed=rht_seed, step_counter=step_counter, dim=-1)
@@ -353,18 +413,24 @@ def apply_split_mxfp8_writeback(
     base_seed: int = 0,
     step_counter: int = 0,
     global_elem_offset: int = 0,
+    w_fwd_out: torch.Tensor | None = None,
+    use_wrec_wfwd: bool = False,
 ) -> SplitMXFP8Tensor:
-    """Apply optional writeback soft limiter (`+0 B/p`) and re-quantize Split-MXFP8."""
+    """Apply optional writeback soft limiter (`+0 B/p`), re-quantize, and optionally refresh `w_fwd_out`."""
     from .split_mxfp8_s2 import apply_writeback_soft_limiter
 
     eff_delta = apply_writeback_soft_limiter(delta_w, sigma=sigma, mode=softlim_mode, k=k)
-    return quantize_split_mxfp8(
+    updated = quantize_split_mxfp8(
         dequantize_split_mxfp8(weight_smx, dtype=torch.float32) + eff_delta.to(dtype=torch.float32),
         base_seed=base_seed,
         step_counter=step_counter,
         global_elem_offset=global_elem_offset,
         s4_scale=weight_smx.s4_scale,
     )
+    if w_fwd_out is not None:
+        fwd_mode = "w_rec" if use_wrec_wfwd else "e4m3"
+        materialize_split_mxfp8_forward_weight(updated, mode=fwd_mode, dtype=w_fwd_out.dtype, out=w_fwd_out)
+    return updated
 
 
 __all__ = [
@@ -380,6 +446,7 @@ __all__ = [
     "MXFP8_SWIZZLE_ROW_ALIGN",
     "MXFP8_TILE_DIM",
     "MXFP8_VEC32_META_OVERHEAD_PCT",
+    "SUPPORTED_FORWARD_MATERIALIZE_MODES",
     "SUPPORTED_RHT_BLOCK_SIZES",
     "SUPPORTED_S4_SCALES",
     "SplitMXFP8Tensor",
@@ -388,6 +455,7 @@ __all__ = [
     "dequantize_split_mxfp8",
     "derive_vec32_swizzled_scales",
     "inverse_contraction_rht",
+    "materialize_split_mxfp8_forward_weight",
     "probe_mxfp8_hardware_route",
     "quantize_split_mxfp8",
     "split_mxfp8_linear_forward",
