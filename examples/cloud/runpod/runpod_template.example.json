@@ -1,0 +1,24 @@
+{
+  "name": "zipsr-adamw-qwen25-7b-secure",
+  "readme": "STATUS: SILICON_VERIFIED | RECEIPT_SHA16: a40d7f88e89d2bdc | Runpod SECURE Cloud template for Qwen2.5-7B ZipSR-AdamW (3.0625 B/p; avoids COMMUNITY CUDA Error 802).",
+  "cloudType": "SECURE",
+  "imageName": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+  "containerDiskInGb": 40,
+  "volumeInGb": 120,
+  "volumeMountPath": "/workspace",
+  "ports": "22/tcp",
+  "env": [
+    {
+      "key": "RUNPOD_CLOUD_TYPE",
+      "value": "SECURE"
+    },
+    {
+      "key": "PYTORCH_CUDA_ALLOC_CONF",
+      "value": "expandable_segments:True"
+    },
+    {
+      "key": "HF_HOME",
+      "value": "/workspace/.cache/huggingface"
+    }
+  ]
+}

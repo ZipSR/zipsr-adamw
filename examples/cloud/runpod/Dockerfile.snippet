@@ -1,0 +1,15 @@
+# STATUS: SILICON_VERIFIED
+# RECEIPT_SHA16: a40d7f88e89d2bdc
+# PROVIDER: Runpod
+# Minimal Dockerfile snippet for Runpod SECURE Cloud pods running ZipSR-AdamW.
+
+FROM runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
+
+ENV RUNPOD_CLOUD_TYPE=SECURE \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    PIP_NO_CACHE_DIR=1
+
+RUN pip install --upgrade pip && \
+    pip install "zipsr-adamw[hf,triton]"
+
+WORKDIR /workspace

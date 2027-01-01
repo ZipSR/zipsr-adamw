@@ -551,6 +551,16 @@ class ZipSRAxolotlPlugin:
             merged.update(call_kw)
             return factory(model, cfg, **merged)
         return _bound_factory, kw
+    def create_optimizer(self, cfg: Any, trainer: Any) -> Any:
+        if cfg is None:
+            return None
+        if _collect_cfg_mapping(cfg).get("optimizer") != self.optimizer_name:
+            return None
+        model = getattr(trainer, "model", None)
+        if not isinstance(model, nn.Module):
+            raise ValueError("trainer.model must be an nn.Module for ZipSRAxolotlPlugin.")
+        bound_factory, _kw = self.get_optimizer_cls_and_kwargs(cfg, model=model)
+        return bound_factory()
     def pre_model_load(self, cfg: Any) -> Any:
         _parse_axolotl_zipsr_config(cfg)
         return cfg

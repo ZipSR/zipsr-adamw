@@ -1,0 +1,8 @@
+{
+  "region_name": "us-west-1",
+  "instance_type_name": "gpu_8x_h100_sxm5",
+  "ssh_key_names": [
+    "YOUR_LAMBDA_SSH_KEY_NAME"
+  ],
+  "name": "zipsr-adamw-full-ft"
+}

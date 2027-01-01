@@ -61,6 +61,9 @@ zipsr-convert = "zipsr_adamw.cli.convert:main"
 zipsr-export-delta = "zipsr_adamw.cli.export_delta:main"
 zipsr-plan-memory = "zipsr_adamw.cli.plan_memory:main"
 
+[project.entry-points."axolotl.plugins"]
+zipsr_adamw = "zipsr_adamw.integrations.trainers:ZipSRAxolotlPlugin"
+
 [project.urls]
 Homepage = "https://github.com/a2o-labs/zipsr-adamw"
 Paper = "https://arxiv.org/abs/2612.32866"

@@ -1,0 +1,25 @@
+# STATUS: LEGACY_MAINTENANCE_STOPPED
+# Upstream note: meta-pytorch/torchtune (v0.6.1, BSD-3-Clause) formally wound down
+# active development (upstream issue #2883). Provided strictly as a minimal legacy
+# `_component_` optimizer reference without adding a dedicated Python adapter.
+
+tokenizer:
+  _component_: torchtune.models.qwen2_5.qwen2_5_tokenizer
+  path: /path/to/Qwen2.5-7B/vocab.json
+  merges_file: /path/to/Qwen2.5-7B/merges.txt
+
+model:
+  _component_: torchtune.models.qwen2_5.qwen2_5_7b
+
+optimizer:
+  _component_: zipsr_adamw.ZipSRAdamW
+  lr: 2.0e-5
+  weight_decay: 0.01
+  mode: bf16_sr_noeco
+  use_cautious: true
+  cautious_2d_only: true
+  use_l1_lut: true
+
+dtype: bf16
+enable_activation_checkpointing: true
+compile: false
