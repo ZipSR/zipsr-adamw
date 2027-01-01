@@ -166,14 +166,21 @@ def test_f32_ordered_int64_cross_zero_and_sterbenz_guarded_ulp() -> None:
     g = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.02
     lr, beta1, beta2, eps, wd = 1e-3, 0.0, 0.999, 1e-8, 0.01
 
-    # Engineer a Sterbenz cancellation coordinate where w_dec ~ lr * upd (~1e-3) cancels to ~1e-6.
+    # Engineer a Sterbenz cancellation coordinate on an active v_row-diff row (cross-torch SIMD safe).
     st_probe = init_emb_rowv_state(w.clone(), capturable=False)
     w_probe = w.clone()
     step_emb_rowv_int8_m_eager(
         w_probe, g, st_probe, lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd, capturable=False
     )
-    delta_00 = float((w[0, 0] - w_probe[0, 0]).item())
-    w[0, 0] = delta_00 + 3.5e-6
+    out_probe = mod._c4_emb_rowv_fma_oracle(
+        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=False
+    )
+    v_probe_ulp = (mod._f32_ordered_int64(out_probe["v_row"]) - mod._f32_ordered_int64(st_probe["v_row"])).abs()
+    row_idx = int(v_probe_ulp.argmax().item())
+    assert int(v_probe_ulp[row_idx].item()) >= 1
+    col_idx = int(g[row_idx].abs().argmax().item())
+    upd_rc = float((w[row_idx, col_idx] * (1.0 - lr * wd) - w_probe[row_idx, col_idx]).item())
+    w[row_idx, col_idx] = (upd_rc + 3.5e-6) / (1.0 - lr * wd)
 
     w_eg = w.clone()
     st_eg = init_emb_rowv_state(w_eg, capturable=False)
@@ -195,7 +202,7 @@ def test_f32_ordered_int64_cross_zero_and_sterbenz_guarded_ulp() -> None:
     max_p_err = float(p_err.max().item())
     guarded_mask = w_eg.abs() >= 0.01
     max_guarded_ulp = int(p_ulp[guarded_mask].max().item())
-    near_zero_ulp = int(p_ulp[0, 0].item())
+    near_zero_ulp = int(p_ulp[row_idx, col_idx].item())
 
     assert max_p_err <= 1e-7
     assert max_guarded_ulp <= 32
