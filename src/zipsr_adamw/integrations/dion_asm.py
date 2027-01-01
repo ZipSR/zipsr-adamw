@@ -12,6 +12,8 @@ from .dion_ops import (
     DION_EXACT_STATE_KEYS,
     _step_factors_and_q,
     _update_residual_chunked,
+    compute_dion_trunk_bytes_per_param,
+    resolve_dion_rank,
     validate_dion_block_offset,
     validate_gamma_perp,
 )
@@ -138,6 +140,7 @@ def step_dion_d2_subspace_batch(
     t_pivot: int = 1,
 ) -> torch.Tensor:
     """Run opt-in Dion D2 BF16 subspace ASM batch with zero `.item()` syncs and +0 B state."""
+    validate_gamma_perp(gamma_perp)
     cfg = validate_dion_asm_config(theta_sub=theta_sub, lr_peak=lr_peak, decay_power=decay_power, t_pivot=t_pivot)
     if not items:
         return torch.empty((0,), dtype=torch.float32)
@@ -189,9 +192,67 @@ def verify_bessel_inequality(
     return s_val, w_norm, s_val <= w_norm * (1.0 + float(tol))
 
 
+def _validate_dion_shape_and_ratio(
+    shape: tuple[int, int],
+    rank_ratio: float,
+) -> tuple[int, int, int]:
+    if not isinstance(shape, (tuple, list)) or len(shape) != 2:
+        raise ValueError(f"shape must be a 2-tuple (rows, cols), got {shape!r}.")
+    rows_raw, cols_raw = shape[0], shape[1]
+    if (
+        isinstance(rows_raw, bool)
+        or isinstance(cols_raw, bool)
+        or not isinstance(rows_raw, int)
+        or not isinstance(cols_raw, int)
+    ):
+        raise ValueError(f"shape dimensions must be non-bool ints, got {shape!r}.")
+    rows, cols = int(rows_raw), int(cols_raw)
+    if rows < 1 or cols < 1:
+        raise ValueError(f"shape dimensions must be >= 1, got {(rows, cols)!r}.")
+    rank = resolve_dion_rank(rows, cols, rank=None, rank_fraction=rank_ratio)
+    return rows, cols, rank
+
+
+def estimate_dion_bytes_per_param(
+    shape: tuple[int, int],
+    rank_ratio: float = 0.125,
+    *,
+    block_size: int = MUON_INT8_BLOCK_SIZE,
+) -> float:
+    """Return closed-form total bytes per parameter (BF16 weight + low-rank factors + INT8 UE8M0 residual)."""
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        raise ValueError(f"block_size must be a positive non-bool int, got {block_size!r}.")
+    rows, cols, rank = _validate_dion_shape_and_ratio(shape, rank_ratio)
+    ledger = compute_dion_trunk_bytes_per_param(rows, cols, rank, block_size=block_size)
+    return float(ledger["total_bytes_per_param"])
+
+
+def estimate_dion_comm_ratio(
+    shape: tuple[int, int],
+    rank_ratio: float = 0.125,
+    *,
+    include_gram: bool = False,
+    factor_bytes: int = 4,
+    weight_bytes: int = 2,
+) -> float:
+    """Return conservative low-rank factor sync bytes divided by full-matrix weight AllGather bytes."""
+    if isinstance(factor_bytes, bool) or not isinstance(factor_bytes, int) or factor_bytes < 1:
+        raise ValueError(f"factor_bytes must be a positive non-bool int, got {factor_bytes!r}.")
+    if isinstance(weight_bytes, bool) or not isinstance(weight_bytes, int) or weight_bytes < 1:
+        raise ValueError(f"weight_bytes must be a positive non-bool int, got {weight_bytes!r}.")
+    rows, cols, rank = _validate_dion_shape_and_ratio(shape, rank_ratio)
+    sync_bytes = int(factor_bytes) * (rows + cols) * rank
+    if include_gram:
+        sync_bytes += int(factor_bytes) * rank * rank
+    ag_bytes = int(weight_bytes) * rows * cols
+    return float(sync_bytes) / float(ag_bytes)
+
+
 __all__ = [
     "compute_dion_d2_eff_lr_vec_device",
     "compute_dion_d2_subspace_norms_bf16",
+    "estimate_dion_bytes_per_param",
+    "estimate_dion_comm_ratio",
     "step_dion_d2_subspace_batch",
     "validate_dion_asm_config",
     "verify_bessel_inequality",

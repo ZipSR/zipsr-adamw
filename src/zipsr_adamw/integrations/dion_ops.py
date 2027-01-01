@@ -41,14 +41,14 @@ _DION_DEFAULT_ROW_CHUNK: int = 256
 def validate_gamma_perp(gamma_perp: float) -> float:
     """Enforce NEG-DION-01: orthogonal residual damping `gamma_perp` must be strictly float 1.0."""
     if isinstance(gamma_perp, bool):
-        raise ValueError(f"NEG-DION-01: gamma_perp must be float 1.0, got bool {gamma_perp!r}.")
+        raise ValueError(f"NEG-DION-01 (NEG_DION_01_GAMMA_PERP_LOCK): gamma_perp must be float 1.0, got bool {gamma_perp!r}.")
     try:
         val = float(gamma_perp)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"NEG-DION-01: invalid gamma_perp={gamma_perp!r}.") from exc
+        raise ValueError(f"NEG-DION-01 (NEG_DION_01_GAMMA_PERP_LOCK): invalid gamma_perp={gamma_perp!r}.") from exc
     if not math.isfinite(val) or val != 1.0:
         raise ValueError(
-            f"NEG-DION-01: orthogonal residual damping gamma_perp={gamma_perp!r} is forbidden; "
+            f"NEG-DION-01 (NEG_DION_01_GAMMA_PERP_LOCK): orthogonal residual damping gamma_perp={gamma_perp!r} is forbidden; "
             "only undamped gamma_perp == 1.0 is permitted."
         )
     return 1.0

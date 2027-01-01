@@ -20,6 +20,10 @@ from ..core.runtime_hooks import get_param_name
 from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
 from ..optim import ZipSRAdamW
 from ..quant import DEFAULT_PHILOX_ROUNDS
+from .dion_asm import (
+    estimate_dion_bytes_per_param,  # noqa: F401
+    estimate_dion_comm_ratio,  # noqa: F401
+)
 from .dion_ops import (
     DION_EXACT_STATE_KEYS,
     DION_SCHEMA_VERSION,
@@ -254,6 +258,7 @@ class ZipSRDionWithAux(Optimizer):
             self.aux_optimizer.zero_grad(set_to_none=set_to_none)
 
     def _step_dion_group(self, grp: dict[str, Any]) -> None:
+        validate_gamma_perp(self.gamma_perp)
         active = [
             (idx, p, grad)
             for idx, p in enumerate(grp["params"])
@@ -294,6 +299,7 @@ class ZipSRDionWithAux(Optimizer):
             )
 
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
+        validate_gamma_perp(self.gamma_perp)
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -461,6 +467,12 @@ class ZipSRDionWithAux(Optimizer):
         if strict_meta:
             self._reject_foreign_meta(state_dict)
             self._validate_dion_meta(state_dict["dion_meta"])
+        elif (
+            "dion_meta" in state_dict
+            and isinstance(state_dict["dion_meta"], dict)
+            and "gamma_perp" in state_dict["dion_meta"]
+        ):
+            validate_gamma_perp(state_dict["dion_meta"]["gamma_perp"])
         if "dion" not in state_dict or "aux" not in state_dict:
             raise ValueError("Invalid ZipSRDionWithAux state_dict: expected 'dion' and 'aux' keys.")
         id_map = _build_group_id_to_param(

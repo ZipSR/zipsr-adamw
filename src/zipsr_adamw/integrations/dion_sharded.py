@@ -54,6 +54,10 @@ class ShardedLowbitDionConfig:
     gamma_perp: float = 1.0
     use_triton: bool = True
 
+    def __post_init__(self) -> None:
+        _validate_mode(self.distributed_dion_mode)
+        validate_gamma_perp(self.gamma_perp)
+
 
 def _validate_mode(mode: str) -> None:
     if mode not in VALID_DISTRIBUTED_DION_MODES:
