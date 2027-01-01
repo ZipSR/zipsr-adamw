@@ -72,13 +72,25 @@ All tuning knobs are exposed via `kernels/backend.py`, `kernels/backend_profile.
 | **`A4`** | `TRITON_INTEL_DISABLE_ANNOTATE_CACHE_CONTROL=0` | `8` | `32` | `16` | `'128'` | `False`; `verify_triton_formal.py` enforces zero `tt.assert` / debug barriers (`14.5%` penalty guard) |
 | **`A5`** | `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1` / `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` | `8` | `32` | `16` | `'128'` | `False`; 1 GPU/process + `CCL_ZE_IPC_EXCHANGE=drmfd` |
 
-## 5. `Qwen2.5-14B@2×PVC` Four-Lever Memory Recipe (`47.1904 GiB -> <= 43.0 GiB` Target)
+## 5. `Qwen2.5-14B@2×PVC` Three-Lever Memory Recipe (Do **NOT** Call L4 `empty_cache()`)
 
 Co-report all four VRAM metrics (`peak_allocated_gib`, `peak_reserved_gib`, `driver_used_gib`, `host_rss_peak_gib`):
 
 - **L1 (Allocator anti-fragmentation):** `PYTORCH_XPU_ALLOC_CONF="max_split_size_mb:128,garbage_collection_threshold:0.80,roundup_power2_divisions:16"` — **do NOT enable `expandable_segments:True`** (projected `-4.5` to `-6.5 GiB` fragmentation drop).
 - **L2 (Chunked CE logits cap):** Use existing `losses/chunked_ce.py` with `chunk_size=1024` (already natively supported; zero `losses/` edits needed), capping the `152,064`-vocab logits spike from `2.3–4.6 GiB` down to `~0.58 GiB` (projected `-1.5` to `-2.5 GiB`).
 - **L3 (Embedding state + resharding):** `emb_state_mode="row_v_int8_m"` + `reshard_after_forward=True` + `step_in_backward` (projected `-1.0` to `-2.0 GiB`).
-- **L4 (Post-warmup single cache trim):** Single `torch.xpu.empty_cache()` after warmup step `1` (zero steady-state calls; projected `-0.5` to `-1.0 GiB` `driver_used_gib`).
+- **WARNING — Do NOT enable L4 (`torch.xpu.empty_cache()`) on Level-Zero XPU:** An earlier draft recommended a single post-warmup `torch.xpu.empty_cache()` after step `1`. Live `Tier 4A` (`PHX 2× Max 1100 PVC`) testing proved this **regresses** driver memory: with **`L1+L2+L3` only** at `W_STEP_0` (before L4), `driver_used_gib` dropped to **`39.58 GiB <= 43.0 GiB`** (`alloc=21.25 / resv=37.60 GiB`, `-7.61 GiB` vs `r11` `47.1904 GiB`, `W_PROBE_OK drv=38.10 GiB`). Calling `torch.xpu.empty_cache()` (`W_L4_FLUSH`) shrank `resv` to `22.88 GiB` while Level-Zero kept **`11.34 GiB`** in its USM caching pool (`drv=34.22 GiB`), causing Steps `2..15` (`W_STEP_1..14`) to jump to `resv=36.61` / **`driver_used_gib = 47.9547 GiB`** (`peak_allocated = 29.02 GiB`, `peak_reserved = 37.6035 GiB`). Omit L4 completely on Intel XPU; a full `15`-step steady-state rerun without L4 is queued for `v0.3.3`.
 
-Symmetric `SYRK` note: `integrations/muon_syrk_triton.py` uses `decode_upper_tile` (`Apache-2.0`, ported from `zipsr-mlx@574271cf7735`) with `_ptr_to_i64` varlen descriptors for Level-Zero USM pointers `>= 2^63`. Live `P-XPU` bandwidth and `14B` VRAM targets remain pending hardware validation (see `KS-ALG2-PVC-BW` / `KS-ALG2-PVC-14B-MEM`).
+---
+
+## 6. `v0.3.2` `Tier 4A` Post-Silicon Validation (`PHX 2× Max 1100 PVC`, `USD 2.49`)
+
+Measured on `feat/v032-rc-final@13d02f387724` (`PHX d3.g2.c1.xlarge`, `2× Max 1100 PVC 48.0 GiB`, `3217 s` wall, `USD 2.49`, `SHA16SUMS=3035af0dcabc0780`, dual-checked clean teardown `14c05d1d9648f393`):
+
+| Stage (`sha16`) | Status | Key Measurements | Operational Guidance / Follow-up |
+| :--- | :---: | :--- | :--- |
+| **`s1_doctor_syrk`** (`73e2dc5c38852e3d`) | **`PASS`** (correctness) | `spv_scanned=2`, `spv_ftz_4460=0`, `n_spills=0`, `zebin_spill_bytes=0`, `ir_assert_hits=[]`, `bitwise_sym_all=true`, `varlen_syrk max_abs_err=0.000244`, `ortho_le_0p25_ok=true` (`0.241942` / `0.241415` / `0.241411 <= 0.25`) | On `triton-xpu 3.8.0`, `SYRK` runs at **`0.1713x–0.2499x`** vs oneMKL `torch.bmm`; set **`ZIPSR_MUON_SYRK_MODE=matmul`** on `triton-xpu 3.8.0`. Two `doctor` probe quirks (`ocloc` rejects `--version`, `pytorch-triton-xpu` package name yielding `triton_version=null`) deferred to `v0.3.3`. |
+| **`s2_pvc_bw`** (`dc59fce840c30fe9`) | **`KS-ALG2-PVC-BW = FAIL`** | `7/7` arms `0` spill / `0` `tt.assert`; best `A1_foreach_mt =` **`125.1669 GB/s`** (**`10.1861%`** of `1228.8 GB/s`, `0.991×` of `r11` `126.31 GB/s`, `< 430.0 GB/s`); `TILE_ROWS` `1→4→8` fell `103.6222 → 94.9508 GB/s`; **`128-GRF` (`94.9508 GB/s`) beat `256-GRF` (`71.3584 GB/s`) by `+33.06%`** | Do not inflate `TILE_ROWS` on `3.8.0`; keep `128-GRF` when zero spills. Re-test with upstream `intel-xpu-backend-for-triton 3.9.1` (`MIT`) wheel deferred to `v0.3.3`. |
+| **`s3_qwen14b`** (`69af2d283130f6f7`) | **`KS-ALG2-PVC-14B-MEM = FAIL`** (full run w/ L4) | `W_STEP_0` (`L1+L2+L3`, pre-L4): `alloc=21.25 / resv=37.60 /` **`drv=39.58 GiB <= 43.0 GiB`**; post-L4 `W_STEP_1..14`: `resv=36.61 /` **`drv=47.9547 GiB`** (`peak_allocated=29.02 GiB`, `-1.7046` vs `r11`; `peak_reserved=37.6035 GiB`, `-6.7676` vs `r11`); **`630.48 tok/s`**, **`USD 1.0970 / 1M tok`** | Disable L4 `torch.xpu.empty_cache()` (retained `11.34 GiB` USM pool). **Unit-conversion erratum:** raw `s3_qwen14b_4lever_report.json` field `usd_per_1m_tok = 3949.3742` omitted dividing by `3600` (`3949.3742 / 3600 = 1.0970` USD/1M tok @ `2.49 USD/hr`). **Do not cite `3949.3742` as a training cost.** |
+
+Symmetric `SYRK` note: `integrations/muon_syrk_triton.py` uses `decode_upper_tile` (`Apache-2.0`, ported from `zipsr-mlx@574271cf7735`) with `_ptr_to_i64` varlen descriptors for Level-Zero USM pointers `>= 2^63`. Functional symmetry and orthogonality pass on `2× Max 1100 PVC`; for throughput on `triton-xpu 3.8.0`, set `ZIPSR_MUON_SYRK_MODE=matmul` to dispatch oneMKL `torch.bmm`.
