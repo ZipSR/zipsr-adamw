@@ -56,6 +56,7 @@ from .muon_ops import (
     step_muon_moe3d_lazy_inactive_wd,
 )
 from .muon_asm import AsmNormState, build_asm_meta, validate_asm_meta
+from .muon_damped_4bit import MuonDamped4BitState
 from .muon_ortho import (
     alloc_chunk_prepare_buf, apply_normuon_post_ortho_local,
     build_ortho_spec_buckets, ortho_batch_polar_express, prepare_muon_bucket_entry,
@@ -136,6 +137,7 @@ class MuonWithZipSRAux(Optimizer):
         self._lazy_moe3d_entries: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
         self._delta_attachments: dict[int, tuple[DeltaBuffers, int]] = {}
         self._asm = AsmNormState()
+        self._r12 = MuonDamped4BitState(use_normuon=self.use_normuon)
         self._global_seed, self._philox_rounds = int(global_seed), int(philox_rounds)
         self._aux_lr, self._aux_wd = float(aux_lr), float(weight_decay if aux_weight_decay is None else aux_weight_decay)
         self._betas, self._eps, self._mode = (float(betas[0]), float(betas[1])), float(eps), mode
@@ -292,6 +294,16 @@ class MuonWithZipSRAux(Optimizer):
     ) -> None:
         """Enable/disable Track D fused-norm ASM (0-Diff PUBLIC_ABI.json patch track)."""
         self._asm.configure(self, mode, theta_peak=theta_peak, decay_power=decay_power, t_pivot=t_pivot, sub_ulp_stride=sub_ulp_stride, lr_peak=lr_peak, asm_critical_clamp=asm_critical_clamp, asm_critical_safety=asm_critical_safety, asm_zero_wd_policy=asm_zero_wd_policy)
+    def configure_normuon_mode(
+        self, mode: str = "bi_post", *, beta2: float | None = None, rel_floor: float = 0.01, max_gain: float = 4.0, dtype: str | None = None,
+    ) -> None:
+        """Configure bidirectional NorMuon / clamped Muon^2-F whitening (0-Diff PUBLIC_ABI.json)."""
+        self._r12.configure_normuon(self, mode, beta2=beta2, rel_floor=rel_floor, max_gain=max_gain, dtype=dtype)
+    def configure_damped_4bit(
+        self, enabled: bool = True, *, scale_dtype: str = "e8m0", c_lambda: float = 1.5, damped_solver: str = "xaug_bf16",
+    ) -> None:
+        """Enable/disable 4-bit block-128 momentum with spectral-damped Polar Express (0-Diff PUBLIC_ABI.json)."""
+        self._r12.configure_damped_4bit(self, enabled, scale_dtype=scale_dtype, c_lambda=c_lambda, damped_solver=damped_solver)
     def invalidate_asm_norm_cache(self, params: Sequence[torch.Tensor] | None = None) -> None:
         self._asm.invalidate(params)
     def _sync_asm_w_sq_all_reduce(self) -> None:
@@ -311,6 +323,7 @@ class MuonWithZipSRAux(Optimizer):
         if self.ortho_precond != "none":
             meta["ortho_precond"] = self.ortho_precond
         meta.update(build_asm_meta(self._asm.cfg))
+        meta.update(self._r12.build_meta())
         return meta
     def _validate_muon_meta(self, meta: Any) -> None:
         if not isinstance(meta, dict):
@@ -340,6 +353,7 @@ class MuonWithZipSRAux(Optimizer):
                     f"checkpoint={filled.get(k)!r} vs optimizer={exp_v!r}"
                 )
         validate_asm_meta(self._asm.cfg, meta)
+        self._r12.validate_meta(meta)
     def _ortho_and_normuon(self, entries: list[Any], *, prestacked_x: torch.Tensor | None = None, free_vram_bytes: int | float | None = None) -> list[Any]:
         """Run 3D batched Polar Express (global-shape buckets) or NS-5, then post-ortho NorMuon."""
         if not entries:
@@ -347,8 +361,10 @@ class MuonWithZipSRAux(Optimizer):
         eff_free = self._step_free_vram_bytes if free_vram_bytes is None else free_vram_bytes
         eff_lim = resolve_max_ortho_bucket_bytes(self._max_ortho_bucket_req, free_vram_bytes=eff_free) if eff_free is not None else self.max_ortho_bucket_bytes
         rms_out: dict[int, float] | None = {} if self.muon_adjust_lr_mode == "rms_matched" else None
-        pe_map = ortho_batch_polar_express([(e[2], e[4]) for e in entries], variant=self.polar_express_variant, steps=int(entries[0][0].get("ns_steps", 5)), work_dtype=self.ortho_work_dtype, use_normuon=self.use_normuon, max_bucket_bytes=self._max_ortho_bucket_req, max_batch=resolve_effective_ortho_batch(self._max_ortho_bucket_req, self.max_ortho_batch, eff_lim), ortho_precond=self.ortho_precond, rms_out=rms_out, prestacked_x=prestacked_x, free_vram_bytes=eff_free) if self.ortho_method == "polar_express" else None  # fmt: skip
-        out = [self._finish_ortho_entry(e, pe_map, rms_out) for e in entries]
+        pe_map = self._r12.run_damped_ortho(self, entries, rms_out)
+        if pe_map is None and self.ortho_method == "polar_express":
+            pe_map = ortho_batch_polar_express([(e[2], e[4]) for e in entries], variant=self.polar_express_variant, steps=int(entries[0][0].get("ns_steps", 5)), work_dtype=self.ortho_work_dtype, use_normuon=self.use_normuon, max_bucket_bytes=self._max_ortho_bucket_req, max_batch=resolve_effective_ortho_batch(self._max_ortho_bucket_req, self.max_ortho_batch, eff_lim), ortho_precond=self.ortho_precond, rms_out=rms_out, prestacked_x=prestacked_x, free_vram_bytes=eff_free)  # fmt: skip
+        out = self._r12.apply_post_ortho(self, [self._finish_ortho_entry(e, pe_map, rms_out) for e in entries])
         self._asm.update_eff_lr(out)
         return out
     def _finish_ortho_entry(self, entry: Any, pe_map: dict[int, Any] | None, rms_out: dict[int, float] | None = None) -> Any:
@@ -365,16 +381,8 @@ class MuonWithZipSRAux(Optimizer):
             eff_lr = _resolve_rms_matched_eff_lr(float(entry[6]), int(p.shape[0]), int(p.shape[1]), rms_v)
         return (*entry[:4], o_t, entry[5], entry[6], entry[7], eff_lr)
     def _writeback_entry(
-        self,
-        g: dict[str, Any],
-        idx: int,
-        p: torch.Tensor,
-        p_loc: torch.Tensor,
-        ortho: torch.Tensor,
-        step_num: int,
-        lr: float,
-        wd: float,
-        eff_lr: float,
+        self, g: dict[str, Any], idx: int, p: torch.Tensor, p_loc: torch.Tensor,
+        ortho: torch.Tensor, step_num: int, lr: float, wd: float, eff_lr: float,
     ) -> None:
         if self._asm.cfg is not None and lr == 0.0 and id(p) in self._asm.slot_map:
             return
@@ -455,6 +463,7 @@ class MuonWithZipSRAux(Optimizer):
             mom, nesterov = float(g.get("momentum", 0.95)), bool(g.get("nesterov", True))
             active_specs.extend((g, idx, p, _unwrap_local(p), lr, wd, mom, nesterov) for idx, p in enumerate(g["params"]) if resolve_param_grad(p, use_main_grad=self.use_main_grad) is not None and (lr != 0.0 or wd != 0.0))  # fmt: skip
         self._asm.begin_step(self._muon_groups, active_specs)
+        self._r12.begin_step()
         self._step_free_vram_bytes = probe_groups_free_vram_bytes(self._muon_groups)
         self.max_ortho_bucket_bytes = resolve_max_ortho_bucket_bytes(self._max_ortho_bucket_req, total_vram_bytes=probe_groups_total_vram_bytes(self._muon_groups), free_vram_bytes=self._step_free_vram_bytes)  # fmt: skip
         for chunk in build_ortho_spec_buckets(active_specs, ortho_method=self.ortho_method, variant=self.polar_express_variant, work_dtype=self.ortho_work_dtype, max_bucket_bytes=self._max_ortho_bucket_req, max_batch=resolve_effective_ortho_batch(self._max_ortho_bucket_req, self.max_ortho_batch, self.max_ortho_bucket_bytes), free_vram_bytes=self._step_free_vram_bytes):  # fmt: skip
@@ -474,17 +483,8 @@ class MuonWithZipSRAux(Optimizer):
         if self.aux_optimizer is not None:
             self.aux_optimizer.step()
         return loss
-    def _convert_loaded_muon_entry(
-        self,
-        p_live: nn.Parameter,
-        st_saved: dict[str, Any],
-    ) -> dict[str, Any]:
-        return convert_loaded_muon_entry(
-            p_live,
-            st_saved,
-            momentum_mode=self.muon_momentum_mode,
-            scale_dtype=self.muon_scale_dtype,
-        )
+    def _convert_loaded_muon_entry(self, p_live: nn.Parameter, st_saved: dict[str, Any]) -> dict[str, Any]:
+        return convert_loaded_muon_entry(p_live, st_saved, momentum_mode=self.muon_momentum_mode, scale_dtype=self.muon_scale_dtype)
     def _export_muon_state_part(self, param_to_uid: dict[int, int], unified_state: dict[int, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         if self.external_muon is not None:
             ext_st = getattr(self.external_muon, "state", {})

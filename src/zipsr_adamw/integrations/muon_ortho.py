@@ -284,6 +284,9 @@ def build_ortho_spec_buckets(
     return _chunk_grouped_buckets(grouped, 2 if work_dtype == torch.bfloat16 else 4, eff_lim, max_batch)
 def alloc_chunk_prepare_buf(opt: Any, chunk: list[tuple[Any, ...]]) -> torch.Tensor | None:
     """Preallocate contiguous `[N, R, C]` BF16 `buf_x` for unsharded `int8_block128` PE chunks."""
+    r12 = getattr(opt, "_r12", None)
+    if r12 is not None and r12.uses_custom_prepare():
+        return None
     if not chunk or opt.ortho_method != "polar_express" or opt.muon_momentum_mode != "int8_block128":
         return None
     if opt.ortho_work_dtype != torch.bfloat16 or opt.muon_adjust_lr_mode == "rms_matched":
@@ -304,7 +307,10 @@ def prepare_muon_bucket_entry(
     grad = resolve_param_grad(p, use_main_grad=opt.use_main_grad)
     if grad is None:
         return None
-    if opt.muon_momentum_mode == "int8_block128":
+    r12 = getattr(opt, "_r12", None)
+    if r12 is not None and r12.uses_custom_prepare():
+        upd_in, step_num = r12.prepare_entry(opt, p, unwrap_local(grad.detach()), spec[6], spec[7], out_buf=out_buf)
+    elif opt.muon_momentum_mode == "int8_block128":
         upd_in, step_num = opt._prepare_int8_momentum(p, unwrap_local(grad.detach()), spec[6], spec[7], out_buf=out_buf)
     else:
         upd_in, step_num = opt._prepare_fp32_momentum(p, unwrap_local(grad.detach()), spec[6], spec[7])
@@ -340,6 +346,45 @@ def apply_normuon_post_ortho_local(
     hat_norm = torch.sqrt(torch.clamp((v_mean * (row_s * row_s)).sum() * cols, min=0.0))
     o_out = (o32 * (row_s * (v_norm / (hat_norm + float(eps))))).to(dtype=ortho.dtype)
     return o_out, v_new.to(dtype=v_dtype)
+def apply_bi_normuon_post_ortho_local(
+    ortho: torch.Tensor,
+    v_row_prev: torch.Tensor | None,
+    v_col_prev: torch.Tensor | None,
+    *,
+    beta2: float = 0.95,
+    eps: float = 1e-10,
+    rel_floor: float = 0.01,
+    v_dtype: torch.dtype = torch.float32,
+    v_row_mean_override: torch.Tensor | None = None,
+    v_col_mean_override: torch.Tensor | None = None,
+    orig_sq_override: torch.Tensor | None = None,
+    tilde_sq_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Post-ortho bidirectional row/col EMA normalization with exact `||O_out||_F == ||O||_F`."""
+    o32 = ortho.to(dtype=torch.float32)
+    vr_m = o32.square().mean(dim=-1, keepdim=True) if v_row_mean_override is None else v_row_mean_override.to(device=o32.device, dtype=torch.float32)  # fmt: skip
+    vc_m = o32.square().mean(dim=-2, keepdim=True) if v_col_mean_override is None else v_col_mean_override.to(device=o32.device, dtype=torch.float32)  # fmt: skip
+    vr = (1.0 - float(beta2)) * vr_m if v_row_prev is None else (float(beta2) * v_row_prev.to(device=o32.device, dtype=torch.float32) + (1.0 - float(beta2)) * vr_m)  # fmt: skip
+    vc = (1.0 - float(beta2)) * vc_m if v_col_prev is None else (float(beta2) * v_col_prev.to(device=o32.device, dtype=torch.float32) + (1.0 - float(beta2)) * vc_m)  # fmt: skip
+    floor = torch.clamp(float(rel_floor) * vc.mean(), min=float(eps))
+    o_tilde = o32 * torch.clamp(vr, min=floor).rsqrt().sqrt() * torch.clamp(vc, min=floor).rsqrt().sqrt()
+    orig_sq = o32.square().sum() if orig_sq_override is None else orig_sq_override.to(device=o32.device, dtype=torch.float32)
+    tilde_sq = o_tilde.square().sum() if tilde_sq_override is None else tilde_sq_override.to(device=o32.device, dtype=torch.float32)
+    return (o_tilde * (torch.sqrt(torch.clamp(orig_sq, min=0.0)) / (torch.sqrt(torch.clamp(tilde_sq, min=0.0)) + float(eps)))).to(dtype=ortho.dtype), vr.to(dtype=v_dtype), vc.to(dtype=v_dtype)  # fmt: skip
+def wrap_normuon_v_col_dtensor(v_col: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """Wrap Bi-NorMuon column EMA `v_col [1, g_cols]` as `Replicate()` DTensor on sharded params."""
+    if not (hasattr(p, "device_mesh") and hasattr(p, "placements")):
+        return v_col
+    from torch.distributed.tensor import DTensor, Replicate
+    g_cols = int(p.shape[1])
+    return DTensor.from_local(
+        v_col.contiguous(),
+        device_mesh=p.device_mesh,
+        placements=[Replicate() for _ in p.placements],
+        run_check=False,
+        shape=torch.Size((1, g_cols)),
+        stride=(g_cols, 1),
+    ).to(p.device)
 def wrap_normuon_v_dtensor(v_local: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     """Wrap NorMuon `v_row [g_rows, 1]`: `Shard(0)` stays `Shard(0)`, `Shard(1)` uses `Replicate()`."""
     if not (hasattr(p, "device_mesh") and hasattr(p, "placements")):

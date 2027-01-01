@@ -65,6 +65,40 @@ def streaming_frobenius_norm(mats: torch.Tensor) -> torch.Tensor:
     return torch.linalg.vector_norm(mats, ord=2, dim=(-2, -1), keepdim=True, dtype=torch.float32)
 
 
+def _safe_inv_norm(norm: torch.Tensor, mult: float = 1.0) -> torch.Tensor:
+    nz = norm > 0.0
+    denom = torch.where(nz, norm * float(mult), torch.ones_like(norm))
+    return torch.where(nz, 1.0 / denom, torch.zeros_like(norm))
+
+
+def schatten4_prenorm_and_gram0_with_alpha(
+    mats: torch.Tensor,
+    w_dt: torch.dtype,
+    *,
+    is_pe: bool,
+    buf_x: torch.Tensor | None = None,
+    buf_g: torch.Tensor | None = None,
+    syrk_mode: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scale-invariant Frobenius + Schatten-4 pre-norm returning `(x0, gram0, alpha_tot_f32)`.
+
+    Uses a strict zero-guard (no additive absolute epsilon) so multiplying `mats` by any
+    exact power of two in `[2^-16, 2^+16]` yields bit-identical `x0` and exact `alpha_tot`.
+    """
+    inv_frob = _safe_inv_norm(streaming_frobenius_norm(mats))
+    x_pre_f32 = mats.to(dtype=torch.float32) * inv_frob
+    if buf_x is not None:
+        buf_x.copy_(x_pre_f32.to(dtype=w_dt))
+        x_pre = buf_x
+    else:
+        x_pre = x_pre_f32.to(dtype=w_dt)
+    gram_pre = syrk_gram(x_pre, tall=False, mode=syrk_mode, out=buf_g)
+    alpha_s4 = _safe_inv_norm(streaming_frobenius_norm(gram_pre).sqrt(), 1.01 if is_pe else 1.0)
+    x0 = x_pre.mul_(alpha_s4.to(dtype=w_dt)) if buf_x is not None else (x_pre_f32 * alpha_s4).to(dtype=w_dt)
+    gram0 = gram_pre.mul_((alpha_s4 * alpha_s4).to(dtype=w_dt)) if buf_g is not None else (gram_pre.to(torch.float32) * (alpha_s4 * alpha_s4)).to(dtype=w_dt)
+    return x0, gram0, inv_frob * alpha_s4
+
+
 def schatten4_prenorm_and_gram0(
     mats: torch.Tensor,
     w_dt: torch.dtype,
@@ -180,6 +214,7 @@ __all__ = [
     "pe_loop_tight_gram0",
     "resolve_polar_express_coeffs_strict",
     "schatten4_prenorm_and_gram0",
+    "schatten4_prenorm_and_gram0_with_alpha",
     "streaming_frobenius_norm",
     "validate_ortho_steps_contract",
 ]
