@@ -33,6 +33,7 @@ from ..losses.chunked_ce import chunked_per_token_logps_and_entropy
 from ..optim import ZipSRAdamW
 from ..runtime.builder import build_zipsr_adamw
 from ..sync.bridges import SGLangImmutableVersionSession, format_vllm_cache_salt
+from ..sync.rollout_verify import PeriodicRolloutHashHook, RolloutHashConfig
 from .trainers import (
     _resolve_step_controller_flag,
     compute_chunked_ce_loss,
@@ -57,6 +58,10 @@ class ZipSRTRLConfig:
     hot_cache_experts: int = 0
     create_step_controller: bool | None = None
     zipsr_kwargs: dict[str, Any] = field(default_factory=dict)
+    rollout_hash_config: RolloutHashConfig | None = None
+def build_rollout_hash_hook(cfg: ZipSRTRLConfig, **kwargs: Any) -> PeriodicRolloutHashHook | None:
+    """Build optional `PeriodicRolloutHashHook` from `ZipSRTRLConfig.rollout_hash_config`."""
+    return None if cfg.rollout_hash_config is None else PeriodicRolloutHashHook(cfg.rollout_hash_config, **kwargs)
 def _create_zipsr_optimizer_for_trainer(trainer: Any, cfg: ZipSRTRLConfig) -> Any:
     if getattr(trainer, "optimizer", None) is None:
         args = getattr(trainer, "args", None)
@@ -418,9 +423,12 @@ def extract_verl_split_mxfp8_delta(
 
 
 __all__ = [
+    "PeriodicRolloutHashHook",
+    "RolloutHashConfig",
     "SGLangImmutableVersionSession",
     "ZipSRTRLConfig",
     "ZipSRVerlAdamW",
+    "build_rollout_hash_hook",
     "build_verl_tier0_config",
     "extract_verl_split_mxfp8_delta",
     "finalize_openrlhf_weight_sync",

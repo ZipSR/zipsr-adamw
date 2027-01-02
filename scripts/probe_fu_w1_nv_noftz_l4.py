@@ -205,29 +205,11 @@ def _c4_emb_rowv_fma_oracle(
     w_out = torch.empty_like(w2d)
     m_q = torch.empty((rows, cols), dtype=torch.int8)
     m_sc = torch.empty((rows, n_blk), dtype=torch.float32)
+    from zipsr_adamw.kernels.emb_rowv import _canonical_sum_g2_eager
+    del rw
     for r in range(rows):
-        acc = torch.zeros((block_c,), dtype=torch.float32)
-        for b in range(n_blk):
-            gv = g2d[r, b * block_c : (b + 1) * block_c]
-            acc = _fma_rn_f32(gv, gv, acc) if use_fma else (acc + gv * gv)
-        if rw == 32:
-            # 4-warp wave32 butterfly reduction: intra-warp shfl_xor(16,8,4,2,1), then (w0+w2)+(w1+w3).
-            ws: list[torch.Tensor] = []
-            for wi in range(4):
-                seg = acc[wi * 32 : (wi + 1) * 32].clone()
-                for off in (16, 8, 4, 2, 1):
-                    seg = seg + seg[torch.arange(32) ^ off]
-                ws.append(seg[0])
-            sum_g2 = (ws[0] + ws[2]) + (ws[1] + ws[3])
-        else:
-            # 2-wavefront wave64 (CDNA3 gfx942) pairwise/DPP reduction: shfl_xor(32,16,8,4,2,1), then w0+w1.
-            ws64: list[torch.Tensor] = []
-            for wi in range(2):
-                seg = acc[wi * 64 : (wi + 1) * 64].clone()
-                for off in (32, 16, 8, 4, 2, 1):
-                    seg = seg + seg[torch.arange(64) ^ off]
-                ws64.append(seg[0])
-            sum_g2 = ws64[0] + ws64[1]
+        row_g = g2d[r : r + 1]
+        sum_g2 = _canonical_sum_g2_eager(row_g, block_c=block_c)[0]
         v_new = omb2 * (sum_g2 * inv_cols)
         v_row[r] = v_new
         sqrt_v = torch.sqrt(torch.clamp(v_new, min=0.0))

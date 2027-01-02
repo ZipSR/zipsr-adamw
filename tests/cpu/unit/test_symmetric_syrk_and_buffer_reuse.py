@@ -128,7 +128,8 @@ def test_syrk_symmetry_polar_express_gate_and_varlen_high_bit_ptrs() -> None:
     with _env_override(ZIPSR_MUON_SYRK_MODE="auto"):
         mid_cuda = torch.empty((1, 1024, 128), dtype=torch.bfloat16)
         big_cuda = torch.empty((1, 2048, 128), dtype=torch.bfloat16)
-        assert SYRK_CROSSOVER_MIN_S_BY_FAMILY["cuda"] > SYRK_CROSSOVER_MIN_S_BY_FAMILY["xpu"]
+        assert SYRK_CROSSOVER_MIN_S_BY_FAMILY["xpu"] == (1 << 30)
+        assert SYRK_CROSSOVER_MIN_S_BY_FAMILY["xpu"] > SYRK_CROSSOVER_MIN_S_BY_FAMILY["cuda"]
         assert should_use_triton_syrk(x_pe, force_available=True, device_family="cuda") is False
         assert should_use_triton_syrk(mid_cuda, force_available=True, device_family="cuda") is False
         assert should_use_triton_syrk(big_cuda, force_available=True, device_family="cuda") is True
@@ -139,7 +140,9 @@ def test_syrk_symmetry_polar_express_gate_and_varlen_high_bit_ptrs() -> None:
         assert should_use_triton_syrk(ffn_tall, tall=True, force_available=True, device_family="cuda") is False
         assert should_use_triton_syrk(sq_4k, tall=False, force_available=True, device_family="cuda") is True
         assert should_use_triton_syrk(ffn_wide, tall=False, force_available=True, device_family="rocm") is True
-        assert should_use_triton_syrk(torch.empty((1, 512, 128), dtype=torch.bfloat16), force_available=True, device_family="xpu") is True
+        assert should_use_triton_syrk(torch.empty((1, 512, 128), dtype=torch.bfloat16), force_available=True, device_family="xpu") is False
+        assert should_use_triton_syrk(sq_4k, tall=False, force_available=True, device_family="xpu") is False
+        assert should_use_triton_syrk(sq_4k, tall=False, mode="syrk", force_available=True, device_family="xpu") is True
     with pytest.raises(ValueError, match="ZIPSR_MUON_SYRK_MODE"):
         resolve_syrk_mode("invalid_mode")
 

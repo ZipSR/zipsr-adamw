@@ -5,7 +5,7 @@ Bit-exact with `step_device._zipsr_adamw_block_step_device` for `EPILOGUE in {0,
 from __future__ import annotations
 
 from ..backend import _triton_jit, tl
-from ..nv_noftz_math import nv_div_rn, nv_sqrt_rn
+from ..nv_noftz_math import nv_add_rn, nv_div_rn, nv_mul_rn, nv_sqrt_rn
 from .quant_helpers import (
     _bf16_half_ulp_f32,
     _dequant_dyn4_reg,
@@ -57,12 +57,14 @@ def _write_weight_2d(
 ):
     m_store = m_new
     if WEIGHT_MODE == 0:
-        w_out = tl.where(nonzero_lr, w * decay_f - eff_lr_f * upd, w * decay_f)
+        w_dec = w * decay_f
+        w_out = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         w_out = w_out.to(p_ptr.dtype.element_ty)
         tl.store(p_ptr + e_o, w_out, mask=m128)
         w_post = w_out.to(tl.float32)
     elif WEIGHT_MODE == 1:
-        wi = tl.where(nonzero_lr, w * decay_f - eff_lr_f * upd, w * decay_f)
+        w_dec = w * decay_f
+        wi = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         r16 = tl.reshape(tl.join(u0 & 0xFFFF, (u0 >> 16) & 0xFFFF), (TILE_ROWS, 128))
         wn = _fp32_to_bf16_sr_u16_triton(wi, r16)
         tl.store(p_ptr + e_o, wn.to(p_ptr.dtype.element_ty), mask=m128)
@@ -71,8 +73,8 @@ def _write_weight_2d(
         kp = tl.load(kahan_ptr + e_o, mask=m128, other=0)
         hu_w = _bf16_half_ulp_f32(w)
         w_eff = w + (kp.to(tl.float32) * 0.007874015718698502) * hu_w
-        wd = w_eff * decay_f
-        wi = tl.fma(tl.where(nonzero_lr, -eff_lr_f, 0.0), upd, wd)
+        w_dec = w_eff * decay_f
+        wi = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         wn = wi.to(tl.bfloat16)
         wn_f = wn.to(tl.float32)
         kn = _pack_kahan_i8_rtn_triton(wi - wn_f, _bf16_half_ulp_f32(wn_f), NV_NOFTZ_PTX)
@@ -83,7 +85,8 @@ def _write_weight_2d(
         tl.store(kahan_ptr + e_o, ks, mask=m128)
         w_post = ws.to(tl.float32)
     else:
-        wi = tl.where(nonzero_lr, w * decay_f - eff_lr_f * upd, w * decay_f)
+        w_dec = w * decay_f
+        wi = tl.where(nonzero_lr, w_dec - eff_lr_f * upd, w_dec)
         wn = wi.to(tl.bfloat16)
         tl.store(p_ptr + e_o, wn.to(p_ptr.dtype.element_ty), mask=m128)
         w_post = wn.to(tl.float32)
@@ -147,8 +150,8 @@ def _zipsr_adamw_tile2d_step_device(
         vp = tl.where(is_first_rt, zr, vd) if CAPTURED_TENSORS else vd
     m_new = b1_f * mp + one_m_b1 * g
     v_pos = tl.maximum(b2_f * vp + one_m_b2 * (g * g), 0.0)
-    sqrt_v = nv_sqrt_rn(v_pos, NV_NOFTZ_PTX) * inv_sbc2_f
-    den = sqrt_v + eps_f
+    sqrt_v = nv_mul_rn(nv_sqrt_rn(v_pos, NV_NOFTZ_PTX), inv_sbc2_f, NV_NOFTZ_PTX)
+    den = nv_add_rn(sqrt_v, eps_f, NV_NOFTZ_PTX)
     inv_den = nv_div_rn(1.0, den, NV_NOFTZ_PTX)
     upd = (m_new * inv_bc1_f) * inv_den
     if USE_CAUTIOUS:

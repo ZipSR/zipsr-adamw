@@ -58,7 +58,8 @@ def _reference_int8_step(
     inv_sqrt_bc2 = 1.0 / math.sqrt(max(1.0 - (beta2**step_idx), 1e-30))
     g2d = g.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
     w2d = p.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
-    mean_g2 = (g2d * g2d).sum(dim=1) * (1.0 / float(d_dim))
+    from zipsr_adamw.kernels.emb_rowv import _canonical_sum_g2_eager
+    mean_g2 = _canonical_sum_g2_eager(g2d, block_c) * (1.0 / float(d_dim))
     v_prev = torch.zeros_like(v_row) if step_idx == 1 else v_row
     v_new = beta2 * v_prev + (1.0 - beta2) * mean_g2
     inv_den = 1.0 / (torch.sqrt(torch.clamp(v_new, min=0.0)) * inv_sqrt_bc2 + eps)

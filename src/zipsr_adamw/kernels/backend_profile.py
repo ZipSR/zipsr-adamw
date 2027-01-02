@@ -46,6 +46,24 @@ class BackendProfile:
     tile_rows: int = 1
     launch_pdl: bool = False
     grf_mode: str | None = None
+    widevec_block_elems: int = 0
+def _validate_widevec_elems(val: int | None) -> int:
+    if val is None or int(val) == 0:
+        return 0
+    v = int(val)
+    if v not in (1024, 2048, 4096):
+        raise ValueError(f"ZIPSR_TRITON_WIDEVEC_ELEMS must be 0, 1024, 2048, or 4096, got {val!r}")
+    return v
+def _read_widevec_env() -> tuple[int, bool | None]:
+    raw_w = os.environ.get("ZIPSR_TRITON_WIDEVEC_ELEMS")
+    w_val = 0 if (raw_w is None or not raw_w.strip()) else _validate_widevec_elems(int(raw_w.strip(), 10))
+    raw_l = os.environ.get("ZIPSR_TRITON_USE_L1_LUT")
+    if raw_l is None or not raw_l.strip():
+        return w_val, None
+    s = raw_l.strip()
+    if s not in ("0", "1"):
+        raise ValueError(f"ZIPSR_TRITON_USE_L1_LUT must be '0' or '1', got {raw_l!r}")
+    return w_val, (s == "1")
 def _validate_xpu_grf_mode(val: str | None) -> str | None:
     if val is None or not str(val).strip():
         return None
@@ -54,12 +72,12 @@ def _validate_xpu_grf_mode(val: str | None) -> str | None:
         raise ValueError(f"ZIPSR_XPU_GRF_MODE must be '128' or '256', got {val!r}")
     return s
 PVC_TUNING_ARMS: dict[str, dict[str, Any]] = {
-    "A0": {"tile_rows": 1, "bpp": 4, "num_warps": 4, "grf_mode": None, "debug": False},
-    "A1": {"tile_rows": 1, "bpp": 4, "num_warps": 4, "grf_mode": None, "debug": False},
-    "A2": {"tile_rows": 4, "bpp": 16, "num_warps": 8, "grf_mode": None, "debug": False},
-    "A3": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "debug": False},
-    "A4": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "debug": False},
-    "A5": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "debug": False},
+    "A0": {"tile_rows": 1, "bpp": 4, "num_warps": 4, "grf_mode": None, "widevec_block_elems": 0, "debug": False},
+    "A1": {"tile_rows": 1, "bpp": 4, "num_warps": 4, "grf_mode": None, "widevec_block_elems": 0, "debug": False},
+    "A2": {"tile_rows": 4, "bpp": 16, "num_warps": 8, "grf_mode": "128", "widevec_block_elems": 1024, "debug": False},
+    "A3": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "widevec_block_elems": 2048, "debug": False},
+    "A4": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "widevec_block_elems": 4096, "debug": False},
+    "A5": {"tile_rows": 8, "bpp": 32, "num_warps": 16, "grf_mode": "128", "widevec_block_elems": 4096, "debug": False},
 }
 def _detect_hip_family(device: torch.device) -> str:
     """Classify AMD ROCm GPU architecture from `gcnArchName`."""

@@ -36,8 +36,8 @@ def test_verify_triton_formal_all_pass_and_four_planted_faults() -> None:
     assert pos.returncode == 0, pos.stdout + "\n" + pos.stderr
     data = json.loads(pos.stdout)
     assert data["verdict"] == "PASS"
-    assert data["checks_total"] == 13
-    assert data["checks_passed"] == 13
+    assert data["checks_total"] == 14
+    assert data["checks_passed"] == 14
 
     for fault in (
         "int32_offset_overflow",

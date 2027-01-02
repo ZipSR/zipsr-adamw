@@ -45,6 +45,7 @@ from .backend import (
     validate_triton_kernel_dtypes,
 )  # fmt: skip
 from .rocm_launch import iter_rocm_cta_chunks
+from .shell_helpers import can_use_widevec_step
 from .shells import (
     _TRITON_OP_MODE,
     _step_single_captured_impl,
@@ -236,6 +237,7 @@ def launch_zipsr_single_step(
         )
     )  # fmt: skip
     non_tile2d = (g_blk_off != 0) or (not in_place_donated) or bool(skip_zero_dirty_store) or (dirty_bitmap is not None)  # fmt: skip
+    eff_wide = _prof.widevec_block_elems if (not non_tile2d and can_use_widevec_step(_prof.widevec_block_elems, n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp, int(epilogue), (p_plain, g_plain, m_q_plain, v_q_plain), (m_sc_plain, v_sc_plain))) else 0
     eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=(1 if non_tile2d else tile_rows))  # fmt: skip
     lkwargs["num_warps"] = eff_nw
     eff_maxnreg = int(lkwargs["maxnreg"]) if "maxnreg" in lkwargs else -1
@@ -277,7 +279,7 @@ def launch_zipsr_single_step(
             normalize_cautious_max_scale(cautious_max_scale), eff_tr,
         )  # fmt: skip
         return
-    if int(epilogue) == EPILOGUE_MONITOR or non_tile2d:
+    if int(epilogue) == EPILOGUE_MONITOR or non_tile2d or eff_wide > 0:
         total_ctas = triton.cdiv(n_el // ADAMW4BIT_BLOCK_SIZE, eff_bpp)
         bm_arg = dirty_bitmap if dirty_bitmap is not None else m_sc_plain
         for c_off, c_ctas in iter_rocm_cta_chunks(p_plain.device, total_ctas, int(lkwargs["num_warps"])):  # fmt: skip
@@ -299,7 +301,7 @@ def launch_zipsr_single_step(
                 SKIP_ZERO_DIRTY_STORE=bool(skip_zero_dirty_store),
                 HAS_DIRTY_BITMAP=(dirty_bitmap is not None), dirty_bitmap_ptr=bm_arg,
                 HAS_GLOBAL_BLOCK_OFFSET=(g_blk_off != 0), global_block_offset=g_blk_off,
-                HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_plain.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), **lkwargs,
+                HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_plain.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2), WIDE_BLOCK_ELEMS=eff_wide, **lkwargs,
             )  # fmt: skip
         return
     run_fn = (
@@ -409,6 +411,7 @@ def launch_zipsr_multitensor_step(
         )
     )  # fmt: skip
     req_tr = 1 if has_elem_offsets else tile_rows
+    eff_wide = _prof.widevec_block_elems if (_prof.widevec_block_elems > 0 and all(can_use_widevec_step(_prof.widevec_block_elems, int(e["p"].numel()) // ADAMW4BIT_BLOCK_SIZE, eff_bpp, int(epilogue), (e["p"], e["g"], e["m_q"], e["v_q"]), (e["m_scale"], e["v_scale"]), has_elem_offsets=has_elem_offsets) for e in bucket["entries"])) else 0
     eff_tr, eff_nw = resolve_effective_tile_rows(_prof, eff_bpp, int(lkwargs["num_warps"]), int(epilogue), requested_tile_rows=req_tr)  # fmt: skip
     lkwargs["num_warps"] = eff_nw
     elem_offs_dev = (torch.tensor(eff_offs, dtype=torch.int64, device=device) if elem_offsets is not None else bucket["elem_offsets"]) if has_elem_offsets else bucket["n_blks"]  # fmt: skip
@@ -450,5 +453,5 @@ def launch_zipsr_multitensor_step(
             CAUTIOUS_MAX_SCALE=normalize_cautious_max_scale(cautious_max_scale),
             TILE_ROWS=eff_tr, HAS_CTA_OFFSET=(c_off > 0), cta_offset=c_off, NV_NOFTZ_PTX=needs_nv_noftz_ptx(device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
             HAS_ELEM_OFFSETS=has_elem_offsets, elem_offsets_ptr=elem_offs_dev,
-            HAS_GRAD_SCALE=(inv_gs != 1.0), inv_grad_scale=inv_gs, **lkwargs,
+            HAS_GRAD_SCALE=(inv_gs != 1.0), inv_grad_scale=inv_gs, WIDE_BLOCK_ELEMS=eff_wide, **lkwargs,
         )  # fmt: skip

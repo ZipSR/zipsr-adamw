@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from .backend import TRITON_ZIPSR_AVAILABLE, _triton_jit, tl
-from .nv_noftz_math import nv_div_rn, nv_sqrt_rn
+from .nv_noftz_math import nv_add_rn, nv_div_rn, nv_sqrt_rn
 from .triton_adamw.quant_helpers import (
     EPILOGUE_DIRTY_XOR_DELTA,
     EPILOGUE_FP8_MXFP8,
@@ -112,9 +112,70 @@ def _wrap_launch(kernel_fn: Any) -> Any:
     return torch.library.wrap_triton(kernel_fn) if _HAS_TRITON_OP else kernel_fn
 
 
+@_triton_jit
+def _canonical_tree_sum_128(x, NV_NOFTZ_PTX: tl.constexpr = False):
+    """6-level width-invariant binary tree sum over 128 non-negative FP32 values."""
+    a, b = tl.split(tl.reshape(x, (64, 2)))
+    s = nv_add_rn(a, b, NV_NOFTZ_PTX)
+    a, b = tl.split(tl.reshape(s, (32, 2)))
+    s = nv_add_rn(a, b, NV_NOFTZ_PTX)
+    a, b = tl.split(tl.reshape(s, (16, 2)))
+    s = nv_add_rn(a, b, NV_NOFTZ_PTX)
+    a, b = tl.split(tl.reshape(s, (8, 2)))
+    s = nv_add_rn(a, b, NV_NOFTZ_PTX)
+    a, b = tl.split(tl.reshape(s, (4, 2)))
+    s = nv_add_rn(a, b, NV_NOFTZ_PTX)
+    a, b = tl.split(tl.reshape(s, (2, 2)))
+    s = nv_add_rn(a, b, NV_NOFTZ_PTX)
+    return tl.sum(s, axis=0)
+
+
+@_triton_jit
+def _carry_stack_push(
+    b, c_sum, t0, t1, t2, t3, t4, t5, t6, t7, t8, NV_NOFTZ_PTX: tl.constexpr = False,
+):
+    """Push one block sum into the 9-register binary carry-stack balanced tree."""
+    bi = b & 255
+    b0 = (bi & 1) == 0
+    t0, c_sum = tl.where(b0, c_sum, 0.0), tl.where(b0, 0.0, nv_add_rn(t0, c_sum, NV_NOFTZ_PTX))
+    a1, b1 = (bi & 1) != 0, ((bi & 1) != 0) & ((bi & 2) == 0)
+    t1, c_sum = tl.where(b1, c_sum, tl.where(a1, 0.0, t1)), tl.where(b1, 0.0, tl.where(a1, nv_add_rn(t1, c_sum, NV_NOFTZ_PTX), c_sum))
+    a2, b2 = (bi & 3) == 3, ((bi & 3) == 3) & ((bi & 4) == 0)
+    t2, c_sum = tl.where(b2, c_sum, tl.where(a2, 0.0, t2)), tl.where(b2, 0.0, tl.where(a2, nv_add_rn(t2, c_sum, NV_NOFTZ_PTX), c_sum))
+    a3, b3 = (bi & 7) == 7, ((bi & 7) == 7) & ((bi & 8) == 0)
+    t3, c_sum = tl.where(b3, c_sum, tl.where(a3, 0.0, t3)), tl.where(b3, 0.0, tl.where(a3, nv_add_rn(t3, c_sum, NV_NOFTZ_PTX), c_sum))
+    a4, b4 = (bi & 15) == 15, ((bi & 15) == 15) & ((bi & 16) == 0)
+    t4, c_sum = tl.where(b4, c_sum, tl.where(a4, 0.0, t4)), tl.where(b4, 0.0, tl.where(a4, nv_add_rn(t4, c_sum, NV_NOFTZ_PTX), c_sum))
+    a5, b5 = (bi & 31) == 31, ((bi & 31) == 31) & ((bi & 32) == 0)
+    t5, c_sum = tl.where(b5, c_sum, tl.where(a5, 0.0, t5)), tl.where(b5, 0.0, tl.where(a5, nv_add_rn(t5, c_sum, NV_NOFTZ_PTX), c_sum))
+    a6, b6 = (bi & 63) == 63, ((bi & 63) == 63) & ((bi & 64) == 0)
+    t6, c_sum = tl.where(b6, c_sum, tl.where(a6, 0.0, t6)), tl.where(b6, 0.0, tl.where(a6, nv_add_rn(t6, c_sum, NV_NOFTZ_PTX), c_sum))
+    a7, b7 = (bi & 127) == 127, ((bi & 127) == 127) & ((bi & 128) == 0)
+    t7, c_sum = tl.where(b7, c_sum, tl.where(a7, 0.0, t7)), tl.where(b7, 0.0, tl.where(a7, nv_add_rn(t7, c_sum, NV_NOFTZ_PTX), c_sum))
+    t8 = tl.where(bi == 255, nv_add_rn(t8, c_sum, NV_NOFTZ_PTX), t8)
+    return t0, t1, t2, t3, t4, t5, t6, t7, t8
+
+
+def can_use_widevec_step(
+    widevec_block_elems: int, n_blk: int, bpp: int, epilogue: int,
+    tensors_256: tuple[torch.Tensor, ...], tensors_32: tuple[torch.Tensor, ...],
+    *, is_moe3d: bool = False, has_dirty_bitmap: bool = False, has_elem_offsets: bool = False,
+) -> bool:
+    """Return True iff wide-vector 1D coalesced kernel alignment and mode guards all hold."""
+    w = int(widevec_block_elems)
+    if w not in (1024, 2048, 4096) or int(epilogue) not in (0, 3):
+        return False
+    if is_moe3d or has_dirty_bitmap or has_elem_offsets:
+        return False
+    n_micro = w // 128
+    if int(n_blk) < n_micro or int(bpp) < n_micro or (int(bpp) % n_micro) != 0:
+        return False
+    return all((t.data_ptr() % 256) == 0 for t in tensors_256) and all((t.data_ptr() % 32) == 0 for t in tensors_32)
+
+
 def _build_extra_launch_kw(
     num_warps: int, num_stages: int, maxnreg: int, waves_per_eu: int, launch_pdl: bool = False,
-    enable_reflect_ftz: bool | None = None,
+    enable_reflect_ftz: bool | None = None, enable_fp_fusion: bool | None = None,
 ) -> dict[str, Any]:
     extra_kw: dict[str, Any] = {"num_warps": num_warps, "num_stages": num_stages}
     if maxnreg > 0:
@@ -125,6 +186,8 @@ def _build_extra_launch_kw(
         extra_kw["launch_pdl"] = True
     if enable_reflect_ftz is not None:
         extra_kw["enable_reflect_ftz"] = enable_reflect_ftz
+    if enable_fp_fusion is not None:
+        extra_kw["enable_fp_fusion"] = enable_fp_fusion
     return extra_kw
 
 

@@ -31,8 +31,8 @@ from .backend import (
     tl,
     triton_launch_kwargs,
 )
-from .nv_noftz_math import nv_ceil, nv_div_rn, nv_floor, nv_sqrt_rn
-from .shell_helpers import _compute_bias_correction_rt
+from .nv_noftz_math import nv_add_rn, nv_ceil, nv_div_rn, nv_floor, nv_mul_rn, nv_sqrt_rn
+from .shell_helpers import _canonical_tree_sum_128, _carry_stack_push, _compute_bias_correction_rt
 from .triton_adamw.quant_helpers import _fp32_to_bf16_sr_u16_triton, _philox4x32_scalar_hi
 
 
@@ -159,16 +159,18 @@ def _emb_row_v_fp32_m_int8_kernel(
     s_row_base = r * n_blk_64
     c_local = tl.arange(0, BLOCK_C).to(tl.int64)
     # Pass 1: row-level FP32 second moment v_row[r] = beta2 * v_prev + (1 - beta2) * mean_d(g^2).
-    acc = tl.zeros([BLOCK_C], dtype=tl.float32)
+    t0 = tl.full((), 0.0, dtype=tl.float32)
+    t1, t2, t3, t4, t5, t6, t7, t8 = t0, t0, t0, t0, t0, t0, t0, t0
     max_abs_g = tl.full((), 0.0, dtype=tl.float32)
     for b in range(0, n_blk):
         b_64 = tl.zeros((), dtype=tl.int64) + b
         c_offs = b_64 * BLOCK_C + c_local
         mask = c_offs < cols_64
         g_val = tl.load(g_ptr + row_base + c_offs, mask=mask, other=0.0).to(tl.float32)
-        acc += g_val * g_val
+        c_sum = _canonical_tree_sum_128(nv_mul_rn(g_val, g_val, NV_NOFTZ_PTX), NV_NOFTZ_PTX)
+        t0, t1, t2, t3, t4, t5, t6, t7, t8 = _carry_stack_push(b, c_sum, t0, t1, t2, t3, t4, t5, t6, t7, t8, NV_NOFTZ_PTX)
         max_abs_g = tl.maximum(max_abs_g, tl.max(tl.abs(g_val), axis=0))
-    sum_g2 = tl.sum(acc, axis=0)
+    sum_g2 = nv_add_rn(nv_add_rn(nv_add_rn(nv_add_rn(nv_add_rn(nv_add_rn(nv_add_rn(nv_add_rn(t0, t1, NV_NOFTZ_PTX), t2, NV_NOFTZ_PTX), t3, NV_NOFTZ_PTX), t4, NV_NOFTZ_PTX), t5, NV_NOFTZ_PTX), t6, NV_NOFTZ_PTX), t7, NV_NOFTZ_PTX), t8, NV_NOFTZ_PTX)
     v_prev = 0.0 if is_first_rt else tl.load(v_row_ptr + r).to(tl.float32)
     wd_f, eps_f = wd.to(tl.float32), eps.to(tl.float32)
     # Exact cold-row guard: prevents FP32 g^2/v_1 underflow, beta2<beta1, load_state_dict, eps=0 mismatch.
@@ -251,6 +253,28 @@ def _emb_row_v_fp32_m_int8_kernel(
                 q_i8 = tl.where(is_zero, 0, q_f.to(tl.int32)).to(tl.int8)
                 tl.store(m_q_ptr + elem_offs, q_i8, mask=mask)
             tl.store(m_scale_ptr + s_row_base + b_64, s_new.to(tl.float32))
+def _canonical_sum_g2_eager(g2d: torch.Tensor, block_c: int = EMB_ROWV_BLOCK_C) -> torch.Tensor:
+    """Bit-exact CPU/eager dual of 6-level tree + 9-slot binary carry-stack `sum_g2`."""
+    v_dim, d_dim = int(g2d.shape[0]), int(g2d.shape[1])
+    n_blk = (d_dim + block_c - 1) // block_c
+    s = (F.pad(g2d, (0, n_blk * block_c - d_dim)) if n_blk * block_c != d_dim else g2d)
+    s = (s * s).view(v_dim, n_blk, block_c)
+    while s.shape[-1] > 1:
+        s = s.view(v_dim, n_blk, -1, 2)
+        s = s[..., 0] + s[..., 1]
+    slots = [torch.zeros((v_dim,), dtype=torch.float32, device=g2d.device) for _ in range(9)]
+    for b in range(n_blk):
+        c_sum = s[..., 0][:, b]
+        for k in range(8):
+            if (b & (1 << k)) == 0:
+                slots[k], c_sum = c_sum, None  # type: ignore[assignment]
+                break
+            c_sum, slots[k] = slots[k] + c_sum, torch.zeros_like(c_sum)
+        if c_sum is not None:
+            slots[8] = slots[8] + c_sum
+    return ((((((((slots[0] + slots[1]) + slots[2]) + slots[3]) + slots[4]) + slots[5]) + slots[6]) + slots[7]) + slots[8])
+
+
 def step_emb_rowv_int8_m_eager(
     p: torch.Tensor, g: torch.Tensor, st: dict[str, Any], *,
     lr: float | torch.Tensor, beta1: float, beta2: float, eps: float, weight_decay: float,
@@ -312,7 +336,7 @@ def step_emb_rowv_int8_m_eager(
         inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2_f, 1e-30))
     g2d = g.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
     w2d = p.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
-    mean_g2 = (g2d * g2d).sum(dim=1) * (1.0 / float(d_dim))
+    mean_g2 = _canonical_sum_g2_eager(g2d, block_c) * (1.0 / float(d_dim))
     v_prev = torch.where(is_first_t, torch.zeros_like(v_row), v_row)
     v_new = float(beta2) * v_prev + (1.0 - float(beta2)) * mean_g2
     inv_den = 1.0 / (torch.sqrt(torch.clamp(v_new, min=0.0)) * inv_sqrt_bc2 + float(eps))

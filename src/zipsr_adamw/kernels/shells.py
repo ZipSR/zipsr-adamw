@@ -8,31 +8,22 @@ from __future__ import annotations
 import torch
 
 from ..quant import ADAMW4BIT_BLOCK_SIZE
-from .backend import _triton_jit, needs_nv_noftz_ptx, should_disable_reflect_ftz, tl, triton  # fmt: skip
+from .backend import _triton_jit, needs_nv_noftz_ptx, should_disable_fp_fusion, should_disable_reflect_ftz, tl, triton  # fmt: skip
 from .nv_noftz_math import nv_div_rn
 from .rocm_launch import iter_rocm_cta_chunks
 from .shell_helpers import (
-    _build_extra_launch_kw,
-    _compute_bias_correction_rt,
-    _flush_monitor_epilogue,
-    _register_triton_or_custom_op,
-    _resolve_one_m_betas,
-    _validate_lr_and_scale,
-    _wrap_launch,
-    check_epilogue_supported,
-    register_default_shell_ops,
+    _build_extra_launch_kw, _compute_bias_correction_rt, _flush_monitor_epilogue,
+    _register_triton_or_custom_op, _resolve_one_m_betas, _validate_lr_and_scale,
+    _wrap_launch, check_epilogue_supported, register_default_shell_ops,
 )
 from .triton_adamw.block_step import _zipsr_adamw_block_step_device
 from .triton_adamw.quant_helpers import (
-    EPILOGUE_DIRTY_XOR_DELTA as EPILOGUE_DIRTY_XOR_DELTA,
-    EPILOGUE_FP8_MXFP8 as EPILOGUE_FP8_MXFP8,
-    EPILOGUE_MONITOR as EPILOGUE_MONITOR,
-    EPILOGUE_NONE as EPILOGUE_NONE,
-    EPILOGUE_TARGET_EMA as EPILOGUE_TARGET_EMA,
-    _f32_to_e8m0_rceil_triton,
-    _swizzle_32_4_4_idx,
+    EPILOGUE_DIRTY_XOR_DELTA as EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_FP8_MXFP8 as EPILOGUE_FP8_MXFP8,
+    EPILOGUE_MONITOR as EPILOGUE_MONITOR, EPILOGUE_NONE as EPILOGUE_NONE,
+    EPILOGUE_TARGET_EMA as EPILOGUE_TARGET_EMA, _f32_to_e8m0_rceil_triton, _swizzle_32_4_4_idx,
 )
 from .triton_adamw.tile2d_step import _zipsr_adamw_tile2d_step_device
+from .triton_adamw.widevec_step import _zipsr_adamw_widevec_step_device
 
 
 @_triton_jit
@@ -56,7 +47,7 @@ def zipsr_single_shell_kernel(
     IN_PLACE_DONATED: tl.constexpr = True, SKIP_ZERO_DIRTY_STORE: tl.constexpr = False,
     HAS_DIRTY_BITMAP: tl.constexpr = False, dirty_bitmap_ptr=None,
     HAS_GLOBAL_BLOCK_OFFSET: tl.constexpr = False, global_block_offset=0,
-    HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
+    HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0, WIDE_BLOCK_ELEMS: tl.constexpr = 0,
 ):  # fmt: skip
     """1D/2D contiguous addressing shell supporting `EPILOGUE` in `{0..4}` and `TILE_ROWS` in `{1, 4, 8}`."""
     tl.static_assert((TILE_ROWS is None or TILE_ROWS == 1) or (EPILOGUE == 0 or EPILOGUE == 3), "TILE_ROWS > 1 supports EPILOGUE in {0, 3} only")  # fmt: skip
@@ -102,7 +93,24 @@ def zipsr_single_shell_kernel(
         t_mul = tl.full((), 1.0, dtype=tl.float32)
     cta_amax = tl.full((), 0.0, dtype=tl.float32)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
-    if TILE_ROWS is not None and TILE_ROWS > 1:
+    if WIDE_BLOCK_ELEMS > 0:
+        for w_iter in range(BLOCKS_PER_PROGRAM // (WIDE_BLOCK_ELEMS // 128)):
+            wb_base = blk0_64 + w_iter * (WIDE_BLOCK_ELEMS // 128)
+            m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_widevec_step_device(
+                p_ptr, g_ptr, m_q_ptr, v_q_ptr, m_scale_ptr, v_scale_ptr, kahan_ptr,
+                packed_tbl_ptr, sqrt_pair_u64_ptr, wb_base, n_blk_64, eff_lr_f, b1_f,
+                one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f, eps_f, decay_f,
+                eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt, seed_u64,
+                c2_scalar, c3_scalar, BLOCK_ELEMS=WIDE_BLOCK_ELEMS, WEIGHT_MODE=WEIGHT_MODE,
+                USE_CAUTIOUS=USE_CAUTIOUS, M_STOCHASTIC=M_STOCHASTIC, USE_L1_LUT=USE_L1_LUT,
+                PHILOX_ROUNDS=PHILOX_ROUNDS, LUT_CACHE_MOD=LUT_CACHE_MOD, EPILOGUE=EPILOGUE,
+                IS_FIRST_STATIC=IS_FIRST_STEP, CAPTURED_TENSORS=use_cap_step, M_CODEBOOK=M_CODEBOOK,
+                CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE, NV_NOFTZ_PTX=NV_NOFTZ_PTX,
+            )
+            if EPILOGUE == 3:
+                mon_sub_sum, mon_caut_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut
+                mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
+    elif TILE_ROWS is not None and TILE_ROWS > 1:
         tl.static_assert(not HAS_GLOBAL_BLOCK_OFFSET, "TILE_ROWS > 1 unsupported with HAS_GLOBAL_BLOCK_OFFSET")  # fmt: skip
         tl.static_assert(not HAS_DIRTY_BITMAP, "TILE_ROWS > 1 unsupported with HAS_DIRTY_BITMAP")  # fmt: skip
         tl.static_assert(not SKIP_ZERO_DIRTY_STORE, "TILE_ROWS > 1 unsupported with SKIP_ZERO_DIRTY_STORE")  # fmt: skip
@@ -213,7 +221,7 @@ def zipsr_multitensor_shell_kernel(
     TILE_ROWS: tl.constexpr = 1, IN_PLACE_DONATED: tl.constexpr = True,
     SKIP_ZERO_DIRTY_STORE: tl.constexpr = False, HAS_DIRTY_BITMAP: tl.constexpr = False,
     dirty_bitmap_ptrs_ptr=None, HAS_CTA_OFFSET: tl.constexpr = False, cta_offset=0, NV_NOFTZ_PTX: tl.constexpr = False, one_m_beta1=-1.0, one_m_beta2=-1.0,
-    HAS_ELEM_OFFSETS: tl.constexpr = False, elem_offsets_ptr=None, HAS_GRAD_SCALE: tl.constexpr = False, inv_grad_scale=1.0,
+    HAS_ELEM_OFFSETS: tl.constexpr = False, elem_offsets_ptr=None, HAS_GRAD_SCALE: tl.constexpr = False, inv_grad_scale=1.0, WIDE_BLOCK_ELEMS: tl.constexpr = 0,
 ):  # fmt: skip
     """Pointer-table multi-tensor addressing shell over the single device core (supports `EPILOGUE=4`, `TILE_ROWS`, `HAS_ELEM_OFFSETS`)."""
     tl.static_assert(not (HAS_ELEM_OFFSETS and (TILE_ROWS is not None and TILE_ROWS > 1)), "HAS_ELEM_OFFSETS requires TILE_ROWS == 1")  # fmt: skip
@@ -268,7 +276,22 @@ def zipsr_multitensor_shell_kernel(
     c2_scalar, c3_scalar = (step_u64 & 0xFFFFFFFF).to(tl.uint32), ((step_u64 >> 32) & 0xFFFFFFFF).to(tl.uint32)  # fmt: skip
     offs_128, offs_64 = tl.arange(0, 128), tl.arange(0, 64)
     mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = 0.0, 0.0, 0.0, 0.0, 0.0
-    if TILE_ROWS is not None and TILE_ROWS > 1:
+    if WIDE_BLOCK_ELEMS > 0:
+        for w_iter in range(BLOCKS_PER_PROGRAM // (WIDE_BLOCK_ELEMS // 128)):
+            m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_widevec_step_device(
+                p_ptr, g_ptr, m_q_ptr, v_q_ptr, m_scale_ptr, v_scale_ptr, kahan_ptr,
+                packed_tbl_ptr, sqrt_pair_u64_ptr, blk0_64 + w_iter * (WIDE_BLOCK_ELEMS // 128), n_blk_64,
+                lr_f, b1_f, one_m_b1, b2_f, one_m_b2, inv_bc1_f, bc1_f, inv_sbc2_f, eps_f, decay_f,
+                eco_gain_f, eco_cap_f, inv_lr_f, nonzero_lr, is_first_rt, seed_u64, c2_scalar, c3_scalar,
+                BLOCK_ELEMS=WIDE_BLOCK_ELEMS, WEIGHT_MODE=WEIGHT_MODE, USE_CAUTIOUS=USE_CAUTIOUS,
+                M_STOCHASTIC=M_STOCHASTIC, USE_L1_LUT=USE_L1_LUT, PHILOX_ROUNDS=PHILOX_ROUNDS,
+                LUT_CACHE_MOD=LUT_CACHE_MOD, EPILOGUE=EPILOGUE, IS_FIRST_STATIC=IS_FIRST_STEP,
+                CAPTURED_TENSORS=CAPTURED_SCALARS, M_CODEBOOK=M_CODEBOOK, CAUTIOUS_MAX_SCALE=CAUTIOUS_MAX_SCALE,
+                NV_NOFTZ_PTX=NV_NOFTZ_PTX, HAS_GRAD_SCALE=HAS_GRAD_SCALE, inv_grad_scale=inv_grad_scale,
+            )
+            if EPILOGUE == 3:
+                mon_sub_sum, mon_caut_sum, mon_flip_sum, mon_valid_sum, mon_rho_sum = mon_sub_sum + m_sub, mon_caut_sum + m_caut, mon_flip_sum + m_flip, mon_valid_sum + m_val, mon_rho_sum + m_rho  # fmt: skip
+    elif TILE_ROWS is not None and TILE_ROWS > 1:
         row_offs = tl.arange(0, TILE_ROWS).to(tl.int64)
         for t_iter in range(BLOCKS_PER_PROGRAM // TILE_ROWS):
             row_ids = blk0_64 + t_iter * TILE_ROWS + row_offs
@@ -295,24 +318,14 @@ def zipsr_multitensor_shell_kernel(
                 # Recompute uniform EPILOGUE=4 slab pointers inside branch to avoid SGPR spills on RDNA3.
                 if EPILOGUE == 4:
                     d_off = tl.load(delta_slab_offs_ptr + t_idx).to(tl.int64)
-                    d_idx_ptr = delta_idx_slab_ptr + d_off
-                    d_val_ptr = delta_val_slab_ptr + d_off
-                    d_cur_ptr = delta_cursors_ptr + t_idx
-                    d_ovf_ptr = delta_ovfs_ptr + t_idx
+                    d_idx_ptr, d_val_ptr = delta_idx_slab_ptr + d_off, delta_val_slab_ptr + d_off
+                    d_cur_ptr, d_ovf_ptr = delta_cursors_ptr + t_idx, delta_ovfs_ptr + t_idx
                     d_max_e = tl.load(delta_caps_ptr + t_idx).to(tl.int64)
                 else:
-                    d_idx_ptr, d_val_ptr = p_ptr, p_ptr
-                    d_cur_ptr, d_ovf_ptr, d_max_e = p_ptr, p_ptr, 0
-                if HAS_DIRTY_BITMAP:
-                    bm_ptr = tl.load(dirty_bitmap_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint32))
-                else:
-                    bm_ptr = m_scale_ptr.to(tl.pointer_type(tl.uint32))
+                    d_idx_ptr, d_val_ptr, d_cur_ptr, d_ovf_ptr, d_max_e = p_ptr, p_ptr, p_ptr, p_ptr, 0
+                bm_ptr = tl.load(dirty_bitmap_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint32)) if HAS_DIRTY_BITMAP else m_scale_ptr.to(tl.pointer_type(tl.uint32))
                 elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
-                if HAS_ELEM_OFFSETS:
-                    g_blk_off_64 = tl.load(elem_offsets_ptr + t_idx).to(tl.int64) // 128
-                    rng_byte_base = (blk_id_64 + g_blk_off_64) * 64
-                else:
-                    rng_byte_base = byte_base
+                rng_byte_base = (blk_id_64 + (tl.load(elem_offsets_ptr + t_idx).to(tl.int64) // 128)) * 64 if HAS_ELEM_OFFSETS else byte_base
                 _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                     p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
                     m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
@@ -500,7 +513,7 @@ def _step_single_impl(
     cautious_max_scale: float = 0.0, tile_rows: int = 1,
 ) -> None:  # fmt: skip
     n_elements = p.numel()
-    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p.device) else None))
+    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p.device) else None), enable_fp_fusion=(False if should_disable_fp_fusion(p.device) else None))
     for c_off, c_ctas in iter_rocm_cta_chunks(p.device, triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program), num_warps):  # fmt: skip
         _wrap_launch(zipsr_single_shell_kernel)[(c_ctas,)](
             p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, lr, p, p,
@@ -527,7 +540,7 @@ def _step_single_captured_impl(
 ) -> None:  # fmt: skip
     """Device-resident capturable op reading `lr_t`, `step_t`, and optional `lr_scale_t` on-device."""
     n_elements = p.numel()
-    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p.device) else None))
+    extra_kw = _build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p.device) else None), enable_fp_fusion=(False if should_disable_fp_fusion(p.device) else None))
     for c_off, c_ctas in iter_rocm_cta_chunks(p.device, triton.cdiv(n_elements // ADAMW4BIT_BLOCK_SIZE, blocks_per_program), num_warps):  # fmt: skip
         _wrap_launch(zipsr_single_shell_kernel)[(c_ctas,)](
             p, g, m_q, m_scale, v_q, v_scale, kahan, packed_tbl, sqrt_pair_u64, n_elements, 0.0, lr_t,
@@ -569,7 +582,7 @@ def _step_moe3d_captured_impl(
         monitor_row_ptr=monitor_row, monitor_cnt_ptr=monitor_cnt, CAPTURED_TENSORS=True,
         EPILOGUE=(EPILOGUE_MONITOR if has_monitor else EPILOGUE_NONE), M_CODEBOOK=m_codebook,
         CAUTIOUS_MAX_SCALE=cautious_max_scale, NV_NOFTZ_PTX=needs_nv_noftz_ptx(p_2d.device), one_m_beta1=1.0 - float(beta1), one_m_beta2=1.0 - float(beta2),
-        **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p_2d.device) else None)),
+        **_build_extra_launch_kw(num_warps, num_stages, maxnreg, waves_per_eu, enable_reflect_ftz=(False if should_disable_reflect_ftz(p_2d.device) else None), enable_fp_fusion=(False if should_disable_fp_fusion(p_2d.device) else None)),
     )  # fmt: skip
 _TRITON_OP_MODE, _MOE3D_CUSTOM_OP_MODE = register_default_shell_ops(
     _step_single_impl, _step_single_captured_impl, _step_moe3d_captured_impl

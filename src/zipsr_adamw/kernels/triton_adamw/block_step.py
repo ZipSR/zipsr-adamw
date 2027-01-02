@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..backend import _triton_jit, tl
-from ..nv_noftz_math import nv_div_rn, nv_sqrt_rn
+from ..nv_noftz_math import nv_add_rn, nv_div_rn, nv_mul_rn, nv_sqrt_rn
 from .quant_helpers import (
     _bf16_half_ulp_f32,
     _dequant_dyn4_reg,
@@ -130,8 +130,8 @@ def _zipsr_adamw_block_step_device(
         m_new = b1_f * m_prev + one_m_b1 * g
         v_new = b2_f * v_prev + one_m_b2 * (g * g)
         v_pos = tl.maximum(v_new, 0.0)
-    sqrt_v_bc2 = nv_sqrt_rn(v_pos, NV_NOFTZ_PTX) * inv_sbc2_f
-    den = sqrt_v_bc2 + eps_f
+    sqrt_v_bc2 = nv_mul_rn(nv_sqrt_rn(v_pos, NV_NOFTZ_PTX), inv_sbc2_f, NV_NOFTZ_PTX)
+    den = nv_add_rn(sqrt_v_bc2, eps_f, NV_NOFTZ_PTX)
     inv_den = nv_div_rn(1.0, den, NV_NOFTZ_PTX)
     upd = (m_new * inv_bc1_f) * inv_den
     if USE_CAUTIOUS:
