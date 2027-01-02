@@ -56,6 +56,39 @@ def test_doctor_json_envelope_and_privacy_isolation(
     assert rc_direct == 0
     direct_data = json.loads(capsys.readouterr().out)
     assert direct_data["command"] == "zipsr-doctor"
+def test_doctor_cpu_smoke_no_global_rng_side_effects() -> None:
+    import torch
+    from zipsr_adamw.cli.doctor import _run_cpu_smoke_step
+    def _forbid_seed(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("must not call global manual_seed")
+    rng_before = torch.get_rng_state()
+    prev_seed = torch.manual_seed
+    torch.manual_seed = _forbid_seed  # type: ignore[assignment]
+    try:
+        ok, findings = _run_cpu_smoke_step()
+    finally:
+        torch.manual_seed = prev_seed  # type: ignore[assignment]
+    assert ok is True and findings == []
+    assert torch.equal(rng_before, torch.get_rng_state())
+def test_doctor_cpu_smoke_exc_location_redacted() -> None:
+    import zipsr_adamw.optim as optim_mod
+    from zipsr_adamw.cli.doctor import _run_cpu_smoke_step
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise ValueError("/fake_root/canary_user/secret_token_xyz")
+    prev_opt = optim_mod.ZipSRAdamW
+    optim_mod.ZipSRAdamW = _boom  # type: ignore[misc]
+    try:
+        ok, findings = _run_cpu_smoke_step()
+    finally:
+        optim_mod.ZipSRAdamW = prev_opt  # type: ignore[misc]
+    assert ok is False and len(findings) == 1 and findings[0]["code"] == "SMOKE_STEP_FAIL"
+    detail = findings[0]["detail"]
+    assert "ValueError at " in detail
+    assert ".py:" in detail
+    assert "(" in detail and ")" in detail
+    assert "secret_token_xyz" not in detail
+    assert "canary_user" not in detail
+    assert "/" not in detail
 def test_bench_cpu_json_markdown_and_warmup_guard(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
