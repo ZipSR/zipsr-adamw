@@ -23,7 +23,9 @@ from .dion_ops import (
     _draw_ephemeral_q0,
     _update_residual_chunked,
     colnorm_fp32,
+    compute_dion_trunk_bytes_per_param,
     qr_canonical_fp32,
+    resolve_dion_rank,
     validate_gamma_perp,
 )
 from .muon_async_overlap import attach_post_optim_event
@@ -283,9 +285,47 @@ def dion_sharded_step(
     return scaled_lr
 
 
+def _validate_dion_shape_and_ratio(shape: tuple[int, int], rank_ratio: float) -> tuple[int, int, int]:
+    if not isinstance(shape, (tuple, list)) or len(shape) != 2:
+        raise ValueError(f"shape must be a 2-tuple (rows, cols), got {shape!r}.")
+    r_raw, c_raw = shape[0], shape[1]
+    if isinstance(r_raw, bool) or isinstance(c_raw, bool) or not isinstance(r_raw, int) or not isinstance(c_raw, int):
+        raise ValueError(f"shape dimensions must be non-bool ints, got {shape!r}.")
+    rows, cols = int(r_raw), int(c_raw)
+    if rows < 1 or cols < 1:
+        raise ValueError(f"shape dimensions must be >= 1, got {(rows, cols)!r}.")
+    return rows, cols, resolve_dion_rank(rows, cols, rank=None, rank_fraction=rank_ratio)
+
+
+def estimate_dion_bytes_per_param(
+    shape: tuple[int, int], rank_ratio: float = 0.125, *, block_size: int = MUON_INT8_BLOCK_SIZE,
+) -> float:
+    """Return closed-form total bytes per parameter (BF16 weight + low-rank factors + INT8 UE8M0 residual)."""
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        raise ValueError(f"block_size must be a positive non-bool int, got {block_size!r}.")
+    rows, cols, rank = _validate_dion_shape_and_ratio(shape, rank_ratio)
+    return float(compute_dion_trunk_bytes_per_param(rows, cols, rank, block_size=block_size)["total_bytes_per_param"])
+
+
+def estimate_dion_comm_ratio(
+    shape: tuple[int, int], rank_ratio: float = 0.125, *, include_gram: bool = False,
+    factor_bytes: int = 4, weight_bytes: int = 2,
+) -> float:
+    """Return conservative low-rank factor sync bytes divided by full-matrix weight AllGather bytes."""
+    if isinstance(factor_bytes, bool) or not isinstance(factor_bytes, int) or factor_bytes < 1:
+        raise ValueError(f"factor_bytes must be a positive non-bool int, got {factor_bytes!r}.")
+    if isinstance(weight_bytes, bool) or not isinstance(weight_bytes, int) or weight_bytes < 1:
+        raise ValueError(f"weight_bytes must be a positive non-bool int, got {weight_bytes!r}.")
+    rows, cols, rank = _validate_dion_shape_and_ratio(shape, rank_ratio)
+    sync_bytes = int(factor_bytes) * (rows + cols) * rank + (int(factor_bytes) * rank * rank if include_gram else 0)
+    return float(sync_bytes) / float(int(weight_bytes) * rows * cols)
+
+
 __all__ = [
     "ShardedLowbitDionConfig",
     "VALID_DISTRIBUTED_DION_MODES",
     "dion_sharded_step",
+    "estimate_dion_bytes_per_param",
+    "estimate_dion_comm_ratio",
     "quantize_and_gather_split_mxfp8_weights",
 ]

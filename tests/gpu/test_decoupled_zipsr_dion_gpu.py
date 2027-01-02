@@ -51,7 +51,7 @@ def test_decoupled_zipsr_dion_gpu_parity_resume_and_zero_spills(
     torch.cuda.reset_peak_memory_stats(gpu_device)
 
     opt_cont = ZipSRDionWithAux(
-        m_cont, rank_fraction=0.125, global_seed=19, use_triton=True, emb_state_mode="row_v_int8_m"
+        m_cont, rank_fraction=0.125, global_seed=19, use_triton=True, emb_state_mode="row_v_int8_m", allow_narrow_width=True
     )
     inputs = [torch.randint(0, 32, (2, 8), device=gpu_device) for _ in range(10)]
     for ids in inputs[:5]:
@@ -78,7 +78,7 @@ def test_decoupled_zipsr_dion_gpu_parity_resume_and_zero_spills(
     torch.cuda.synchronize(gpu_device)
 
     opt_res = ZipSRDionWithAux(
-        m_res, rank_fraction=0.125, global_seed=777, use_triton=True, emb_state_mode="row_v_int8_m"
+        m_res, rank_fraction=0.125, global_seed=777, use_triton=True, emb_state_mode="row_v_int8_m", allow_narrow_width=True
     )
     m_res.load_state_dict(saved_w)
     opt_res.load_state_dict(sd, strict_meta=True)

@@ -136,6 +136,7 @@ def test_zero_byte_exact_ledger_adamw_muon_dion() -> None:
         rank=8,
         promote_dtypes=False,
         use_triton=False,
+        allow_narrow_width=True,
         aux_kwargs={"min_numel": 256},
     )
     for p in model_d.parameters():

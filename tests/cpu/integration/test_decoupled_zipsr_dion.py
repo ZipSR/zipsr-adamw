@@ -17,7 +17,6 @@ from zipsr_adamw.integrations import (
     MuonWithZipSRAux,
     ZipSRDionWithAux,
     assert_disjoint_optimizer_params,
-    build_dion_bench_interop_record,
     compute_dion_rho_perp,
     compute_dion_trunk_bytes_per_param,
     lowrank_frobenius_norm_fp32,
@@ -25,7 +24,6 @@ from zipsr_adamw.integrations import (
 )
 from zipsr_adamw.integrations.dion_ops import (
     DION_EXACT_STATE_KEYS,
-    EXTERNAL_PEER_SLOT_PENDING,
     colnorm_fp32,
     dequant_m_perp_block,
     resolve_dion_rank,
@@ -85,7 +83,7 @@ def test_neg_dion_01_and_rank_precedence() -> None:
     for bad_gamma in (0.98, 0.99, 0.995, 0.998, 0.0, 1.01, True, False, float("nan"), float("inf")):
         m = nn.Sequential(nn.Linear(128, 128, bias=False))
         with pytest.raises(ValueError, match="NEG-DION-01"):
-            ZipSRDionWithAux(m, gamma_perp=bad_gamma)  # type: ignore[arg-type]
+            ZipSRDionWithAux(m, gamma_perp=bad_gamma, allow_narrow_width=True)  # type: ignore[arg-type]
 
     assert resolve_dion_rank(256, 128, rank=12, rank_fraction=0.5) == 12
     assert resolve_dion_rank(256, 128, rank=None, rank_fraction=0.125) == 16
@@ -134,11 +132,12 @@ def test_routing_exclusions_emb_precedence_and_disjoint_check() -> None:
         ZipSRDionWithAux(
             nn.Sequential(nn.Embedding(16, 128), nn.Linear(128, 128, bias=False)),
             emb_state_mode="row_v_int8_m",
+            allow_narrow_width=True,
             aux_kwargs={"emb_state_fp32": True},
         )
 
     m_overlap = nn.Sequential(nn.Linear(128, 128, bias=False))
-    opt_d = ZipSRDionWithAux(m_overlap)
+    opt_d = ZipSRDionWithAux(m_overlap, allow_narrow_width=True)
     opt_m = MuonWithZipSRAux(m_overlap)
     opt_a = ZipSRAdamW(m_overlap.parameters(), lr=1e-4)
     with pytest.raises(ValueError, match="overlap"):
@@ -163,7 +162,7 @@ def test_colnorm_stability_strict_4_keys_and_resume_0bit() -> None:
     m_res.load_state_dict(m_cont.state_dict())
 
     opt_cont = ZipSRDionWithAux(
-        m_cont, rank_fraction=0.125, global_seed=7, use_triton=False, emb_state_mode="row_v_int8_m"
+        m_cont, rank_fraction=0.125, global_seed=7, use_triton=False, emb_state_mode="row_v_int8_m", allow_narrow_width=True
     )
     for step_idx in range(5):
         _step_synthetic(m_cont, opt_cont, seed=100 + step_idx)
@@ -191,7 +190,7 @@ def test_colnorm_stability_strict_4_keys_and_resume_0bit() -> None:
         _step_synthetic(m_cont, opt_cont, seed=100 + step_idx)
 
     opt_res = ZipSRDionWithAux(
-        m_res, rank_fraction=0.125, global_seed=999, use_triton=False, emb_state_mode="row_v_int8_m"
+        m_res, rank_fraction=0.125, global_seed=999, use_triton=False, emb_state_mode="row_v_int8_m", allow_narrow_width=True
     )
     m_res.load_state_dict(saved_model)
     opt_res.load_state_dict(sd, strict_meta=True)
@@ -209,7 +208,7 @@ def test_colnorm_stability_strict_4_keys_and_resume_0bit() -> None:
 
 def test_cross_optimizer_meta_fail_closed() -> None:
     model = nn.Sequential(nn.Linear(128, 128, bias=False))
-    opt_d = ZipSRDionWithAux(model, use_triton=False)
+    opt_d = ZipSRDionWithAux(model, use_triton=False, allow_narrow_width=True)
     x = torch.randn(2, 128)
     model(x.to(dtype=torch.bfloat16)).float().pow(2).mean().backward()
     opt_d.step()
@@ -252,6 +251,7 @@ def test_step0_reverse_meta_guard_3x3_and_dcp_stripped_compat() -> None:
             "dion": ZipSRDionWithAux(
                 nn.Sequential(nn.Linear(128, 128, bias=False)),
                 use_triton=False,
+                allow_narrow_width=True,
             ),
         }
 
@@ -313,7 +313,7 @@ def test_sharded_dtensor_fail_closed_and_block_offset(tmp_path: Path) -> None:
         mod.weight = p_dt
         with pytest.raises(ValueError, match="Sharded DTensor"):
             split_dion_and_zipsr_param_groups(mod, promote_dtypes=False)
-        plain_opt = ZipSRDionWithAux(nn.Sequential(nn.Linear(128, 128, bias=False)), use_triton=False)
+        plain_opt = ZipSRDionWithAux(nn.Sequential(nn.Linear(128, 128, bias=False)), use_triton=False, allow_narrow_width=True)
         with pytest.raises(ValueError, match="Sharded DTensor"):
             plain_opt.add_param_group({"params": [p_dt], "is_dion": True})
     finally:
@@ -359,24 +359,3 @@ def test_memory_ledger_trace_norm_and_interop_schema() -> None:
     rho = compute_dion_rho_perp(p_mat, r_mat, m_q, m_e8)
     m_dense = float(torch.linalg.norm(dequant_m_perp_block(m_q, m_e8), ord="fro").item())
     assert math.isclose(rho, m_dense / (dense_norm + m_dense + 1e-12), rel_tol=1e-5, abs_tol=1e-6)
-
-    rec = build_dion_bench_interop_record(
-        implementation_id="zipsr-adamw-dion-cpu-test",
-        run_metadata={"model_tag": "unit", "params_2d": 1},
-        rho_perp_telemetry={"rho_perp_final": rho},
-        memory_ledger={"fp32_master_bytes": 0, "transient_q_cache_bytes": 0},
-        same_machine_throughput={"instance_match_verified": False},
-        bitexact_and_kernel_audit={"resume_0bit_sha256_match": True},
-    )
-    assert rec["schema_version"] == "zipsr_dion_bench_interop_v1"
-    assert rec["external_peer_slot"] == EXTERNAL_PEER_SLOT_PENDING
-    with pytest.raises(ValueError, match="external_peer_slot"):
-        build_dion_bench_interop_record(
-            implementation_id="x",
-            run_metadata={},
-            rho_perp_telemetry={},
-            memory_ledger={},
-            same_machine_throughput={},
-            bitexact_and_kernel_audit={},
-            external_peer_slot="unauthorized",
-        )

@@ -242,6 +242,7 @@ def test_tc_mg_07_muon_and_dion_fail_closed_including_warmup_zero_lr() -> None:
         aux_lr=3e-4,
         weight_decay=0.0,
         use_triton=False,
+        allow_narrow_width=True,
     )
     m_dion.block.weight.grad = None
     m_dion.block.weight.main_grad = torch.ones_like(m_dion.block.weight)  # type: ignore[attr-defined]
