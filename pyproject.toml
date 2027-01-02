@@ -153,5 +153,5 @@ omit = [
 
 [tool.coverage.report]
 exclude_also = [
-    "@(?:triton\\.)?jit",
+    "@(?:triton\\.|_triton_)?jit",
 ]
