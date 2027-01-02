@@ -67,31 +67,30 @@ def _emit_delta_epilogue(
     DELTA_MODE: tl.constexpr,
     USE_DELTA_DESC: tl.constexpr,
 ):
-    if _bc <= 0:
-        return
-    if USE_DELTA_DESC:
-        _d_idx_ptr = tl.load(delta_desc_ptr + 0).to(tl.pointer_type(tl.int32))
-        _d_val_ptr = tl.load(delta_desc_ptr + 1).to(tl.pointer_type(tl.uint16))
-        _d_cur_ptr = tl.load(delta_desc_ptr + 2).to(tl.pointer_type(tl.int32))
-        _d_ovf_ptr = tl.load(delta_desc_ptr + 3).to(tl.pointer_type(tl.int32))
-        _d_max_e = tl.load(delta_desc_ptr + 4).to(tl.int64)
-    else:
-        _d_idx_ptr = delta_idx_ptr
-        _d_val_ptr = delta_val_ptr
-        _d_cur_ptr = delta_cursor_ptr
-        _d_ovf_ptr = delta_ovf_ptr
-        _d_max_e = delta_max_entries
-    _bd64 = tl.atomic_add(_d_cur_ptr, _bc).to(tl.int64)
-    _elem_ok = (elem_base + 127) <= 0x7FFFFFFF
-    _in_bounds = (_bd64 >= 0) & (_bd64 + _bc.to(tl.int64) <= _d_max_e)
-    if _elem_ok & _in_bounds:
-        _lp64 = tl.maximum(tl.cumsum(_dm.to(tl.int32), axis=0) - 1, 0).to(tl.int64)
-        _emit = (_w_old_bits ^ _w_new_bits) if DELTA_MODE == 1 else _w_new_bits
-        _g_idx = (elem_base + offs_128.to(tl.int64)).to(tl.int32)
-        tl.store(_d_idx_ptr + _bd64 + _lp64, _g_idx, mask=_dm)
-        tl.store(_d_val_ptr + _bd64 + _lp64, _emit.to(tl.uint16), mask=_dm)
-    else:
-        tl.atomic_or(_d_ovf_ptr, 1)
+    if _bc > 0:
+        if USE_DELTA_DESC:
+            _d_idx_ptr = tl.load(delta_desc_ptr + 0).to(tl.pointer_type(tl.int32))
+            _d_val_ptr = tl.load(delta_desc_ptr + 1).to(tl.pointer_type(tl.uint16))
+            _d_cur_ptr = tl.load(delta_desc_ptr + 2).to(tl.pointer_type(tl.int32))
+            _d_ovf_ptr = tl.load(delta_desc_ptr + 3).to(tl.pointer_type(tl.int32))
+            _d_max_e = tl.load(delta_desc_ptr + 4).to(tl.int64)
+        else:
+            _d_idx_ptr = delta_idx_ptr
+            _d_val_ptr = delta_val_ptr
+            _d_cur_ptr = delta_cursor_ptr
+            _d_ovf_ptr = delta_ovf_ptr
+            _d_max_e = delta_max_entries
+        _bd64 = tl.atomic_add(_d_cur_ptr, _bc).to(tl.int64)
+        _elem_ok = (elem_base + 127) <= 0x7FFFFFFF
+        _in_bounds = (_bd64 >= 0) & (_bd64 + _bc.to(tl.int64) <= _d_max_e)
+        if _elem_ok & _in_bounds:
+            _lp64 = tl.maximum(tl.cumsum(_dm.to(tl.int32), axis=0) - 1, 0).to(tl.int64)
+            _emit = (_w_old_bits ^ _w_new_bits) if DELTA_MODE == 1 else _w_new_bits
+            _g_idx = (elem_base + offs_128.to(tl.int64)).to(tl.int32)
+            tl.store(_d_idx_ptr + _bd64 + _lp64, _g_idx, mask=_dm)
+            tl.store(_d_val_ptr + _bd64 + _lp64, _emit.to(tl.uint16), mask=_dm)
+        else:
+            tl.atomic_or(_d_ovf_ptr, 1)
 
 
 @_triton_jit

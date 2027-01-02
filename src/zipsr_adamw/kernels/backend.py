@@ -180,6 +180,7 @@ def triton_launch_kwargs(
     launch_pdl: bool = False,
     has_gdc_pair: bool = False,
     grf_mode: str | None = None,
+    disable_hip_fp_fusion: bool = False,
     debug: bool = False,
 ) -> dict[str, Any]:
     """Build backend-safe Triton kernel launch kwargs (`CUDA`, `ROCm`, `XPU`)."""
@@ -201,7 +202,7 @@ def triton_launch_kwargs(
             kwargs["maxnreg"] = int(maxnreg)
         else:
             _warn_ignored_maxnreg(dev, hip_ver, is_hip, maxnreg)
-    _apply_backend_opt_kwargs(kwargs, dev, is_hip, int(kwargs["num_stages"]), launch_pdl, has_gdc_pair, grf_mode, profile.grf_mode, available)
+    _apply_backend_opt_kwargs(kwargs, dev, is_hip, int(kwargs["num_stages"]), launch_pdl, has_gdc_pair, grf_mode, profile.grf_mode, available, disable_hip_fp_fusion)
     return kwargs
 def _warn_ignored_maxnreg(dev: torch.device, hip_ver: Any, is_hip: bool, maxnreg: int) -> None:
     tag = f"{dev.type}:{hip_ver}"
@@ -212,6 +213,7 @@ def _warn_ignored_maxnreg(dev: torch.device, hip_ver: Any, is_hip: bool, maxnreg
 def _apply_backend_opt_kwargs(
     kwargs: dict[str, Any], dev: torch.device, is_hip: bool, eff_stages: int,
     launch_pdl: bool, has_gdc_pair: bool, grf_mode: str | None, prof_grf: str | None, available: bool | None,
+    disable_hip_fp_fusion: bool = False,
 ) -> None:
     if launch_pdl and not is_hip and dev.type == "cuda" and is_triton_pdl_safe(dev, num_stages=eff_stages, has_gdc_pair=has_gdc_pair) and _supports_cuda_launch_kwarg("launch_pdl", available=available):  # fmt: skip
         kwargs["launch_pdl"] = True
@@ -219,9 +221,19 @@ def _apply_backend_opt_kwargs(
         kwargs["enable_reflect_ftz"] = False
     if dev.type == "cuda" and not is_hip and _supports_cuda_launch_kwarg("enable_fp_fusion", available=available):
         kwargs["enable_fp_fusion"] = False
+    if is_hip and disable_hip_fp_fusion and _supports_hip_option("enable_fp_fusion", available=available):
+        kwargs["enable_fp_fusion"] = False
     eff_grf = _validate_xpu_grf_mode(grf_mode) if grf_mode is not None else prof_grf
     if dev.type == "xpu" and eff_grf is not None and _supports_xpu_launch_kwarg("grf_mode", available=available):
         kwargs["grf_mode"] = eff_grf
+def _supports_hip_option(name: str, *, available: bool | None = None) -> bool:
+    if not (TRITON_ZIPSR_AVAILABLE if available is None else bool(available)):
+        return False
+    try:
+        from triton.backends.amd.compiler import HIPOptions
+        return name in getattr(HIPOptions, "__dataclass_fields__", {}) or hasattr(HIPOptions, name)
+    except Exception:
+        return False
 def _supports_xpu_launch_kwarg(name: str, *, available: bool | None = None) -> bool:
     if not (TRITON_ZIPSR_AVAILABLE if available is None else bool(available)):
         return False

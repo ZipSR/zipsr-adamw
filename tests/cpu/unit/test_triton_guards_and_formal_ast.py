@@ -143,6 +143,30 @@ def test_triton_launch_kwargs_probes_enable_fp_fusion() -> None:
             sys.modules.pop("triton.backends.nvidia.compiler", None)
         else:
             sys.modules["triton.backends.nvidia.compiler"] = prev_mod
+def test_triton_launch_kwargs_hip_disable_fp_fusion() -> None:
+    fake_mod = types.ModuleType("triton.backends.amd.compiler")
+    class _FakeHIPOpts:
+        enable_fp_fusion: bool = True
+    class _OldHIPOpts:
+        pass
+    prev_hip = torch.version.hip
+    prev_mod = sys.modules.get("triton.backends.amd.compiler")
+    torch.version.hip = "6.4"  # type: ignore[misc]
+    sys.modules["triton.backends.amd.compiler"] = fake_mod
+    try:
+        fake_mod.HIPOptions = _FakeHIPOpts  # type: ignore[attr-defined]
+        assert "enable_fp_fusion" not in backend.triton_launch_kwargs("cuda", available=True)
+        assert backend.triton_launch_kwargs("cuda", available=True, disable_hip_fp_fusion=True)["enable_fp_fusion"] is False
+        assert backend._supports_hip_option("enable_fp_fusion", available=True) is True
+        fake_mod.HIPOptions = _OldHIPOpts  # type: ignore[attr-defined]
+        assert "enable_fp_fusion" not in backend.triton_launch_kwargs("cuda", available=True, disable_hip_fp_fusion=True)
+        assert backend._supports_hip_option("enable_fp_fusion", available=True) is False
+    finally:
+        torch.version.hip = prev_hip  # type: ignore[misc]
+        if prev_mod is None:
+            sys.modules.pop("triton.backends.amd.compiler", None)
+        else:
+            sys.modules["triton.backends.amd.compiler"] = prev_mod
 def test_verify_triton_formal_ast_and_spirv_planted_faults() -> None:
     shells_src = (REPO_ROOT / "src" / "zipsr_adamw" / "kernels" / "shells.py").read_text(encoding="utf-8")
     assert "tau_f == tau_f" not in shells_src and "lr_f == lr_f" not in shells_src

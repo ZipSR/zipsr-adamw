@@ -14,7 +14,7 @@
   <rect x="2" y="36" width="876" height="10" fill="#1B1F2C"/>
   <line x1="2" y1="46" x2="878" y2="46" stroke="#2E3448" stroke-width="1"/>
 
-  <text class="mono" x="24" y="28" font-size="12" font-weight="700" fill="#ECEEF4">[ A2O LABS · ZIPSR-ADAMW v0.3.3 ]  3.0625 B/p &amp; KERNEL DAG</text>
+  <text class="mono" x="24" y="28" font-size="12" font-weight="700" fill="#ECEEF4">[ ZIPSR · ZIPSR-ADAMW v0.3.3 ]  3.0625 B/p &amp; KERNEL DAG</text>
   <text class="mono" x="856" y="28" text-anchor="end" font-size="11.5" font-weight="700" fill="#34D399">[ LINUX KERNEL STANDARD · ABI FROZEN ]</text>
 
   <!-- Section 1: Physical-Scale Byte Cross-Section -->

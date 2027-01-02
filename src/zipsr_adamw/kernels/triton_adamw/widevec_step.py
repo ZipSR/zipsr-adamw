@@ -159,8 +159,7 @@ def _zipsr_adamw_widevec_step_device(
     """1D 256B-aligned coalesced loads reshaped zero-copy to `(N_MICRO, 128)` (no SLM, 0-ULP)."""
     N_MICRO: tl.constexpr = BLOCK_ELEMS // 128
     HALF_ELEMS: tl.constexpr = BLOCK_ELEMS // 2
-    valid_be = ((BLOCK_ELEMS == 1024) or (BLOCK_ELEMS == 2048)) or (BLOCK_ELEMS == 4096)
-    tl.static_assert(valid_be, "widevec BLOCK_ELEMS must be 1024, 2048, or 4096")
+    tl.static_assert(((BLOCK_ELEMS == 1024) or (BLOCK_ELEMS == 2048)) or (BLOCK_ELEMS == 4096), "widevec BLOCK_ELEMS must be 1024, 2048, or 4096")
     tl.static_assert((EPILOGUE == 0) or (EPILOGUE == 3), "widevec supports EPILOGUE in {0, 3}")
     elem_base = tl.multiple_of(blk_base * 128, BLOCK_ELEMS)
     byte_base = tl.multiple_of(blk_base * 64, HALF_ELEMS)
