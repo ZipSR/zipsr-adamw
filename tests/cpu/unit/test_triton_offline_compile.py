@@ -867,7 +867,7 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
             )
     for tgt in hip_targets:
         cmod = "" if getattr(tgt, "arch", "") in ("gfx942", "gfx950") else ".ca"
-        nw_emb = 1 if getattr(tgt, "warp_size", 32) == 64 else 4
+        nw_emb = 2 if getattr(tgt, "warp_size", 32) == 64 else 4
         _check_asm(
             triton.compile(_make_ast_source(fn=_zipsr_mt_cap_prep_kernel, signature=prep_sig, constexprs={"LR_FROM_PTR": True, "BLOCK": 128, "RESET_DELTA_COUNTERS": False, "NV_NOFTZ_PTX": False}), target=tgt, options={"num_warps": 1, "num_stages": 1}),
             True, f"mt_cap_prep_hip@{tgt}",
@@ -881,7 +881,7 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
             True, f"single_wm2_hip@{tgt}",
         )
         _check_asm(
-            triton.compile(_make_ast_source(fn=_emb_row_v_fp32_m_int8_kernel, signature=emb_sig, constexprs={"IS_FIRST": False, "IS_BF16_P": False, "IS_BF16_G": False, "BLOCK_C": 128, "HAS_LR_SCALE": True, "CAPTURED_STEP": True, "USE_BF16_SR": True, "PHILOX_ROUNDS": 7, "NV_NOFTZ_PTX": False}), target=tgt, options={"num_warps": nw_emb, "num_stages": 1}),
+            triton.compile(_make_ast_source(fn=_emb_row_v_fp32_m_int8_kernel, signature=emb_sig, constexprs={"IS_FIRST": False, "IS_BF16_P": False, "IS_BF16_G": False, "BLOCK_C": 128, "HAS_LR_SCALE": True, "CAPTURED_STEP": True, "USE_BF16_SR": True, "PHILOX_ROUNDS": 7, "NV_NOFTZ_PTX": False}), target=tgt, options={"num_warps": nw_emb, "num_stages": 1, "enable_fp_fusion": False}),
             True, f"emb_rowv_hip@{tgt}",
         )
         _check_asm(
