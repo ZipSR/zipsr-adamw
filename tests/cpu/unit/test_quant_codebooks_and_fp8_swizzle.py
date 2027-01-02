@@ -174,8 +174,7 @@ def _scalar_swizzle_32_4_4(scales: torch.Tensor) -> torch.Tensor:
     return out.view(nrb * 128, ncb * 4)
 
 def _require_fp8() -> None:
-    if not hasattr(torch, "float8_e4m3fn"):
-        pytest.skip("torch.float8_e4m3fn unavailable")
+    assert hasattr(torch, "float8_e4m3fn"), "PyTorch >= 2.4 provides float8_e4m3fn"
 
 def _init_4bit_state(numel: int, block_size: int = 128) -> dict[str, Any]:
     n_blk = numel // block_size

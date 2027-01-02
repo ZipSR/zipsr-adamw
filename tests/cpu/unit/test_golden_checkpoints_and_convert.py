@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for golden checkpoints, weights_only DCP UX, zipsr-convert, and zipsr-calc."""
 from __future__ import annotations
+from tests.conftest import require_triton_cond
 from tests.conftest import REPO_ROOT
 import copy
 import hashlib
@@ -405,7 +406,7 @@ def test_weights_only_and_dcp_flatten_roundtrip(tmp_path: Path) -> None:
             StateDictOptions, get_optimizer_state_dict,
         )
     except Exception:
-        pytest.skip("torch.distributed.checkpoint.state_dict unavailable")
+        require_triton_cond(False, "torch.distributed.checkpoint.state_dict unavailable")
     for flat in (True, False):
         dcp_sd = get_optimizer_state_dict(m, opt, options=StateDictOptions(flatten_optimizer_state_dict=flat))
         assert isinstance(dcp_sd, dict)
@@ -518,8 +519,7 @@ def _uneven_full_tensor_worker(rank: int, world_size: int, port: int, q: mp.Queu
     finally:
         dist.destroy_process_group()
 def test_uneven_dtensor_zipsr_state_4bit_full_tensor_2rank_gloo() -> None:
-    if not _HAS_PUBLIC_DTENSOR:
-        pytest.skip("requires torch.distributed.tensor (PyTorch >= 2.5)")
+    require_triton_cond(_HAS_PUBLIC_DTENSOR, "requires torch.distributed.tensor (PyTorch >= 2.5)")
     port = _free_port()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
@@ -819,8 +819,7 @@ def test_kahan_folding_and_export_hf_zero_residue(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="custom ZipSR keys leaked"):
         _assert_no_zipsr_keys(["layers.0.weight", "layers.0.kahan_i8"])
 def test_gloo_2x2_dcp_roundtrip(tmp_path: Path) -> None:
-    if not _HAS_PUBLIC_DTENSOR:
-        pytest.skip("requires torch.distributed.tensor (PyTorch >= 2.5)")
+    require_triton_cond(_HAS_PUBLIC_DTENSOR, "requires torch.distributed.tensor (PyTorch >= 2.5)")
     port = _conv_free_port()
     dcp_dir = str(tmp_path / "dcp_2x2")
     ok_file = str(tmp_path / "dcp_ok.txt")

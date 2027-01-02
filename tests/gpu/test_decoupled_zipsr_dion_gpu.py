@@ -15,13 +15,7 @@ from zipsr_adamw.integrations.muon_int8_triton import (
 )
 from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE),
-        reason="Requires CUDA/ROCm GPU and Triton",
-    ),
-]
+pytestmark = [pytest.mark.gpu]
 
 
 class _TinyGpuTrunk(nn.Module):

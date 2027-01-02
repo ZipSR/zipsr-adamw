@@ -292,8 +292,6 @@ def test_sharded_dtensor_fail_closed_and_block_offset(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         validate_dion_block_offset(torch.zeros((2, 128)).t(), 0)
 
-    if not dist.is_available():
-        pytest.skip("torch.distributed unavailable")
     from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.tensor import DTensor, Shard
 

@@ -41,7 +41,9 @@ from zipsr_adamw.kernels.triton_moe3d import zipsr_adamw_4bit_moe3d_v3_kernel
 from zipsr_adamw.kernels.triton_v3 import (
     TRITON_ZIPSR_AVAILABLE, zipsr_adamw_4bit_multitensor_v3_kernel, zipsr_adamw_4bit_single_v3_kernel,
 )
+from tests.conftest import require_triton_cond
 from zipsr_adamw.sync.bridges import _sr_cast_fp32_to_bf16_triton_kernel
+pytestmark = pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def _available_offline_targets() -> list[object]:
     if not TRITON_ZIPSR_AVAILABLE:
         return []
@@ -89,12 +91,10 @@ def _make_ast_source(
         if name not in signature and name not in merged and param.default is not inspect.Parameter.empty:
             merged[name] = param.default
     return ASTSource(fn=fn, signature=signature, constexprs=merged)
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_philox_veclen_and_muon_kernels() -> None:
     import triton
     targets = _available_offline_targets()
-    if not targets:
-        pytest.skip("No offline Triton GPU compiler backend available in this environment.")
+    require_triton_cond(targets, "No offline Triton GPU compiler backend available in this environment.")
     for target in targets:
         wb_sig = {
             "p_ptr": "*bf16", "o_ptr": "*bf16", "numel": "i64", "decay": "fp32", "eff_lr": "fp32", "seed_u64": "i64",
@@ -132,12 +132,10 @@ def test_offline_compile_philox_veclen_and_muon_kernels() -> None:
         )
         comp_sr = triton.compile(src_sr, target=target, options={"num_warps": 4, "num_stages": 1})
         assert comp_sr is not None
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
     import triton
     targets = _available_offline_targets()
-    if not targets:
-        pytest.skip("No offline Triton GPU compiler backend available in this environment.")
+    require_triton_cond(targets, "No offline Triton GPU compiler backend available in this environment.")
     for target in targets:
         cache_mod = "" if getattr(target, "backend", "") == "hip" else ".ca"
         src_single = _make_ast_source(
@@ -225,13 +223,11 @@ def test_offline_compile_v3_moe3d_and_patrol_kernels() -> None:
         comp_emb = triton.compile(src_emb, target=target, options={"num_warps": 4, "num_stages": 1})
         assert comp_emb is not None
         _assert_zero_spills(comp_emb, f"emb_rowv_int8_m@{target}")
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_fp8_epilogue_kernels() -> None:
     import triton
     assert zipsr_adamw_4bit_mxfp8_dual_epilogue_kernel is zipsr_mxfp8_dual_shell_kernel
     targets = _available_fp8_targets()
-    if not targets:
-        pytest.skip("No offline NVIDIA SM89+ Triton FP8 backend available in this environment.")
+    require_triton_cond(targets, "No offline NVIDIA SM89+ Triton FP8 backend available in this environment.")
     for target in targets:
         src_ep = _make_ast_source(
             fn=zipsr_adamw_4bit_fp8_epilogue_v3_kernel,
@@ -293,12 +289,10 @@ def test_offline_compile_fp8_epilogue_kernels() -> None:
         comp_dual_sw = triton.compile(src_dual_sw, target=target, options={"num_warps": 4, "num_stages": 1})
         assert comp_dual_sw is not None
         _assert_zero_spills(comp_dual_sw, f"mxfp8_dual_epilogue_swizzle_t@{target}")
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_mxfp8_dual_col_not_transposed() -> None:
     import triton
     targets = _available_fp8_targets()
-    if not targets:
-        pytest.skip("No offline NVIDIA SM89+ Triton FP8 backend available in this environment.")
+    require_triton_cond(targets, "No offline NVIDIA SM89+ Triton FP8 backend available in this environment.")
     for target in targets:
         src_dual = _make_ast_source(
             fn=zipsr_mxfp8_dual_shell_kernel,
@@ -328,14 +322,12 @@ def test_offline_compile_mxfp8_dual_col_not_transposed() -> None:
         comp_dual_sw = triton.compile(src_dual_sw, target=target, options={"num_warps": 4, "num_stages": 1})
         assert comp_dual_sw is not None
         _assert_zero_spills(comp_dual_sw, f"mxfp8_dual_col_not_transposed_swizzle@{target}")
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 @pytest.mark.parametrize("m_stochastic", [False, True])
 @pytest.mark.parametrize("target_mode", [0, 1])
 def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_mode: int) -> None:
     import triton
     targets = _available_offline_targets()
-    if not targets:
-        pytest.skip("No offline Triton GPU compiler backend available in this environment.")
+    require_triton_cond(targets, "No offline Triton GPU compiler backend available in this environment.")
     for target in targets:
         cache_mod = "" if getattr(target, "backend", "") == "hip" else ".ca"
         src_tgt = _make_ast_source(
@@ -362,7 +354,6 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
         comp = triton.compile(src_tgt, target=target, options={"num_warps": 2, "num_stages": 1})
         assert comp is not None
         _assert_zero_spills(comp, f"target_ema_v3(m_sr={m_stochastic},t_mode={target_mode})@{target}")
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 @pytest.mark.parametrize(
     ("shell_name", "epilogue"),
     [
@@ -380,8 +371,7 @@ def test_offline_compile_target_ema_epilogue_kernel(m_stochastic: bool, target_m
 def test_offline_compile_wave3_shells_x_epilogues_zero_spills(shell_name: str, epilogue: int) -> None:
     import triton
     targets = _available_offline_targets()
-    if not targets:
-        pytest.skip("No offline Triton GPU compiler backend available in this environment.")
+    require_triton_cond(targets, "No offline Triton GPU compiler backend available in this environment.")
     for target in targets:
         cache_mod = "" if getattr(target, "backend", "") == "hip" else ".ca"
         if shell_name == "single":
@@ -550,12 +540,10 @@ def test_wave3_reserved_dirty_xor_delta_and_u0_nf4_dyn4_parity() -> None:
     assert torch.equal(st_cpu["v_q"], st_moe["v_q"].view(-1))
     assert torch.equal(st_cpu["m_scale"], st_moe["m_scale"].view(-1))
     assert torch.equal(st_cpu["v_scale"], st_moe["v_scale"].view(-1))
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
     import triton
     targets = _available_offline_targets()
-    if not targets:
-        pytest.skip("No offline Triton GPU compiler backend available in this environment.")
+    require_triton_cond(targets, "No offline Triton GPU compiler backend available in this environment.")
     for target in targets:
         is_hip = getattr(target, "backend", "") == "hip"
         cache_mod = "" if is_hip else ".ca"
@@ -614,13 +602,11 @@ def test_offline_compile_mt_epilogue4_wm2_capturable_zero_spills() -> None:
         t_parts = tuple(int(p) for p in triton.__version__.split("+")[0].split(".")[:2])
         sgpr_cap = 11 if (t_parts == (3, 8) or (not _has_wpe and t_parts >= (3, 6))) else 8
         assert spills <= sgpr_cap, f"mt_ep4_bpp4@{target}: SGPR spill regressed: {issues}"
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_gfx942_wave64_zero_spills() -> None:
     import triton
     import triton.backends as tb
     from triton.backends.compiler import GPUTarget
-    if "amd" not in tb.backends:
-        pytest.skip("AMD Triton backend not available in this environment.")
+    require_triton_cond(not ("amd" not in tb.backends), "AMD Triton backend not available in this environment.")
     target = GPUTarget("hip", "gfx942", 64)
     single_sig = {
         "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
@@ -707,7 +693,6 @@ def test_offline_compile_gfx942_wave64_zero_spills() -> None:
             comp_ep4_prod = triton.compile(src_ep4_prod, target=target, options={"num_warps": 2, "num_stages": 1, "waves_per_eu": 2})
             assert ".wavefront_size: 64" in comp_ep4_prod.asm["amdgcn"]
             _assert_zero_spills(comp_ep4_prod, f"single_ep4_prod_omb_wm{wm}_bm{has_bm}_bpp4_nw2_wpe2@gfx942")
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_dirty_requant_kernels() -> None:
     import triton
     import triton.backends as tb
@@ -734,8 +719,7 @@ def test_offline_compile_dirty_requant_kernels() -> None:
                     cases.append((tgt, is_fnuz, arch))
             except Exception:
                 pass
-    if not cases:
-        pytest.skip("No offline FP8 Triton target available.")
+    require_triton_cond(cases, "No offline FP8 Triton target available.")
     for tgt, is_fnuz, lbl in cases:
         q_ty = "*fp8e4b8" if is_fnuz else "*fp8e4nv"
         for dirty_ids_ty in ("*i32", "*i64"):
@@ -756,7 +740,6 @@ def test_offline_compile_dirty_requant_kernels() -> None:
                 )
                 comp_nv = triton.compile(src_nv, target=tgt, options={"num_warps": 2, "num_stages": 1})
                 _assert_zero_spills(comp_nv, f"dirty_requant_nvfp4_ids={dirty_ids_ty}@{lbl}")
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_w2_1_tile2d_eight_arch_zero_spills() -> None:
     import triton
     from triton.backends.compiler import GPUTarget
@@ -800,7 +783,6 @@ def test_offline_compile_w2_1_tile2d_eight_arch_zero_spills() -> None:
                 _assert_zero_spills(cs, f"w21_single_wm{wm}_ep{ep}_tr{tr}@{arch}")
                 _assert_zero_spills(cm, f"w21_mt_wm{wm}_ep{ep}_tr{tr}@{arch}")
 
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
     import re
     import triton
@@ -857,8 +839,7 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
             tgt = GPUTarget("hip", arch, ws)
             if tb.backends["amd"].compiler.supports_target(tgt):
                 hip_targets.append(tgt)
-    if not cuda_targets and not hip_targets:
-        pytest.skip("No offline CUDA or HIP Triton backends available.")
+    require_triton_cond(cuda_targets and not hip_targets, "No offline CUDA or HIP Triton backends available.")
 
     def _check_asm(comp: object, is_hip: bool, label: str) -> None:
         _assert_zero_spills(comp, label)
@@ -929,7 +910,6 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
         )
 
 
-@pytest.mark.skipif(not TRITON_ZIPSR_AVAILABLE, reason="triton not installed")
 def test_offline_compile_c1_nv_noftz_zero_add_zero_regression() -> None:
     import re
     import triton
@@ -938,8 +918,7 @@ def test_offline_compile_c1_nv_noftz_zero_add_zero_regression() -> None:
     from zipsr_adamw.kernels.backend import tl
     from zipsr_adamw.kernels.nv_noftz_math import nv_ceil, nv_div_rn, nv_floor, nv_sqrt_rn
 
-    if "nvidia" not in tb.backends:
-        pytest.skip("No offline NVIDIA Triton backend available.")
+    require_triton_cond(not ("nvidia" not in tb.backends), "No offline NVIDIA Triton backend available.")
 
     @triton.jit
     def _c1_ops_regression_kernel(
@@ -981,8 +960,7 @@ def test_offline_compile_c1_nv_noftz_zero_add_zero_regression() -> None:
         assert ptx, f"c1_ops_t2@{tgt}: empty PTX"
         assert add_zero_rx.search(ptx) is None, f"c1_ops_t2@{tgt}: found add.f32 ..., 0f00000000"
         assert ptx_bad_rx.search(ptx) is None, f"c1_ops_t2@{tgt}: found .approx/.ftz"
-    if not compiled_any:
-        pytest.skip("No supported offline NVIDIA sm_89+ target available.")
+    require_triton_cond(compiled_any, "No supported offline NVIDIA sm_89+ target available.")
 
 
 def test_probe_signed_zero_and_subnormal_ulp_distance() -> None:

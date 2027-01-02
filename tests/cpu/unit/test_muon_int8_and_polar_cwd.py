@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for ZipSR-Muon INT8+UE8M0, NEG-MM-01, Polar Express, CWD, and ZeroDiff-Muon."""
 from __future__ import annotations
+from tests.conftest import require_triton_cond
 from tests.conftest import REPO_ROOT
 import hashlib
 import json
@@ -60,7 +61,7 @@ def _require_public_dtensor() -> None:
         from torch.distributed.tensor import DTensor as _DT
         del _DT
     except ImportError:
-        pytest.skip("requires torch.distributed.tensor (PyTorch >= 2.5)")
+        require_triton_cond(False, "requires torch.distributed.tensor (PyTorch >= 2.5)")
 def _muon_dcp_2to1_worker(rank: int, world_size: int, port: int, dcp_dir: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -1244,8 +1245,7 @@ def test_slice_guard_and_muon_writeback_fail_closed() -> None:
     with pytest.raises(ValueError, match="delta_buffers is required"):
         launch_muon_bf16_sr_writeback(p, o, lr=1e-2, eff_lr=1e-2, weight_decay=0.0, base_seed=0, step_counter=1, use_triton=False, epilogue=4)
 def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
-    if not TRITON_ZIPSR_AVAILABLE:
-        pytest.skip("triton not installed")
+    require_triton_cond(TRITON_ZIPSR_AVAILABLE, "triton not installed")
     import inspect
     import triton
     import triton.backends as tb
@@ -1271,8 +1271,7 @@ def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
                     compile_targets.append(tgt)
             except Exception:
                 pass
-    if not compile_targets:
-        pytest.skip("No offline Triton GPU compiler backend available.")
+    require_triton_cond(bool(compile_targets), "No offline Triton GPU compiler backend available.")
     for target in compile_targets:
         arch = str(getattr(target, "arch", "unknown"))
         configs = [

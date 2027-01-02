@@ -1,6 +1,7 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unit tests for atomic checkpoint IO, strict SafeTensors headers, ZDR2 deltas, and TLA+ traces."""
 from __future__ import annotations
+from tests.conftest import require_optional_module
 
 import importlib.util
 import json
@@ -159,7 +160,7 @@ class _TiedBufModule(nn.Module):
 
 
 def test_delta_buffers_tied_atomic_swap_version_and_guards(tmp_path: Path) -> None:
-    pytest.importorskip("safetensors")
+    require_optional_module("safetensors")
     from safetensors import safe_open
     from safetensors.torch import save_file
 

@@ -28,7 +28,6 @@ class _GpuSparseMoE(nn.Module):
         return pl[0]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
 def test_moe_expert_pager_gpu_split_pass_and_accum() -> None:
     torch.cuda.reset_peak_memory_stats()
     model = _GpuSparseMoE(num_layers=4, num_experts=32, dim=128)

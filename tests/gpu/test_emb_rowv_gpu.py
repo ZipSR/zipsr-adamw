@@ -23,13 +23,7 @@ from zipsr_adamw.kernels.emb_rowv import (
     _emb_row_v_fp32_m_int8_kernel, init_emb_rowv_state, launch_emb_rowv_int8_m_step, step_emb_rowv_int8_m_eager,
 )
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE),
-        reason="Requires CUDA/ROCm GPU and Triton",
-    ),
-]
+pytestmark = [pytest.mark.gpu]
 
 @pytest.mark.parametrize("shape", [(17, 128), (19, 300), (32, 768)])
 @pytest.mark.parametrize(

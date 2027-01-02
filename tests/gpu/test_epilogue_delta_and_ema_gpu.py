@@ -45,13 +45,7 @@ from zipsr_adamw.kernels.triton_moe3d import (
 )
 from zipsr_adamw.monitor import CallbackSink
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE),
-        reason="Requires CUDA/ROCm GPU and Triton",
-    ),
-]
+pytestmark = [pytest.mark.gpu]
 
 def _make_qstate_gpu(p: torch.Tensor, *, with_kahan: bool) -> dict[str, Any]:
     n = int(p.numel())
