@@ -12,7 +12,7 @@
 
 Do **not** open a public issue for security vulnerabilities.
 
-Instead, report suspected vulnerabilities privately via GitHub Security Advisories at `https://github.com/a2o-labs/zipsr-adamw/security/advisories/new`. Include:
+Instead, report suspected vulnerabilities privately via GitHub Security Advisories at `https://github.com/ZipSR/zipsr-adamw/security/advisories/new`. Include:
 
 - Affected package version and commit hash;
 - PyTorch, Triton, CUDA/ROCm, and Python versions;

@@ -13,12 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Idempotent GitHub Repository Rulesets configurator for `a2o-labs/zipsr-adamw`.
+# Idempotent GitHub Repository Rulesets configurator for `ZipSR/zipsr-adamw`.
 # Default mode is `--dry-run` (zero mutations; prints validated JSON payloads).
 # Pass `--apply` explicitly to send POST/PUT requests via `gh api`.
 set -euo pipefail
 
-REPO="a2o-labs/zipsr-adamw"
+REPO="ZipSR/zipsr-adamw"
 MODE="solo-maintainer"
 APPLY=0
 CREATE_TEAM=0
@@ -29,7 +29,7 @@ usage() {
 Usage: configure_github_rulesets.sh [OPTIONS]
 
 Options:
-  --repo OWNER/REPO       Target GitHub repository (default: a2o-labs/zipsr-adamw)
+  --repo OWNER/REPO       Target GitHub repository (default: ZipSR/zipsr-adamw)
   --solo-maintainer       Solo admin PR-only bypass (actor_id=5, bypass_mode=pull_request)
                           keeping direct pushes blocked while preventing self-merge deadlock
   --team-mode             Zero bypass actors on main; requires 1 review + CODEOWNERS +

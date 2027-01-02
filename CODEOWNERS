@@ -1,18 +1,18 @@
 # Default and high-risk path owners for review routing.
-# NOTE (2026-12-21 live audit): `orgs/a2o-labs/teams` returned `[]`.
+# NOTE (2027-01-02 live audit): org team `@ZipSR/maintainers` (`privacy=closed`).
 # Before enabling `require_code_owner_review=true` in GitHub Rulesets:
-#   - Team mode: create Visible org team `@a2o-labs/maintainers` with explicit
+#   - Team mode: `@ZipSR/maintainers` (`privacy=closed`) with explicit
 #     repository Write/Maintain permission (use `configure_github_rulesets.sh --create-team`).
-#   - Solo-maintainer fallback: replace `@a2o-labs/maintainers` below with your
+#   - Solo-maintainer fallback: replace `@ZipSR/maintainers` below with your
 #     verified GitHub username `@<PRIMARY_MAINTAINER_HANDLE>`.
 # Keep the root `*` catch-all so no path is ownerless.
-*                                   @a2o-labs/maintainers
-/CODEOWNERS                         @a2o-labs/maintainers
-/SECURITY.md                        @a2o-labs/maintainers
-/pyproject.toml                     @a2o-labs/maintainers
-/.github/                           @a2o-labs/maintainers
-/scripts/                           @a2o-labs/maintainers
-/src/zipsr_adamw/core/schema.py     @a2o-labs/maintainers
-/src/zipsr_adamw/kernels/           @a2o-labs/maintainers
-/src/zipsr_adamw/distributed/       @a2o-labs/maintainers
-/tests/fixtures/                    @a2o-labs/maintainers
+*                                   @ZipSR/maintainers
+/CODEOWNERS                         @ZipSR/maintainers
+/SECURITY.md                        @ZipSR/maintainers
+/pyproject.toml                     @ZipSR/maintainers
+/.github/                           @ZipSR/maintainers
+/scripts/                           @ZipSR/maintainers
+/src/zipsr_adamw/core/schema.py     @ZipSR/maintainers
+/src/zipsr_adamw/kernels/           @ZipSR/maintainers
+/src/zipsr_adamw/distributed/       @ZipSR/maintainers
+/tests/fixtures/                    @ZipSR/maintainers

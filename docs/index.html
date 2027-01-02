@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>zipsr-adamw v0.3.3 — Masterless BF16 + 4-bit Stochastic-Rounded AdamW for PyTorch</title>
   <meta name="description" content="Open-source Apache-2.0 masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (3.0625 B/p on 2D matrices) with Triton v3 CUDA/ROCm kernels, 3-domain real-model benchmarks (Qwen3.5-4B, FLUX.1-schnell 11.89B, LeRobot PushT), zipsr-export-delta, zero-VRAM HostAnchorW0/WiSE-FT, and enable_fast_full_ft().">
-  <link rel="canonical" href="https://a2o-labs.github.io/zipsr-adamw/">
+  <link rel="canonical" href="https://zipsr.github.io/zipsr-adamw/">
   <meta property="og:title" content="zipsr-adamw v0.3.3 — Masterless BF16 + 4-bit SR AdamW">
   <meta property="og:description" content="3.0625 B/p persistent 2D optimizer state. Qwen3.5-4B 73.5->34.7 GiB (497 ms), FLUX.1-schnell 11.89B fits 96GB, PushT ROCm 3.79x smaller opt, zipsr-export-delta & zero-VRAM HostAnchorW0.">
-  <meta property="og:url" content="https://a2o-labs.github.io/zipsr-adamw/">
+  <meta property="og:url" content="https://zipsr.github.io/zipsr-adamw/">
   <meta property="og:type" content="website">
   <script type="application/ld+json">
   {
@@ -17,11 +17,11 @@
     "name": "zipsr-adamw",
     "version": "0.3.3",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
-    "codeRepository": "https://github.com/a2o-labs/zipsr-adamw",
-    "url": "https://a2o-labs.github.io/zipsr-adamw/",
+    "codeRepository": "https://github.com/ZipSR/zipsr-adamw",
+    "url": "https://zipsr.github.io/zipsr-adamw/",
     "programmingLanguage": "Python",
     "runtimePlatform": "PyTorch >= 2.4 (CUDA, ROCm, Intel XPU, CPU)",
-    "author": { "@type": "Organization", "name": "A2O Labs" },
+    "author": { "@type": "Organization", "name": "ZipSR" },
     "description": "Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer with Triton v3 CUDA/ROCm kernels, single-pass MXFP8 epilogue, row-FP32 RLVR vocab state, multimodal DiT/VLA presets, zipsr-export-delta, HostAnchorW0, and enable_fast_full_ft()."
   }
   </script>
@@ -71,12 +71,12 @@
       <p class="lead">Train 100% full-parameter models without FP32 master weights (<code>3.0625 B/p</code> persistent 2D state), ship small PEFT/ComfyUI/diffusers LoRAs or lossless <code>.zdelta</code> diffs via <code>zipsr-export-delta</code>, and guard small-data runs with zero-VRAM <code>HostAnchorW0</code>. Apache-2.0 licensed; core dependency is <code>torch&gt;=2.4</code> only.</p>
       <nav class="links" aria-label="Primary links">
         <a href="https://arxiv.org/abs/2612.32866">Paper (arXiv:2612.32866)</a>
-        <a href="https://github.com/a2o-labs/zipsr-adamw">GitHub</a>
+        <a href="https://github.com/ZipSR/zipsr-adamw">GitHub</a>
         <a href="https://pypi.org/project/zipsr-adamw/">PyPI (v0.3.3)</a>
         <a href="./calculator/">VRAM &amp; RL Fleet Calculator</a>
         <a href="https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks">HF Benchmarks</a>
         <a href="./llms.txt">llms.txt</a>
-        <a href="https://github.com/a2o-labs/zipsr-adamw/blob/main/CITATION.cff">CITATION.cff</a>
+        <a href="https://github.com/ZipSR/zipsr-adamw/blob/main/CITATION.cff">CITATION.cff</a>
       </nav>
     </header>
 
@@ -144,7 +144,7 @@ pip install -U "zipsr-adamw[triton]"
     </section>
 
     <footer>
-      <p>Apache-2.0 License · A2O Labs · <a href="https://github.com/a2o-labs/zipsr-adamw">Source Repository</a> · <a href="./calculator/">VRAM Calculator</a> · <a href="./llms.txt">llms.txt</a> · <a href="./sitemap.xml">sitemap.xml</a></p>
+      <p>Apache-2.0 License · ZipSR · <a href="https://github.com/ZipSR/zipsr-adamw">Source Repository</a> · <a href="./calculator/">VRAM Calculator</a> · <a href="./llms.txt">llms.txt</a> · <a href="./sitemap.xml">sitemap.xml</a></p>
     </footer>
   </main>
 </body>

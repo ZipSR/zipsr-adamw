@@ -19,4 +19,4 @@ Allow: /
 User-agent: Google-Extended
 Allow: /
 
-Sitemap: https://a2o-labs.github.io/zipsr-adamw/sitemap.xml
+Sitemap: https://zipsr.github.io/zipsr-adamw/sitemap.xml
