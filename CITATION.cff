@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use zipsr-adamw in research or engineering, please cite it as below."
 title: "zipsr-adamw: Masterless BF16 + 4-bit Stochastic-Rounded AdamW, Muon, Dion, and Split-MXFP8 Optimizer Suite"
-version: "0.3.3"
+version: "0.3.4"
 date-released: "2027-01-02"
 license: Apache-2.0
 repository-code: "https://github.com/ZipSR/zipsr-adamw"
