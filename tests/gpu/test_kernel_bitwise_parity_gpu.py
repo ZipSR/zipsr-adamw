@@ -3,6 +3,7 @@
 from __future__ import annotations
 from tests.conftest import REPO_ROOT
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 import pytest
@@ -11,6 +12,7 @@ from zipsr_adamw.kernels import (
     WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050, WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER, launch_zipsr_moe3d_step, launch_zipsr_multitensor_step, launch_zipsr_single_step,
 )
+from zipsr_adamw.kernels.dispatch_mt import _ptr_to_i64
 from zipsr_adamw.kernels.epilogue_delta_ema import SUPPORTED_TARGET_EMA_MODES
 from zipsr_adamw.kernels.epilogues.target_ema import launch_zipsr_target_ema_step
 from zipsr_adamw.kernels.epilogue_fp8 import SUPPORTED_FP8_EPILOGUE_MODES, launch_zipsr_fp8_epilogue_step
@@ -18,6 +20,17 @@ from zipsr_adamw.kernels.triton_moe3d import init_moe3d_expert_state
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, GUARDED_ABSMAX_EPS
 FIXTURE_DIR = (REPO_ROOT / "tests") / "fixtures" / "kernel_parity"
 pytestmark = [pytest.mark.gpu]
+def _sync_device(device: torch.device) -> None:
+    if device.type == "xpu":
+        torch.xpu.synchronize(device)
+    elif device.type == "cuda":
+        torch.cuda.synchronize(device)
+def _pack_ptr_tensor(tensors: Sequence[torch.Tensor | None], device: torch.device) -> torch.Tensor:
+    return torch.tensor(
+        [_ptr_to_i64(t.data_ptr()) if t is not None else 0 for t in tensors],
+        dtype=torch.int64,
+        device=device,
+    )
 def _to_bits(t: torch.Tensor) -> torch.Tensor:
     tc = t.detach().cpu().contiguous()
     if tc.dtype == torch.bfloat16:
@@ -146,7 +159,7 @@ def collect_triton_v3_single(device: torch.device) -> dict[str, dict[str, torch.
                 m_stochastic=mstoc,
                 use_l1_lut=use_lut,
             )
-        torch.cuda.synchronize(device)
+        _sync_device(device)
         out[tag] = _snapshot_state(p, st)
     # Capturable single path with 0-D device tensors (lr_t, step_t, lr_scale_t).
     for c_idx, (tag, wmode, dtype) in enumerate(
@@ -190,7 +203,7 @@ def collect_triton_v3_single(device: torch.device) -> dict[str, dict[str, torch.
                 use_l1_lut=True,
                 lr_scale=ls_t,
             )
-        torch.cuda.synchronize(device)
+        _sync_device(device)
         out[tag] = _snapshot_state(p, st)
     return out
 def collect_triton_v3_multitensor(device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
@@ -248,17 +261,13 @@ def collect_triton_v3_multitensor(device: torch.device) -> dict[str, dict[str, t
                     }
                     for t_i in range(len(sizes))
                 ],
-                "p_ptrs": torch.tensor([p.data_ptr() for p in ps], dtype=torch.int64, device=device),
-                "g_ptrs": torch.tensor([g.data_ptr() for g in gs], dtype=torch.int64, device=device),
-                "mq_ptrs": torch.tensor([st["m_q"].data_ptr() for st in sts], dtype=torch.int64, device=device),
-                "ms_ptrs": torch.tensor([st["m_scale"].data_ptr() for st in sts], dtype=torch.int64, device=device),
-                "vq_ptrs": torch.tensor([st["v_q"].data_ptr() for st in sts], dtype=torch.int64, device=device),
-                "vs_ptrs": torch.tensor([st["v_scale"].data_ptr() for st in sts], dtype=torch.int64, device=device),
-                "kahan_ptrs": torch.tensor(
-                    [st["kahan_i8"].data_ptr() if "kahan_i8" in st else 0 for st in sts],
-                    dtype=torch.int64,
-                    device=device,
-                ),
+                "p_ptrs": _pack_ptr_tensor(ps, device),
+                "g_ptrs": _pack_ptr_tensor(gs, device),
+                "mq_ptrs": _pack_ptr_tensor([st["m_q"] for st in sts], device),
+                "ms_ptrs": _pack_ptr_tensor([st["m_scale"] for st in sts], device),
+                "vq_ptrs": _pack_ptr_tensor([st["v_q"] for st in sts], device),
+                "vs_ptrs": _pack_ptr_tensor([st["v_scale"] for st in sts], device),
+                "kahan_ptrs": _pack_ptr_tensor([st.get("kahan_i8") for st in sts], device),
                 "cta_starts": torch.tensor(cta_starts, dtype=torch.int32, device=device),
                 "n_blks": torch.tensor(n_blks, dtype=torch.int64, device=device),
                 "seeds": torch.tensor(seeds, dtype=torch.int64, device=device),
@@ -284,7 +293,7 @@ def collect_triton_v3_multitensor(device: torch.device) -> dict[str, dict[str, t
                 m_stochastic=mstoc,
                 use_l1_lut=use_lut,
             )
-        torch.cuda.synchronize(device)
+        _sync_device(device)
         snap: dict[str, torch.Tensor] = {}
         for t_i in range(len(sizes)):
             for k, v in _snapshot_state(ps[t_i], sts[t_i]).items():
@@ -424,7 +433,7 @@ def collect_triton_moe3d(device: torch.device) -> dict[str, dict[str, torch.Tens
                 monitor_row=mon_row,
                 monitor_cnt=mon_cnt,
             )
-        torch.cuda.synchronize(device)
+        _sync_device(device)
         snap = _snapshot_state(p, st)
         if mon_row is not None and mon_cnt is not None:
             snap["monitor_row"] = _to_bits(mon_row)
@@ -479,7 +488,7 @@ def collect_triton_fp8_epilogue(device: torch.device) -> dict[str, dict[str, tor
                 use_cautious=True,
                 weight_mode=WEIGHT_MODE_BF16_SR_NOECO,
             )
-        torch.cuda.synchronize(device)
+        _sync_device(device)
         snap = _snapshot_state(p, st)
         snap["row_data"] = _to_bits(row_data)
         snap["row_scale"] = _to_bits(row_scale)
@@ -543,7 +552,7 @@ def collect_triton_target_ema(device: torch.device) -> dict[str, dict[str, torch
                 eco_ef_cap=0.15,
                 lr_scale=ls_arg,
             )
-        torch.cuda.synchronize(device)
+        _sync_device(device)
         snap = _snapshot_state(p, st)
         snap["tgt"] = _to_bits(tgt)
         if tgt_kahan is not None:
