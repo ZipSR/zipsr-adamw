@@ -31,16 +31,14 @@ from zipsr_adamw.integrations.miles.config_and_guards import (
     probe_sglang_capabilities,
 )
 from zipsr_adamw.integrations.miles.rdma_delta_bridge import MilesDeltaBridge
-from zipsr_adamw.integrations.openrlhf_guard import (
+from zipsr_adamw.integrations.rlvr import (
+    extract_verl_split_mxfp8_delta,
     finalize_openrlhf_weight_sync,
     validate_openrlhf_vllm_sync,
-)
-from zipsr_adamw.integrations.split_mxfp8_bridge import VLLMSplitMXFP8DeltaAdapter
-from zipsr_adamw.integrations.verl_guard import (
-    extract_verl_split_mxfp8_delta,
     validate_verl_vllm_sync,
     verify_verl_weights_sha256,
 )
+from zipsr_adamw.integrations.split_mxfp8_bridge import VLLMSplitMXFP8DeltaAdapter
 from zipsr_adamw.kernels.epilogue_delta_ema import DELTA_MODE_OVERWRITE_U16
 
 

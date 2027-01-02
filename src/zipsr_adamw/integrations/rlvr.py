@@ -1,8 +1,10 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """RLVR trainer and optimizer integrations (TRL SFT/GRPO and verl)."""
 from __future__ import annotations
+import inspect
+import os
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 import torch
@@ -350,15 +352,85 @@ def open_sglang_rollout_version_session(
     return SGLangImmutableVersionSession(branch_tag, head_ver, layout_sig_u64=layout_sig_u64)
 
 
+def _validate_vllm_reload_env(prefix: str, *, offload_group_size: int = 0, env: Mapping[str, str] | None = None) -> None:
+    if isinstance(offload_group_size, bool) or int(offload_group_size) != 0:
+        raise ValueError(f"F-PT-06: {prefix} ZipSR weight sync requires offload_group_size == 0, got {offload_group_size!r}.")
+    mode = str((os.environ if env is None else env).get("VLLM_RELOAD_MODE", "direct")).strip().lower()
+    if mode != "direct":
+        raise ValueError(f"F-PT-06: {prefix} ZipSR requires VLLM_RELOAD_MODE='direct', got {mode!r}.")
+
+
+def validate_openrlhf_vllm_sync(*, offload_group_size: int = 0, env: Mapping[str, str] | None = None, engine: Any | None = None) -> None:
+    """Enforce `offload_group_size == 0` and `VLLM_RELOAD_MODE=direct` against `F-PT-06`."""
+    _validate_vllm_reload_env("OpenRLHF", offload_group_size=offload_group_size, env=env)
+    if engine is not None and not callable(getattr(engine, "finish_weight_update", None)):
+        raise ValueError("OpenRLHF engine must expose callable finish_weight_update().")
+
+
+def _accepts_weight_version(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or (p.name == "weight_version" and p.kind != inspect.Parameter.POSITIONAL_ONLY) for p in params)
+
+
+def _verify_weights_sha256(prefix: str, train_weights: Mapping[str, torch.Tensor], rollout_weights: Mapping[str, torch.Tensor]) -> str:
+    from ..sync.safetensors_stream import compute_canonical_weights_sha256
+    exp_sha, act_sha = compute_canonical_weights_sha256(train_weights), compute_canonical_weights_sha256(rollout_weights)
+    if exp_sha != act_sha:
+        raise RuntimeError(f"{prefix} weights_sha256 mismatch: expected {exp_sha[:16]}, got {act_sha[:16]}.")
+    return exp_sha
+
+
+def finalize_openrlhf_weight_sync(
+    engine: Any, train_weights: Mapping[str, torch.Tensor], rollout_weights: Mapping[str, torch.Tensor],
+    *, weight_version: int | None = None, offload_group_size: int = 0, env: Mapping[str, str] | None = None,
+) -> str:
+    """Invoke `finish_weight_update()` and fail-closed verify canonical `weights_sha256`."""
+    validate_openrlhf_vllm_sync(offload_group_size=offload_group_size, env=env, engine=engine)
+    if weight_version is not None and _accepts_weight_version(engine.finish_weight_update):
+        engine.finish_weight_update(weight_version=int(weight_version))
+    else:
+        engine.finish_weight_update()
+    return _verify_weights_sha256("OpenRLHF", train_weights, rollout_weights)
+
+
+def validate_verl_vllm_sync(*, offload_group_size: int = 0, env: Mapping[str, str] | None = None) -> None:
+    """Enforce `offload_group_size == 0` and `VLLM_RELOAD_MODE=direct` against `F-PT-06`."""
+    _validate_vllm_reload_env("veRL", offload_group_size=offload_group_size, env=env)
+
+
+def verify_verl_weights_sha256(train_weights: Mapping[str, torch.Tensor], rollout_weights: Mapping[str, torch.Tensor]) -> str:
+    """Fail-closed verify canonical `weights_sha256` across veRL actor and rollout weights."""
+    return _verify_weights_sha256("veRL", train_weights, rollout_weights)
+
+
+def extract_verl_split_mxfp8_delta(
+    name: str, data_u8: torch.Tensor, scale_u8: torch.Tensor,
+    data_dirty_mask: torch.Tensor, scale_dirty_mask: torch.Tensor,
+    *, fp8_dtype_tag: str = "e4m3fn", offload_group_size: int = 0, env: Mapping[str, str] | None = None,
+) -> Any:
+    """Zero-copy `SplitMXFP8CarryDeltaExtractor` entry guarded by `F-PT-06` checks."""
+    from ..sync.split_mxfp8_delta import SplitMXFP8CarryDeltaExtractor
+    validate_verl_vllm_sync(offload_group_size=offload_group_size, env=env)
+    return SplitMXFP8CarryDeltaExtractor(fp8_dtype_tag=fp8_dtype_tag).emit_from_masks(name, data_u8, scale_u8, data_dirty_mask, scale_dirty_mask)
+
+
 __all__ = [
     "SGLangImmutableVersionSession",
     "ZipSRTRLConfig",
     "ZipSRVerlAdamW",
     "build_verl_tier0_config",
+    "extract_verl_split_mxfp8_delta",
+    "finalize_openrlhf_weight_sync",
     "format_vllm_cache_salt",
     "make_zipsr_grpo_trainer_cls",
     "make_zipsr_sft_trainer_cls",
     "open_sglang_rollout_version_session",
     "tag_verl_model_for_zipsr",
+    "validate_openrlhf_vllm_sync",
+    "validate_verl_vllm_sync",
     "verl_chunked_logps_entropy",
+    "verify_verl_weights_sha256",
 ]

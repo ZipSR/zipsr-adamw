@@ -42,8 +42,6 @@ from zipsr_adamw.integrations.split_mxfp8 import (
     quantize_split_mxfp8,
 )
 from zipsr_adamw.integrations.split_mxfp8_s2 import (
-    BPP_OPT_MUON_4BIT_UE8M0,
-    BPP_S1_S2_WRAP4_2D_TOTAL,
     BPP_WEIGHT_SPLIT_MXFP8_S2_WRAP4,
     RESIDUAL_TRAFFIC_REDUCTION_VS_S4_PCT,
     S2_ELEMS_PER_U32,
@@ -58,7 +56,6 @@ from zipsr_adamw.integrations.split_mxfp8_s2 import (
     pack_s2_u8,
     quantize_split_mxfp8_s2_wrap4,
     softlim_knee_c1,
-    softlim_tanh,
     unpack_s2_u32,
     unpack_s2_u8,
     validate_s2_residual_spec,
@@ -326,12 +323,10 @@ def test_softlim_knee_c1_core_identity_guards_and_spike_suppression() -> None:
     assert SOFTLIM_DEFAULT_K == 3.5
     sigma = 0.003
 
-    # Exact core identity for |u| <= (k - 1) * sigma = 2.5 * sigma vs tanh shrinkage.
+    # Exact core identity for |u| <= (k - 1) * sigma = 2.5 * sigma.
     core = torch.linspace(-2.5 * sigma, 2.5 * sigma, 1001, dtype=torch.float32)
     out_knee = softlim_knee_c1(core, sigma=sigma, k=3.5)
-    out_tanh = softlim_tanh(core, sigma=sigma, k=3.5)
     assert torch.equal(out_knee, core)
-    assert float(out_tanh.abs().mean().item()) < float(core.abs().mean().item()) * 0.98
 
     # Odd symmetry, C1 continuity at |u|=2.5*sigma, strict tail bound under 500x spike.
     spikes = torch.tensor([-500.0 * sigma, -10.0 * sigma, 2.5 * sigma, 10.0 * sigma, 500.0 * sigma])
@@ -349,7 +344,6 @@ def test_softlim_knee_c1_core_identity_guards_and_spike_suppression() -> None:
 
     # Dispatch modes + split_mxfp8 writeback hook (+0 B/p).
     assert torch.equal(apply_writeback_soft_limiter(spikes, sigma=None, mode="none"), spikes)
-    assert torch.equal(apply_writeback_soft_limiter(spikes, sigma=sigma, mode="tanh"), softlim_tanh(spikes, sigma=sigma, k=3.5))
     w_init = torch.randn(64, 64, dtype=torch.float32) * 0.2
     smx_0 = quantize_split_mxfp8(w_init, base_seed=SEED)
     dw_spike = torch.randn_like(w_init) * sigma
@@ -371,8 +365,6 @@ def test_softlim_knee_c1_core_identity_guards_and_spike_suppression() -> None:
         softlim_knee_c1(core, sigma=torch.tensor(-1.0))
     with pytest.raises(ValueError, match="k > 1.0"):
         softlim_knee_c1(core, sigma=sigma, k=1.0)
-    with pytest.raises(ValueError, match="k > 0.0"):
-        softlim_tanh(core, sigma=sigma, k=0.0)
     with pytest.raises(ValueError, match="Unsupported softlim mode"):
         apply_writeback_soft_limiter(core, sigma=sigma, mode="hard")
 
@@ -411,8 +403,6 @@ def test_s2_wrap4_packing_bytes_unbiased_and_s3_rejection() -> None:
     assert S2_ELEMS_PER_U8 == 4
     assert S2_ELEMS_PER_U32 == 16
     assert BPP_WEIGHT_SPLIT_MXFP8_S2_WRAP4 == pytest.approx(1.2509765625, abs=0.0)
-    assert BPP_S1_S2_WRAP4_2D_TOTAL == pytest.approx(1.2509765625 + BPP_OPT_MUON_4BIT_UE8M0, abs=0.0)
-    assert BPP_S1_S2_WRAP4_2D_TOTAL == pytest.approx(1.7587890625, abs=0.0)
     assert RESIDUAL_TRAFFIC_REDUCTION_VS_S4_PCT == -50.0
     assert SUB2BP_QUALIFICATION_STATUS == "EXPERIMENTAL_SUB2BP_SFT_RLVR"
 

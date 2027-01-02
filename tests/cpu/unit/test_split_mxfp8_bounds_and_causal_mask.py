@@ -14,7 +14,6 @@ from zipsr_adamw.integrations.deepspeed_zero3.split_mxfp8_gather import (
     is_split_mxfp8_eligible,
     select_three_tier_bf16_floor,
 )
-from zipsr_adamw.integrations.mxfp4_tetraback import TetraBackConfig, mxfp4_tetraback_quantize
 from zipsr_adamw.integrations.split_mxfp8 import (
     MXFP8_E4M3_LEGACY_SAFE_MAX,
     MXFP8_E4M3_SAFE_MAX,
@@ -104,21 +103,6 @@ def test_causal_valid_mask_zero_bit_non_leakage() -> None:
     assert not torch.equal(s_a[:, 0], s_u[:, 0])
     with pytest.raises(TypeError, match="bool"):
         quantize_mxfp8_ue8m0_rowwise_ref(x_clean, valid_mask=mask.to(torch.int64))
-
-    # 2. mxfp4_tetraback activation quantizer.
-    cfg = TetraBackConfig(enabled=True)
-    xa = x_clean.clone().requires_grad_(True)
-    xb = x_dirty.clone().requires_grad_(True)
-    ya = mxfp4_tetraback_quantize(xa, cfg, valid_mask=mask)
-    yb = mxfp4_tetraback_quantize(xb, cfg, valid_mask=mask)
-    assert torch.equal(ya.detach()[:, :24], yb.detach()[:, :24])
-    assert torch.equal(yb.detach()[:, 24:32], torch.zeros(2, 8))
-    g_out = torch.randn_like(x_clean)
-    ya.backward(g_out)
-    yb.backward(g_out)
-    assert xa.grad is not None and xb.grad is not None
-    assert torch.equal(xa.grad[:, :24], xb.grad[:, :24])
-    assert torch.equal(xb.grad[:, 24:32], torch.zeros(2, 8))
 
 
 def test_three_tier_bf16_floor_budget_and_crest_probe_and_ckpt_meta() -> None:

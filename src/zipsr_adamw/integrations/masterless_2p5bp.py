@@ -6,6 +6,7 @@
 whole-model effective reduction is `-27.7%..-30.4%`. Final qualification label is set to explicit
 opt-in `EXPERIMENTAL_SFT_RLVR_PREFERRED` per `Pod C r8` `2.0B` `kjj0/finewebedu10B-gpt2` silicon
 (`A1 - A0 = +0.003764 nats > +0.0020`, `nonfinite = 0`, zero new DeepSpeed private `AllGather` hooks).
+Note: see `QUALIFICATION_STATUS` for the current `PRETRAIN_QUALIFIED_WITH_WREC_EXPORT` qualification tag.
 Kept as a submodule export so `docs/PUBLIC_ABI.json` stays `0-diff` (`Δcore = 0`, `Δkernels = 0`).
 """
 from __future__ import annotations
@@ -26,7 +27,6 @@ from .split_mxfp8 import MXFP8_S4_SCALE_DEFAULT
 
 BPP_WEIGHT_SPLIT_MXFP8: float = 1.0 + 1.0 / 1024.0 + 0.5
 BPP_OPT_MUON_INT8: float = 1.0 + 1.0 / 128.0
-BPP_OPT_MUON_ASM_4BIT: float = 0.5 + 1.0 / 16.0
 BPP_OPT_ADAMW_4BIT: float = 1.0 + 1.0 / 16.0
 BPP_OPT_ADAMW_TAIL_VROW: float = 0.5 + 1.0 / 16.0 + 1.0 / 1024.0
 QUALIFICATION_STATUS: str = "PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"
@@ -91,24 +91,15 @@ class Masterless2p5BPBundle:
     param_groups: SplitMXFP8ParamGroup
     reclaim: PhaseBReclaimController | None
     reclaim_report: dict[str, Any]
-    tetraback_handles: list[Any]
     qualification_status: str = QUALIFICATION_STATUS
     forward_materialize: str = "w_rec"
-
-
-def _maybe_attach_tetraback(model: Any, enabled: bool, tetraback_cfg: Any) -> list[Any]:
-    if not enabled:
-        return []
-    tb_mod = importlib.import_module(".mxfp4_tetraback", __package__)
-    cfg = tb_mod.TetraBackConfig(enabled=True) if tetraback_cfg is None else tetraback_cfg
-    return list(tb_mod.attach_tetraback_activation_hooks(model, cfg))
 
 
 def _assemble_masterless(
     model: Any, *, optimizer_family: str, opt_bpp: float, backend: str = "zero3",
     z3_opt: Any = None, named_params: Iterable[tuple[str, Any]] | None = None,
     world_size: int | None = None, rank: int | None = None, phase_b_reclaim: bool = True,
-    enable_tetraback: bool = False, tetraback_cfg: Any = None, ds_config: Mapping[str, Any] | None = None,
+    ds_config: Mapping[str, Any] | None = None,
     deepspeed_version: str | None = None, num_layers: int | None = None,
     dist_allgather_fn: Any = None, multi_handle_cls: Any = None, status_enum: Any = None,
     ag_handle_cls: Any = None,
@@ -155,10 +146,9 @@ def _assemble_masterless(
                 z3_opt, reg, deepspeed_version=deepspeed_version,
                 ds_config=ds_config, status_enum=status_enum,
             )
-    tb_handles = _maybe_attach_tetraback(model, enable_tetraback, tetraback_cfg)
     fm = str(forward_materialize).strip().lower()
     return Masterless2p5BPBundle(
-        backend, optimizer_family, float(opt_bpp), reg, pgroups, reclaim, rec_rep, tb_handles,
+        backend, optimizer_family, float(opt_bpp), reg, pgroups, reclaim, rec_rep,
         QUALIFICATION_STATUS, fm,
     )
 
@@ -166,11 +156,10 @@ def _assemble_masterless(
 def enable_masterless_2p5bp_muon(
     model: Any, *, opt_mode: str = "int8", **kwargs: Any,
 ) -> Masterless2p5BPBundle:
-    """Assemble masterless Split-MXFP8 + ZipSR-Muon (`int8`: `2.508789`, `4bit`: `2.063477 B/2D-p`)."""
-    if opt_mode not in ("int8", "asm_4bit"):
-        raise ValueError(f"Unsupported Muon opt_mode={opt_mode!r}; expected 'int8' or 'asm_4bit'.")
-    bpp = BPP_OPT_MUON_INT8 if opt_mode == "int8" else BPP_OPT_MUON_ASM_4BIT
-    return _assemble_masterless(model, optimizer_family=f"zipsr_muon_{opt_mode}", opt_bpp=bpp, **kwargs)
+    """Assemble masterless Split-MXFP8 + ZipSR-Muon (`int8`: `2.508789 B/2D-p`)."""
+    if opt_mode != "int8":
+        raise ValueError(f"Unsupported Muon opt_mode={opt_mode!r}; expected 'int8' (4-bit Muon EMA retired).")
+    return _assemble_masterless(model, optimizer_family="zipsr_muon_int8", opt_bpp=BPP_OPT_MUON_INT8, **kwargs)
 
 
 def enable_masterless_2p5bp_adamw(
@@ -297,7 +286,7 @@ def assemble_auto_pretrain_2p5bp(
 
 
 __all__ = [
-    "BPP_OPT_ADAMW_4BIT", "BPP_OPT_ADAMW_TAIL_VROW", "BPP_OPT_MUON_ASM_4BIT",
+    "BPP_OPT_ADAMW_4BIT", "BPP_OPT_ADAMW_TAIL_VROW",
     "BPP_OPT_MUON_INT8", "BPP_WEIGHT_SPLIT_MXFP8", "FORWARD_MATERIALIZE_MODES",
     "Masterless2p5BPBundle", "QUALIFICATION_STATUS", "WIRE_REDUCTION_2D_PCT",
     "WIRE_REDUCTION_MIXED_RANGE_PCT", "assemble_auto_pretrain_2p5bp",
