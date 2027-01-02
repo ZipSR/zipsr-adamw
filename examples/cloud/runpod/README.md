@@ -17,4 +17,4 @@ PROVIDER: Runpod
 
 1. `runpod_qwen25_7b_secure.sh` — Single-GPU `SECURE`-cloud launch script (`Qwen2.5-7B`, `chunked_ce`).
 2. `runpod_template.example.json` — Declarative Runpod Pod template pinned to `"cloudType": "SECURE"`.
-3. `Dockerfile.snippet` — Minimal image layer installing `zipsr-adamw` on PyTorch CUDA runtime.
+3. `Dockerfile.snippet` — Minimal image layer installing `zipsr-adamw` on PyTorch CUDA runtime (base image pinned by SHA-256 digest; `pip` dependencies use a `--require-hashes` lockfile template matching `.clusterfuzzlite/Dockerfile`).
