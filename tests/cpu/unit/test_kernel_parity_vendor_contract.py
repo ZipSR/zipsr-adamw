@@ -13,8 +13,9 @@ EXPECTED_SUITES = (
     "triton_moe3d",
     "triton_fp8_epilogue",
     "triton_target_ema",
+    "emb_rowv",
 )
-CROSS_VENDOR_EXACT_SUITES = ("triton_v3_single", "triton_fp8_epilogue")
+CROSS_VENDOR_EXACT_SUITES = ("triton_fp8_epilogue", "emb_rowv")
 _FP32_POS_NORMAL_MIN_BITS = 0x00800000
 _FP32_POS_NORMAL_MAX_BITS = 0x7F7FFFFF
 def _load_parity_helpers() -> object:
