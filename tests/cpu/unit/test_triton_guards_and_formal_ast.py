@@ -239,6 +239,7 @@ def test_widevec_env_alignment_and_carry_stack_equivalence() -> None:
     import torch
     from zipsr_adamw.kernels import backend, emb_rowv, shell_helpers
     backend._BACKEND_PROFILE_CACHE.clear()
+    backend._WARNED_CUDA_WIDEVEC_CLAMP.clear()
     prev_env = {k: os.environ.get(k) for k in ("ZIPSR_TRITON_WIDEVEC_ELEMS", "ZIPSR_TRITON_USE_L1_LUT")}
     try:
         os.environ["ZIPSR_TRITON_WIDEVEC_ELEMS"] = "2048"
@@ -255,6 +256,7 @@ def test_widevec_env_alignment_and_carry_stack_equivalence() -> None:
             else:
                 os.environ[k] = v
         backend._BACKEND_PROFILE_CACHE.clear()
+        backend._WARNED_CUDA_WIDEVEC_CLAMP.clear()
     # Alignment guard positive & negative controls.
     t_ok = torch.zeros(2048, dtype=torch.bfloat16)
     sc_ok = torch.zeros(16, dtype=torch.float32)
@@ -304,6 +306,91 @@ def test_widevec_env_alignment_and_carry_stack_equivalence() -> None:
                 t8 = t8 + cs
         got_unrolled = ((((((((t0 + t1) + t2) + t3) + t4) + t5) + t6) + t7) + t8)
         assert torch.equal(got_eager, got_unrolled), f"mismatch at n_blk={n_blk}"
+def _aligned_cpu_tensor(n_elems: int, dtype: object, align_bytes: int) -> object:
+    import torch
+    esz = torch.empty((), dtype=dtype).element_size()  # type: ignore[arg-type]
+    raw = torch.zeros(n_elems + align_bytes, dtype=dtype)  # type: ignore[call-overload]
+    rem = raw.data_ptr() % align_bytes
+    off = ((align_bytes - rem) % align_bytes) // esz
+    return raw[off : off + n_elems]
+def test_r102_w2_cuda_widevec_clamp_and_fp_fusion_consistency() -> None:
+    import os
+    import warnings
+    import torch
+    from zipsr_adamw.kernels import backend, shell_helpers, shells
+    prev_env, prev_hip = os.environ.get("ZIPSR_TRITON_WIDEVEC_ELEMS"), torch.version.hip
+    prev_mod = sys.modules.get("triton.backends.nvidia.compiler")
+    prev_s = (shells._wrap_launch, shells.should_disable_fp_fusion, shells.should_disable_reflect_ftz, shells.needs_nv_noftz_ptx)
+    fake_mod = types.ModuleType("triton.backends.nvidia.compiler")
+    class _FakeCUDAOpts:
+        enable_fp_fusion: bool = True
+    fake_mod.CUDAOptions = _FakeCUDAOpts  # type: ignore[attr-defined]
+    t_ok = _aligned_cpu_tensor(4096, torch.bfloat16, 256)
+    sc_ok = _aligned_cpu_tensor(32, torch.float32, 32)
+    try:
+        os.environ["ZIPSR_TRITON_WIDEVEC_ELEMS"] = "4096"
+        backend._BACKEND_PROFILE_CACHE.clear()
+        backend._WARNED_CUDA_WIDEVEC_CLAMP.clear()
+        torch.version.hip = None  # type: ignore[misc]
+        with warnings.catch_warnings(record=True) as w_first:
+            warnings.simplefilter("always")
+            p1 = backend.resolve_backend_profile("cuda:0")
+        backend._BACKEND_PROFILE_CACHE.clear()
+        with warnings.catch_warnings(record=True) as w_second:
+            warnings.simplefilter("always")
+            p2 = backend.resolve_backend_profile("cuda:0")
+        assert p1.widevec_block_elems == 2048 and p2.widevec_block_elems == 2048
+        assert len([w for w in w_first if issubclass(w.category, UserWarning)]) == 1
+        assert len([w for w in w_second if issubclass(w.category, UserWarning)]) == 0
+        assert shell_helpers.can_use_widevec_step(4096, 32, 32, 0, (t_ok,), (sc_ok,), device="cuda:0") is False  # type: ignore[arg-type]
+        assert shell_helpers.can_use_widevec_step(2048, 32, 32, 0, (t_ok,), (sc_ok,), device="cuda:0") is True  # type: ignore[arg-type]
+        backend._BACKEND_PROFILE_CACHE.clear()
+        with warnings.catch_warnings(record=True) as w_xpu:
+            warnings.simplefilter("always")
+            p_xpu = backend.resolve_backend_profile("xpu:0")
+        assert p_xpu.widevec_block_elems == 4096 and not w_xpu
+        assert shell_helpers.can_use_widevec_step(4096, 32, 32, 0, (t_ok,), (sc_ok,), device="xpu:0") is True  # type: ignore[arg-type]
+        torch.version.hip = "6.4"  # type: ignore[misc]
+        backend._BACKEND_PROFILE_CACHE.clear()
+        with warnings.catch_warnings(record=True) as w_hip:
+            warnings.simplefilter("always")
+            p_hip = backend.resolve_backend_profile("cuda:0")
+        assert p_hip.widevec_block_elems == 4096 and not w_hip
+        assert shell_helpers.can_use_widevec_step(4096, 32, 32, 0, (t_ok,), (sc_ok,), device="cuda:0") is True  # type: ignore[arg-type]
+        # Positive consistency: triton_launch_kwargs and shells._step_moe3d_captured_impl agree on enable_fp_fusion=False.
+        torch.version.hip = None  # type: ignore[misc]
+        sys.modules["triton.backends.nvidia.compiler"] = fake_mod
+        assert backend.triton_launch_kwargs("cuda:0", available=True)["enable_fp_fusion"] is False
+        captured: list[dict[str, object]] = []
+        class _FakeKernel:
+            def __getitem__(self, _grid: object) -> object:
+                return lambda *_a, **kw: captured.append(dict(kw))
+        shells._wrap_launch = lambda _fn: _FakeKernel()  # type: ignore[assignment]
+        shells.should_disable_fp_fusion = lambda d: backend.should_disable_fp_fusion(d, available=True)  # type: ignore[assignment]
+        shells.should_disable_reflect_ftz = lambda _d: False  # type: ignore[assignment]
+        shells.needs_nv_noftz_ptx = lambda _d: False  # type: ignore[assignment]
+        z, mq, sc, kh = torch.zeros(1, 128, dtype=torch.bfloat16), torch.zeros(1, 64, dtype=torch.uint8), torch.ones(1, 1, dtype=torch.float32), torch.zeros(1, 128, dtype=torch.int8)
+        st, lr_t, tbl, sq = torch.ones(1, dtype=torch.int64), torch.ones((), dtype=torch.float32), torch.zeros(32, dtype=torch.float32), torch.zeros(16, dtype=torch.uint64)
+        shells._step_moe3d_captured_impl(z, z, mq, sc, mq, sc, kh, torch.ones(1, dtype=torch.uint8), st, torch.zeros(1, dtype=torch.int64), sc.view(1), lr_t, tbl, sq, sc.view(1).repeat(12), sc.view(1).repeat(12), 128, 1, 0.9, 0.999, 1e-8, 0.0, 0.0, 0.0, 42, 1, 1, True, False, False, False, False, False, 7, ".ca", 1, 1)
+        # On CPU dummy tensor, should_disable_fp_fusion returns False; calling with cuda device-mock checks exact propagation.
+        assert captured and "enable_fp_fusion" not in captured[0]
+        captured.clear()
+        shells.should_disable_fp_fusion = lambda _d: backend.should_disable_fp_fusion("cuda:0", available=True)  # type: ignore[assignment]
+        shells._step_moe3d_captured_impl(z, z, mq, sc, mq, sc, kh, torch.ones(1, dtype=torch.uint8), st, torch.zeros(1, dtype=torch.int64), sc.view(1), lr_t, tbl, sq, sc.view(1).repeat(12), sc.view(1).repeat(12), 128, 1, 0.9, 0.999, 1e-8, 0.0, 0.0, 0.0, 42, 1, 1, True, False, False, False, False, False, 7, ".ca", 1, 1)
+        assert captured and captured[0].get("enable_fp_fusion") is False
+    finally:
+        torch.version.hip = prev_hip  # type: ignore[misc]
+        if prev_env is None:
+            os.environ.pop("ZIPSR_TRITON_WIDEVEC_ELEMS", None)
+        else:
+            os.environ["ZIPSR_TRITON_WIDEVEC_ELEMS"] = prev_env
+        if prev_mod is None:
+            sys.modules.pop("triton.backends.nvidia.compiler", None)
+        else:
+            sys.modules["triton.backends.nvidia.compiler"] = prev_mod
+        shells._wrap_launch, shells.should_disable_fp_fusion, shells.should_disable_reflect_ftz, shells.needs_nv_noftz_ptx = prev_s
+        backend._BACKEND_PROFILE_CACHE.clear()
+        backend._WARNED_CUDA_WIDEVEC_CLAMP.clear()
 import json
 import os
 from pathlib import Path

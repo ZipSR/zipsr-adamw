@@ -59,10 +59,23 @@ except ImportError:
     _triton_jit = triton.jit
 DEFAULT_BLOCKS_PER_PROGRAM: int = 8
 _WARNED_MAXNREG_DEVICES: set[str] = set()
+_WARNED_CUDA_WIDEVEC_CLAMP: set[str] = set()
 _BACKEND_PROFILE_CACHE: dict[
     tuple[Any, ...],
     BackendProfile,
 ] = {}
+def _clamp_cuda_widevec_elems(dev: torch.device, hip_ver: str | None, elems: int) -> int:
+    if dev.type == "cuda" and hip_ver is None and elems > 2048:
+        tag = f"{dev.type}:{dev.index}"
+        if tag not in _WARNED_CUDA_WIDEVEC_CLAMP:
+            _WARNED_CUDA_WIDEVEC_CLAMP.add(tag)
+            warnings.warn(
+                f"Clamping widevec_block_elems={elems} to 2048 on non-HIP CUDA device {dev} (GUARD-R102-04).",
+                UserWarning,
+                stacklevel=3,
+            )
+        return 2048
+    return elems
 def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
     try:
         major, minor = (int(x) for x in torch.cuda.get_device_capability(dev)[:2])
@@ -100,7 +113,7 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     else:
         prof = BackendProfile("cpu", 1, 1, 4, 4, False, "", -1, None, False)
     if any(x is not None for x in env) or (dev.type == "xpu" and grf_env is not None) or wenv[0] or wenv[1] is not None:
-        prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3], grf_mode=grf_env if dev.type == "xpu" else prof.grf_mode, widevec_block_elems=wenv[0], use_l1_lut=prof.use_l1_lut if wenv[1] is None else wenv[1])  # fmt: skip
+        prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3], grf_mode=grf_env if dev.type == "xpu" else prof.grf_mode, widevec_block_elems=_clamp_cuda_widevec_elems(dev, hip_ver, wenv[0]), use_l1_lut=prof.use_l1_lut if wenv[1] is None else wenv[1])  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
 def validate_dirty_bitmap(

@@ -160,10 +160,14 @@ def can_use_widevec_step(
     widevec_block_elems: int, n_blk: int, bpp: int, epilogue: int,
     tensors_256: tuple[torch.Tensor, ...], tensors_32: tuple[torch.Tensor, ...],
     *, is_moe3d: bool = False, has_dirty_bitmap: bool = False, has_elem_offsets: bool = False,
+    device: torch.device | str | None = None,
 ) -> bool:
     """Return True iff wide-vector 1D coalesced kernel alignment and mode guards all hold."""
     w = int(widevec_block_elems)
     if w not in (1024, 2048, 4096) or int(epilogue) not in (0, 3):
+        return False
+    eff_dev = torch.device(device) if device is not None else (tensors_256[0].device if tensors_256 else None)
+    if eff_dev is not None and eff_dev.type == "cuda" and getattr(torch.version, "hip", None) is None and w > 2048:
         return False
     if is_moe3d or has_dirty_bitmap or has_elem_offsets:
         return False
