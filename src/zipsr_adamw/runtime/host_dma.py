@@ -37,13 +37,15 @@ def read_proc_mem_available_bytes(meminfo_path: str = "/proc/meminfo") -> int | 
     except (OSError, UnicodeDecodeError):
         return None
     for line in text.splitlines():
-        if line.startswith("MemAvailable:"):
-            parts = line.split()
-            if len(parts) >= 3 and parts[2] == "kB":
-                try:
-                    return int(parts[1]) * 1024
-                except ValueError:
-                    return None
+        if not line.startswith("MemAvailable:"):
+            continue
+        parts = line.split()
+        if len(parts) < 3 or parts[2] != "kB":
+            continue
+        try:
+            return int(parts[1]) * 1024
+        except ValueError:
+            return None
     return None
 def _read_cgroup_remaining_bytes() -> int | None:
     try:

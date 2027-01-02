@@ -188,6 +188,13 @@ def _pack_cap_step_ptrs(items: list[dict[str, Any]], dev: torch.device) -> torch
             )
         ptrs.append(_ptr_to_i64(st_t.data_ptr()))
     return torch.tensor(ptrs, dtype=torch.int64, device=dev)
+def _bump_cap_step(it: dict[str, Any], dev: torch.device) -> None:
+    lr_v = it["lr_t"]
+    if isinstance(lr_v, torch.Tensor):
+        lb = lr_v.to(device=dev, dtype=torch.float32).reshape(())
+        it["step_t"].add_((torch.isfinite(lb) & (lb >= 0.0) & (lb < FP32_MAX)).to(dtype=it["step_t"].dtype))
+    elif math.isfinite(float(lr_v)) and 0.0 <= float(lr_v) < FP32_MAX:
+        it["step_t"].add_(1)
 def _try_dispatch_plugin_mt(
     optimizer: Any,
     m_items: list[dict[str, Any]],
@@ -234,16 +241,7 @@ def _try_dispatch_plugin_mt(
         m_step = active_monitor_step(optimizer)
         for it in m_items:
             if is_cap:
-                lr_v = it["lr_t"]
-                if isinstance(lr_v, torch.Tensor):
-                    lb = lr_v.to(device=dev, dtype=torch.float32).reshape(())
-                    it["step_t"].add_(
-                        (torch.isfinite(lb) & (lb >= 0.0) & (lb < FP32_MAX)).to(
-                            dtype=it["step_t"].dtype
-                        )
-                    )
-                elif math.isfinite(float(lr_v)) and 0.0 <= float(lr_v) < FP32_MAX:
-                    it["step_t"].add_(1)
+                _bump_cap_step(it, dev)
             record_optimizer_step_stats(optimizer.monitor, step=m_step, st=it.get("st"))
         return True
     min_mt = (

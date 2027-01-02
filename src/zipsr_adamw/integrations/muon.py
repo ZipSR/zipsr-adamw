@@ -78,9 +78,7 @@ def _build_group_id_to_param(live_groups: list[dict[str, Any]], saved_groups: li
         for p_live, pid_saved in zip(g_live["params"], g_saved["params"], strict=True):
             id_map[pid_saved] = p_live
         if load_hparams:
-            for k, v in g_saved.items():
-                if k != "params":
-                    g_live[k] = copy.deepcopy(v)
+            g_live.update({k: copy.deepcopy(v) for k, v in g_saved.items() if k != "params"})
     return id_map
 # Register Layer-5 CPU reference callbacks on import (zero kernels -> integrations AST edges).
 register_muon_cpu_refs(_muon_int8_prepare_ref, _muon_bf16_sr_writeback_ref)

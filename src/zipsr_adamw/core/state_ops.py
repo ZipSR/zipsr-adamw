@@ -46,6 +46,24 @@ def _op_to_copy(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, 
 def _op_lerp_scalar(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     unwrapped = [a.dequantize() if isinstance(a, _ss().ZipSRState4Bit) else a for a in args]
     return func(*unwrapped, **kwargs)
+def _resolve_neg_view_shape(orig_numel: int, shape_list: list[int]) -> torch.Size:
+    known, neg_idx = 1, -1
+    for i, s in enumerate(shape_list):
+        if s == -1:
+            neg_idx = i
+        elif s < 0:
+            raise ValueError(f"Invalid negative dimension {s} in view shape {tuple(shape_list)}")
+        else:
+            known *= s
+    if known == 0:
+        if orig_numel != 0:
+            raise ValueError(f"Cannot reshape {orig_numel} elements into {tuple(shape_list)}")
+        shape_list[neg_idx] = 0
+        return torch.Size(shape_list)
+    if orig_numel % known != 0:
+        raise ValueError(f"Shape {tuple(shape_list)} is invalid for input of size {orig_numel}")
+    shape_list[neg_idx] = orig_numel // known
+    return torch.Size(shape_list)
 def _resolve_view_shape(orig_numel: int, raw_shape: Sequence[int]) -> torch.Size:
     """Resolve any same-numel shape tuple (supporting at most one `-1` dimension)."""
     shape_list = [int(s) for s in raw_shape]
@@ -53,32 +71,11 @@ def _resolve_view_shape(orig_numel: int, raw_shape: Sequence[int]) -> torch.Size
     if neg_count > 1:
         raise ValueError(f"Only one dimension can be -1 in view shape, got {tuple(shape_list)}")
     if neg_count == 1:
-        known = 1
-        neg_idx = -1
-        for i, s in enumerate(shape_list):
-            if s == -1:
-                neg_idx = i
-            else:
-                if s < 0:
-                    raise ValueError(
-                        f"Invalid negative dimension {s} in view shape {tuple(shape_list)}"
-                    )
-                known *= s
-        if known == 0:
-            if orig_numel != 0:
-                raise ValueError(f"Cannot reshape {orig_numel} elements into {tuple(shape_list)}")
-            shape_list[neg_idx] = 0
-        else:
-            if orig_numel % known != 0:
-                raise ValueError(
-                    f"Shape {tuple(shape_list)} is invalid for input of size {orig_numel}"
-                )
-            shape_list[neg_idx] = orig_numel // known
-    else:
-        if any(s < 0 for s in shape_list):
-            raise ValueError(f"Invalid negative dimension in view shape {tuple(shape_list)}")
-        if math.prod(shape_list) != orig_numel:
-            raise ValueError(f"Shape {tuple(shape_list)} is invalid for input of size {orig_numel}")
+        return _resolve_neg_view_shape(orig_numel, shape_list)
+    if any(s < 0 for s in shape_list):
+        raise ValueError(f"Invalid negative dimension in view shape {tuple(shape_list)}")
+    if math.prod(shape_list) != orig_numel:
+        raise ValueError(f"Shape {tuple(shape_list)} is invalid for input of size {orig_numel}")
     return torch.Size(shape_list)
 def _op_view(func: Any, types: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     x: Any = args[0]

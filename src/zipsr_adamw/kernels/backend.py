@@ -343,14 +343,9 @@ def iter_triton_compiled_kernels(kern: Any) -> list[Any]:
         for val in mapping.values():
             if isinstance(val, dict):
                 _walk_mapping(val)
-            elif isinstance(val, tuple):
-                for item in val:
-                    if isinstance(item, dict):
-                        _walk_mapping(item)
-                    else:
-                        _add(item)
-            else:
-                _add(val)
+                continue
+            for item in (val if isinstance(val, tuple) else (val,)):
+                _walk_mapping(item) if isinstance(item, dict) else _add(item)
     dev_caches = getattr(kern, "device_caches", None)
     if isinstance(dev_caches, dict):
         for dev_entry in dev_caches.values():
@@ -363,6 +358,18 @@ def iter_triton_compiled_kernels(kern: Any) -> list[Any]:
     if isinstance(legacy_cache, dict):
         _walk_mapping(legacy_cache)
     return found
+def _scan_amdgcn_spills(amdgcn: str, re_mod: Any) -> tuple[int, list[str]]:
+    n_spills, issues = 0, []
+    if "scratch_store" in amdgcn or "scratch_load" in amdgcn:
+        n_spills = 1
+        issues.append("amdgcn_scratch_op")
+    for pat, name in ((r"\.vgpr_spill_count:\s*(\d+)", "vgpr"), (r"\.sgpr_spill_count:\s*(\d+)", "sgpr")):
+        for m in re_mod.finditer(pat, amdgcn):
+            cnt = int(m.group(1))
+            if cnt > 0:
+                n_spills = max(n_spills, cnt)
+                issues.append(f"amdgcn_{name}_spill_count={cnt}")
+    return n_spills, issues
 def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
     """Return `(spill_count, issues)` inspecting `n_spills`, AMDGCN, PTX, and zebin `.ze_info`."""
     import re as _re
@@ -374,18 +381,9 @@ def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
     asm = getattr(compiled, "asm", {}) or {}
     amdgcn = asm.get("amdgcn")
     if isinstance(amdgcn, str):
-        if "scratch_store" in amdgcn or "scratch_load" in amdgcn:
-            n_spills = max(n_spills, 1)
-            issues.append("amdgcn_scratch_op")
-        for pat, name in (
-            (_re.compile(r"\.vgpr_spill_count:\s*(\d+)"), "vgpr"),
-            (_re.compile(r"\.sgpr_spill_count:\s*(\d+)"), "sgpr"),
-        ):
-            for m in pat.finditer(amdgcn):
-                cnt = int(m.group(1))
-                if cnt > 0:
-                    n_spills = max(n_spills, cnt)
-                    issues.append(f"amdgcn_{name}_spill_count={cnt}")
+        a_sz, a_issues = _scan_amdgcn_spills(amdgcn, _re)
+        n_spills = max(n_spills, a_sz)
+        issues.extend(a_issues)
     ptx = asm.get("ptx")
     if isinstance(ptx, str):
         ptx_body = "\n".join(

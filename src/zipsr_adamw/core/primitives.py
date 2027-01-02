@@ -109,20 +109,21 @@ def is_xpu_available() -> bool:
         return bool(xpu_mod.is_available())
     except Exception:
         return False
+def _xpu_bf16_ok(xpu_mod: Any, device: torch.device | str | None) -> bool:
+    if device is None:
+        return bool(xpu_mod.is_bf16_supported())
+    dev = torch.device(device)
+    if dev.type == "xpu" and dev.index is not None and hasattr(xpu_mod, "device"):
+        with xpu_mod.device(dev.index):
+            return bool(xpu_mod.is_bf16_supported())
+    return bool(xpu_mod.is_bf16_supported())
 def is_xpu_bf16_supported(device: torch.device | str | None = None) -> bool:
     """Return True if `torch.xpu` supports BF16 kernels on `device` (or the active device)."""
-    if not is_xpu_available():
-        return False
     xpu_mod = getattr(torch, "xpu", None)
-    if xpu_mod is None or not hasattr(xpu_mod, "is_bf16_supported"):
+    if not is_xpu_available() or xpu_mod is None or not hasattr(xpu_mod, "is_bf16_supported"):
         return False
     try:
-        if device is not None:
-            dev = torch.device(device)
-            if dev.type == "xpu" and dev.index is not None and hasattr(xpu_mod, "device"):
-                with xpu_mod.device(dev.index):
-                    return bool(xpu_mod.is_bf16_supported())
-        return bool(xpu_mod.is_bf16_supported())
+        return _xpu_bf16_ok(xpu_mod, device)
     except Exception:
         return False
 def is_accelerator_available() -> bool:

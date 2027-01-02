@@ -424,9 +424,7 @@ class ZipsrEmb32StepController:
             grad_norm = self.clip_grads()
             if mon is not None and mon_on:
                 begin_opt_monitor(self.optimizer, fallback_monitor=self.monitor)
-                if grad_norm is not None:
-                    clip_t = (grad_norm > float(self.max_grad_norm)).to(dtype=torch.float32) if self.max_grad_norm is not None else None
-                    mon.record_metrics(lagged_clip_triggered=clip_t, nonfinite_step_flag=(~torch.isfinite(grad_norm)).to(dtype=torch.float32))
+                self._record_clip_norm_metric(mon, grad_norm)
             if grad_norm is not None and not bool(torch.isfinite(grad_norm).item()):
                 if hasattr(self.optimizer, "_global_step"):
                     self.optimizer._global_step = int(getattr(self.optimizer, "_global_step", 0)) + 1
@@ -439,7 +437,14 @@ class ZipsrEmb32StepController:
                 self.optimizer._monitor_step_begun = False
             self.release_transient_grads(clear_native_grads=set_to_none)
             if not set_to_none:
-                for p in self._params:
-                    if p.grad is not None:
-                        p.grad.zero_()
+                self._zero_live_grads()
         return {"step_in_backward": False, "transient_active": self.use_transient_fp32_grad, "grad_norm": float(grad_norm.item()) if grad_norm is not None else None}
+    def _zero_live_grads(self) -> None:
+        for p in self._params:
+            if p.grad is not None:
+                p.grad.zero_()
+    def _record_clip_norm_metric(self, mon: Any, grad_norm: torch.Tensor | None) -> None:
+        if grad_norm is None:
+            return
+        clip_t = (grad_norm > float(self.max_grad_norm)).to(dtype=torch.float32) if self.max_grad_norm is not None else None
+        mon.record_metrics(lagged_clip_triggered=clip_t, nonfinite_step_flag=(~torch.isfinite(grad_norm)).to(dtype=torch.float32))

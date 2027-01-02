@@ -37,33 +37,22 @@ REQUIRED_META_KEYS: tuple[str, ...] = (
     "m_nf4_sr",
     "emb_state_fp32",
 )
+def _validate_one_state_entry(pid: Any, k: Any, v: Any) -> None:
+    if k == "step":
+        return
+    v_local = unwrap_local(v) if isinstance(v, torch.Tensor) else v
+    if isinstance(v_local, ZipSRState4Bit):
+        if v_local.codes.dtype is not torch.uint8 or v_local.scale.dtype is not torch.float32:
+            raise ValueError(f"Invalid ZipSRState4Bit internal dtypes for param {pid}[{k}]: codes={v_local.codes.dtype}, scale={v_local.scale.dtype}")
+        return
+    expected = STATE_KEY_EXPECTED_DTYPES.get(k)
+    if expected is not None and isinstance(v_local, torch.Tensor) and v_local.dtype != expected:
+        raise ValueError(f"State dtype mismatch for param {pid}[{k}]: got {v_local.dtype}, expected {expected}")
 def validate_state_tensor_dtypes(state_map: dict[Any, dict[str, Any]]) -> None:
     """Validate dtypes of all state entries (plain tensors, DTensors, and `ZipSRState4Bit`)."""
     for pid, st in state_map.items():
         for k, v in st.items():
-            if k == "step":
-                continue
-            v_local = unwrap_local(v) if isinstance(v, torch.Tensor) else v
-            if isinstance(v_local, ZipSRState4Bit):
-                if (
-                    v_local.codes.dtype is not torch.uint8
-                    or v_local.scale.dtype is not torch.float32
-                ):
-                    raise ValueError(
-                        f"Invalid ZipSRState4Bit internal dtypes for param {pid}[{k}]: "
-                        f"codes={v_local.codes.dtype}, scale={v_local.scale.dtype}"
-                    )
-                continue
-            expected = STATE_KEY_EXPECTED_DTYPES.get(k)
-            if (
-                expected is not None
-                and isinstance(v_local, torch.Tensor)
-                and v_local.dtype != expected
-            ):
-                raise ValueError(
-                    f"State dtype mismatch for param {pid}[{k}]: "
-                    f"got {v_local.dtype}, expected {expected}"
-                )
+            _validate_one_state_entry(pid, k, v)
 def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
     """Attach Schema v2 `zipsr_meta`, `ema_world_size`, and JSON-safe `param_shapes` metadata."""
     meta = optimizer._build_meta()
@@ -111,6 +100,94 @@ def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
     if slot_tables:
         sd["zipsr_slot_tables"] = slot_tables
     return sd
+def _scan_dcp_stripped_meta(saved_st_scan: Any, live_cb: str) -> Any:
+    if not isinstance(saved_st_scan, dict):
+        return None
+    ema_ws: Any = None
+    has_untagged_mq = saw_cb_tag = False
+    for st_v in saved_st_scan.values():
+        if not isinstance(st_v, dict):
+            continue
+        if st_v.get("ema_world_size") is not None and ema_ws is None:
+            ema_ws = st_v.get("ema_world_size")
+        mq_raw = unwrap_local(st_v["m_q"]) if "m_q" in st_v else None
+        if isinstance(mq_raw, ZipSRState4Bit):
+            saw_cb_tag = True
+            validate_m_codebook_meta({"m_codebook": mq_raw.kind}, {"m_codebook": live_cb})
+        elif st_v.get("m_codebook") is not None:
+            saw_cb_tag = True
+            validate_m_codebook_meta(st_v, {"m_codebook": live_cb})
+        elif "m_q" in st_v:
+            has_untagged_mq = True
+    if live_cb != "nf4" and has_untagged_mq and not saw_cb_tag:
+        raise ValueError(f"DCP-stripped checkpoint lacks m_codebook tag for {live_cb!r}.")
+    return ema_ws
+def _validate_dcp_stripped_header(optimizer: Any, state_dict: dict[str, Any], strict_meta: bool, allow_dcp_stripped: bool) -> Any:
+    if strict_meta and not allow_dcp_stripped:
+        raise ValueError("Checkpoint is missing required 'zipsr_meta' header (Schema v2).")
+    if strict_meta and allow_dcp_stripped and not optimizer._warned_dcp_stripped_meta:
+        optimizer._warned_dcp_stripped_meta = True
+        warnings.warn(
+            "Checkpoint is missing top-level 'zipsr_meta' (likely stripped by PyTorch DCP "
+            "get_state_dict); proceeding with tensor dtype/shape/block_size validation. "
+            "Pass allow_dcp_stripped=False to fail closed on missing headers.",
+            UserWarning,
+            stacklevel=4,
+        )
+    return _scan_dcp_stripped_meta(state_dict.get("state", {}), str(getattr(optimizer, "m_codebook", "nf4")))
+def _load_one_state_field(k: str, v: Any, saved_pid: Any, st_dict: dict[str, Any], ctx: tuple[Any, ...]) -> Any:
+    target_dev, is_cap, logical_shape, p_numel, block_size = ctx
+    if k == "step":
+        if is_cap:
+            return v.to(device=target_dev, dtype=torch.int64).clone().reshape(()) if isinstance(v, torch.Tensor) else torch.tensor(int(v), dtype=torch.int64, device=target_dev)
+        return v.to(device=target_dev).clone() if isinstance(v, torch.Tensor) else int(v)
+    if not isinstance(v, torch.Tensor):
+        return copy.deepcopy(v)
+    v_local = unwrap_local(v)
+    if isinstance(v_local, ZipSRState4Bit):
+        if v_local.block_size != block_size:
+            raise ValueError(f"State block_size mismatch for param {saved_pid}[{k}]: got {v_local.block_size}, expected {block_size}")
+        if tuple(v_local._shape) != logical_shape:
+            raise ValueError(f"State shape mismatch for param {saved_pid}[{k}]: got {tuple(v_local._shape)}, expected {logical_shape}")
+        return v.to(device=target_dev, dtype=v_local.dtype).clone()
+    _validate_loaded_plain_state_shape(k, v_local, saved_pid, st_dict, logical_shape, p_numel, block_size)
+    return v.to(device=target_dev, dtype=STATE_KEY_EXPECTED_DTYPES.get(k, v_local.dtype)).clone()
+def _resolve_empty_logical_shape(saved_pid: Any, st_dict: dict[str, Any], raw_meta_sh: Any, logical_shape: tuple[int, ...]) -> tuple[int, ...]:
+    ms_tup = tuple(int(d) for d in raw_meta_sh) if raw_meta_sh is not None else ()
+    if ms_tup and ms_tup != (0,):
+        return ms_tup
+    ls_tup = tuple(int(d) for d in st_dict["param_shape"]) if st_dict.get("param_shape") is not None else ()
+    if ls_tup and ls_tup != (0,):
+        return ls_tup
+    if not logical_shape or logical_shape == (0,):
+        raise ValueError(f"Missing logical shape for empty/offloaded param {saved_pid}; supply zipsr_meta['param_shapes'] or logical-shape registry (DCP stripped? check allow_dcp_stripped=False).")  # fmt: skip
+    return logical_shape
+def _load_param_state_entry(optimizer: Any, saved_pid: Any, st_dict: dict[str, Any], p_live: nn.Parameter, meta_shapes: Any, map_device: torch.device | None) -> dict[str, Any]:
+    p_local, logical_shape = unwrap_local(p_live), resolve_logical_param_shape(p_live)
+    if p_local.numel() == 0:
+        logical_shape = _resolve_empty_logical_shape(saved_pid, st_dict, meta_shapes.get(str(saved_pid), meta_shapes.get(saved_pid)) if isinstance(meta_shapes, dict) else None, logical_shape)
+    ci = optimizer._param_index_cache.get(id(p_live))
+    ctx = (p_local.device if map_device is None else torch.device(map_device), optimizer.capturable or bool(ci[0].get("capturable", False) if ci is not None else False), logical_shape, int(math.prod(logical_shape)), optimizer.block_size)
+    return {k: _load_one_state_field(k, v, saved_pid, st_dict, ctx) for k, v in st_dict.items()}
+def _load_group_hparams(param_groups: list[dict[str, Any]], saved_groups: list[dict[str, Any]]) -> None:
+    for g_live, g_saved in zip(param_groups, saved_groups, strict=True):
+        for k, v in g_saved.items():
+            if k == "params":
+                continue
+            if k == "lr" and isinstance(g_live.get("lr"), torch.Tensor):
+                g_live["lr"].fill_(float(v.item()) if isinstance(v, torch.Tensor) else float(v))
+            elif k == "param_names":
+                g_live["param_names"] = list(v)
+            else:
+                g_live[k] = copy.deepcopy(v)
+        validate_group_hparams(g_live)
+def _apply_loaded_state_entries(optimizer: Any, id_map: dict[Any, nn.Parameter], saved_state: dict[Any, Any], meta: Any, saved_groups: list[dict[str, Any]], load_hparams: bool, map_device: torch.device | None) -> None:
+    meta_shapes = meta.get("param_shapes", {}) if isinstance(meta, dict) else {}
+    new_state = {id_map[pid]: _load_param_state_entry(optimizer, pid, st_d, id_map[pid], meta_shapes, map_device) for pid, st_d in saved_state.items() if pid in id_map}
+    optimizer.state.clear()
+    optimizer.state.update(new_state)
+    if load_hparams:
+        _load_group_hparams(optimizer.param_groups, saved_groups)
 def deserialize_load_state_dict(
     optimizer: Any,
     state_dict: dict[str, Any],
@@ -126,178 +203,31 @@ def deserialize_load_state_dict(
     if strict_meta and "zipsr_muon_meta" in state_dict:
         raise ValueError("Cross-optimizer load rejected: unexpected top-level 'zipsr_muon_meta' (expected 'zipsr_meta').")
     meta = state_dict.get("zipsr_meta")
-    ema_ws: Any = None
     if meta is None:
-        if strict_meta and not allow_dcp_stripped:
-            raise ValueError("Checkpoint is missing required 'zipsr_meta' header (Schema v2).")
-        if strict_meta and allow_dcp_stripped and not optimizer._warned_dcp_stripped_meta:
-            optimizer._warned_dcp_stripped_meta = True
-            warnings.warn(
-                "Checkpoint is missing top-level 'zipsr_meta' (likely stripped by PyTorch DCP "
-                "get_state_dict); proceeding with tensor dtype/shape/block_size validation. "
-                "Pass allow_dcp_stripped=False to fail closed on missing headers.",
-                UserWarning,
-                stacklevel=3,
-            )
-        saved_st_scan = state_dict.get("state", {})
-        live_cb = str(getattr(optimizer, "m_codebook", "nf4"))
-        if isinstance(saved_st_scan, dict):
-            has_untagged_mq = False
-            saw_cb_tag = False
-            for _st_v in saved_st_scan.values():
-                if not isinstance(_st_v, dict):
-                    continue
-                if _st_v.get("ema_world_size") is not None and ema_ws is None:
-                    ema_ws = _st_v.get("ema_world_size")
-                mq_raw = unwrap_local(_st_v["m_q"]) if "m_q" in _st_v else None
-                if isinstance(mq_raw, ZipSRState4Bit):
-                    saw_cb_tag = True
-                    validate_m_codebook_meta({"m_codebook": mq_raw.kind}, {"m_codebook": live_cb})
-                elif _st_v.get("m_codebook") is not None:
-                    saw_cb_tag = True
-                    validate_m_codebook_meta(_st_v, {"m_codebook": live_cb})
-                elif "m_q" in _st_v:
-                    has_untagged_mq = True
-            if live_cb != "nf4" and has_untagged_mq and not saw_cb_tag:
-                raise ValueError(f"DCP-stripped checkpoint lacks m_codebook tag for {live_cb!r}.")
+        ema_ws = _validate_dcp_stripped_header(optimizer, state_dict, strict_meta, allow_dcp_stripped)
     else:
         if not isinstance(meta, dict):
             raise ValueError(f"zipsr_meta must be a dict, got {type(meta).__name__}")
-        if strict_meta:
-            optimizer._validate_meta(meta)
-        else:
-            validate_m_codebook_meta(meta, {"m_codebook": str(getattr(optimizer, "m_codebook", "nf4"))})  # fmt: skip
+        optimizer._validate_meta(meta) if strict_meta else validate_m_codebook_meta(meta, {"m_codebook": str(getattr(optimizer, "m_codebook", "nf4"))})
         ema_ws = meta.get("ema_world_size")
-    if (
-        ema_ws is not None
-        and dist.is_available()
-        and dist.is_initialized()
-        and int(ema_ws) != int(dist.get_world_size())
-    ):
-        warnings.warn(
-            f"Checkpoint ema_world_size={int(ema_ws)} differs from live "
-            f"world_size={int(dist.get_world_size())}. Call "
-            "validate_or_rescale_ema_norm_for_world_size(state_dict, target_world_size=...) "
-            "before load_state_dict() to rescale shard-local ema_grad_norm.",
-            UserWarning,
-            stacklevel=3,
-        )
-    saved_groups = state_dict["param_groups"]
-    if len(saved_groups) != len(optimizer.param_groups):
-        raise ValueError(
-            f"loaded state dict has {len(saved_groups)} param groups, "
-            f"expected {len(optimizer.param_groups)}. For staged unfreezing resume, "
-            "invoke unfreeze_module_for_zipsr(...) to match Phase 2 groups before load_state_dict()."
-        )
-    param_lens = [len(g["params"]) for g in optimizer.param_groups]
-    saved_lens = [len(g["params"]) for g in saved_groups]
-    if param_lens != saved_lens:
-        raise ValueError(
-            f"loaded state dict param_group sizes {saved_lens} do not match live {param_lens}"
-        )
-    id_map: dict[Any, nn.Parameter] = {}
-    for g_live, g_saved in zip(optimizer.param_groups, saved_groups, strict=True):
-        for p_live, p_saved_id in zip(g_live["params"], g_saved["params"], strict=True):
-            id_map[p_saved_id] = p_live
-    saved_state = state_dict["state"]
-    optimizer._validate_state_tensor_dtypes(saved_state)
-    meta_shapes = meta.get("param_shapes", {}) if isinstance(meta, dict) else {}
-    new_state: dict[nn.Parameter, dict[str, Any]] = {}
-    for saved_pid, st_dict in saved_state.items():
-        p_live = id_map.get(saved_pid)
-        if p_live is None:
-            continue
-        p_local = unwrap_local(p_live)
-        logical_shape = resolve_logical_param_shape(p_live)
-        raw_meta_sh = (
-            meta_shapes.get(str(saved_pid), meta_shapes.get(saved_pid))
-            if isinstance(meta_shapes, dict)
-            else None
-        )
-        if p_local.numel() == 0:
-            ms_tup = tuple(int(d) for d in raw_meta_sh) if raw_meta_sh is not None else ()
-            ls_tup = tuple(int(d) for d in st_dict["param_shape"]) if st_dict.get("param_shape") is not None else ()  # fmt: skip
-            if ms_tup and ms_tup != (0,):
-                logical_shape = ms_tup
-            elif ls_tup and ls_tup != (0,):
-                logical_shape = ls_tup
-            elif not logical_shape or logical_shape == (0,):
-                raise ValueError(f"Missing logical shape for empty/offloaded param {saved_pid}; supply zipsr_meta['param_shapes'] or logical-shape registry (DCP stripped? check allow_dcp_stripped=False).")  # fmt: skip
-        p_numel = int(math.prod(logical_shape))
-        target_dev = p_local.device if _map_device is None else torch.device(_map_device)
-        cached_info = optimizer._param_index_cache.get(id(p_live))
-        live_group = cached_info[0] if cached_info is not None else None
-        is_cap = optimizer.capturable or bool(
-            live_group.get("capturable", False) if live_group is not None else False
-        )
-        loaded_entry: dict[str, Any] = {}
-        for k, v in st_dict.items():
-            if k == "step":
-                if isinstance(v, torch.Tensor):
-                    if is_cap:
-                        loaded_entry["step"] = (
-                            v.to(device=target_dev, dtype=torch.int64).clone().reshape(())
-                        )
-                    else:
-                        loaded_entry["step"] = v.to(device=target_dev).clone()
-                else:
-                    if is_cap:
-                        loaded_entry["step"] = torch.tensor(
-                            int(v), dtype=torch.int64, device=target_dev
-                        )
-                    else:
-                        loaded_entry["step"] = int(v)
-            elif isinstance(v, torch.Tensor):
-                v_local = unwrap_local(v)
-                if isinstance(v_local, ZipSRState4Bit):
-                    if v_local.block_size != optimizer.block_size:
-                        raise ValueError(
-                            f"State block_size mismatch for param {saved_pid}[{k}]: "
-                            f"got {v_local.block_size}, expected {optimizer.block_size}"
-                        )
-                    if tuple(v_local._shape) != logical_shape:
-                        raise ValueError(
-                            f"State shape mismatch for param {saved_pid}[{k}]: "
-                            f"got {tuple(v_local._shape)}, expected {logical_shape}"
-                        )
-                    loaded_entry[k] = v.to(device=target_dev, dtype=v_local.dtype).clone()
-                else:
-                    _validate_loaded_plain_state_shape(
-                        k, v_local, saved_pid, st_dict, logical_shape, p_numel, optimizer.block_size
-                    )
-                    expected_dt = STATE_KEY_EXPECTED_DTYPES.get(k, v_local.dtype)
-                    loaded_entry[k] = v.to(device=target_dev, dtype=expected_dt).clone()
-            else:
-                loaded_entry[k] = copy.deepcopy(v)
-        new_state[p_live] = loaded_entry
+    if ema_ws is not None and dist.is_available() and dist.is_initialized() and int(ema_ws) != int(dist.get_world_size()):
+        warnings.warn(f"Checkpoint ema_world_size={int(ema_ws)} differs from live world_size={int(dist.get_world_size())}. Call validate_or_rescale_ema_norm_for_world_size(state_dict, target_world_size=...) before load_state_dict() to rescale shard-local ema_grad_norm.", UserWarning, stacklevel=3)
+    if len(state_dict["param_groups"]) != len(optimizer.param_groups):
+        raise ValueError(f"loaded state dict has {len(state_dict['param_groups'])} param groups, expected {len(optimizer.param_groups)}. For staged unfreezing resume, invoke unfreeze_module_for_zipsr(...) to match Phase 2 groups before load_state_dict().")
+    if [len(g["params"]) for g in optimizer.param_groups] != [len(g["params"]) for g in state_dict["param_groups"]]:
+        raise ValueError(f"loaded state dict param_group sizes {[len(g['params']) for g in state_dict['param_groups']]} do not match live {[len(g['params']) for g in optimizer.param_groups]}")
+    id_map = {p_id: p_l for g_l, g_s in zip(optimizer.param_groups, state_dict["param_groups"], strict=True) for p_l, p_id in zip(g_l["params"], g_s["params"], strict=True)}
+    optimizer._validate_state_tensor_dtypes(state_dict["state"])
     slot_plan = _prepare_slot_tables_load(optimizer, state_dict.get("zipsr_slot_tables"))
-    optimizer.state.clear()
-    for p_live, st_entry in new_state.items():
-        optimizer.state[p_live] = st_entry
+    _apply_loaded_state_entries(optimizer, id_map, state_dict["state"], meta, state_dict["param_groups"], load_hparams, _map_device)
     if slot_plan:
         _apply_slot_tables_load(slot_plan)
-    if load_hparams:
-        for g_live, g_saved in zip(optimizer.param_groups, saved_groups, strict=True):
-            for k, v in g_saved.items():
-                if k == "params":
-                    continue
-                if k == "lr" and isinstance(g_live.get("lr"), torch.Tensor):
-                    val_f = float(v.item()) if isinstance(v, torch.Tensor) else float(v)
-                    g_live["lr"].fill_(val_f)
-                elif k == "param_names":
-                    g_live["param_names"] = list(v)
-                else:
-                    g_live[k] = copy.deepcopy(v)
-            validate_group_hparams(g_live)
     optimizer._fp32_state_decision_cache.clear()
     optimizer._mt_cache.clear()
-    host_step_map = getattr(optimizer, "_param_step_host", None)
-    if isinstance(host_step_map, dict):
-        host_step_map.clear()
-    fp8_reg = getattr(optimizer, "_fp8_epilogue_targets", None)
-    if fp8_reg:
-        for _tgt in fp8_reg.values():
-            _tgt.invalidate()
+    if isinstance(getattr(optimizer, "_param_step_host", None), dict):
+        optimizer._param_step_host.clear()
+    for _tgt in (getattr(optimizer, "_fp8_epilogue_targets", None) or {}).values():
+        _tgt.invalidate()
 def _validate_loaded_plain_state_shape(
     k: str,
     v_local: torch.Tensor,

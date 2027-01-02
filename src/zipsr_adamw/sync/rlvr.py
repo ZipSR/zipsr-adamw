@@ -490,6 +490,29 @@ class ZipSRWeightSync:
     def _init_push_state(self) -> dict[str, Any]:
         es = torch.empty((), dtype=self.target_dtype).element_size()
         return {"zc": 0, "cast": 0, "bytes": 0, "nonfinite": 0, "n_buckets": 0, "n_flat": 0, "used_sg": False, "c_batch": [], "c_bytes": 0, "c_zc": 0, "b_cap": max(1, self.bucket_bytes // es), "b_buf": None, "b_meta": [], "b_used": 0, "b_dev": None}
+    def _push_scope_items(self, scope_items: Any, in_fsdp: bool, pager_hw: dict[Any, Any], seen: tuple[set[str], set[int], set[Any]], st: dict[str, Any]) -> None:
+        for raw_name, param in scope_items:
+            if raw_name in seen[0] or id(param) in seen[1]:
+                continue
+            seen[0].add(raw_name)
+            seen[1].add(id(param))
+            is_dp = param in pager_hw
+            ptr = None if (in_fsdp or is_dp) else _tensor_view_key(param)
+            if ptr is not None and ptr in seen[2]:
+                continue
+            if ptr is not None:
+                seen[2].add(ptr)
+            src_p = pager_hw[param] if is_dp else param
+            for nm, t in (list(self.moe_name_mapper(raw_name, src_p)) if self.moe_name_mapper is not None else [(raw_name, src_p)]):
+                self._push_one_tensor(nm, t, param, self._sync_step, st)
+    def _run_push_scopes(self, pager_hw: dict[Any, Any], flush_fn: Any, seen: tuple[set[str], set[int], set[Any]], st: dict[str, Any]) -> dict[str, Any]:
+        with torch.no_grad():
+            for in_fsdp, scope_items in _iter_fsdp_scopes(self.model, fsdp2_layerwise_unshard=self.fsdp2_layerwise_unshard):
+                self._push_scope_items(scope_items, in_fsdp, pager_hw, seen, st)
+                if in_fsdp:
+                    flush_fn(st)
+            flush_fn(st)
+            return self.rollout_hash_hook.verify_and_finish(self._sync_step) if self.rollout_hash_hook is not None else {"verified": False, "skipped_reason": "disabled"}
     def push_weights(self, *, wake_tags: list[str] | None = None) -> dict[str, Any]:
         """Push live weights to rollout engine and return transfer telemetry."""
         if self.backend == "vllm_v1":
@@ -498,44 +521,19 @@ class ZipSRWeightSync:
         self._sync_step += 1
         if wake_tags is not None:
             self.wake_rollout(tags=wake_tags)
-        st, seen_names, seen_ids, seen_ptrs = self._init_push_state(), set(), set(), set()
-        pager_hw = self._collect_pager_host_weights()
-        flush_fn = self._flush_colocate_state if self.transport == "colocate_ipc" else self._flush_bucket_state
+        st, seen = self._init_push_state(), (set(), set(), set())
         begin_fn, end_fn = self._resolve_sync_lifecycle_hooks()
         if begin_fn is not None:
             begin_fn()
         self._begin_rollout_hash()
-        rollout_verify: dict[str, Any] = {"verified": False, "skipped_reason": "disabled"}
         try:
-            with torch.no_grad():
-                for in_fsdp, scope_items in _iter_fsdp_scopes(self.model, fsdp2_layerwise_unshard=self.fsdp2_layerwise_unshard):
-                    for raw_name, param in scope_items:
-                        if raw_name in seen_names or id(param) in seen_ids:
-                            continue
-                        seen_names.add(raw_name)
-                        seen_ids.add(id(param))
-                        is_dp = param in pager_hw
-                        src_p = pager_hw[param] if is_dp else param
-                        ptr = None if (in_fsdp or is_dp) else _tensor_view_key(param)
-                        if ptr is not None and ptr in seen_ptrs:
-                            continue
-                        if ptr is not None:
-                            seen_ptrs.add(ptr)
-                        mapped = list(self.moe_name_mapper(raw_name, src_p)) if self.moe_name_mapper is not None else [(raw_name, src_p)]
-                        for nm, t in mapped:
-                            self._push_one_tensor(nm, t, param, self._sync_step, st)
-                    if in_fsdp:
-                        flush_fn(st)
-                flush_fn(st)
-                if self.rollout_hash_hook is not None:
-                    rollout_verify = self.rollout_hash_hook.verify_and_finish(self._sync_step)
+            rollout_verify = self._run_push_scopes(self._collect_pager_host_weights(), self._flush_colocate_state if self.transport == "colocate_ipc" else self._flush_bucket_state, seen, st)
         except BaseException:
             self._finish_sync_lifecycle(end_fn, ok=False)
             raise
-        else:
-            self._finish_sync_lifecycle(end_fn, ok=True)
+        self._finish_sync_lifecycle(end_fn, ok=True)
         denom = float(max(1, st["bytes"]))
-        layout_sig = compute_layout_signature(seen_names, moe_backend=self.moe_backend, w13_layout_tag=self.w13_layout_tag, process_weights_applied=self.process_weights_applied)
+        layout_sig = compute_layout_signature(seen[0], moe_backend=self.moe_backend, w13_layout_tag=self.w13_layout_tag, process_weights_applied=self.process_weights_applied)
         if expert_slot_sync is not None:
             layout_sig["expert_slot_sync"] = expert_slot_sync
         return {

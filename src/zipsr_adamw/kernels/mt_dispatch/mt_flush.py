@@ -47,6 +47,42 @@ def resolve_param_elem_offset(
     return g_off
 
 
+def _advance_single_cap_step(first: dict[str, Any], dev: torch.device) -> bool:
+    lr_arg, st_t = first["lr_t"], first["step_t"]
+    if isinstance(lr_arg, torch.Tensor):
+        lr_b = lr_arg.to(device=dev, dtype=torch.float32).reshape(())
+        st_t.add_((torch.isfinite(lr_b) & (lr_b >= 0.0) & (lr_b < FP32_MAX)).to(st_t.dtype))
+        return True
+    if math.isfinite(float(lr_arg)) and 0.0 <= float(lr_arg) < FP32_MAX:
+        st_t.add_(1)
+        return True
+    return False
+def _read_stream_key(tensor: torch.Tensor, dev: torch.device, is_accel_fn: Any, get_mod_fn: Any) -> int:
+    if not is_accel_fn(tensor):
+        return 0
+    try:
+        cur_s = get_mod_fn(dev).current_stream(dev)
+        return int(getattr(cur_s, "cuda_stream", getattr(cur_s, "xpu_stream", id(cur_s))))
+    except Exception:
+        return 0
+def _clear_bucket_grads(bucket: dict[str, Any]) -> None:
+    for entry in bucket["entries"]:
+        entry["g"] = None
+def _record_mt_bucket_stats(optimizer: Any, m_items: list[dict[str, Any]]) -> None:
+    if optimizer.monitor is not None and getattr(optimizer.monitor, "enabled", True):
+        m_step = active_monitor_step(optimizer)
+        for it in m_items:
+            record_optimizer_step_stats(optimizer.monitor, step=m_step, st=it.get("st"))
+def _flush_single_mt_item(optimizer: Any, first: dict[str, Any], dev: torch.device, *, is_cap: bool, bc1: float, inv_bc1: float, inv_sqrt_bc2: float, m_cb: str, kkw: dict[str, Any], mon_kw: dict[str, Any], launch_single_fn: Any) -> None:
+    if is_cap and not _advance_single_cap_step(first, dev):
+        return
+    lr_arg, cap_kw = (first["lr_t"], {"step_t": first["step_t"], "is_first_step": False}) if is_cap else (first["lr_f"], {"step_counter": first["step_next"], "is_first_step": first["is_first"]})
+    elem_off = int(first.get("elem_offset", 0))
+    if is_cap and elem_off != 0:
+        raise ValueError("capturable=True does not support non-zero param_elem_offsets.")
+    bpp_s = optimizer.blocks_per_program if optimizer.blocks_per_program is not None else resolve_backend_profile(dev).blocks_per_program
+    launch_single_fn(first["p_local"], first["g_local"], first["m_q"], first["m_scale"], first["v_q"], first["v_scale"], first["kahan"], lr=lr_arg, beta1=first["b1"], beta2=first["b2"], inv_bc1=inv_bc1, bc1=bc1, inv_sqrt_bc2=inv_sqrt_bc2, eps=first["eps"], weight_decay=first["wd"], base_seed=first["seed_i64"], blocks_per_program=bpp_s, weight_mode=first["eff_mode"], use_cautious=first["use_cautious"], m_stochastic=optimizer.m_nf4_sr, m_codebook=m_cb, maxnreg=optimizer.triton_maxnreg, waves_per_eu=optimizer.triton_waves_per_eu, global_elem_offset=elem_off, **kkw, **cap_kw, **mon_kw)
+    record_optimizer_step_stats(optimizer.monitor, step=active_monitor_step(optimizer), st=first.get("st"))
 def flush_mt_buckets(
     optimizer: Any,
     mt_buckets: dict[tuple[Any, ...], list[dict[str, Any]]],
@@ -63,15 +99,7 @@ def flush_mt_buckets(
     for m_items in mt_buckets.values():
         first, is_cap = m_items[0], bool(m_items[0].get("capturable", False))
         dev = first["p_local"].device
-        stream_key = 0
-        if is_accelerator_tensor_fn(first["p_local"]):
-            try:
-                cur_s = get_device_module_fn(dev).current_stream(dev)
-                stream_key = int(
-                    getattr(cur_s, "cuda_stream", getattr(cur_s, "xpu_stream", id(cur_s)))
-                )
-            except Exception:
-                stream_key = 0
+        stream_key = _read_stream_key(first["p_local"], dev, is_accelerator_tensor_fn, get_device_module_fn)
         if plugin_on and _try_dispatch_plugin_mt(
             optimizer, m_items, is_cap=is_cap, dev=dev, stream_key=stream_key
         ):
@@ -91,63 +119,7 @@ def flush_mt_buckets(
             else {}
         )
         if len(m_items) == 1:
-            bpp_s = (
-                optimizer.blocks_per_program
-                if optimizer.blocks_per_program is not None
-                else resolve_backend_profile(dev).blocks_per_program
-            )
-            if is_cap:
-                lr_arg, st_t = first["lr_t"], first["step_t"]
-                if isinstance(lr_arg, torch.Tensor):
-                    lr_b = lr_arg.to(device=dev, dtype=torch.float32).reshape(())
-                    st_t.add_(
-                        (torch.isfinite(lr_b) & (lr_b >= 0.0) & (lr_b < FP32_MAX)).to(st_t.dtype)
-                    )
-                elif math.isfinite(float(lr_arg)) and 0.0 <= float(lr_arg) < FP32_MAX:
-                    st_t.add_(1)
-                else:
-                    continue
-                cap_kw: dict[str, Any] = {"step_t": st_t, "is_first_step": False}
-            else:
-                lr_arg, cap_kw = (
-                    first["lr_f"],
-                    {"step_counter": first["step_next"], "is_first_step": first["is_first"]},
-                )
-            elem_off = int(first.get("elem_offset", 0))
-            if is_cap and elem_off != 0:
-                raise ValueError("capturable=True does not support non-zero param_elem_offsets.")
-            launch_single_fn(
-                first["p_local"],
-                first["g_local"],
-                first["m_q"],
-                first["m_scale"],
-                first["v_q"],
-                first["v_scale"],
-                first["kahan"],
-                lr=lr_arg,
-                beta1=first["b1"],
-                beta2=first["b2"],
-                inv_bc1=inv_bc1,
-                bc1=bc1,
-                inv_sqrt_bc2=inv_sqrt_bc2,
-                eps=first["eps"],
-                weight_decay=first["wd"],
-                base_seed=first["seed_i64"],
-                blocks_per_program=bpp_s,
-                weight_mode=first["eff_mode"],
-                use_cautious=first["use_cautious"],
-                m_stochastic=optimizer.m_nf4_sr,
-                m_codebook=m_cb,
-                maxnreg=optimizer.triton_maxnreg,
-                waves_per_eu=optimizer.triton_waves_per_eu,
-                global_elem_offset=elem_off,
-                **kkw,
-                **cap_kw,
-                **mon_kw,
-            )
-            record_optimizer_step_stats(
-                optimizer.monitor, step=active_monitor_step(optimizer), st=first.get("st")
-            )
+            _flush_single_mt_item(optimizer, first, dev, is_cap=is_cap, bc1=bc1, inv_bc1=inv_bc1, inv_sqrt_bc2=inv_sqrt_bc2, m_cb=m_cb, kkw=kkw, mon_kw=mon_kw, launch_single_fn=launch_single_fn)
             continue
         bpp_mt = (
             optimizer.blocks_per_program
@@ -191,12 +163,8 @@ def flush_mt_buckets(
                 **mon_kw,
             )
         finally:
-            for entry in bucket["entries"]:
-                entry["g"] = None
-        if optimizer.monitor is not None and getattr(optimizer.monitor, "enabled", True):
-            m_step = active_monitor_step(optimizer)
-            for it in m_items:
-                record_optimizer_step_stats(optimizer.monitor, step=m_step, st=it.get("st"))
+            _clear_bucket_grads(bucket)
+        _record_mt_bucket_stats(optimizer, m_items)
 def enqueue_mt_if_eligible(
     optimizer: Any,
     mt_buckets: dict[tuple[Any, ...], list[dict[str, Any]]],

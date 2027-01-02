@@ -1,30 +1,5 @@
 {
   "fingerprints": {
-    "A2O-W02|cli/convert.py|nesting:_verify_zipsr_ckpt": 1,
-    "A2O-W02|cli/convert_io.py|nesting:_apply_split_group_flags": 1,
-    "A2O-W02|controller.py|nesting:step": 1,
-    "A2O-W02|core/config.py|nesting:format_startup_summary": 1,
-    "A2O-W02|core/grouping_policy.py|nesting:name_matches_segments": 1,
-    "A2O-W02|core/primitives.py|nesting:is_xpu_bf16_supported": 1,
-    "A2O-W02|core/runtime_hooks.py|nesting:get_param_name": 1,
-    "A2O-W02|core/schema.py|nesting:deserialize_load_state_dict": 1,
-    "A2O-W02|core/schema.py|nesting:validate_state_tensor_dtypes": 1,
-    "A2O-W02|core/state_ops.py|nesting:_resolve_view_shape": 1,
-    "A2O-W02|distributed/mesh_ddp.py|nesting:step_and_release": 1,
-    "A2O-W02|grouping.py|nesting:promote_embeddings_and_norms_to_fp32": 1,
-    "A2O-W02|integrations/muon.py|nesting:_build_group_id_to_param": 1,
-    "A2O-W02|kernels/backend.py|nesting:_walk_mapping": 1,
-    "A2O-W02|kernels/backend.py|nesting:scan_kernel_spills": 1,
-    "A2O-W02|kernels/dispatch.py|nesting:init_param_state": 1,
-    "A2O-W02|kernels/dispatch_mt.py|nesting:_try_dispatch_plugin_mt": 1,
-    "A2O-W02|kernels/mt_dispatch/mt_flush.py|nesting:flush_mt_buckets": 1,
-    "A2O-W02|kernels/plugin_api.py|nesting:discover_kernel_backends": 1,
-    "A2O-W02|kernels/plugin_api.py|nesting:resolve_kernel_backend": 1,
-    "A2O-W02|monitor.py|nesting:_emit_from_host_mirror": 1,
-    "A2O-W02|runtime/ema/engine.py|nesting:_await_future_batch": 1,
-    "A2O-W02|runtime/ema/engine.py|nesting:swap_for_eval": 1,
-    "A2O-W02|runtime/host_dma.py|nesting:read_proc_mem_available_bytes": 1,
-    "A2O-W02|sync/rlvr.py|nesting:push_weights": 1,
     "A2O-W03|anchor.py|fn_locals_hard:wise_ft_blend": 1,
     "A2O-W03|anchor.py|fn_locals_soft:_pull_one_param": 1,
     "A2O-W03|anchor.py|fn_locals_soft:_slerp_rows_f32": 1,
@@ -47,9 +22,7 @@
     "A2O-W03|core/grouping_helpers.py|fn_loc_hard:_build_groups_from_named_params": 1,
     "A2O-W03|core/grouping_helpers.py|fn_locals_hard:_build_groups_from_named_params": 1,
     "A2O-W03|core/grouping_helpers.py|fn_locals_hard:_check_fp32_non_emb_2d_guard": 1,
-    "A2O-W03|core/schema.py|fn_loc_hard:deserialize_load_state_dict": 1,
     "A2O-W03|core/schema.py|fn_loc_soft:_validate_loaded_plain_state_shape": 1,
-    "A2O-W03|core/schema.py|fn_locals_hard:deserialize_load_state_dict": 1,
     "A2O-W03|core/schema.py|fn_locals_hard:serialize_state_dict": 1,
     "A2O-W03|core/schema.py|fn_locals_soft:_validate_loaded_plain_state_shape": 1,
     "A2O-W03|core/state_ops.py|fn_locals_hard:_op_constant_pad_nd": 1,
@@ -92,7 +65,6 @@
     "A2O-W03|kernels/backend.py|fn_locals_soft:advance_step_and_validate_lr": 1,
     "A2O-W03|kernels/backend.py|fn_locals_soft:scan_kernel_spills": 1,
     "A2O-W03|kernels/dispatch.py|fn_locals_hard:_fill_plugin_scalars": 1,
-    "A2O-W03|kernels/dispatch.py|fn_locals_hard:init_param_state": 1,
     "A2O-W03|kernels/dispatch.py|fn_locals_hard:run_moe3d_step": 1,
     "A2O-W03|kernels/dispatch_epilogue.py|fn_loc_hard:try_launch_triton_single": 1,
     "A2O-W03|kernels/dispatch_epilogue.py|fn_loc_soft:apply_target_ema_fp32_param": 1,
@@ -121,7 +93,7 @@
     "A2O-W03|kernels/epilogues/target_ema.py|fn_loc_hard:launch_zipsr_target_ema_step": 1,
     "A2O-W03|kernels/epilogues/target_ema.py|fn_locals_hard:launch_zipsr_target_ema_step": 1,
     "A2O-W03|kernels/mt_dispatch/mt_flush.py|fn_loc_hard:enqueue_mt_if_eligible": 1,
-    "A2O-W03|kernels/mt_dispatch/mt_flush.py|fn_loc_hard:flush_mt_buckets": 1,
+    "A2O-W03|kernels/mt_dispatch/mt_flush.py|fn_loc_soft:flush_mt_buckets": 1,
     "A2O-W03|kernels/mt_dispatch/mt_flush.py|fn_locals_hard:enqueue_mt_if_eligible": 1,
     "A2O-W03|kernels/mt_dispatch/mt_flush.py|fn_locals_hard:flush_mt_buckets": 1,
     "A2O-W03|kernels/plugin_api.py|fn_loc_soft:step_multi": 1,
@@ -188,13 +160,11 @@
     "A2O-W03|sync/delta_math.py|fn_locals_soft:_coalesce_one_signed_group": 1,
     "A2O-W03|sync/delta_math.py|fn_locals_soft:coalesce_signed_delta_patches": 1,
     "A2O-W03|sync/ring_slice_table.py|fn_loc_soft:release_guard": 1,
-    "A2O-W03|sync/rlvr.py|fn_locals_hard:push_weights": 1,
     "A2O-W03|sync/rlvr.py|fn_locals_soft:_send_colocate_sglang": 1
   },
   "rule_counts": {
-    "A2O-W02": 25,
-    "A2O-W03": 167
+    "A2O-W03": 163
   },
   "schema_version": 1,
-  "total_findings": 192
+  "total_findings": 163
 }

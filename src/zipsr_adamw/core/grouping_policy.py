@@ -143,18 +143,13 @@ def is_moe_router_2d_param(name: str, param: torch.Tensor) -> bool:
 def is_ssm_tier2_param_name(name: str) -> bool:
     """Match Tier-2 SSM conv1d / narrow gating projections (default FP32 state, opt-in FP32 weight)."""
     return name_matches_segments(name, _SSM_TIER2_TOKENS)
+def _segs_match_pat(segs: tuple[str, ...], pat: str) -> bool:
+    ps = tuple(seg for seg in str(pat).strip().lower().split(".") if seg)
+    return bool(ps) and any(segs[i : i + len(ps)] == ps for i in range(len(segs) - len(ps) + 1))
 def name_matches_segments(name: str, patterns: Sequence[str]) -> bool:
     """Exact dot-separated segment slice matching (never raw substring on `'gate'`)."""
     segs = tuple(seg for seg in str(name).lower().split(".") if seg)
-    n_segs = len(segs)
-    for pat in patterns:
-        pat_segs = tuple(seg for seg in str(pat).strip().lower().split(".") if seg)
-        m = len(pat_segs)
-        if m and m <= n_segs:
-            for i in range(n_segs - m + 1):
-                if segs[i : i + m] == pat_segs:
-                    return True
-    return False
+    return any(_segs_match_pat(segs, pat) for pat in patterns)
 def is_conv_segment(seg: str, profile: ArchProfile = _DEFAULT_PROFILE) -> bool:
     s = seg.lower()
     return s in profile.conv_name_tokens or s.endswith(profile.conv_suffixes)

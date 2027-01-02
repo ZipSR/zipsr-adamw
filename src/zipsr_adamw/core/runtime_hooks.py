@@ -191,19 +191,21 @@ def get_delta_epilogue_launcher() -> Callable[..., Any]:
             "`zipsr_adamw.kernels.epilogue_delta_ema` or `zipsr_adamw.sync.delta_math`."
         )
     return _DELTA_EPILOGUE_LAUNCHER
+def _find_param_name_in_group(param: Any, pid: int, grp: Any) -> str:
+    names = grp.get("param_names")
+    if names is None:
+        return ""
+    for p, nm in zip(grp.get("params", ()), names, strict=False):
+        if p is param or id(p) == pid:
+            return str(nm) if nm else ""
+    return ""
 def get_param_name(param: Any, opt_or_group: Any = None) -> str:
     """Resolve canonical parameter FQN from `param_groups`, falling back read-only."""
     pid = id(param)
     for grp in _iter_groups(opt_or_group):
-        params = grp.get("params", ())
-        names = grp.get("param_names")
-        if names is None:
-            continue
-        for p, nm in zip(params, names, strict=False):
-            if p is param or id(p) == pid:
-                if nm:
-                    return str(nm)
-                break
+        found = _find_param_name_in_group(param, pid, grp)
+        if found:
+            return found
     staged = get_staged_param_tags(param)
     if staged is not None and staged.name:
         return staged.name
