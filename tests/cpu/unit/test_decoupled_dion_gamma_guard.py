@@ -13,20 +13,18 @@ import torch
 import torch.nn as nn
 
 from zipsr_adamw.integrations import dion as dion_mod
-from zipsr_adamw.integrations import dion_asm, dion_ops
+from zipsr_adamw.integrations import dion_ops, dion_sharded
 from zipsr_adamw.integrations.dion import DecoupledZipSRDion, ZipSRDionWithAux
-from zipsr_adamw.integrations.dion_asm import (
-    estimate_dion_bytes_per_param,
-    estimate_dion_comm_ratio,
-    step_dion_d2_subspace_batch,
-)
 from zipsr_adamw.integrations.dion_ops import (
     DION_EXACT_STATE_KEYS,
     compute_dion_trunk_bytes_per_param,
     resolve_dion_rank,
 )
-from zipsr_adamw.integrations.dion_sharded import ShardedLowbitDionConfig
-from zipsr_adamw.quant import DEFAULT_PHILOX_ROUNDS
+from zipsr_adamw.integrations.dion_sharded import (
+    ShardedLowbitDionConfig,
+    estimate_dion_bytes_per_param,
+    estimate_dion_comm_ratio,
+)
 
 _BAD_GAMMA_VALUES: tuple[Any, ...] = (
     0.0,
@@ -146,6 +144,7 @@ def test_dion_cpu_multistep_convergence_and_error_feedback() -> None:
         rank_fraction=0.125,
         gamma_perp=1.0,
         use_triton=False,
+        allow_narrow_width=True,
     )
     x = torch.randn(16, in_dim, dtype=torch.float32)
     target = torch.randn(16, out_dim, dtype=torch.float32)
@@ -173,43 +172,22 @@ def test_dion_cpu_multistep_convergence_and_error_feedback() -> None:
 
     cfg = ShardedLowbitDionConfig(gamma_perp=1.0)
     assert cfg.gamma_perp == 1.0
-    empty_eff = step_dion_d2_subspace_batch(
-        [],
-        theta_sub=0.014,
-        lr_peak=0.02,
-        step_num=1,
-        philox_rounds=DEFAULT_PHILOX_ROUNDS,
-        colnorm_eps=1e-8,
-        gamma_perp=1.0,
-        use_triton=False,
-    )
-    assert empty_eff.shape == (0,)
 
 
 def test_gamma_perp_lock_enforced_across_all_entry_points() -> None:
     pattern = r"(?=.*NEG-DION-01)(?=.*NEG_DION_01_GAMMA_PERP_LOCK)"
     base_model = nn.Sequential(nn.Linear(16, 16, bias=False))
-    opt = ZipSRDionWithAux(base_model, gamma_perp=1.0, use_triton=False)
+    with pytest.raises(ValueError, match="KS-R3 = KILL"):
+        ZipSRDionWithAux(base_model, gamma_perp=1.0, use_triton=False)
+    opt = ZipSRDionWithAux(base_model, gamma_perp=1.0, use_triton=False, allow_narrow_width=True)
     valid_sd = opt.state_dict()
 
     for bad_gamma in _BAD_GAMMA_VALUES:
         with pytest.raises(ValueError, match=pattern):
-            ZipSRDionWithAux(nn.Sequential(nn.Linear(16, 16, bias=False)), gamma_perp=bad_gamma)
+            ZipSRDionWithAux(nn.Sequential(nn.Linear(16, 16, bias=False)), gamma_perp=bad_gamma, allow_narrow_width=True)
 
         with pytest.raises(ValueError, match=pattern):
             ShardedLowbitDionConfig(gamma_perp=bad_gamma)
-
-        with pytest.raises(ValueError, match=pattern):
-            step_dion_d2_subspace_batch(
-                [],
-                theta_sub=0.014,
-                lr_peak=0.02,
-                step_num=1,
-                philox_rounds=DEFAULT_PHILOX_ROUNDS,
-                colnorm_eps=1e-8,
-                gamma_perp=bad_gamma,
-                use_triton=False,
-            )
 
         opt.gamma_perp = bad_gamma
         try:
@@ -233,6 +211,6 @@ def test_gamma_perp_lock_enforced_across_all_entry_points() -> None:
 
 
 def test_dion_ops_line_count_under_budget() -> None:
-    line_count = len(Path(dion_ops.__file__).read_text(encoding="utf-8").splitlines())
-    assert line_count < 600, f"dion_ops.py exceeded 600 lines: {line_count}"
-    assert Path(dion_asm.__file__).is_file()
+    for mod in (dion_mod, dion_ops, dion_sharded):
+        line_count = len(Path(mod.__file__).read_text(encoding="utf-8").splitlines())
+        assert line_count < 600, f"{mod.__name__} exceeded 600 lines: {line_count}"

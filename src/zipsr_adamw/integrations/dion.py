@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import warnings
 from collections import OrderedDict, defaultdict
@@ -20,10 +21,6 @@ from ..core.runtime_hooks import get_param_name
 from ..grouping import DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
 from ..optim import ZipSRAdamW
 from ..quant import DEFAULT_PHILOX_ROUNDS
-from .dion_asm import (
-    estimate_dion_bytes_per_param,  # noqa: F401
-    estimate_dion_comm_ratio,  # noqa: F401
-)
 from .dion_ops import (
     DION_EXACT_STATE_KEYS,
     DION_SCHEMA_VERSION,
@@ -33,31 +30,124 @@ from .dion_ops import (
     init_dion_param_state,
     resolve_dion_rank,
     split_dion_and_zipsr_param_groups,
+    validate_colnorm_eps,
     validate_gamma_perp,
+)
+from .dion_sharded import (
+    estimate_dion_bytes_per_param,  # noqa: F401
+    estimate_dion_comm_ratio,  # noqa: F401
+)
+from .muon_graph_ops import (
+    cast_muon_groups_bf16 as _cast_dion_groups_bf16,
+    clone_state_dict_entry as _clone_entry,
+    remap_groups_with_ids as _remap_groups,
 )
 from .muon_int8_triton import MUON_INT8_BLOCK_SIZE
 
+DION_MIN_WIDE_DIM: int = 1024
 _VALID_WEIGHT_MODES: tuple[str, ...] = ("bf16_sr",)
 _VALID_RESIDUAL_MODES: tuple[str, ...] = ("int8_ue8m0_block128",)
 _EXPECTED_STATE_DTYPES: dict[str, torch.dtype] = {
-    "P_prev": torch.bfloat16,
-    "R_prev": torch.bfloat16,
-    "m_perp_e8m0": torch.uint8,
-    "m_perp_q": torch.int8,
+    "P_prev": torch.bfloat16, "R_prev": torch.bfloat16,
+    "m_perp_e8m0": torch.uint8, "m_perp_q": torch.int8,
 }
 
 
-from .dion_helpers import (
-    _DionLiveStateDict,  # noqa: F401
-    _build_group_id_to_param,  # noqa: F401
-    _cast_dion_groups_bf16,  # noqa: F401
-    _clone_entry,  # noqa: F401
-    _copy_group_hparams,  # noqa: F401
-    _index_aux_params,  # noqa: F401
-    _remap_groups,  # noqa: F401
-    _validate_dion_ctor,  # noqa: F401
-    _validate_dion_entry,  # noqa: F401
-)
+def _copy_group_hparams(g_live: dict[str, Any], g_saved: dict[str, Any]) -> None:
+    for k, v in g_saved.items():
+        if k != "params":
+            g_live[k] = copy.deepcopy(v)
+
+
+def _build_group_id_to_param(
+    live_groups: list[dict[str, Any]], saved_groups: list[dict[str, Any]], load_hparams: bool, label: str,
+) -> dict[Any, nn.Parameter]:
+    if len(saved_groups) != len(live_groups):
+        raise ValueError(f"Loaded {label} state_dict has {len(saved_groups)} groups, expected {len(live_groups)}.")
+    id_map: dict[Any, nn.Parameter] = {}
+    for g_live, g_saved in zip(live_groups, saved_groups, strict=True):
+        if len(g_live["params"]) != len(g_saved["params"]):
+            raise ValueError(f"{label} param_group size mismatch during load_state_dict.")
+        for p_live, pid_saved in zip(g_live["params"], g_saved["params"], strict=True):
+            id_map[pid_saved] = p_live
+        if load_hparams:
+            _copy_group_hparams(g_live, g_saved)
+    return id_map
+
+
+def _validate_dion_entry(p: torch.Tensor, st: dict[str, Any], label: str) -> None:
+    keys = tuple(sorted(st.keys()))
+    if keys != DION_EXACT_STATE_KEYS:
+        raise ValueError(f"{label}: expected strictly 4 state keys {list(DION_EXACT_STATE_KEYS)}, got {list(keys)}.")
+    for key, exp_dt in _EXPECTED_STATE_DTYPES.items():
+        val = st[key]
+        if not isinstance(val, torch.Tensor) or val.dtype != exp_dt or not val.is_contiguous():
+            raise ValueError(f"{label}: state[{key!r}] must be contiguous Tensor of dtype {exp_dt}.")
+        if not bool(torch.isfinite(val.to(dtype=torch.float32)).all().item()):
+            raise FloatingPointError(f"{label}: non-finite value in state[{key!r}].")
+    if st["P_prev"].shape[0] != p.shape[0] or st["R_prev"].shape[0] != p.shape[1]:
+        raise ValueError(f"{label}: factor shapes mismatch parameter {tuple(p.shape)}.")
+
+
+def _validate_dion_ctor(
+    gamma_perp: float, colnorm_eps: float, dion_weight_mode: str, ortho_residual_mode: str,
+    momentum: float, dion_lr: float, aux_lr: float, weight_decay: float,
+) -> tuple[float, float]:
+    g_perp, c_eps = validate_gamma_perp(gamma_perp), validate_colnorm_eps(colnorm_eps)
+    if dion_weight_mode not in _VALID_WEIGHT_MODES:
+        raise ValueError(f"Unsupported dion_weight_mode={dion_weight_mode!r}.")
+    if ortho_residual_mode not in _VALID_RESIDUAL_MODES:
+        raise ValueError(f"Unsupported ortho_residual_mode={ortho_residual_mode!r}.")
+    if not (0.0 <= float(momentum) < 1.0):
+        raise ValueError(f"momentum must lie in [0, 1), got {momentum!r}.")
+    if float(dion_lr) < 0.0 or float(aux_lr) < 0.0 or float(weight_decay) < 0.0:
+        raise ValueError("Learning rates and weight_decay must be >= 0.0.")
+    return g_perp, c_eps
+
+
+def _validate_dion_width(rows: int, cols: int, allow_narrow_width: bool) -> None:
+    if not allow_narrow_width and min(int(rows), int(cols)) < DION_MIN_WIDE_DIM:
+        raise ValueError(f"KS-R3 = KILL (+0.265754 nats): min(rows, cols) >= {DION_MIN_WIDE_DIM} required, got ({rows}, {cols}); pass allow_narrow_width=True explicitly.")
+def _index_aux_params(aux_optimizer: ZipSRAdamW) -> dict[int, nn.Parameter]:
+    _, aux_id_map = _remap_groups(aux_optimizer.param_groups)
+    return {aid: p for g in aux_optimizer.param_groups for p in g["params"] if (aid := aux_id_map.get(id(p))) is not None}
+
+
+class _DionLiveStateDict(defaultdict[torch.Tensor, Any]):
+    """Persistent merged view over `dion_state` and `aux_optimizer.state`."""
+    def __init__(self, owner: Any) -> None:
+        super().__init__(dict)
+        self._owner = owner
+    def _sources(self) -> list[dict[torch.Tensor, dict[str, Any]]]:
+        return [self._owner.dion_state, self._owner.aux_optimizer.state] if self._owner.aux_optimizer is not None else [self._owner.dion_state]
+    def _merged(self) -> dict[torch.Tensor, dict[str, Any]]:
+        out: dict[torch.Tensor, dict[str, Any]] = {}
+        for src in self._sources(): out.update(src)
+        out.update(dict.items(self))
+        return out
+    def __contains__(self, key: object) -> bool: return dict.__contains__(self, key) or any(key in src for src in self._sources())
+    def __getitem__(self, key: Any) -> Any:
+        for src in self._sources():
+            if key in src: return src[key]
+        return dict.__getitem__(self, key)
+    def get(self, key: Any, default: Any = None) -> Any:
+        for src in self._sources():
+            if key in src: return src[key]
+        return dict.get(self, key, default)
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if id(key) in {id(p) for g in self._owner._dion_groups for p in g["params"]}:
+            self._owner.dion_state[key] = value
+            return
+        aux = self._owner.aux_optimizer
+        if aux is not None and any(id(key) == id(p) for g in aux.param_groups for p in g["params"]):
+            aux.state[key] = value
+            return
+        dict.__setitem__(self, key, value)
+    def items(self) -> Any: return self._merged().items()
+    def values(self) -> Any: return self._merged().values()
+    def keys(self) -> Any: return self._merged().keys()
+    def __iter__(self) -> Any: return iter(self._merged())
+    def __len__(self) -> int: return len(self._merged())
 
 class ZipSRDionWithAux(Optimizer):
     """Masterless Decoupled ZipSR-Dion (ColNorm) for 2D trunk + ZipSRAdamW for auxiliary params."""
@@ -87,12 +177,14 @@ class ZipSRDionWithAux(Optimizer):
         exempt_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
         emb_state_mode: str = "4bit",
         use_triton: bool = True,
+        allow_narrow_width: bool = False,
         aux_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.gamma_perp, self.colnorm_eps = _validate_dion_ctor(
             gamma_perp, colnorm_eps, dion_weight_mode, ortho_residual_mode,
             momentum, dion_lr, aux_lr, weight_decay,
         )
+        self.allow_narrow_width = bool(allow_narrow_width)
         extra = dict(aux_kwargs or {})
         canon_emb, is_emb_fp32 = normalize_emb_state_mode(
             emb_state_mode, emb_state_fp32=bool(extra.pop("emb_state_fp32", False))
@@ -129,6 +221,7 @@ class ZipSRDionWithAux(Optimizer):
     ) -> None:
         for grp in dion_groups:
             for p in grp["params"]:
+                _validate_dion_width(p.shape[0], p.shape[1], self.allow_narrow_width)
                 resolve_dion_rank(p.shape[0], p.shape[1], rank=self.rank, rank_fraction=self.rank_fraction)
         self.dion_state: dict[torch.Tensor, dict[str, torch.Tensor]] = {}
         self._state_override: defaultdict[torch.Tensor, Any] | None = None
@@ -218,6 +311,7 @@ class ZipSRDionWithAux(Optimizer):
             assert_non_sharded_dion_param(p)
             if not p.is_floating_point() or unwrap_local(p).ndim != 2:
                 raise ValueError("add_param_group(is_dion=True) requires floating 2D tensors.")
+            _validate_dion_width(p.shape[0], p.shape[1], self.allow_narrow_width)
             resolve_dion_rank(
                 p.shape[0],
                 p.shape[1],

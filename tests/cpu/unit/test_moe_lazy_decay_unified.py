@@ -171,6 +171,7 @@ def test_engram_2d_table_state_dict_flush_and_dion_delegation() -> None:
     m_d = _HybridMoE()
     opt_d = ZipSRDionWithAux(
         m_d, rank=8, weight_decay=0.1, aux_lr=1e-2, promote_dtypes=False, use_triton=False,
+        allow_narrow_width=True,
         aux_kwargs={"expert_chunked_3d": True, "lazy_expert_step": True, "cold_wd_policy": "lazy_exact"},
     )
     g_d = torch.zeros_like(m_d.experts_w1)

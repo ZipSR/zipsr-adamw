@@ -33,8 +33,6 @@ from .muon_ops import (
 DION_SCHEMA_VERSION: int = 1
 DION_EXACT_STATE_KEYS: tuple[str, ...] = ("P_prev", "R_prev", "m_perp_e8m0", "m_perp_q")
 DION_G_STOCK_XOR: int = 0x51A0E0B
-EXTERNAL_PEER_SLOT_PENDING: str = "[PENDING_PUBLIC_EXTERNAL_BENCH]"
-DION_INTEROP_SCHEMA_VERSION: str = "zipsr_dion_bench_interop_v1"
 _DION_DEFAULT_ROW_CHUNK: int = 256
 
 
@@ -554,31 +552,4 @@ def compute_dion_trunk_bytes_per_param(
         "total_bytes_per_param": float(total_bytes) / float(numel),
         "fp32_master_bytes": 0,
         "transient_q_cache_bytes": 0,
-    }
-
-
-def build_dion_bench_interop_record(
-    *,
-    implementation_id: str,
-    run_metadata: dict[str, Any],
-    rho_perp_telemetry: dict[str, Any],
-    memory_ledger: dict[str, Any],
-    same_machine_throughput: dict[str, Any],
-    bitexact_and_kernel_audit: dict[str, Any],
-    external_peer_slot: str = EXTERNAL_PEER_SLOT_PENDING,
-) -> dict[str, Any]:
-    """Build a schema-validated `zipsr_dion_bench_interop_v1` JSON-serializable record."""
-    if external_peer_slot != EXTERNAL_PEER_SLOT_PENDING:
-        raise ValueError(
-            f"external_peer_slot is locked to {EXTERNAL_PEER_SLOT_PENDING!r} until public peer release."
-        )
-    return {
-        "schema_version": DION_INTEROP_SCHEMA_VERSION,
-        "implementation_id": str(implementation_id),
-        "external_peer_slot": EXTERNAL_PEER_SLOT_PENDING,
-        "run_metadata": dict(run_metadata),
-        "rho_perp_telemetry": dict(rho_perp_telemetry),
-        "memory_ledger": dict(memory_ledger),
-        "same_machine_throughput": dict(same_machine_throughput),
-        "bitexact_and_kernel_audit": dict(bitexact_and_kernel_audit),
     }
