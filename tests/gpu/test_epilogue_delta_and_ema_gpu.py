@@ -1,32 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU fused epilogue delta, Target-Encoder EMA, monitor, and CUDA Graph replay tests."""
-
 from __future__ import annotations
-
 from zipsr_adamw.kernels.epilogues.target_ema import launch_zipsr_target_ema_step
-
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_RTN_ECO050, WEIGHT_MODE_BF16_SR_NOECO
-
 from tests._helpers.sync_guard import forbid_tensor_item
-
 import copy
 import math
 from typing import Any
 import pytest
 import torch
-from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.epilogues.target_ema import zipsr_adamw_4bit_target_ema_v3_kernel
 from zipsr_adamw.runtime.epilogue_plugins import step_target_ema_eager
 import shutil
@@ -44,9 +26,7 @@ from zipsr_adamw.kernels.triton_moe3d import (
     init_moe3d_expert_state, launch_zipsr_moe3d_step, zipsr_adamw_4bit_moe3d_v3_kernel,
 )
 from zipsr_adamw.monitor import CallbackSink
-
 pytestmark = [pytest.mark.gpu]
-
 def _make_qstate_gpu(p: torch.Tensor, *, with_kahan: bool) -> dict[str, Any]:
     n = int(p.numel())
     nb = n // 128
@@ -60,7 +40,6 @@ def _make_qstate_gpu(p: torch.Tensor, *, with_kahan: bool) -> dict[str, Any]:
     if with_kahan:
         st["kahan_i8"] = torch.zeros_like(p, dtype=torch.int8)
     return st
-
 @pytest.mark.parametrize("target_mode", ["bf16_sr", "bf16_kahan_sr"])
 @pytest.mark.parametrize("m_nf4_sr", [False, True])
 @pytest.mark.parametrize("weight_mode", [1, 2])
@@ -76,7 +55,6 @@ def test_target_ema_triton_vs_eager_parity_and_zero_spills_gpu(
     g = torch.randn(32, 128, dtype=torch.bfloat16, device=gpu_device)
     tgt = torch.randn(32, 128, dtype=torch.bfloat16, device=gpu_device)
     st = _make_qstate_gpu(p, with_kahan=(weight_mode == 2))
-
     p_ref, t_ref, st_ref = p.clone(), tgt.clone(), copy.deepcopy(st)
     tk_ref = step_target_ema_eager(
         p_ref,
@@ -109,7 +87,6 @@ def test_target_ema_triton_vs_eager_parity_and_zero_spills_gpu(
         assert tk_gpu is not None and tk_ref is not None
         assert torch.equal(tk_gpu, tk_ref)
     assert_kernel_spills([zipsr_adamw_4bit_target_ema_v3_kernel], "target_ema_v3")
-
 def test_target_ema_tau_09999_zero_stall_and_guards_gpu(gpu_device: torch.device) -> None:
     tau = 0.9999
     n_steps = 200
@@ -120,7 +97,6 @@ def test_target_ema_tau_09999_zero_stall_and_guards_gpu(gpu_device: torch.device
     for _ in range(n_steps):
         t_rtn = (tau * t_rtn.float() + (1.0 - tau) * w_stu.float()).to(torch.bfloat16)
     assert float((t_rtn.float() - 1.0).abs().max().item()) == 0.0
-
     expected = (tau**n_steps) * 1.0 + (1.0 - (tau**n_steps)) * float(w_stu[0].float().item())
     t_sr = torch.full((n_el,), 1.0, dtype=torch.bfloat16, device=gpu_device)
     st_sr = _make_qstate_gpu(w_stu, with_kahan=False)
@@ -130,7 +106,6 @@ def test_target_ema_tau_09999_zero_stall_and_guards_gpu(gpu_device: torch.device
             p_sr, g_zero, t_sr, st_sr, tau=tau, target_mode="bf16_sr", lr=0.0, weight_decay=0.0
         )
     assert abs(float(t_sr.float().mean().item()) - expected) < 0.0015
-
     # NaN tau leaves Target untouched; lr_scale=0.0 leaves Student & Target untouched.
     t_before = t_sr.clone()
     p_before = p_sr.clone()
@@ -138,14 +113,12 @@ def test_target_ema_tau_09999_zero_stall_and_guards_gpu(gpu_device: torch.device
     launch_zipsr_target_ema_step(p_sr, g_nz, t_sr, st_sr, tau=float("nan"), target_mode="bf16_sr", lr=1e-3)
     assert torch.equal(t_sr, t_before)
     assert not torch.equal(p_sr, p_before)
-
     p_skip = p_sr.clone()
     t_skip = t_sr.clone()
     ls_zero = torch.tensor(0.0, dtype=torch.float32, device=gpu_device)
     launch_zipsr_target_ema_step(p_sr, g_nz, t_sr, st_sr, tau=0.5, target_mode="bf16_sr", lr=1e-3, lr_scale=ls_zero)
     assert torch.equal(p_sr, p_skip)
     assert torch.equal(t_sr, t_skip)
-
 def test_target_ema_cudagraph_100_step_replay_gpu(gpu_device: torch.device, assert_kernel_spills: Any) -> None:
     if not hasattr(torch.cuda, "CUDAGraph"):
         pytest.skip("CUDAGraph unavailable")
@@ -156,7 +129,6 @@ def test_target_ema_cudagraph_100_step_replay_gpu(gpu_device: torch.device, asse
     st["step"] = torch.tensor(0.0, dtype=torch.float32, device=gpu_device)
     tau_t = torch.tensor(0.99, dtype=torch.float32, device=gpu_device)
     lr_t = torch.tensor(0.0, dtype=torch.float32, device=gpu_device)
-
     # Warmup compile before capture.
     launch_zipsr_target_ema_step(
         p,
@@ -198,7 +170,6 @@ def test_target_ema_cudagraph_100_step_replay_gpu(gpu_device: torch.device, asse
     got = float(tgt.float().mean().item())
     assert math.isfinite(got) and abs(got - expected) < 0.02
     assert_kernel_spills([zipsr_adamw_4bit_target_ema_v3_kernel], "target_ema_v3_graph")
-
 def _init_gpu_state(n_el: int) -> dict[str, torch.Tensor]:
     return {
         "m_q": torch.full((n_el // 2,), 0x77, dtype=torch.uint8, device="cuda"),
@@ -206,7 +177,6 @@ def _init_gpu_state(n_el: int) -> dict[str, torch.Tensor]:
         "m_scale": torch.full((n_el // 128,), 1e-12, dtype=torch.float32, device="cuda"),
         "v_scale": torch.full((n_el // 128,), 1e-12, dtype=torch.float32, device="cuda"),
     }
-
 @pytest.mark.parametrize(
     "weight_mode",
     (WEIGHT_MODE_BF16_SR_NOECO, WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050),
@@ -220,7 +190,6 @@ def test_delta_epilogue_zero_diff_roundtrip_and_zero_spills(weight_mode: int, de
     w_train = w0.clone()
     st = _init_gpu_state(n_el)
     buf = allocate_delta_buffers(n_el, "cuda")
-
     # Verify zero .item() host sync inside launch path (CUDAGraph capture safe).
     with forbid_tensor_item("unexpected .item() host sync"):
         bk = launch_zipsr_delta_epilogue_step(
@@ -237,24 +206,20 @@ def test_delta_epilogue_zero_diff_roundtrip_and_zero_spills(weight_mode: int, de
     torch.cuda.synchronize()
     cnt, ovf = buf.read_count_and_overflow()
     assert not ovf and 0 < cnt <= n_el
-
     patch_t = SparseTensorDelta("w", buf.idx_i32[:cnt], buf.val_u16[:cnt], delta_mode)
     w_worker = w0.clone()
     apply_xor_delta_inplace(w_worker, patch_t)
     assert torch.equal(w_worker, w_train)
     assert float((w_worker.float() - w_train.float()).abs().max().item()) == 0.0
-
     # Check live Triton register spills == 0.
     for entry in iter_triton_compiled_kernels(zipsr_single_shell_kernel):
         spills, _ = scan_kernel_spills(entry[-1] if isinstance(entry, tuple) else entry)
         assert int(spills) == 0, f"Register spill ({spills}) in zipsr_single_shell_kernel"
-
 def test_delta_epilogue_overflow_flag_and_zstd1_ratio() -> None:
     torch.manual_seed(29)
     n_el = 16384
     w0 = (torch.randn(n_el) * 0.05).to(device="cuda", dtype=torch.bfloat16)
     g0 = (torch.randn(n_el) * 0.05).to(device="cuda", dtype=torch.bfloat16)
-
     # Forced overflow via tiny max_entries=16.
     buf_tiny = allocate_delta_buffers(16, "cuda")
     launch_zipsr_delta_epilogue_step(
@@ -269,7 +234,6 @@ def test_delta_epilogue_overflow_flag_and_zstd1_ratio() -> None:
     torch.cuda.synchronize()
     cnt_o, ovf = buf_tiny.read_count_and_overflow()
     assert ovf is True and cnt_o > 16
-
     # Optional zstd-1 ratio comparison on real sparse XOR stream vs overwrite stream.
     if shutil.which("zstd") is not None:
         buf_ov = allocate_delta_buffers(n_el, "cuda")
@@ -302,7 +266,6 @@ def test_delta_epilogue_overflow_flag_and_zstd1_ratio() -> None:
         z_xr = compress_delta_zstd1(raw_xr)
         assert decompress_delta_zstd1(z_xr) == raw_xr
         assert len(z_xr) > 0 and len(z_ov) > 0
-
 def test_controller_monitor_alignment_and_sib_gpu(gpu_device: torch.device) -> None:
     rows: list[dict[str, float]] = []
     mon = ZipSRMonitor(device=gpu_device, flush_every=1, sinks=[CallbackSink(lambda r, step=0: rows.append(r))])
@@ -320,7 +283,6 @@ def test_controller_monitor_alignment_and_sib_gpu(gpu_device: torch.device) -> N
     assert rows[0]["zipsr/lagged_clip_triggered"] == 1.0
     assert rows[1]["zipsr/nonfinite_step_flag"] == 1.0
     assert rows[2]["zipsr/nonfinite_step_flag"] == 0.0
-
     sib_rows: list[dict[str, float]] = []
     mon_s = ZipSRMonitor(device=gpu_device, flush_every=1, sinks=[CallbackSink(lambda r, step=0: sib_rows.append(r))])
     m_s = nn.Sequential(nn.Linear(128, 64, bias=False).to(device=gpu_device, dtype=torch.bfloat16))
@@ -338,7 +300,6 @@ def test_controller_monitor_alignment_and_sib_gpu(gpu_device: torch.device) -> N
     torch.cuda.synchronize()
     mon_s.drain()
     assert len(sib_rows) == 1
-
 def test_moe3d_lazy_kahan_fltmax_nan_and_zero_spills_gpu(gpu_device: torch.device, assert_kernel_spills) -> None:
     w_m = nn.Parameter(torch.randn(8, 256, 128, device=gpu_device, dtype=torch.bfloat16))
     g_m = torch.zeros_like(w_m)
@@ -349,7 +310,6 @@ def test_moe3d_lazy_kahan_fltmax_nan_and_zero_spills_gpu(gpu_device: torch.devic
     torch.cuda.synchronize()
     assert "kahan_i8" in st_k and st_k["kahan_i8"].dtype == torch.int8
     assert st_k["kahan_i8"].data_ptr() != w_m.data_ptr()
-
     w_g = nn.Parameter(torch.randn(4, 128, 64, device=gpu_device, dtype=torch.bfloat16))
     g_g = torch.randn_like(w_g)
     st_g = init_moe3d_expert_state(w_g, device=gpu_device)
@@ -364,9 +324,7 @@ def test_moe3d_lazy_kahan_fltmax_nan_and_zero_spills_gpu(gpu_device: torch.devic
     launch_zipsr_moe3d_step(w_g, g_g, st_g, lr=torch.tensor(float("nan"), device=gpu_device), capturable=True)
     torch.cuda.synchronize()
     assert int(st_g["expert_steps"].sum().item()) == 0
-
     assert_kernel_spills((zipsr_adamw_4bit_moe3d_v3_kernel,), "zipsr_adamw_4bit_moe3d_v3_kernel")
-
 def test_moe3d_and_opt_cudagraph_200_step_replay_gpu(gpu_device: torch.device, is_hip: bool) -> None:
     try:
         w_cg = nn.Parameter(torch.randn(8, 256, 128, device=gpu_device, dtype=torch.bfloat16))
@@ -414,7 +372,6 @@ def test_moe3d_and_opt_cudagraph_200_step_replay_gpu(gpu_device: torch.device, i
         assert bool(torch.all(st_cg["expert_steps"][:2] == 201).item())
         assert bool(torch.all(st_cg["expert_steps"][2:] == 0).item())
         assert len(mon_cg.drain()) >= 20
-
         mon_o = ZipSRMonitor(device=gpu_device, ring_capacity=64, flush_every=1000)
         m_o = nn.Sequential(nn.Linear(128, 64, bias=False).to(device=gpu_device, dtype=torch.bfloat16))
         opt_o = ZipSRAdamW(

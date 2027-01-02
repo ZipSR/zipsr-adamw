@@ -1,16 +1,4 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unit tests for ZipSR-Muon INT8+UE8M0, NEG-MM-01, Polar Express, CWD, and ZeroDiff-Muon."""
 from __future__ import annotations
 from tests.conftest import require_triton_cond
@@ -1251,7 +1239,6 @@ def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
     import triton.backends as tb
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
-
     def _make_ast_source(fn: object, signature: dict[str, str], constexprs: dict[str, object]) -> object:
         raw_fn = getattr(fn, "fn", fn)
         merged = dict(constexprs)
@@ -1259,7 +1246,6 @@ def test_offline_compile_muon_zerodiff_epilogue_zero_spills() -> None:
             if name not in signature and name not in merged and param.default is not inspect.Parameter.empty:
                 merged[name] = param.default
         return ASTSource(fn=fn, signature=signature, constexprs=merged)
-
     compile_targets: list[object] = []
     if "amd" in tb.backends:
         compile_targets.extend([GPUTarget("hip", "gfx1101", 32), GPUTarget("hip", "gfx942", 64)])

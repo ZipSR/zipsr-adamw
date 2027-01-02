@@ -43,9 +43,7 @@ def _norm_opt_name(optimizer: str) -> str:
         return "zipsr_adamw"
     if key in ("muon", "zipsr_muon", "muon_with_zipsr_aux"):
         return "muon"
-    if key in ("dion", "zipsr_dion", "zipsr_dion_with_aux"):
-        return "dion"
-    raise ValueError(f"Unsupported optimizer={optimizer!r}; expected zipsr_adamw|muon|dion.")
+    raise ValueError(f"Unsupported optimizer={optimizer!r}; expected zipsr_adamw|muon.")
 def _is_promoted_fp32_island(ent: TensorMemoryEntry, low: str) -> bool:
     if (
         is_norm_param_name(low)
@@ -159,8 +157,6 @@ def _entry_opt_state_bytes(
     muon_scale_dtype: str,
     use_normuon: bool,
     normuon_dtype: str,
-    dion_rank: int | None,
-    dion_rank_fraction: float,
 ) -> tuple[int, str]:
     n = math.prod(ent.shape) if ent.shape else 0
     if n == 0 or not ent.requires_grad:
@@ -174,11 +170,6 @@ def _entry_opt_state_bytes(
             base = 4 * rows * cols
         nv_b = rows * (4 if normuon_dtype == "float32" else 2) if use_normuon else 0
         return base + nv_b, "muon_2d"
-    if optimizer == "dion" and ent.role == "trunk_2d" and not _is_matrix_opt_excluded(ent):
-        rows, cols = ent.shape[0], ent.shape[1]
-        r_eff = min(int(dion_rank), rows, cols) if dion_rank is not None else max(1, min(rows, cols, int(math.ceil(min(rows, cols) * float(dion_rank_fraction)))))
-        e8_b = rows * _ceil_div(cols, ADAMW4BIT_BLOCK_SIZE)
-        return 2 * rows * r_eff + 2 * cols * r_eff + rows * cols + e8_b, "dion_2d"
     return _entry_adamw_state_bytes(
         ent, mode=mode, emb_state_mode=emb_state_mode, min_numel=min_numel,
         w_itemsize=w_itemsize, eff_dtype=eff_dtype, expert_chunked_3d=expert_chunked_3d,
@@ -196,8 +187,6 @@ def _compute_static_ledger(
     muon_scale_dtype: str,
     use_normuon: bool,
     normuon_dtype: str,
-    dion_rank: int | None,
-    dion_rank_fraction: float,
     cast_2d_to_bf16: bool = False,
     promote_dtypes: bool | None = None,
     promote_embeddings: bool | None = None,
@@ -216,7 +205,7 @@ def _compute_static_ledger(
             ent, optimizer=optimizer, mode=mode, emb_state_mode=emb_state_mode, min_numel=min_numel,
             w_itemsize=dt_info[0], eff_dtype=dt_info[1], expert_chunked_3d=expert_chunked_3d,
             muon_momentum_mode=muon_momentum_mode, muon_scale_dtype=muon_scale_dtype,
-            use_normuon=use_normuon, normuon_dtype=normuon_dtype, dion_rank=dion_rank, dion_rank_fraction=dion_rank_fraction,
+            use_normuon=use_normuon, normuon_dtype=normuon_dtype,
         )
         w_total += wb
         s_total += sb
@@ -378,9 +367,6 @@ def _select_tier(
     if spec.vocab_size >= 32768 and compute_memory_bounds(static_w + static_s_rowv, dyn_res).safe_reserved_upper_bound_bytes <= usable_vram:
         return "resident_emb_rowv", {"emb_state_mode": "row_v_int8_m"}, 0, "fits_with_emb_rowv"
     dyn_lean = _estimate_dynamic_bytes(spec, per_entry, batch_size=batch_size, seq_len=seq_len, gradient_checkpointing=True, step_in_backward=True, grad_accum=1) + extra_b
-    ok_moe, k_hot, host_moe = _solve_moe_hot_slots(per_entry, usable_vram, usable_host, dyn_lean)
-    if ok_moe:
-        return "moe_expert_pager", {"hot_expert_slots_per_layer": k_hot, "gradient_checkpointing": True, "step_in_backward": True}, 0, f"fits_moe_expert_pager(k_hot={k_hot},host_moe={host_moe})"
     if usable_host is not None and (static_w + static_s) > usable_host:
         return "infeasible", {}, max(1, (static_w + static_s + dyn_lean) - usable_vram), "OOM_HOST_OR_VRAM_FAIL_CLOSED"
     return _try_layer_pager_tier(spec, per_entry, usable_vram, dyn_lean, step_in_backward=step_in_backward, grad_accum=grad_accum)
@@ -503,8 +489,8 @@ def plan_memory(
     batch_size: int = 1, seq_len: int = 512, gradient_checkpointing: bool = False,
     step_in_backward: bool = False, grad_accum: int = 1, min_numel: int = ADAMW4BIT_MIN_NUMEL,
     expert_chunked_3d: bool = False, muon_momentum_mode: str = "fp32", muon_scale_dtype: str = "e8m0",
-    use_normuon: bool = False, normuon_dtype: str = "float32", dion_rank: int | None = None,
-    dion_rank_fraction: float = 0.125, max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
+    use_normuon: bool = False, normuon_dtype: str = "float32",
+    max_ortho_bucket_bytes: int | Literal["auto"] = "auto",
     free_vram_bytes: int | float | None = None,
     profile: str = "default", check_host_ram: bool = False, promote_embeddings: bool | None = None,
     cast_2d_to_bf16: bool = False, promote_dtypes: bool | None = None,
@@ -522,7 +508,6 @@ def plan_memory(
         "optimizer": _norm_opt_name(optimizer), "mode": mode, "min_numel": int(min_numel),
         "expert_chunked_3d": bool(expert_chunked_3d), "muon_momentum_mode": muon_momentum_mode,
         "muon_scale_dtype": muon_scale_dtype, "use_normuon": bool(use_normuon), "normuon_dtype": normuon_dtype,
-        "dion_rank": dion_rank, "dion_rank_fraction": float(dion_rank_fraction),
         "cast_2d_to_bf16": bool(cast_2d_to_bf16), "promote_dtypes": promote_dtypes, "promote_embeddings": promote_embeddings,
     }
     eff_budget_gb = _cap_budget_to_physical_vram(model_or_spec, vram_budget_gb)

@@ -311,27 +311,26 @@ def _probe_packing_backend(packing: str) -> PackingBackend:
 def _unpack_activation(packed: Any, streams: dict[tuple[str, int], Any], host_pool: _PendingHostPool | None = None) -> torch.Tensor:
     if not (isinstance(packed, tuple) and len(packed) == 5 and packed[0] == "__zipsr_offload__"):
         return packed
-    _, host_buf, orig_dev, orig_dt, ev_d2h = packed
-    if orig_dev.type not in ("cuda", "xpu"):
-        return host_buf.to(device=orig_dev, dtype=orig_dt)
+    if packed[2].type not in ("cuda", "xpu"):
+        return packed[1].to(device=packed[2], dtype=packed[3])
     if host_pool is not None:
         host_pool.reap()
-    mod, copy_s = get_device_module(orig_dev), _get_offload_stream(streams, orig_dev)
-    cur_s = mod.current_stream(device=orig_dev)
-    ev_alloc, ev_h2d = create_device_event(orig_dev), create_device_event(orig_dev)
-    dev_buf = torch.empty(host_buf.shape, dtype=orig_dt, device=orig_dev)
+    mod, copy_s = get_device_module(packed[2]), _get_offload_stream(streams, packed[2])
+    cur_s = mod.current_stream(device=packed[2])
+    ev_alloc, ev_h2d = create_device_event(packed[2]), create_device_event(packed[2])
+    dev_buf = torch.empty(packed[1].shape, dtype=packed[3], device=packed[2])
     ev_alloc.record(cur_s)
     dev_buf.record_stream(copy_s)
-    use_async = bool(host_buf.is_pinned()) and _allow_async_h2d(orig_dev)
+    use_async = bool(packed[1].is_pinned()) and _allow_async_h2d(packed[2])
     with mod.stream(copy_s):
         copy_s.wait_event(ev_alloc)
-        if ev_d2h is not None:
-            copy_s.wait_event(ev_d2h)
-        dev_buf.copy_(host_buf, non_blocking=use_async)
+        if packed[4] is not None:
+            copy_s.wait_event(packed[4])
+        dev_buf.copy_(packed[1], non_blocking=use_async)
         ev_h2d.record(copy_s)
     cur_s.wait_event(ev_h2d)
     if use_async and host_pool is not None:
-        host_pool.keep(ev_h2d, host_buf, stream=copy_s)
+        host_pool.keep(ev_h2d, packed[1], stream=copy_s)
     return dev_buf
 @contextlib.contextmanager
 def _offload_hooks_ctx(threshold: int, want_pin: bool, param_ptrs: set[int]) -> Any:
@@ -557,6 +556,38 @@ def _consume_auto_plan(
     return mp, None, eff_gc, eff_offload, eff_sib
 
 
+def _validate_fast_ft_args(lm_head_backend: str, nonfinite_guard: str, anchor_decay: float | None, vram_budget_gb: float | None, consumer_vram_gb: float | None) -> None:
+    if lm_head_backend not in _VALID_LM_HEAD_BACKENDS or nonfinite_guard not in ("off", "per_tensor", "zdr2_rollback"):
+        raise ValueError(f"Invalid lm_head_backend={lm_head_backend!r} or nonfinite_guard={nonfinite_guard!r}.")
+    if anchor_decay is not None and float(anchor_decay) < 0.0:
+        raise ValueError(f"anchor_decay must be >= 0.0, got {anchor_decay}")
+    if vram_budget_gb is not None and consumer_vram_gb is not None and float(vram_budget_gb) != float(consumer_vram_gb):
+        raise ValueError(f"Conflicting vram_budget_gb={vram_budget_gb} vs consumer_vram_gb={consumer_vram_gb}.")
+def _setup_fast_ft_impl(model: nn.Module, kw: dict[str, Any]) -> FastFullFTBundle:
+    from .memory_planner import _cap_budget_to_physical_vram
+    _validate_fast_ft_args(kw["lm_head_backend"], kw["nonfinite_guard"], kw["anchor_decay"], kw["vram_budget_gb"], kw["consumer_vram_gb"])
+    eff_budget = _cap_budget_to_physical_vram(model, float(kw["vram_budget_gb"]) if kw["vram_budget_gb"] is not None else (float(kw["consumer_vram_gb"]) if kw["consumer_vram_gb"] is not None else None))
+    eff_kw, pcfg = dict(kw["kwargs"]), PRESET_CONFIGS[resolve_domain_preset(kw["preset"])]
+    if eff_budget is not None and eff_budget <= 16.0:
+        eff_kw.setdefault("use_transient_fp32_grad", False)
+    if kw["auto_emb_rowv"] and _model_param_split_counts(model)[2] and "emb_state_mode" not in eff_kw and (eff_budget is not None or pcfg.get("emb_state_mode") == "row_v_int8_m"):
+        eff_kw["emb_state_mode"] = "row_v_int8_m"
+    plan = _consume_auto_plan(model, kw["preset"], eff_kw, eff_budget, bool(kw["gradient_checkpointing"]), bool(kw["activation_offload"]), bool(kw["step_in_backward"]))
+    if kw["vram_budget_gb"] is not None and plan[0] is None:
+        assert eff_budget is not None
+        anc_d, anc_kw, res_cnt, *flags = _apply_vram_budget_defaults(model, eff_budget, eff_kw, kw["anchor_decay"], kw["anchor_kwargs"], plan[2], plan[3], _model_param_split_counts(model)[0], _model_param_split_counts(model)[1])
+    else:
+        anc_d, anc_kw, res_cnt, flags = kw["anchor_decay"], kw["anchor_kwargs"], plan[1], list(plan[2:])
+        if eff_budget is not None and plan[0] is not None and anc_d is None and anc_kw is None:
+            anc_d, anc_kw = 0.01, {"anchor_decay": 0.01, "pull_every": 16, "storage_dtype": ("nf4_block128" if eff_budget <= 24.0 else "bf16")}
+    if flags[0]:
+        _enable_grad_checkpointing(model)
+    res: tuple[Any, ...] = (
+        _setup_paged_fast_ft(model, pcfg, eff_budget, kw["lr"], kw["pin_memory"], flags[0], _resolve_ft_anchor_ema(pcfg, anc_d, anc_kw, kw["use_ema"], kw["ema_kwargs"])[0], _resolve_ft_anchor_ema(pcfg, anc_d, anc_kw, kw["use_ema"], kw["ema_kwargs"])[2], _resolve_ft_anchor_ema(pcfg, anc_d, anc_kw, kw["use_ema"], kw["ema_kwargs"])[3], eff_kw, step_in_backward=flags[2], resident_layer_count=res_cnt, nonfinite_guard=kw["nonfinite_guard"])
+        if (eff_budget is not None and (kw["consumer_vram_gb"] is not None or (kw["vram_budget_gb"] is not None and res_cnt is not None)))
+        else _setup_resident_fast_ft(model, kw["preset"], kw["lr"], flags[2], *_resolve_ft_anchor_ema(pcfg, anc_d, anc_kw, kw["use_ema"], kw["ema_kwargs"]), eff_kw, nonfinite_guard=kw["nonfinite_guard"])
+    )
+    return FastFullFTBundle(model, res[0], res[1], res[2], res[3], functools.partial(activation_offload_context, enabled=flags[1], pin_memory=bool(kw["pin_memory"]), min_bytes=int(kw["activation_offload_min_bytes"]), model=model), _try_apply_liger_kernel(model, use_liger=kw["use_liger"], lm_head_backend=kw["lm_head_backend"]), _probe_packing_backend(kw["packing"]), res[4], chunked_ce_loss_fn=(importlib.import_module("..losses.chunked_ce", __package__).chunked_linear_cross_entropy if (kw["auto_chunked_ce"] and kw["lm_head_backend"] == "zipsr") else None), memory_plan=plan[0])
 def enable_fast_full_ft(
     model: nn.Module, *, lr: float = 1e-5, preset: str = "sft_low_forget", use_liger: bool | str = True,
     lm_head_backend: LMHeadBackend = "zipsr", packing: str = "auto", step_in_backward: bool = False,
@@ -572,45 +603,7 @@ def enable_fast_full_ft(
     When ``use_liger=False`` and VRAM is abundant, pass ``auto_chunked_ce=False`` to
     avoid pure-PyTorch ``chunked_ce`` step-time overhead (Colab A100 Job #3b finding).
     """
-    if lm_head_backend not in _VALID_LM_HEAD_BACKENDS or nonfinite_guard not in ("off", "per_tensor", "zdr2_rollback"):
-        raise ValueError(f"Invalid lm_head_backend={lm_head_backend!r} or nonfinite_guard={nonfinite_guard!r}.")
-    if anchor_decay is not None and float(anchor_decay) < 0.0:
-        raise ValueError(f"anchor_decay must be >= 0.0, got {anchor_decay}")
-    if vram_budget_gb is not None and consumer_vram_gb is not None and float(vram_budget_gb) != float(consumer_vram_gb):
-        raise ValueError(f"Conflicting vram_budget_gb={vram_budget_gb} vs consumer_vram_gb={consumer_vram_gb}.")
-    from .memory_planner import _cap_budget_to_physical_vram
-    eff_budget_gb = _cap_budget_to_physical_vram(model, float(vram_budget_gb) if vram_budget_gb is not None else (float(consumer_vram_gb) if consumer_vram_gb is not None else None))
-    eff_kw, res_cnt = dict(kwargs), None
-    if eff_budget_gb is not None and eff_budget_gb <= 16.0:
-        eff_kw.setdefault("use_transient_fp32_grad", False)
-    n_trunk, n_emb, has_large_v = _model_param_split_counts(model)
-    if (
-        auto_emb_rowv
-        and has_large_v
-        and "emb_state_mode" not in eff_kw
-        and (
-            eff_budget_gb is not None
-            or PRESET_CONFIGS[resolve_domain_preset(preset)].get("emb_state_mode") == "row_v_int8_m"
-        )
-    ):
-        eff_kw["emb_state_mode"] = "row_v_int8_m"
-    eff_gc, eff_offload, eff_sib = bool(gradient_checkpointing), bool(activation_offload), bool(step_in_backward)
-    mem_plan, res_cnt, eff_gc, eff_offload, eff_sib = _consume_auto_plan(model, preset, eff_kw, eff_budget_gb, eff_gc, eff_offload, eff_sib)
-    if vram_budget_gb is not None and mem_plan is None:
-        assert eff_budget_gb is not None
-        anchor_decay, anchor_kwargs, res_cnt, eff_gc, eff_offload, eff_sib = _apply_vram_budget_defaults(model, eff_budget_gb, eff_kw, anchor_decay, anchor_kwargs, eff_gc, eff_offload, n_trunk, n_emb)
-    elif eff_budget_gb is not None and mem_plan is not None and anchor_decay is None and anchor_kwargs is None:
-        anchor_decay, anchor_kwargs = 0.01, {"anchor_decay": 0.01, "pull_every": 16, "storage_dtype": ("nf4_block128" if eff_budget_gb <= 24.0 else "bf16")}
-    if eff_gc:
-        _enable_grad_checkpointing(model)
-    anc_cfg = _resolve_ft_anchor_ema(PRESET_CONFIGS[resolve_domain_preset(preset)], anchor_decay, anchor_kwargs, use_ema, ema_kwargs)
-    if (consumer_vram_gb is not None) or (vram_budget_gb is not None and res_cnt is not None):
-        assert eff_budget_gb is not None
-        res = _setup_paged_fast_ft(model, PRESET_CONFIGS[resolve_domain_preset(preset)], eff_budget_gb, lr, pin_memory, eff_gc, anc_cfg[0], anc_cfg[2], anc_cfg[3], eff_kw, step_in_backward=eff_sib, resident_layer_count=res_cnt, nonfinite_guard=nonfinite_guard)
-    else:
-        res = _setup_resident_fast_ft(model, preset, lr, eff_sib, anc_cfg[0], anc_cfg[1], anc_cfg[2], anc_cfg[3], eff_kw, nonfinite_guard=nonfinite_guard)
-    ce_fn = importlib.import_module("..losses.chunked_ce", __package__).chunked_linear_cross_entropy if (auto_chunked_ce and lm_head_backend == "zipsr") else None
-    return FastFullFTBundle(model, *res[:4], functools.partial(activation_offload_context, enabled=eff_offload, pin_memory=bool(pin_memory), min_bytes=int(activation_offload_min_bytes), model=model), _try_apply_liger_kernel(model, use_liger=use_liger, lm_head_backend=lm_head_backend), _probe_packing_backend(packing), res[4], chunked_ce_loss_fn=ce_fn, memory_plan=mem_plan)
+    return _setup_fast_ft_impl(model, locals())
 __all__ = [
     "FastFullFTBundle", "LMHeadBackend", "PRESET_ALIASES", "PRESET_CONFIGS",
     "PackingBackend", "VLA_CONTINUOUS_TOKENS", "activation_offload_context",

@@ -1,31 +1,14 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU bitwise parity gate (`torch.equal` on raw bits) against pre-refactor Wave 3 goldens."""
-
 from __future__ import annotations
-
 from tests.conftest import REPO_ROOT
-
 import math
 from pathlib import Path
 from typing import Any
-
 import pytest
 import torch
-
 from zipsr_adamw.kernels import (
-    TRITON_ZIPSR_AVAILABLE, WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050, WEIGHT_MODE_BF16_SR_NOECO,
+    WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050, WEIGHT_MODE_BF16_SR_NOECO,
     WEIGHT_MODE_FP32_MASTER, launch_zipsr_moe3d_step, launch_zipsr_multitensor_step, launch_zipsr_single_step,
 )
 from zipsr_adamw.kernels.epilogue_delta_ema import SUPPORTED_TARGET_EMA_MODES
@@ -33,11 +16,8 @@ from zipsr_adamw.kernels.epilogues.target_ema import launch_zipsr_target_ema_ste
 from zipsr_adamw.kernels.epilogue_fp8 import SUPPORTED_FP8_EPILOGUE_MODES, launch_zipsr_fp8_epilogue_step
 from zipsr_adamw.kernels.triton_moe3d import init_moe3d_expert_state
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, GUARDED_ABSMAX_EPS
-
 FIXTURE_DIR = (REPO_ROOT / "tests") / "fixtures" / "kernel_parity"
-
 pytestmark = [pytest.mark.gpu]
-
 def _to_bits(t: torch.Tensor) -> torch.Tensor:
     tc = t.detach().cpu().contiguous()
     if tc.dtype == torch.bfloat16:
@@ -47,7 +27,6 @@ def _to_bits(t: torch.Tensor) -> torch.Tensor:
     if tc.dtype == getattr(torch, "float8_e4m3fn", None):
         return tc.view(torch.uint8)
     return tc.clone()
-
 def _init_flat_state(n: int, device: torch.device, weight_mode: int, dtype: torch.dtype) -> dict[str, Any]:
     nb = n // ADAMW4BIT_BLOCK_SIZE
     st: dict[str, Any] = {
@@ -60,7 +39,6 @@ def _init_flat_state(n: int, device: torch.device, weight_mode: int, dtype: torc
     if weight_mode == WEIGHT_MODE_BF16_INT8_KAHAN and dtype == torch.bfloat16:
         st["kahan_i8"] = torch.zeros((n,), dtype=torch.int8, device=device)
     return st
-
 def _make_inputs(
     shape: tuple[int, ...], dtype: torch.dtype, seed: int, device: torch.device
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -70,7 +48,6 @@ def _make_inputs(
         (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.5).to(device=device, dtype=dtype) for _ in range(3)
     ]
     return p, grads
-
 def _snapshot_state(p: torch.Tensor, st: dict[str, Any]) -> dict[str, torch.Tensor]:
     out: dict[str, torch.Tensor] = {
         "p": _to_bits(p),
@@ -84,12 +61,10 @@ def _snapshot_state(p: torch.Tensor, st: dict[str, Any]) -> dict[str, torch.Tens
     if "expert_steps" in st:
         out["expert_steps"] = _to_bits(st["expert_steps"])
     return out
-
 def _bc(beta1: float, beta2: float, step: int) -> tuple[float, float, float]:
     bc1 = 1.0 - (beta1**step)
     bc2 = 1.0 - (beta2**step)
     return 1.0 / max(bc1, 1e-30), bc1, 1.0 / math.sqrt(max(bc2, 1e-30))
-
 def collect_triton_v3_single(device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
     out: dict[str, dict[str, torch.Tensor]] = {}
     b1, b2, eps = 0.9, 0.95, 1e-8
@@ -173,7 +148,6 @@ def collect_triton_v3_single(device: torch.device) -> dict[str, dict[str, torch.
             )
         torch.cuda.synchronize(device)
         out[tag] = _snapshot_state(p, st)
-
     # Capturable single path with 0-D device tensors (lr_t, step_t, lr_scale_t).
     for c_idx, (tag, wmode, dtype) in enumerate(
         (
@@ -219,7 +193,6 @@ def collect_triton_v3_single(device: torch.device) -> dict[str, dict[str, torch.
         torch.cuda.synchronize(device)
         out[tag] = _snapshot_state(p, st)
     return out
-
 def collect_triton_v3_multitensor(device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
     out: dict[str, dict[str, torch.Tensor]] = {}
     b1, b2, eps = 0.9, 0.95, 1e-8
@@ -250,7 +223,6 @@ def collect_triton_v3_multitensor(device: torch.device) -> dict[str, dict[str, t
             nb = sz // ADAMW4BIT_BLOCK_SIZE
             n_blks.append(nb)
             cur += (nb + bpp - 1) // bpp
-
         wds = [0.1, 0.0, 0.05] if tag != "mt_kahan_zero" else [0.0, 0.0, 0.0]
         seeds = [30000 + c_idx * 10 + t_i for t_i in range(len(sizes))]
         for s_idx in range(1, 4):
@@ -319,7 +291,6 @@ def collect_triton_v3_multitensor(device: torch.device) -> dict[str, dict[str, t
                 snap[f"t{t_i}_{k}"] = v
         out[tag] = snap
     return out
-
 def collect_triton_moe3d(device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
     out: dict[str, dict[str, torch.Tensor]] = {}
     b1, b2, eps = 0.9, 0.95, 1e-8
@@ -427,7 +398,6 @@ def collect_triton_moe3d(device: torch.device) -> dict[str, dict[str, torch.Tens
         p, grads = _make_inputs(shape, dtype, 3000 + idx, device)
         st = init_moe3d_expert_state(p, weight_mode=wmode, device=device)
         from zipsr_adamw.monitor import MONITOR_NUM_METRICS
-
         mon_row = torch.zeros(MONITOR_NUM_METRICS, dtype=torch.float32, device=device) if use_mon else None
         mon_cnt = torch.zeros(MONITOR_NUM_METRICS, dtype=torch.float32, device=device) if use_mon else None
         lr_arg: float | torch.Tensor = torch.tensor(1e-3, dtype=torch.float32, device=device) if cap else 1e-3
@@ -461,7 +431,6 @@ def collect_triton_moe3d(device: torch.device) -> dict[str, dict[str, torch.Tens
             snap["monitor_cnt"] = _to_bits(mon_cnt)
         out[tag] = snap
     return out
-
 def collect_triton_fp8_epilogue(device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
     out: dict[str, dict[str, torch.Tensor]] = {}
     fp8_dt = getattr(torch, "float8_e4m3fn", None)
@@ -522,7 +491,6 @@ def collect_triton_fp8_epilogue(device: torch.device) -> dict[str, dict[str, tor
             snap["amax_buf"] = _to_bits(amax_buf)
         out[mode] = snap
     return out
-
 def collect_triton_target_ema(device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
     out: dict[str, dict[str, torch.Tensor]] = {}
     n = 512
@@ -582,13 +550,11 @@ def collect_triton_target_ema(device: torch.device) -> dict[str, dict[str, torch
             snap["tgt_kahan"] = _to_bits(tgt_kahan)
         out[tag] = snap
     return out
-
 COLLECTORS = {
     "triton_v3_single": collect_triton_v3_single, "triton_v3_multitensor": collect_triton_v3_multitensor,
     "triton_moe3d": collect_triton_moe3d, "triton_fp8_epilogue": collect_triton_fp8_epilogue,
     "triton_target_ema": collect_triton_target_ema,
 }
-
 def _detect_fixture_vendor(
     hip_version: str | None = None,
     *,
@@ -605,8 +571,6 @@ def _detect_fixture_vendor(
     if xpu_available and not cuda_available:
         return "xpu"
     return "cuda"
-
-
 def _assert_nested_bitwise_equal(
     got: dict[str, dict[str, torch.Tensor]],
     ref: dict[str, dict[str, torch.Tensor]],
@@ -653,8 +617,6 @@ def _assert_nested_bitwise_equal(
                 failures.append(f"{label}: BITWISE MISMATCH ({n_diff}/{gt_head.numel()} elements differ)")
     if failures:
         raise AssertionError("\n".join(failures))
-
-
 def _resolve_fixture_path(
     suite_name: str,
     *,
@@ -669,8 +631,6 @@ def _resolve_fixture_path(
     fixture_path = vendor_dir / f"{suite_name}.pt"
     assert fixture_path.is_file(), f"Missing frozen golden fixture: {fixture_path}"
     return fixture_path
-
-
 @pytest.mark.parametrize("suite_name", tuple(COLLECTORS.keys()))
 def test_wave3_kernel_bitwise_parity_gpu(gpu_device: torch.device, suite_name: str) -> None:
     fixture_path = _resolve_fixture_path(suite_name)

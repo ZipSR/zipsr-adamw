@@ -2,6 +2,7 @@
 """Grouped-3D MoE state allocation, geometry, and per-expert writeback/quant helpers."""
 
 from __future__ import annotations
+import math
 from typing import Any
 import torch
 from ..quant import (
@@ -17,9 +18,11 @@ from ..quant import (
     fp32_to_bf16_sr_u16,
     pack_kahan_i8_rtn,
     pack_uint4,
+    philox4x32,
     quantize_m_rtn_codes,
     quantize_m_sr_codes,
 )
+from .primitives import to_signed_i64, unwrap_local
 
 _EXPERT_SEED_MIX_U64: int = 0x9E3779B97F4A7C15
 
@@ -239,3 +242,95 @@ def moe3d_quantize_mv(
         pack_uint4(torch.where(valid_1d > 0, q_v.reshape(-1), torch.zeros_like(valid_1d, dtype=torch.uint8))).view(blocks_per_expert, ADAMW4BIT_BLOCK_SIZE // 2),
         m_sc, v_sc,
     )
+
+
+def _build_bf16sr_rand(
+    items: list[dict[str, Any]],
+    sizes: list[int],
+    dev: torch.device,
+    step_next: int,
+    philox_rounds: int,
+) -> torch.Tensor:
+    pair_sizes = [(n + 1) // 2 for n in sizes]
+    seeds = torch.cat(
+        [
+            torch.full((pn,), int(to_signed_i64(it["base_seed"])), device=dev, dtype=torch.int64)
+            for it, pn in zip(items, pair_sizes, strict=True)
+        ],
+        dim=0,
+    )
+    offs = torch.cat([torch.arange(pn, device=dev, dtype=torch.int64) for pn in pair_sizes], dim=0)
+    r0 = philox4x32(seeds, offs, step_counter=step_next, n_rounds=philox_rounds)[0]
+    r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=1).reshape(-1)
+    if all((n % 2) == 0 for n in sizes):
+        return r16[: sum(sizes)]
+    parts: list[torch.Tensor] = []
+    rp = 0
+    for n, pn in zip(sizes, pair_sizes, strict=True):
+        parts.append(r16[rp : rp + n])
+        rp += pn * 2
+    return torch.cat(parts, dim=0)
+
+
+def _flush_fp32_bf16sr(
+    ps: list[torch.Tensor],
+    w_f32s: list[torch.Tensor],
+    items: list[dict[str, Any]],
+    step_next: int,
+    philox_rounds: int,
+) -> None:
+    sizes = [int(w.numel()) for w in w_f32s]
+    r_use = _build_bf16sr_rand(items, sizes, ps[0].device, step_next, philox_rounds)
+    w_out = fp32_to_bf16_sr_u16(torch.cat(w_f32s, dim=0), r_use).to(dtype=ps[0].dtype)
+    pos = 0
+    for p, n in zip(ps, sizes, strict=True):
+        p.copy_(w_out[pos : pos + n].view_as(p))
+        pos += n
+
+
+def _foreach_step_writeback(
+    f: dict[str, Any],
+    ps: list[torch.Tensor],
+    ms: list[torch.Tensor],
+    denoms: list[torch.Tensor],
+    items: list[dict[str, Any]],
+    philox_rounds: int,
+) -> None:
+    step_size = f["lr_f"] / max(1.0 - (f["b1"] ** f["step_next"]), 1e-30)
+    if int(f.get("eff_mode", WEIGHT_MODE_FP32_MASTER)) == WEIGHT_MODE_FP32_MASTER:
+        if f["wd"] != 0.0 and f["lr_f"] != 0.0:
+            torch._foreach_mul_(ps, 1.0 - f["lr_f"] * f["wd"])
+        if f["lr_f"] != 0.0:
+            torch._foreach_addcdiv_(ps, ms, denoms, value=-step_size)
+        return
+    w_f32s = [p.reshape(-1).to(dtype=torch.float32) for p in ps]
+    if f["wd"] != 0.0 and f["lr_f"] != 0.0:
+        torch._foreach_mul_(w_f32s, 1.0 - f["lr_f"] * f["wd"])
+    if f["lr_f"] != 0.0:
+        torch._foreach_addcdiv_(
+            w_f32s,
+            [m.reshape(-1) for m in ms],
+            [d.reshape(-1) for d in denoms],
+            value=-step_size,
+        )
+    _flush_fp32_bf16sr(ps, w_f32s, items, f["step_next"], philox_rounds)
+
+
+def flush_fp32_foreach_bucket(items: list[dict[str, Any]], *, philox_rounds: int) -> None:
+    """Vectorize FP32-state non-cautious updates (FP32 and batched BF16-SR) via `torch._foreach_*`."""
+    f = items[0]
+    ps = [it["p_local"] for it in items]
+    gs = [
+        it["g_local"] if it["g_local"].dtype is torch.float32 else it["g_local"].to(dtype=torch.float32)
+        for it in items
+    ]
+    ms = [unwrap_local(it["st"]["exp_avg"]) for it in items]
+    vs = [unwrap_local(it["st"]["exp_avg_sq"]) for it in items]
+    torch._foreach_mul_(ms, f["b1"])
+    torch._foreach_add_(ms, gs, alpha=1.0 - f["b1"])
+    torch._foreach_mul_(vs, f["b2"])
+    torch._foreach_addcmul_(vs, gs, gs, value=1.0 - f["b2"])
+    denoms = torch._foreach_sqrt(vs)
+    torch._foreach_mul_(denoms, 1.0 / math.sqrt(max(1.0 - (f["b2"] ** f["step_next"]), 1e-30)))
+    torch._foreach_add_(denoms, f["eps"])
+    _foreach_step_writeback(f, ps, ms, list(denoms), items, philox_rounds)

@@ -334,88 +334,55 @@ class _KwMultiTensorBridge:
             "param_ids": pids,
             "plans": {},
         }
+    def _get_or_prepare_mt_plan(
+        self, handle: Any, sub_p: list[torch.Tensor], sub_s: list[dict[str, torch.Tensor]],
+        sub_g: list[torch.Tensor], sub_pids: list[int], meta: tuple[Any, ...], base_kw: dict[str, Any],
+    ) -> Any:
+        g_ptrs = tuple(int(g.data_ptr()) for g in sub_g)
+        k_sig = tuple(int(s["kahan_i8"].data_ptr()) if s.get("kahan_i8") is not None else 0 for s in sub_s)
+        gkey = (meta[0], meta[1], tuple(sub_pids), int(base_kw["weight_mode"]), bool(base_kw["use_cautious"]), k_sig)
+        cached = handle["plans"].get(gkey)
+        if cached is not None and cached[0] == g_ptrs:
+            return cached[1]
+        self._check_not_capturing(sub_p[0].device, "Plugin MT plan cache miss (grad ptr or wd/seed changed) during CUDA Graph capture.")
+        plan = self._call_inner_prepare(sub_p, sub_s, sub_g, sub_pids, weight_mode=int(base_kw["weight_mode"]), use_cautious=bool(base_kw["use_cautious"]))
+        handle["plans"][gkey] = (g_ptrs, plan)
+        return plan
+    def _step_multi_bucket(
+        self, handle: Any, sub_g: list[torch.Tensor], idxs: list[int],
+        meta: tuple[float, int, Any, bool], base_kw: dict[str, Any],
+    ) -> None:
+        sub_p, sub_s = [handle["params"][i] for i in idxs], [handle["states"][i] for i in idxs]
+        sub_pids = [handle["param_ids"][i] for i in idxs]
+        plan = self._get_or_prepare_mt_plan(handle, sub_p, sub_s, sub_g, sub_pids, meta, base_kw)
+        call_kw: dict[str, Any] = {
+            "params": sub_p, "grads": sub_g,
+            "m_qs": [s["m_q"] for s in sub_s], "v_qs": [s["v_q"] for s in sub_s],
+            "m_scales": [s["m_scale"] for s in sub_s], "v_scales": [s["v_scale"] for s in sub_s],
+            "kahan_i8s": [s.get("kahan_i8") for s in sub_s],
+            "wd": meta[0], "seed_u64": meta[1], "param_ids": sub_pids, "plan": plan, **base_kw,
+        }
+        self._inner.step_multi(**(call_kw if meta[3] else {k: v for k, v in call_kw.items() if k in meta[2]}))
     def step_multi(
-        self,
-        handle: Any,
-        grads: list[torch.Tensor],
-        *,
-        lr_t: torch.Tensor,
-        inv_bc1_t: torch.Tensor,
-        inv_bc2_t: torch.Tensor,
-        step_t: torch.Tensor,
-        weight_mode: int,
-        beta1: float,
-        beta2: float,
-        eps: float,
-        wds: list[float],
-        seeds_u64: list[int],
-        use_cautious: bool = True,
-        m_nf4_sr: bool = False,
-        cautious_max_scale: float | None = None,
-        cautious_min_phi: float = 0.0,
-        stream: Any | None = None,
+        self, handle: Any, grads: list[torch.Tensor], *, lr_t: torch.Tensor,
+        inv_bc1_t: torch.Tensor, inv_bc2_t: torch.Tensor, step_t: torch.Tensor,
+        weight_mode: int, beta1: float, beta2: float, eps: float, wds: list[float],
+        seeds_u64: list[int], use_cautious: bool = True, m_nf4_sr: bool = False,
+        cautious_max_scale: float | None = None, cautious_min_phi: float = 0.0, stream: Any | None = None,
     ) -> None:
         buckets: dict[tuple[float, int], list[int]] = {}
-        for idx, (wd_val, sd_val) in enumerate(zip(wds, seeds_u64, strict=True)):
-            buckets.setdefault((float(wd_val), int(sd_val) & 0xFFFFFFFFFFFFFFFF), []).append(idx)
+        for idx, pair in enumerate(zip(wds, seeds_u64, strict=True)):
+            buckets.setdefault((float(pair[0]), int(pair[1]) & 0xFFFFFFFFFFFFFFFF), []).append(idx)
         ps = _safe_sig_params(self._inner.step_multi)
-        has_vk = ps is None or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
-        params_all, states_all, pids_all, plans = (
-            handle["params"],
-            handle["states"],
-            handle["param_ids"],
-            handle["plans"],
-        )
-        for (wd_val, seed_val), idxs in buckets.items():
-            sub_p = [params_all[i] for i in idxs]
-            sub_s = [states_all[i] for i in idxs]
-            sub_g = [grads[i] for i in idxs]
-            sub_pids = [pids_all[i] for i in idxs]
-            g_ptrs = tuple(int(g.data_ptr()) for g in sub_g)
-            k_sig = tuple(int(s["kahan_i8"].data_ptr()) if s.get("kahan_i8") is not None else 0 for s in sub_s)  # fmt: skip
-            group_key = (wd_val, seed_val, tuple(sub_pids), int(weight_mode), bool(use_cautious), k_sig)  # fmt: skip
-            cached_entry = plans.get(group_key)
-            if cached_entry is not None and cached_entry[0] == g_ptrs:
-                plan = cached_entry[1]
-            else:
-                self._check_not_capturing(
-                    sub_p[0].device,
-                    "Plugin MT plan cache miss (grad ptr or wd/seed changed) during CUDA Graph capture.",
-                )
-                plan = self._call_inner_prepare(
-                    sub_p, sub_s, sub_g, sub_pids,
-                    weight_mode=int(weight_mode), use_cautious=bool(use_cautious),
-                )  # fmt: skip
-                plans[group_key] = (g_ptrs, plan)
-            call_kw: dict[str, Any] = {
-                "params": sub_p,
-                "grads": sub_g,
-                "m_qs": [s["m_q"] for s in sub_s],
-                "v_qs": [s["v_q"] for s in sub_s],
-                "m_scales": [s["m_scale"] for s in sub_s],
-                "v_scales": [s["v_scale"] for s in sub_s],
-                "kahan_i8s": [s.get("kahan_i8") for s in sub_s],
-                "lr_t": lr_t,
-                "inv_bc1_t": inv_bc1_t,
-                "inv_bc2_t": inv_bc2_t,
-                "step_t": step_t,
-                "weight_mode": weight_mode,
-                "beta1": beta1,
-                "beta2": beta2,
-                "eps": eps,
-                "wd": wd_val,
-                "seed_u64": seed_val,
-                "param_ids": sub_pids,
-                "plan": plan,
-                "use_cautious": use_cautious,
-                "m_nf4_sr": m_nf4_sr,
-                "cautious_max_scale": cautious_max_scale,
-                "cautious_min_phi": cautious_min_phi,
-                "stream": stream,
-            }
-            if not has_vk:
-                call_kw = {k: v for k, v in call_kw.items() if k in ps}
-            self._inner.step_multi(**call_kw)
+        sig_meta = (ps, ps is None or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values()))
+        base_kw = {
+            "lr_t": lr_t, "inv_bc1_t": inv_bc1_t, "inv_bc2_t": inv_bc2_t, "step_t": step_t,
+            "weight_mode": weight_mode, "beta1": beta1, "beta2": beta2, "eps": eps,
+            "use_cautious": use_cautious, "m_nf4_sr": m_nf4_sr,
+            "cautious_max_scale": cautious_max_scale, "cautious_min_phi": cautious_min_phi, "stream": stream,
+        }
+        for key, idxs in buckets.items():
+            self._step_multi_bucket(handle, [grads[i] for i in idxs], idxs, (key[0], key[1], sig_meta[0], sig_meta[1]), base_kw)
 def adapt_kw_multitensor_backend(bk: Any) -> Any:
     """Wrap plugins whose `prepare_multi` takes kw-unpacked `m_qs=` (`ologan-sleek>=0.2.3`, `!=0.2.2`)."""
     if getattr(bk, "_is_kw_mt_bridge", False):

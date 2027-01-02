@@ -1,20 +1,6 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Frozen PUBLIC_ABI snapshot, lazy-import isolation, external PR lock, and serialization tests."""
-
 from __future__ import annotations
-
 import dataclasses
 import importlib
 import inspect
@@ -23,21 +9,16 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
-
 import torch
 from tests.conftest import REPO_ROOT, SRC_ROOT
-
 ABI_SNAPSHOT_PATH: Path = REPO_ROOT / "docs" / "PUBLIC_ABI.json"
-
 _BLOCKED_OPTIONAL_DEPS: tuple[str, ...] = (
     "axolotl", "vllm", "sglang", "safetensors", "bitsandbytes", "trl", "verl", "torchao", "infinity", "megatrain", "wandb",
     "opentelemetry", "prometheus_client", "transformer_engine", "torchtitan", "diffusers", "lerobot", "draccus", "swift",
     "llamafactory", "zstandard", "peft", "liger_kernel",
 )
-
 def _load_snapshot() -> dict[str, Any]:
     return json.loads(ABI_SNAPSHOT_PATH.read_text(encoding="utf-8"))
-
 def _canon_default(val: Any) -> tuple[bool, str | None]:
     if val is inspect.Parameter.empty:
         return False, None
@@ -56,7 +37,6 @@ def _canon_default(val: Any) -> tuple[bool, str | None]:
     if isinstance(val, tuple) and all(x is None or isinstance(x, (bool, int, float, str)) for x in val):
         return True, repr(val)
     raise AssertionError(f"Unsupported default value in PUBLIC_ABI signature: {val!r}")
-
 def _extract_params(obj: Any) -> list[dict[str, Any]]:
     sig = inspect.signature(obj)
     params: list[dict[str, Any]] = []
@@ -71,14 +51,11 @@ def _extract_params(obj: Any) -> list[dict[str, Any]]:
             }
         )
     return params
-
 def test_top_level_public_abi_matches_snapshot() -> None:
     snap = _load_snapshot()
     pkg = importlib.import_module("zipsr_adamw")
-
     assert sorted(pkg.__all__) == snap["top_level_all"]
     assert len(pkg.__all__) == 18
-
     for sym, spec in snap["top_level_exports"].items():
         obj = getattr(pkg, sym)
         kind = spec["kind"]
@@ -95,12 +72,10 @@ def test_top_level_public_abi_matches_snapshot() -> None:
             assert _extract_params(obj) == spec["params"], f"Signature drift on {sym}"
         else:
             raise AssertionError(f"Unknown export kind {kind!r} for {sym}")
-
 def test_plugin_api_and_core_schema_match_snapshot() -> None:
     snap = _load_snapshot()
     papi_spec = snap["plugin_api"]
     papi = importlib.import_module(papi_spec["module"])
-
     for sym in papi_spec["frozen_exports"]:
         assert hasattr(papi, sym), f"Missing plugin_api export: {sym}"
     assert len(papi_spec["frozen_exports"]) == 10
@@ -108,7 +83,6 @@ def test_plugin_api_and_core_schema_match_snapshot() -> None:
     assert papi.ENV_KERNEL_BACKEND == papi_spec["env_kernel_backend"]
     assert dict(papi.STATE_LAYOUT_CONTRACT) == papi_spec["state_layout_contract"]
     assert sorted(papi.SUPPORTED_SCALAR_ABIS) == papi_spec["supported_scalar_abis"]
-
     schema_spec = snap["core_schema"]
     schema = importlib.import_module(schema_spec["module"])
     assert int(schema.ZIPSR_STATE_SCHEMA_VERSION) == schema_spec["state_schema_version"]
@@ -135,7 +109,6 @@ def test_plugin_api_and_core_schema_match_snapshot() -> None:
     for key in schema_spec["conditional_meta_keys"]:
         if key != "param_shapes":
             assert key in meta_sample, f"Conditional schema key missing from build_state_meta: {key}"
-
 def test_import_zipsr_adamw_isolated_blocks_23_optional_deps() -> None:
     assert len(_BLOCKED_OPTIONAL_DEPS) == 23
     probe = r"""
@@ -179,21 +152,17 @@ print("LAZY_IMPORT_OK")
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "LAZY_IMPORT_OK" in proc.stdout
-
 def test_external_pr_locks_and_state_subclass_module() -> None:
     snap = _load_snapshot()
     pr_lock = snap["external_pr_locks"]["huggingface_lerobot_pr_5829"]
-
     grouping_mod = importlib.import_module(pr_lock["grouping_function"]["module"])
     split_fn = getattr(grouping_mod, pr_lock["grouping_function"]["name"])
     assert _extract_params(split_fn) == pr_lock["grouping_function"]["params"]
-
     lerobot_spec = pr_lock["lerobot_module"]
     lerobot_mod = importlib.import_module(lerobot_spec["module"])
     assert sorted(lerobot_mod.__all__) == lerobot_spec["all_exports"]
     for sym in lerobot_spec["required_exports"]:
         assert hasattr(lerobot_mod, sym), f"Missing lerobot export: {sym}"
-
     opt_params = _extract_params(lerobot_mod.ZipSRLeRobotOptimizer)
     assert opt_params == lerobot_spec["optimizer_init_params"]
     st_param = next(p for p in opt_params if p["name"] == "safetensors_compat")
@@ -203,6 +172,5 @@ def test_external_pr_locks_and_state_subclass_module() -> None:
         "has_default": True,
         "default_canonical": "True",
     }
-
     pkg = importlib.import_module("zipsr_adamw")
     assert pkg.ZipSRState4Bit.__module__ == snap["serialization_invariants"]["ZipSRState4Bit_module"]

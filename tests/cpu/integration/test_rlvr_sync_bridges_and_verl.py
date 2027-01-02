@@ -1,16 +1,4 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Integration tests for RLVR weight sync bridges, flattened buckets, and vLLM/SGLang compat."""
 from __future__ import annotations
 # antimock-boundary: vllm
@@ -865,8 +853,6 @@ def test_stateless_pg_no_broadcast_and_flattened_bucket_flag() -> None:
     assert sg.use_flattened_bucket is True
     with pytest.raises(RuntimeError, match="StatelessProcessGroup"):
         sg.push_weights()
-
-
 def test_vllm_finish_weight_update_skipped_on_exception_and_called_on_success() -> None:
     m = nn.ModuleDict(
         {
@@ -874,32 +860,26 @@ def test_vllm_finish_weight_update_skipped_on_exception_and_called_on_success() 
             "b": nn.Linear(8, 8, bias=False).to(torch.bfloat16),
         }
     )
-
     class _VllmLifecycleEngine:
         def __init__(self, fail_on_call: int | None = None) -> None:
             self.fail_on_call = fail_on_call
             self.begin_calls = 0
             self.end_calls = 0
             self.bucket_calls = 0
-
         def start_weight_update(self) -> None:
             self.begin_calls += 1
-
         def finish_weight_update(self) -> None:
             self.end_calls += 1
-
         def update_weights(self, meta: list[dict[str, Any]], payload: torch.Tensor) -> None:
             _ = (meta, payload)
             self.bucket_calls += 1
             if self.fail_on_call is not None and self.bucket_calls == self.fail_on_call:
                 raise RuntimeError("injected bucket push error")
-
     ok_eng = _VllmLifecycleEngine()
     ok_sync = ZipSRWeightSync(m, ok_eng, backend="vllm_v1", transport="nccl_bucketed")
     ok_sync.bucket_bytes = 128
     ok_sync.push_weights()
     assert ok_eng.begin_calls == 1 and ok_eng.bucket_calls == 2 and ok_eng.end_calls == 1
-
     fail_eng = _VllmLifecycleEngine(fail_on_call=2)
     fail_sync = ZipSRWeightSync(m, fail_eng, backend="vllm_v1", transport="nccl_bucketed")
     fail_sync.bucket_bytes = 128

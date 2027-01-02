@@ -261,7 +261,6 @@ def _iter_triton_source_targets() -> list[Path]:
         SRC_ROOT / "integrations" / "muon_syrk_triton.py",
         SRC_ROOT / "sync" / "bridges_buckets.py",
         SRC_ROOT / "sync" / "dirty_requant_triton.py",
-        SRC_ROOT / "sync" / "signed_delta_coalesce.py",
     ]
     return kernel_py + [p for p in extras if p.is_file()]
 

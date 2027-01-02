@@ -289,14 +289,12 @@ class WeightedSWAAggregator(_BaseShadowAggregator):
         for _end_idx, cw_v in spans:
             if not math.isfinite(cw_v + eff_w):
                 raise OverflowError(f"WeightedSWAAggregator SWA weight sum overflowed for {name!r}: prev={cw_v!r} + weight={eff_w!r}")
-        shadow_flat, total_n = self.shadows[name].view(-1), int(sample_1d.numel())
-        for start in range(0, total_n, _MAX_SCRATCH_F32_ELEMS):
-            end = min(start + _MAX_SCRATCH_F32_ELEMS, total_n)
-            x_sl = self.to_f32_chunk(sample_1d[start:end])
+        for start in range(0, int(sample_1d.numel()), _MAX_SCRATCH_F32_ELEMS):
+            x_sl = self.to_f32_chunk(sample_1d[start : min(start + _MAX_SCRATCH_F32_ELEMS, int(sample_1d.numel()))])
             if not bool(torch.isfinite(x_sl).all().item()):
                 warnings.warn(f"WeightedSWAAggregator skipped non-finite chunk for {name!r} at update={update_idx}.", RuntimeWarning, stacklevel=2)
                 continue
-            spans = self._merge_span_slice(spans, elem_offset + start, elem_offset + end, x_sl, shadow_flat, eff_w)
+            spans = self._merge_span_slice(spans, elem_offset + start, elem_offset + min(start + _MAX_SCRATCH_F32_ELEMS, int(sample_1d.numel())), x_sl, self.shadows[name].view(-1), eff_w)
             self.swa_weight_spans[name] = spans
         if is_final_chunk:
             self.swa_weight_sums[name] = max((w for _, w in spans), default=0.0)

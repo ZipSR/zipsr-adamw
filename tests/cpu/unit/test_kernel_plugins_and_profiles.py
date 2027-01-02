@@ -1,24 +1,9 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unit tests for ZipSRKernelBackend ABI, conformance mutants, PDL gate, HIP/Blackwell profiles."""
-
 from __future__ import annotations
-
 # antimock-boundary: entry_points
 from tests.conftest import REPO_ROOT
 from tests._helpers.sync_guard import forbid_tensor_item
-
 import os
 import subprocess
 import sys
@@ -44,15 +29,12 @@ from zipsr_adamw.kernels.backend import is_triton_pdl_safe
 from zipsr_adamw.kernels.plugin_api import (
     SUPPORTED_SCALAR_ABIS, TritonZipSRKernelBackend, ZipSRFlatArenaKernelBackend, get_backend_v2_capabilities,
 )
-
 class _RefBackendImpl:
     """Valid CPU plugin using independent PRNG salt (tests statistical, not bitwise, parity)."""
-
     def __init__(self, name: str = "mock_good", priority: int = 50, bias: float = 0.0) -> None:
         self.name = name
         self.priority = priority
         self.bias = bias
-
     def supports(
         self,
         *,
@@ -72,7 +54,6 @@ class _RefBackendImpl:
             and param_dtype == torch.bfloat16
             and grad_dtype == torch.bfloat16
         )
-
     def step_single(
         self,
         *,
@@ -128,7 +109,6 @@ class _RefBackendImpl:
         )
         if self.bias != 0.0:
             param.add_(self.bias)
-
 def test_bare_import_triggers_zero_entry_points_calls() -> None:
     code = (
         "import importlib.metadata\n"
@@ -148,7 +128,6 @@ def test_bare_import_triggers_zero_entry_points_calls() -> None:
     sub_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else src_dir
     res = subprocess.run([sys.executable, "-c", code], env=sub_env, capture_output=True, text=True, check=True)
     assert "ZERO_EP_ON_IMPORT=OK" in res.stdout
-
 def test_priority_env_gating_fault_isolation_and_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_kernel_backend_discovery()
     low = _RefBackendImpl(name="mock_low", priority=10)
@@ -160,7 +139,6 @@ def test_priority_env_gating_fault_isolation_and_discovery(monkeypatch: pytest.M
         monkeypatch.delenv(ENV_KERNEL_BACKEND, raising=False)
         picked = resolve_kernel_backend(device="cpu")
         assert picked is high
-
         # Env var gating: "none" disables; explicit name picks exact backend.
         monkeypatch.setenv(ENV_KERNEL_BACKEND, "none")
         assert resolve_kernel_backend(device="cpu") is None
@@ -170,7 +148,6 @@ def test_priority_env_gating_fault_isolation_and_discovery(monkeypatch: pytest.M
         assert resolve_kernel_backend(device="cpu") is None
         with pytest.raises(LookupError):
             resolve_kernel_backend(device="cpu", strict=True)
-
         # Broken entry point is isolated via warning without crashing discovery.
         probe = (
             "import importlib.metadata, sys, warnings\n"
@@ -205,7 +182,6 @@ def test_priority_env_gating_fault_isolation_and_discovery(monkeypatch: pytest.M
         unregister_kernel_backend("mock_low")
         unregister_kernel_backend("mock_high")
         reset_kernel_backend_discovery()
-
 def test_conformance_accepts_valid_statistical_plugin_and_rejects_biased_plugin() -> None:
     good = _RefBackendImpl(name="stat_good", priority=20, bias=0.0)
     rep_ok = verify_backend_conformance(good, device="cpu", n_elements=2048, n_steps=3, n_trials=20)
@@ -213,17 +189,13 @@ def test_conformance_accepts_valid_statistical_plugin_and_rejects_biased_plugin(
     assert rep_ok.checks["zero_host_sync"] is True
     assert rep_ok.checks["ieee754_edges"] is True
     assert rep_ok.checks["non128_tail"] is True
-
     bad = _RefBackendImpl(name="stat_biased", priority=20, bias=0.05)
     rep_bad = verify_backend_conformance(bad, device="cpu", n_elements=2048, n_steps=3, n_trials=12)
     assert not rep_bad.passed
     assert not rep_bad.checks["statistical_unbiasedness"]
-
 class _RefPlugin:
     """CPU reference plugin conforming to `ZipSRKernelBackend` + optional mutant knobs."""
-
     priority: int = 50
-
     def __init__(
         self,
         name: str = "ref_plugin",
@@ -236,7 +208,6 @@ class _RefPlugin:
         self._force_no_cautious = force_no_cautious
         self._swap_nibbles = swap_nibbles
         self._sqrt_v_scale = sqrt_v_scale
-
     def supports(
         self,
         *,
@@ -259,7 +230,6 @@ class _RefPlugin:
             and grad_dtype == torch.bfloat16
             and m_codebook == "nf4"
         )
-
     def step_single(
         self,
         *,
@@ -321,10 +291,8 @@ class _RefPlugin:
             m_q.copy_((lo << 4) | hi)
         if self._sqrt_v_scale:
             v_scale.copy_(v_scale.clamp(min=0.0).sqrt())
-
 class _MultiTensorRefPlugin(_RefPlugin):
     min_mt: int = 1
-
     def prepare_multi(
         self,
         params: list[torch.Tensor],
@@ -334,7 +302,6 @@ class _MultiTensorRefPlugin(_RefPlugin):
     ) -> Any:
         del device
         return list(zip(params, states, strict=True))
-
     def step_multi(
         self,
         handle: Any,
@@ -380,12 +347,10 @@ class _MultiTensorRefPlugin(_RefPlugin):
                 use_cautious=use_cautious,
                 m_nf4_sr=m_nf4_sr,
             )
-
 def test_state_layout_contract_and_cautious_conformance_mutants() -> None:
     assert STATE_LAYOUT_CONTRACT == {
         "block_size": 128, "nibble_order": "lo_even_hi_odd", "v_scale_domain": "v",
     }
-
     # 1. Valid plugin passes both use_cautious=True and False.
     good = _RefPlugin("good")
     assert isinstance(good, ZipSRKernelBackend)
@@ -393,17 +358,14 @@ def test_state_layout_contract_and_cautious_conformance_mutants() -> None:
     assert rep_t.passed, rep_t.failures
     assert rep_t.checks["cautious_semantics"] is True
     assert rep_t.checks["state_layout_contract"] is True
-
     # 2. Plugin ignoring use_cautious MUST fail True and PASS False.
     no_caut = _RefPlugin("no_caut", force_no_cautious=True)
     rep_bad_c = verify_backend_conformance(no_caut, device="cpu", check_zero_sync=False, use_cautious=True)
     assert not rep_bad_c.passed
     assert rep_bad_c.checks["cautious_semantics"] is False
-
     rep_ok_nc = verify_backend_conformance(no_caut, device="cpu", check_zero_sync=False, use_cautious=False)
     assert rep_ok_nc.passed, rep_ok_nc.failures
     assert rep_ok_nc.checks["cautious_semantics"] is True
-
     # 3. Nibble-swap mutant MUST fail state_layout_contract.
     rep_nib = verify_backend_conformance(
         _RefPlugin("nib_swap", swap_nibbles=True),
@@ -412,7 +374,6 @@ def test_state_layout_contract_and_cautious_conformance_mutants() -> None:
     )
     assert not rep_nib.passed
     assert rep_nib.checks["state_layout_contract"] is False
-
     # 4. sqrt(v) scale mutant MUST fail state_layout_contract.
     rep_sv = verify_backend_conformance(
         _RefPlugin("sqrt_v", sqrt_v_scale=True),
@@ -421,7 +382,6 @@ def test_state_layout_contract_and_cautious_conformance_mutants() -> None:
     )
     assert not rep_sv.passed
     assert rep_sv.checks["state_layout_contract"] is False
-
 def test_multitensor_protocol_n1_n4_conformance() -> None:
     mt = _MultiTensorRefPlugin("mt_ref")
     assert isinstance(mt, ZipSRMultiTensorKernelBackend)
@@ -431,23 +391,19 @@ def test_multitensor_protocol_n1_n4_conformance() -> None:
     # Confirm 0-based 0-D int64 step_t helper contract (BUG-T1-01).
     _, _, _, st0 = make_step_scalars_0d("cpu", lr=1e-3, step=1, beta1=0.9, beta2=0.999)
     assert st0.dtype == torch.int64 and st0.ndim == 0 and int(st0.item()) == 0
-
 def test_delta_sync_vectorized_coalesce_zero_item_and_zstd_timeout() -> None:
     base_w = torch.arange(0, 64, dtype=torch.float32).to(torch.bfloat16)
     base_i16 = base_w.view(torch.int16).clone()
-
     idx1 = torch.tensor([1, 5, 10, 5], dtype=torch.int32)
     val1_ov = torch.tensor([0x3F80, 0x4000, 0x4040, 0x4080], dtype=torch.int16).view(torch.uint16)
     idx2 = torch.tensor([5, 10, 20], dtype=torch.int32)
     xor2 = torch.tensor([0x0003, 0x000F, 0x0011], dtype=torch.int16).view(torch.uint16)
-
     # Compute exact reference before patching .item().
     expected = base_i16.clone()
     for ii, vv in zip(idx1.tolist(), val1_ov.view(torch.int16).tolist(), strict=True):
         expected[ii] = vv
     for ii, vv in zip(idx2.tolist(), xor2.view(torch.int16).tolist(), strict=True):
         expected[ii] = expected[ii] ^ vv
-
     p1 = SparseTensorDelta("w", idx1, val1_ov, DELTA_MODE_OVERWRITE_U16)
     p2 = SparseTensorDelta("w", idx2, xor2, DELTA_MODE_XOR_U16)
     with forbid_tensor_item(".item() must not be called in _coalesce_name_patches"):
@@ -458,7 +414,6 @@ def test_delta_sync_vectorized_coalesce_zero_item_and_zstd_timeout() -> None:
         out_val.view(torch.int16),
         expected.index_select(0, out_idx.to(torch.int64)),
     )
-
     # Also confirm pure-OVERWRITE multi-patch coalesce avoids .item().
     p3 = SparseTensorDelta("w", idx2, xor2, DELTA_MODE_OVERWRITE_U16)
     with forbid_tensor_item(".item() must not be called in OVERWRITE coalesce"):
@@ -474,26 +429,19 @@ def test_delta_sync_vectorized_coalesce_zero_item_and_zstd_timeout() -> None:
         ov_val.view(torch.int16),
         ref_ov.index_select(0, ov_idx.to(torch.int64)),
     )
-
     # Verify CLI subprocess fallback passes explicit timeout=30.0.
     captured: dict[str, Any] = {}
-
     class _FakeRes:
         stdout = b"compressed"
-
     def _fake_run(*args: Any, **kwargs: Any) -> _FakeRes:
         captured["kwargs"] = kwargs
         return _FakeRes()
-
     import builtins
-
     real_import = builtins.__import__
-
     def _no_zstd(name: str, *a: Any, **kw: Any) -> Any:
         if name == "zstandard":
             raise ImportError("mock no zstandard")
         return real_import(name, *a, **kw)
-
     with (
         patch("builtins.__import__", side_effect=_no_zstd),
         patch("zipsr_adamw.sync.delta_math.shutil.which", return_value="/usr/bin/zstd"),
@@ -502,7 +450,6 @@ def test_delta_sync_vectorized_coalesce_zero_item_and_zstd_timeout() -> None:
         assert compress_delta_zstd1(b"abc") == b"compressed"
     assert captured["kwargs"].get("timeout") == 30.0
     _ = subprocess
-
 def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
     assert is_triton_pdl_safe("cpu", capability=(9, 0), triton_version="3.8.0") is False
     assert is_triton_pdl_safe("cuda", capability=(8, 9), triton_version="3.8.0") is False
@@ -520,24 +467,19 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         assert is_triton_pdl_safe("cuda", capability=(9, 0), triton_version="3.8.0", has_gdc_pair=False) is False
     finally:
         torch.version.hip = _saved_hip
-
     assert "plugin_0d" in SUPPORTED_SCALAR_ABIS and "sleek" in SUPPORTED_SCALAR_ABIS
     builtin = TritonZipSRKernelBackend()
     assert builtin.supports_pdl is False
     assert builtin.scalar_abi == "plugin_0d"
     assert isinstance(builtin, ZipSRKernelBackend)
     assert not isinstance(builtin, ZipSRFlatArenaKernelBackend)
-
     class _V1Plugin:
         name = "mock_v1"
         priority = 1
-
         def supports(self, **kw: Any) -> bool:
             return True
-
         def step_single(self, **kw: Any) -> None:
             pass
-
     v1 = _V1Plugin()
     assert isinstance(v1, ZipSRKernelBackend)
     assert not isinstance(v1, ZipSRFlatArenaKernelBackend)
@@ -545,14 +487,11 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
         "supports_pdl": False, "scalar_abi": "plugin_0d", "scalar_abi_known": True, "supports_flat_arena": False,
         "supports_prepare_flat_arena": False, "supports_cautious_max_scale": False,
     }
-
     calls: list[dict[str, Any]] = []
-
     class _V2ArenaPlugin(_V1Plugin):
         name = "mock_v2"
         supports_pdl = False
         scalar_abi = "sleek"
-
         def prepare_flat_arena(
             self,
             m_items: list[dict[str, Any]],
@@ -568,7 +507,6 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
                 None,
                 None,
             )
-
         def step_flat_arena(
             self,
             descriptor_buf: torch.Tensor,
@@ -586,7 +524,6 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
                     "has_mask": active_mask_buf is not None, "launch_pdl": launch_pdl, "spec": fused_epilogue_spec,
                 }
             )
-
     v2 = _V2ArenaPlugin()
     assert isinstance(v2, ZipSRKernelBackend)
     assert isinstance(v2, ZipSRFlatArenaKernelBackend)
@@ -612,10 +549,8 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
             "spec": {"kind": "none"},
         }
     ]
-
     # Ensure zero unauthorized inline PTX / gdc_wait / getattr reflection across kernels/, integrations/, sync/.
     import ast
-
     pkg_root = REPO_ROOT / "src" / "zipsr_adamw"
     zero_tol_dirs = (pkg_root / "kernels", pkg_root / "integrations", pkg_root / "sync")
     for zdir in zero_tol_dirs:
@@ -636,8 +571,6 @@ def test_f4_pdl_safety_gate_and_v2_flat_arena_protocol() -> None:
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
                 if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
                     assert node.args[1].value not in ("inline_asm_elementwise", "gdc_wait"), pyf.name
-
-
 _ALLOWED_NV_NOFTZ_PTX: dict[str, str] = {
     "div.rn.f32 $0, $1, $2;": "=f,f,f",
     "sqrt.rn.f32 $0, $1;": "=f,f",
@@ -647,12 +580,9 @@ _ALLOWED_NV_NOFTZ_PTX: dict[str, str] = {
     "add.rn.f32 $0, $1, $2;": "=f,f,f",
     "sub.rn.f32 $0, $1, $2;": "=f,f,f",
 }
-
-
 def _audit_nv_noftz_math_ast(source: str) -> None:
     import ast
     import re
-
     assert len(source.splitlines()) <= 60, f"nv_noftz_math.py exceeded 60 LOC: {len(source.splitlines())}"
     tree = ast.parse(source, filename="nv_noftz_math.py")
     bad_approx_ftz = re.compile(r"\.(approx|ftz)\b")
@@ -663,7 +593,6 @@ def _audit_nv_noftz_math_ast(source: str) -> None:
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[child] = parent
-
     asm_calls: list[ast.Call] = []
     seen_templates: set[str] = set()
     for node in ast.walk(tree):
@@ -718,8 +647,6 @@ def _audit_nv_noftz_math_ast(source: str) -> None:
         assert in_gate, f"inline_asm_elementwise({tmpl!r}) missing `if NV_NOFTZ_PTX:` gate"
         assert in_default_false_fn, f"inline_asm_elementwise({tmpl!r}) missing NV_NOFTZ_PTX default False param"
     assert seen_templates == set(_ALLOWED_NV_NOFTZ_PTX), f"Template coverage mismatch: {seen_templates}"
-
-
 def test_nv_noftz_math_ast_guard_rejects_violations() -> None:
     base = (REPO_ROOT / "src" / "zipsr_adamw" / "kernels" / "nv_noftz_math.py").read_text(encoding="utf-8")
     _audit_nv_noftz_math_ast(base)
@@ -738,19 +665,14 @@ def test_nv_noftz_math_ast_guard_rejects_violations() -> None:
         rejected += 1
         assert label != ""
     assert rejected == 6
-
-
 def test_nv_noftz_dual_tier_routing_and_hip_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     import types
     from zipsr_adamw.kernels import backend
-
     class _NoReflectOpts:
         pass
-
     class _WithReflectOpts:
         enable_reflect_ftz: bool = True
-
     fake_mod = types.ModuleType("triton.backends.nvidia.compiler")
     saved_hip = getattr(torch.version, "hip", None)
     saved_mod = sys.modules.get("triton.backends.nvidia.compiler")
@@ -770,7 +692,6 @@ def test_nv_noftz_dual_tier_routing_and_hip_isolation(monkeypatch: pytest.Monkey
         assert backend.needs_nv_noftz_ptx("cuda", available=True) is True
         monkeypatch.setenv("ZIPSR_NV_NOFTZ_PTX", "0")
         assert backend.needs_nv_noftz_ptx("cuda", available=True) is False
-
         # Tier 2: non-HIP CUDA with Triton < 3.8 lacking enable_reflect_ftz
         monkeypatch.delenv("ZIPSR_NV_NOFTZ_PTX", raising=False)
         fake_mod.CUDAOptions = _NoReflectOpts  # type: ignore[attr-defined]
@@ -781,7 +702,6 @@ def test_nv_noftz_dual_tier_routing_and_hip_isolation(monkeypatch: pytest.Monkey
         assert "enable_reflect_ftz" not in backend.triton_launch_kwargs("cuda", available=True)
         monkeypatch.setenv("ZIPSR_NV_NOFTZ_PTX", "0")
         assert backend.needs_nv_noftz_ptx("cuda", available=True) is False
-
         # ROCm/HIP hard isolation: ALWAYS False even when ZIPSR_NV_NOFTZ_PTX=1
         torch.version.hip = "6.4.43484"
         fake_mod.CUDAOptions = _WithReflectOpts  # type: ignore[attr-defined]
@@ -791,7 +711,6 @@ def test_nv_noftz_dual_tier_routing_and_hip_isolation(monkeypatch: pytest.Monkey
         assert backend.needs_nv_noftz_ptx("cuda", available=True) is False
         assert backend.cuda_noftz_launch_kw("cuda", available=True) == {}
         assert "enable_reflect_ftz" not in backend.triton_launch_kwargs("cuda", available=True)
-
         # CPU backend hard isolation
         torch.version.hip = None
         assert backend.should_disable_reflect_ftz("cpu", available=True) is False
@@ -806,7 +725,6 @@ def test_nv_noftz_dual_tier_routing_and_hip_isolation(monkeypatch: pytest.Monkey
             sys.modules["triton.backends.nvidia.compiler"] = saved_mod
         backend._BACKEND_PROFILE_CACHE.clear()
         backend._BACKEND_PROFILE_CACHE.update(saved_cache)
-
 @pytest.mark.parametrize(
     ("arch", "family", "num_warps", "bpp", "bpp_mt"),
     [
@@ -819,11 +737,9 @@ def test_nv_noftz_dual_tier_routing_and_hip_isolation(monkeypatch: pytest.Monkey
 def test_hip_family_profiles_wave32_vs_wave64(arch: str, family: str, num_warps: int, bpp: int, bpp_mt: int) -> None:
     from dataclasses import dataclass
     from zipsr_adamw.kernels import backend
-
     @dataclass(frozen=True)
     class _ArchProps:
         gcnArchName: str
-
     saved_cache = dict(backend._BACKEND_PROFILE_CACHE)
     saved_hip = getattr(torch.version, "hip", None)
     saved_props = torch.cuda.get_device_properties
@@ -843,7 +759,6 @@ def test_hip_family_profiles_wave32_vs_wave64(arch: str, family: str, num_warps:
         torch.cuda.get_device_properties = saved_props  # type: ignore[method-assign]
         backend._BACKEND_PROFILE_CACHE.clear()
         backend._BACKEND_PROFILE_CACHE.update(saved_cache)
-
 @pytest.mark.parametrize(
     ("cap", "expected_nw", "expected_tr", "expected_stages", "expected_bpp"),
     [((8, 0), 1, 1, 2, 8), ((8, 9), 1, 1, 2, 8), ((9, 0), 4, 4, 2, 16), ((10, 0), 4, 4, 2, 16), ((12, 0), 4, 4, 2, 16)],
@@ -852,7 +767,6 @@ def test_resolve_backend_profile_blackwell_num_stages(
     cap: tuple[int, int], expected_nw: int, expected_tr: int, expected_stages: int, expected_bpp: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from zipsr_adamw.kernels import backend
-
     saved_cache = dict(backend._BACKEND_PROFILE_CACHE)
     saved_hip = getattr(torch.version, "hip", None)
     saved_cap = torch.cuda.get_device_capability
@@ -879,8 +793,6 @@ def test_resolve_backend_profile_blackwell_num_stages(
         torch.cuda.get_device_capability = saved_cap  # type: ignore[method-assign]
         backend._BACKEND_PROFILE_CACHE.clear()
         backend._BACKEND_PROFILE_CACHE.update(saved_cache)
-
-
 def test_rocm_cta_launch_chunk_planner_and_int64_cta_starts() -> None:
     from collections import OrderedDict
     from zipsr_adamw.kernels.rocm_launch import (
@@ -890,12 +802,10 @@ def test_rocm_cta_launch_chunk_planner_and_int64_cta_starts() -> None:
         plan_cta_launch_chunks,
     )
     from zipsr_adamw.kernels.dispatch_mt import build_or_get_mt_bucket
-
     for nw in (1, 2, 4, 8):
         cap = max_ctas_per_rocm_launch(nw, warp_size=64)
         assert 1 <= cap <= ROCM_MAX_CTAS_PER_LAUNCH
         assert cap * nw * 64 <= ROCM_MAX_GRID_THREADS
-
     # Exact 32B scale CTA count that overflowed HSA uint32 grid_size_x (63,432,970 * 128 = 8.12B).
     total_32b = 63_432_970
     assert plan_cta_launch_chunks(total_32b, is_hip=False, num_warps=2) == [(0, total_32b)]
@@ -908,7 +818,6 @@ def test_rocm_cta_launch_chunk_planner_and_int64_cta_starts() -> None:
         assert cnt * 2 * 64 <= ROCM_MAX_GRID_THREADS
         cur += cnt
     assert cur == total_32b
-
     # Verify build_or_get_mt_bucket emits int64 cta_starts (matching int64 n_blks).
     p = torch.zeros(128, dtype=torch.bfloat16)
     g = torch.zeros(128, dtype=torch.bfloat16)
@@ -923,11 +832,8 @@ def test_rocm_cta_launch_chunk_planner_and_int64_cta_starts() -> None:
     assert created is True
     assert bucket["cta_starts"].dtype == torch.int64
     assert bucket["n_blks"].dtype == torch.int64
-
-
 def test_pack_delta_descriptor_layout_and_cache() -> None:
     from zipsr_adamw.kernels.epilogue_delta_ema import allocate_delta_buffers, pack_delta_descriptor
-
     db = allocate_delta_buffers(64, device="cpu")
     d0 = pack_delta_descriptor(db, dirty_bitmap=None)
     assert d0.dtype == torch.int64 and tuple(d0.shape) == (6,)
@@ -940,7 +846,6 @@ def test_pack_delta_descriptor_layout_and_cache() -> None:
         0,
     ]
     assert pack_delta_descriptor(db, dirty_bitmap=None) is d0
-
     bm = torch.zeros(4, dtype=torch.uint32)
     d1 = pack_delta_descriptor(db, dirty_bitmap=bm)
     assert d1 is not d0

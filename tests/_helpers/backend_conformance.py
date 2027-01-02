@@ -1,33 +1,17 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Statistical conformance suite for `ZipSRKernelBackend` plugins (`v0.2.8 Task B3`).
 
 Checks statistical unbiasedness and variance parity (NOT bit-identical PRNG) so alternative
 PTX/CUBIN SR implementations (e.g., `cvt.rs.bf16x2.f32` + `lowbias32`) pass alongside Philox-4x32.
 """
-
 from __future__ import annotations
-
 import contextlib
 import inspect
 import math
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import patch
-
 import torch
-
 from zipsr_adamw.core.step_cpu import step_quant_cpu_or_eager
 from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_SR_NOECO
 from zipsr_adamw.kernels.epilogue_delta_ema import allocate_delta_buffers
@@ -37,23 +21,19 @@ from zipsr_adamw.kernels.plugin_api import (
 from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, DEFAULT_PHILOX_ROUNDS
 from zipsr_adamw.sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
-
 @dataclass
 class ConformanceReport:
     """Result summary emitted by `verify_backend_conformance`."""
-
     backend_name: str
     passed: bool
     checks: dict[str, bool] = field(default_factory=dict)
     metrics: dict[str, float] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
-
 def _filter_opt_kwargs(fn: Any, kw: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     ps = inspect.signature(fn).parameters
     has_vk = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
     dropped = {k for k in ("use_cautious", "m_nf4_sr") if not has_vk and k not in ps}
     return {k: v for k, v in kw.items() if k not in dropped}, dropped
-
 def _alloc_state(n_el: int, device: torch.device) -> dict[str, Any]:
     return {
         "step": 0,
@@ -62,7 +42,6 @@ def _alloc_state(n_el: int, device: torch.device) -> dict[str, Any]:
         "m_scale": torch.full((n_el // 128,), 1e-12, dtype=torch.float32, device=device),
         "v_scale": torch.full((n_el // 128,), 1e-12, dtype=torch.float32, device=device),
     }
-
 def _run_ref_trials(
     w0: torch.Tensor,
     g_seq: list[torch.Tensor],
@@ -105,7 +84,6 @@ def _run_ref_trials(
         deltas.append(p.float() - w0.detach().cpu().float())
     stk = torch.stack(deltas, dim=0)
     return stk.mean(dim=0), stk.var(dim=0, unbiased=False)
-
 def verify_backend_conformance(
     backend: ZipSRKernelBackend,
     *,
@@ -130,7 +108,6 @@ def verify_backend_conformance(
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
     failures: list[str] = []
-
     proto_ok = isinstance(backend, ZipSRKernelBackend)
     checks["protocol"] = proto_ok
     if not proto_ok:
@@ -141,13 +118,11 @@ def verify_backend_conformance(
             metrics=metrics,
             failures=["Backend does not conform to ZipSRKernelBackend Protocol."],
         )
-
     bname = str(backend.name)
     cc = None
     if dev.type == "cuda" and torch.cuda.is_available():
         cap = torch.cuda.get_device_capability(dev)
         cc = (int(cap[0]), int(cap[1]))
-
     sup_kw = dict(
         device=dev,
         cc=cc,
@@ -168,11 +143,9 @@ def verify_backend_conformance(
     if not sup:
         failures.append(f"Backend {bname!r} returned supports()=False for device={dev}.")
         return ConformanceReport(bname, False, checks, metrics, failures)
-
     torch.manual_seed(seed)
     w0 = (torch.randn(n_elements) * 0.1).to(device=dev, dtype=torch.bfloat16)
     g_seq = [(torch.randn(n_elements) * 0.02).to(device=dev, dtype=torch.bfloat16) for _ in range(n_steps)]
-
     ref_mean, ref_var = _run_ref_trials(
         w0,
         g_seq,
@@ -186,7 +159,6 @@ def verify_backend_conformance(
         use_cautious=use_cautious,
         m_nf4_sr=m_nf4_sr,
     )
-
     deltas = []
     zero_sync_ok = True
     for trial in range(n_trials):
@@ -249,7 +221,6 @@ def verify_backend_conformance(
             else:
                 backend.step_single(**step_kw)
         deltas.append((p.float() - w0.float()).cpu())
-
     stk = torch.stack(deltas, dim=0)
     bk_mean = stk.mean(dim=0)
     bk_var = stk.var(dim=0, unbiased=False)
@@ -265,7 +236,6 @@ def verify_backend_conformance(
     metrics["bias_z_score"] = round(z_score, 4)
     metrics["signed_global_bias_z"] = round(signed_bias_z, 4)
     metrics["var_ratio"] = round(v_ratio, 4)
-
     unbiased_ok = (
         math.isfinite(z_score)
         and z_score <= float(bias_z_limit)
@@ -282,7 +252,6 @@ def verify_backend_conformance(
         failures.append(f"Variance ratio {v_ratio:.3f} outside {var_ratio_bounds}.")
     if not zero_sync_ok:
         failures.append("step_single() invoked .item() host sync.")
-
     # IEEE-754 edge cases: +-0.0, extreme finite BF16, NaN, +-Inf must not crash or corrupt finite blocks.
     n_edge = 512
     p_e = torch.ones(n_edge, dtype=torch.bfloat16, device=dev)
@@ -328,7 +297,6 @@ def verify_backend_conformance(
     checks["ieee754_edges"] = edge_ok
     if not edge_ok and not any("IEEE-754" in f for f in failures):
         failures.append("IEEE-754 non-finite block leaked into clean finite block.")
-
     # Non-128 tail check: fail closed (ValueError) or preserve tail sentinel cleanly.
     tail_ok = False
     p_tail = torch.ones(135, dtype=torch.bfloat16, device=dev)
@@ -368,7 +336,6 @@ def verify_backend_conformance(
     checks["non128_tail"] = tail_ok
     if not tail_ok:
         failures.append("Non-128 tail test neither failed closed with ValueError nor preserved tail.")
-
     # Optional EPILOGUE_DIRTY_XOR_DELTA = 4 round-trip when supported.
     if backend.supports(
         device=dev,
@@ -414,7 +381,6 @@ def verify_backend_conformance(
         checks["epilogue_delta_roundtrip"] = ep_ok
         if not ep_ok:
             failures.append(f"EPILOGUE_DIRTY_XOR_DELTA round-trip mismatch (ovf={ovf}, cnt={cnt}).")
-
     # Cautious masking semantics: step 1 sets m > 0; step 2 flips sign with smaller magnitude so m_new * g < 0 on first 50%.
     n_c = max(256, (n_elements // 256) * 256)
     p_c = torch.ones(n_c, dtype=torch.bfloat16, device=dev)
@@ -465,7 +431,6 @@ def verify_backend_conformance(
             f"cautious_semantics failed for use_cautious={use_cautious} "
             f"(masked_abs={masked_abs:.5f}, active_abs={active_abs:.5f})."
         )
-
     # State layout contract: even-positive / odd-negative nibble packing + v_scale domain = max(|v|).
     assert STATE_LAYOUT_CONTRACT["nibble_order"] == "lo_even_hi_odd"
     assert STATE_LAYOUT_CONTRACT["v_scale_domain"] == "v"
@@ -525,7 +490,6 @@ def verify_backend_conformance(
             f"state_layout_contract failed (nibble_ok={nibble_ok}, vs_rel={vs_rel:.4f}, "
             f"ms_rel={ms_rel:.4f}, mq_eq={mq_eq}, vq_ok={vq_ok})."
         )
-
     # Optional ZipSRMultiTensorKernelBackend consistency check (N=1 and N=4).
     if isinstance(backend, ZipSRMultiTensorKernelBackend):
         mt_ok = True
@@ -563,7 +527,6 @@ def verify_backend_conformance(
                     mt_ok = False
                     failures.append(f"multitensor N={n_t} item {i} state drifted vs step_single.")
         checks["multitensor_n1_n4"] = mt_ok
-
     passed = all(checks.values()) and not failures
     return ConformanceReport(
         backend_name=bname,
@@ -572,5 +535,4 @@ def verify_backend_conformance(
         metrics=metrics,
         failures=failures,
     )
-
 __all__ = ["ConformanceReport", "verify_backend_conformance"]

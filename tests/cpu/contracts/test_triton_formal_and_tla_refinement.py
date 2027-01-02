@@ -1,29 +1,21 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Contract tests for Wave 1B Triton Z3/IR/routing verifier and read-only tla-trace-cpp runner."""
-
 from __future__ import annotations
-
 import ast
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-
 import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TRITON_FORMAL_SCRIPT = REPO_ROOT / "scripts" / "verify_triton_formal.py"
 TLA_TRACE_SCRIPT = REPO_ROOT / "scripts" / "verify_tla_trace_refinement.py"
-
-
 def _solver_env() -> dict[str, str]:
     env = dict(os.environ)
     prev = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{prev}" if prev else str(REPO_ROOT / "src")
     return env
-
-
 def test_verify_triton_formal_all_pass_and_four_planted_faults() -> None:
     env = _solver_env()
     pos = subprocess.run(
@@ -38,7 +30,6 @@ def test_verify_triton_formal_all_pass_and_four_planted_faults() -> None:
     assert data["verdict"] == "PASS"
     assert data["checks_total"] == 14
     assert data["checks_passed"] == 14
-
     for fault in (
         "int32_offset_overflow",
         "ptx_approx_ftz",
@@ -58,7 +49,6 @@ def test_verify_triton_formal_all_pass_and_four_planted_faults() -> None:
         nd = json.loads(neg.stdout)
         assert nd["verdict"] == "FAIL"
         assert nd["planted_fault_caught"] is True
-
     inc = subprocess.run(
         [sys.executable, str(TRITON_FORMAL_SCRIPT), "--all", "--require-asm"],
         capture_output=True,
@@ -67,8 +57,6 @@ def test_verify_triton_formal_all_pass_and_four_planted_faults() -> None:
         check=False,
     )
     assert inc.returncode == 20, inc.stdout
-
-
 def test_verify_tla_trace_refinement_readonly_bridge() -> None:
     tla_dir = Path(os.environ.get("TLA_TRACE_CPP_DIR", str(REPO_ROOT.parent / "tla-trace-cpp")))
     if not (tla_dir / "skills" / "tla-trace-cpp" / "scripts" / "verify_trace.py").is_file():
@@ -90,8 +78,6 @@ def test_verify_tla_trace_refinement_readonly_bridge() -> None:
         assert ch["positive_ok"] is True
         assert ch["planted_fault_ok"] is True
         assert ch["repo_clean_after"] is True
-
-
 def test_verify_triton_formal_amd_e32_e64_detection(tmp_path: Path) -> None:
     env = _solver_env()
     clean_dir = tmp_path / "clean"
@@ -103,7 +89,6 @@ def test_verify_triton_formal_amd_e32_e64_detection(tmp_path: Path) -> None:
     )
     assert ok_res.returncode == 0, ok_res.stdout + "\n" + ok_res.stderr
     assert json.loads(ok_res.stdout)["verdict"] == "PASS"
-
     bad_dir = tmp_path / "bad_e32_e64"
     bad_dir.mkdir()
     bad_lines = (
@@ -123,15 +108,11 @@ def test_verify_triton_formal_amd_e32_e64_detection(tmp_path: Path) -> None:
     ptx_chk = next(c for c in data["results"] if c["check"] == "audit_ptx_and_numerics")
     for tag in ("v_rsq_f32_e32", "v_rcp_f32_e32", "v_rsq_f32_e64", "v_rcp_f32_e64"):
         assert any(tag in v for v in ptx_chk["violations"]), f"Missing {tag} in {ptx_chk['violations']}"
-
-
 def _is_triton_jit_decorator(dec: ast.expr) -> bool:
     target = dec.func if isinstance(dec, ast.Call) else dec
     if isinstance(target, ast.Name):
         return target.id in ("_triton_jit", "jit")
     return isinstance(target, ast.Attribute) and target.attr == "jit"
-
-
 def _scan_jit_fn_chains(rel: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[str], list[str]]:
     bools: list[str] = []
     cmps: list[str] = []
@@ -141,8 +122,6 @@ def _scan_jit_fn_chains(rel: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) ->
         if isinstance(sub, ast.Compare) and len(sub.ops) >= 2:
             cmps.append(f"{rel}:{sub.lineno} ({len(sub.ops)} ops)")
     return bools, cmps
-
-
 def test_triton_jit_no_chained_boolop_or_compare() -> None:
     """Block Triton 3.2/3.3/3.4 compiler errors from chained BoolOp (>=3) or Compare (>=2)."""
     jit_count = 0
@@ -162,8 +141,6 @@ def test_triton_jit_no_chained_boolop_or_compare() -> None:
     assert jit_count > 0
     assert not bad_bools, "Chained BoolOp in @triton.jit: " + ", ".join(bad_bools)
     assert not bad_cmps, "Chained Compare in @triton.jit: " + ", ".join(bad_cmps)
-
-
 def _has_module_tl_binding(tree: ast.Module) -> bool:
     for node in tree.body:
         stmts = (
@@ -177,8 +154,6 @@ def _has_module_tl_binding(tree: ast.Module) -> bool:
             if isinstance(st, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "tl" for t in st.targets):
                 return True
     return False
-
-
 def _has_local_tl_annotated_jit(tree: ast.Module) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
@@ -188,8 +163,6 @@ def _has_local_tl_annotated_jit(tree: ast.Module) -> bool:
                 if arg.annotation is not None and "tl" in ast.unparse(arg.annotation):
                     return True
     return False
-
-
 def test_triton_jit_no_future_annotations_with_local_tl() -> None:
     """Block Triton 3.3 NameError('tl is not defined') from postponed annotations + local tl."""
     bad: list[str] = []

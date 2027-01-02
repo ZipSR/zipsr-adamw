@@ -196,7 +196,9 @@ def _resolve_plugin_for_call(
             )
     cache[ckey] = res
     return res
-def _get_plugin_scalar_slot(optimizer: Any, dev: torch.device, slot_key: Any) -> tuple[torch.Tensor, ...]:  # fmt: skip
+def _get_plugin_scalar_slot(
+    optimizer: Any, dev: torch.device, slot_key: Any
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     key = (str(dev), slot_key)
     buf = optimizer._plugin_scalar_bufs.get(key)
     if buf is None:
@@ -207,43 +209,35 @@ def _get_plugin_scalar_slot(optimizer: Any, dev: torch.device, slot_key: Any) ->
         buf = torch.empty(4, dtype=torch.float32, device=dev)
         optimizer._plugin_scalar_bufs[key] = buf
     return buf, buf[0].squeeze(), buf[1].squeeze(), buf[2].squeeze(), buf[3].squeeze()
+def _fill_plugin_scalars_cap(
+    slot: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    dev: torch.device, lr: float | torch.Tensor, prev_step_val: int | torch.Tensor, b1: float, b2: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    st_dev = prev_step_val.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(prev_step_val, torch.Tensor) else torch.tensor(float(prev_step_val), dtype=torch.float32, device=dev)
+    lr_src = lr.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr, torch.Tensor) else torch.full((), float(lr), dtype=torch.float32, device=dev)
+    ok_lr = torch.isfinite(lr_src) & (lr_src >= 0.0) & (lr_src < FP32_MAX)
+    bc1_t = torch.clamp(1.0 - torch.exp((st_dev + 1.0) * torch.log(torch.clamp(torch.full((), float(b1), dtype=torch.float32, device=dev), min=1e-30))), min=1e-30) if b1 > 0.0 else torch.ones_like(st_dev)
+    bc2_t = torch.clamp(1.0 - torch.exp((st_dev + 1.0) * torch.log(torch.clamp(torch.full((), float(b2), dtype=torch.float32, device=dev), min=1e-30))), min=1e-30) if b2 > 0.0 else torch.ones_like(st_dev)
+    slot[1].copy_(torch.where(ok_lr, lr_src, torch.full_like(lr_src, -1.0)))
+    slot[2].copy_(1.0 / bc1_t)
+    slot[3].copy_(torch.rsqrt(bc2_t))
+    slot[4].copy_(st_dev)
+    return slot[1], slot[2], slot[3], slot[4], ok_lr
 def _fill_plugin_scalars(
     optimizer: Any, dev: torch.device, slot_key: Any, *, lr: float | torch.Tensor,
     prev_step_val: int | torch.Tensor, b1: float, b2: float, capturable: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:  # fmt: skip
-    capturing = _is_cuda_capturing(dev)
-    if not capturable:
-        if capturing:
-            raise RuntimeError("Plugin backend host scalar update forbidden during CUDA Graph capture; pass capturable=True.")  # fmt: skip
-        lr_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
-        if not (math.isfinite(lr_f) and 0.0 <= lr_f < FP32_MAX):
-            return None
-        prev_i = int(prev_step_val.item()) if isinstance(prev_step_val, torch.Tensor) else int(prev_step_val)  # fmt: skip
-        t = prev_i + 1
-        bc1 = max(1.0 - (float(b1) ** t), 1e-30)
-        bc2 = max(1.0 - (float(b2) ** t), 1e-30)
-        buf, lr_t, ibc1_t, ibc2_t, st_pre_t = _get_plugin_scalar_slot(optimizer, dev, slot_key)
-        buf.copy_(torch.tensor([lr_f, 1.0 / bc1, 1.0 / (bc2**0.5), float(prev_i)], dtype=torch.float32, device="cpu"))  # fmt: skip
-        return lr_t, ibc1_t, ibc2_t, st_pre_t, None
-    buf, lr_t, ibc1_t, ibc2_t, st_pre_t = _get_plugin_scalar_slot(optimizer, dev, slot_key)
-    st_dev = (
-        prev_step_val.to(device=dev, dtype=torch.float32).reshape(())
-        if isinstance(prev_step_val, torch.Tensor)
-        else torch.tensor(float(prev_step_val), dtype=torch.float32, device=dev)
-    )
-    lr_src = lr.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr, torch.Tensor) else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip
-    ok_lr = torch.isfinite(lr_src) & (lr_src >= 0.0) & (lr_src < FP32_MAX)
-    s_next = st_dev + 1.0
-    b1_t = torch.clamp(torch.full((), float(b1), dtype=torch.float32, device=dev), min=1e-30)
-    b2_t = torch.clamp(torch.full((), float(b2), dtype=torch.float32, device=dev), min=1e-30)
-    bc1_t = torch.clamp(1.0 - torch.exp(s_next * torch.log(b1_t)), min=1e-30) if b1 > 0.0 else torch.ones_like(s_next)  # fmt: skip
-    bc2_t = torch.clamp(1.0 - torch.exp(s_next * torch.log(b2_t)), min=1e-30) if b2 > 0.0 else torch.ones_like(s_next)  # fmt: skip
-    # Write -1.0 sentinel on invalid lr so compliant plugins skip touching m/v/params.
-    lr_t.copy_(torch.where(ok_lr, lr_src, torch.full_like(lr_src, -1.0)))
-    ibc1_t.copy_(1.0 / bc1_t)
-    ibc2_t.copy_(torch.rsqrt(bc2_t))
-    st_pre_t.copy_(st_dev)
-    return lr_t, ibc1_t, ibc2_t, st_pre_t, ok_lr
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    if capturable:
+        return _fill_plugin_scalars_cap(_get_plugin_scalar_slot(optimizer, dev, slot_key), dev, lr, prev_step_val, b1, b2)
+    if _is_cuda_capturing(dev):
+        raise RuntimeError("Plugin backend host scalar update forbidden during CUDA Graph capture; pass capturable=True.")
+    lr_f = float(lr.item()) if isinstance(lr, torch.Tensor) else float(lr)
+    if not (math.isfinite(lr_f) and 0.0 <= lr_f < FP32_MAX):
+        return None
+    prev_i = int(prev_step_val.item()) if isinstance(prev_step_val, torch.Tensor) else int(prev_step_val)
+    slot = _get_plugin_scalar_slot(optimizer, dev, slot_key)
+    slot[0].copy_(torch.tensor([lr_f, 1.0 / max(1.0 - (float(b1) ** (prev_i + 1)), 1e-30), 1.0 / (max(1.0 - (float(b2) ** (prev_i + 1)), 1e-30) ** 0.5), float(prev_i)], dtype=torch.float32, device="cpu"))
+    return slot[1], slot[2], slot[3], slot[4], None
 def check_dtensor_block_aligned(p: torch.Tensor, p_local: torch.Tensor, block_size: int) -> bool:
     """Return True iff DTensor placements (incl. `_StridedShard`) stay block-size aligned."""
     g_shape = tuple(int(s) for s in p.shape)
@@ -502,57 +496,46 @@ def _should_use_moe3d_triton(optimizer: Any, p_local: torch.Tensor, g_local: tor
         warn_triton_dtype_fallback_once(optimizer, p_local, g_local, stacklevel=7)
         return False
     return True
+def _resolve_moe3d_active_mask(optimizer: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor, group: dict[str, Any]) -> torch.Tensor | None:
+    ext = getattr(optimizer, "_active_expert_masks", None)
+    raw = ext.get(id(p)) if isinstance(ext, dict) else None
+    raw = group.get("active_expert_mask") if raw is None else raw
+    raw = group.get("tokens_per_expert") if raw is None else raw
+    if raw is not None:
+        from ..core.step_cpu import normalize_active_expert_mask
+        return normalize_active_expert_mask(raw, int(p_local.shape[0]), p_local.device)
+    mon = getattr(optimizer, "monitor", None)
+    return detect_active_expert_mask(g_local) if (mon is not None and getattr(mon, "enabled", True) and optimizer.lazy_expert_step) else None
 def run_moe3d_step(
     optimizer: Any, p: torch.Tensor, p_local: torch.Tensor, g_local: torch.Tensor,
     group: dict[str, Any], st: dict[str, Any], p_idx: int, global_p_idx: int, *,
     lr: float | torch.Tensor, b1: float, b2: float, eps: float, wd: float,
     capturable: bool, lr_scale: torch.Tensor | None,
-) -> torch.Tensor | None:  # fmt: skip
+) -> torch.Tensor | None:
     """Dispatch a grouped 3D/4D MoE parameter update and re-wrap lazy `kahan_i8` DTensors."""
-    use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(st.get("step"), torch.Tensor) or is_xla_device(p_local.device))  # fmt: skip
-    moe_step_st = {mk: (unwrap_local(mv) if isinstance(mv, torch.Tensor) else mv) for mk, mv in st.items() if mk in ("m_q", "m_scale", "v_q", "v_scale", "expert_steps", "expert_log_decay_acc", "log_decay_acc", "kahan_i8", "step")}  # fmt: skip
-    mon = getattr(optimizer, "monitor", None)
-    mon_on = mon is not None and getattr(mon, "enabled", True)
-    ext_masks = getattr(optimizer, "_active_expert_masks", None)
-    raw_ext_mask = ext_masks.get(id(p)) if isinstance(ext_masks, dict) else None
-    if raw_ext_mask is None:
-        raw_ext_mask = group.get("active_expert_mask")
-    if raw_ext_mask is None:
-        raw_ext_mask = group.get("tokens_per_expert")
-    if raw_ext_mask is not None:
-        from ..core.step_cpu import normalize_active_expert_mask
-        active_mask: torch.Tensor | None = normalize_active_expert_mask(
-            raw_ext_mask, int(p_local.shape[0]), p_local.device
-        )
-    else:
-        active_mask = detect_active_expert_mask(g_local) if (mon_on and optimizer.lazy_expert_step) else None  # fmt: skip
-    _, mon_row, mon_cnt = _active_monitor_buffers(optimizer, p_local.device, is_cap=use_cap)
+    use_cap = bool(capturable or isinstance(lr, torch.Tensor) or isinstance(st.get("step"), torch.Tensor) or is_xla_device(p_local.device))
+    moe_st = {mk: (unwrap_local(mv) if isinstance(mv, torch.Tensor) else mv) for mk, mv in st.items() if mk in ("m_q", "m_scale", "v_q", "v_scale", "expert_steps", "expert_log_decay_acc", "log_decay_acc", "kahan_i8", "step")}
+    active_mask = _resolve_moe3d_active_mask(optimizer, p, p_local, g_local, group)
+    mon_bufs = _active_monitor_buffers(optimizer, p_local.device, is_cap=use_cap)
     from ..kernels.triton_moe3d import launch_zipsr_moe3d_step
     kkw = _opt_kernel_kw(optimizer)
-    m_cb = kkw.pop("m_codebook")
     launch_zipsr_moe3d_step(
-        p_local, g_local, moe_step_st, lr=lr if use_cap else float(lr), beta1=float(b1),
-        beta2=float(b2), eps=eps, weight_decay=wd,
-        base_seed=to_signed_i64(optimizer._derive_seed(p, group, p_idx, global_p_idx, 0)),
-        weight_mode=optimizer._effective_weight_mode(p_local, group),
-        use_cautious=optimizer._should_apply_cautious(p, group), m_stochastic=optimizer.m_nf4_sr,
-        m_codebook=m_cb, lazy_expert_step=optimizer.lazy_expert_step,
-        active_expert_mask=active_mask, lr_scale=lr_scale,
-        blocks_per_program=optimizer.blocks_per_program, maxnreg=optimizer.triton_maxnreg,
-        waves_per_eu=optimizer.triton_waves_per_eu,
-        use_triton=_should_use_moe3d_triton(optimizer, p_local, g_local),
-        capturable=use_cap, monitor_row=mon_row, monitor_cnt=mon_cnt,
-        cold_wd_policy=getattr(optimizer, "cold_wd_policy", "lazy_exact"), **kkw,
-    )  # fmt: skip
-    st["step"] = moe_step_st["step"]
-    if "log_decay_acc" in moe_step_st:
-        st["log_decay_acc"] = moe_step_st["log_decay_acc"]
-    if "expert_log_decay_acc" in moe_step_st and "expert_log_decay_acc" not in st:
-        ea_new = moe_step_st["expert_log_decay_acc"]
-        st["expert_log_decay_acc"] = wrap_like_dtensor(ea_new, p, shape=(int(p.shape[0]),)) if is_dtensor(p) else ea_new  # fmt: skip
-    if "kahan_i8" in moe_step_st and "kahan_i8" not in st:
-        k_new = moe_step_st["kahan_i8"]
-        st["kahan_i8"] = wrap_like_dtensor(k_new, p, shape=(int(p.shape[0]),) + tuple(k_new.shape[1:])) if is_dtensor(p) else k_new  # fmt: skip
+        p_local, g_local, moe_st, lr=lr if use_cap else float(lr), beta1=float(b1), beta2=float(b2),
+        eps=eps, weight_decay=wd, base_seed=to_signed_i64(optimizer._derive_seed(p, group, p_idx, global_p_idx, 0)),
+        weight_mode=optimizer._effective_weight_mode(p_local, group), use_cautious=optimizer._should_apply_cautious(p, group),
+        m_stochastic=optimizer.m_nf4_sr, m_codebook=kkw.pop("m_codebook"), lazy_expert_step=optimizer.lazy_expert_step,
+        active_expert_mask=active_mask, lr_scale=lr_scale, blocks_per_program=optimizer.blocks_per_program,
+        maxnreg=optimizer.triton_maxnreg, waves_per_eu=optimizer.triton_waves_per_eu,
+        use_triton=_should_use_moe3d_triton(optimizer, p_local, g_local), capturable=use_cap,
+        monitor_row=mon_bufs[1], monitor_cnt=mon_bufs[2], cold_wd_policy=getattr(optimizer, "cold_wd_policy", "lazy_exact"), **kkw,
+    )
+    st["step"] = moe_st["step"]
+    if "log_decay_acc" in moe_st:
+        st["log_decay_acc"] = moe_st["log_decay_acc"]
+    if "expert_log_decay_acc" in moe_st and "expert_log_decay_acc" not in st:
+        st["expert_log_decay_acc"] = wrap_like_dtensor(moe_st["expert_log_decay_acc"], p, shape=(int(p.shape[0]),)) if is_dtensor(p) else moe_st["expert_log_decay_acc"]
+    if "kahan_i8" in moe_st and "kahan_i8" not in st:
+        st["kahan_i8"] = wrap_like_dtensor(moe_st["kahan_i8"], p, shape=(int(p.shape[0]),) + tuple(moe_st["kahan_i8"].shape[1:])) if is_dtensor(p) else moe_st["kahan_i8"]
     return active_mask
 from .dispatch_epilogue import (  # noqa: E402, F401
     apply_target_ema_fp32_param,

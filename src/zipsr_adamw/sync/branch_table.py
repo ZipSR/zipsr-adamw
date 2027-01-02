@@ -106,28 +106,6 @@ def _validate_coalesce_backend(backend: str) -> str:
             f"{sorted(_VALID_COALESCE_BACKENDS)}."
         )
     return backend
-def _coalesce_single_tensor_gpu(
-    name: str, grp: Sequence[SparseTensorDelta]
-) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
-    from .signed_delta_coalesce import gpu_coalesce_signed_ulp_u16
-    dev = grp[-1].indices_i32.device
-    all_idx = torch.cat(
-        [p.indices_i32.detach().to(device=dev, dtype=torch.int32) for p in grp],
-        dim=0,
-    )
-    all_du = torch.cat(
-        [p.values_u16.detach().to(device=dev, dtype=torch.uint16) for p in grp],
-        dim=0,
-    )
-    n_in = int(all_idx.numel())
-    if n_in == 0:
-        return None, (0, 0, 0, 0, 0, 0)
-    res = gpu_coalesce_signed_ulp_u16(all_idx, all_du)
-    n_s = int(res[0].numel())
-    patch = (
-        SparseTensorDelta(name, res[0], res[1], DELTA_MODE_SIGNED_ULP_MOD16) if n_s > 0 else None
-    )
-    return patch, (n_in, res[2], n_s, res[3], res[4], res[5])
 def _coalesce_single_tensor(
     name: str, grp: Sequence[SparseTensorDelta]
 ) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
@@ -147,8 +125,11 @@ def _coalesce_single_tensor(
 def _dispatch_coalesce_tensor(
     name: str, grp: Sequence[SparseTensorDelta], backend: str
 ) -> tuple[SparseTensorDelta | None, tuple[int, int, int, int, int, int]]:
-    if backend == "gpu" or (backend == "auto" and any(p.indices_i32.is_cuda for p in grp)):
-        return _coalesce_single_tensor_gpu(name, grp)
+    if backend == "gpu":
+        raise ValueError(
+            "GPU signed_delta_coalesce backend was removed in v0.3.4 Wave A; "
+            "use backend='cpu' or backend='auto'."
+        )
     return _coalesce_single_tensor(name, grp)
 def _accumulate_stats(totals: list[int], stats: tuple[int, int, int, int, int, int]) -> None:
     for idx in range(6):

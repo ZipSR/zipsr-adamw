@@ -374,28 +374,21 @@ def scan_kernel_spills(compiled: Any) -> tuple[int, list[str]]:
     """Return `(spill_count, issues)` inspecting `n_spills`, AMDGCN, PTX, and zebin `.ze_info`."""
     import re as _re
     issues: list[str] = []
-    meta = getattr(compiled, "metadata", None)
-    n_spills = int(getattr(meta, "n_spills", getattr(compiled, "n_spills", 0)) or 0)
+    n_spills = int(getattr(getattr(compiled, "metadata", None), "n_spills", getattr(compiled, "n_spills", 0)) or 0)
     if n_spills > 0:
         issues.append(f"n_spills={n_spills}")
     asm = getattr(compiled, "asm", {}) or {}
-    amdgcn = asm.get("amdgcn")
-    if isinstance(amdgcn, str):
-        a_sz, a_issues = _scan_amdgcn_spills(amdgcn, _re)
-        n_spills = max(n_spills, a_sz)
-        issues.extend(a_issues)
-    ptx = asm.get("ptx")
-    if isinstance(ptx, str):
-        ptx_body = "\n".join(
-            line for line in ptx.splitlines() if not _re.match(r"\.(?:file|loc)\b", line.lstrip())
-        )
+    if isinstance(asm.get("amdgcn"), str):
+        n_spills = max(n_spills, (a := _scan_amdgcn_spills(asm["amdgcn"], _re))[0])
+        issues.extend(a[1])
+    if isinstance(asm.get("ptx"), str):
+        ptx_body = "\n".join(line for line in asm["ptx"].splitlines() if not _re.match(r"\.(?:file|loc)\b", line.lstrip()))
         if _re.search(r"(?:^|[\s,;])\.local\b|\b(?:st|ld)\.local\b", ptx_body):
             n_spills = max(n_spills, 1)
             issues.append("ptx_local_memory_spill")
-    ze_sz, ze_issues = scan_zebin_spills(asm)
-    if ze_sz > 0:
-        n_spills = max(n_spills, ze_sz)
-        issues.extend(ze_issues)
+    if (ze := scan_zebin_spills(asm))[0] > 0:
+        n_spills = max(n_spills, ze[0])
+        issues.extend(ze[1])
     return n_spills, issues
 class StepAdvance(NamedTuple):
     """Result of `advance_step_and_validate_lr` (shared zero-eager launcher helper)."""
@@ -411,48 +404,45 @@ class StepAdvance(NamedTuple):
     inv_bc1: float
     bc1: float
     inv_sqrt_bc2: float
+def _advance_step_capturable(
+    st: dict[str, Any], lr: float | torch.Tensor, dev: torch.device,
+    lr_scale: torch.Tensor | None, step_t: torch.Tensor | None, strict_step_t: bool,
+) -> StepAdvance:
+    st_step = st.get("step") if step_t is None else step_t
+    if strict_step_t:
+        if not isinstance(st_step, torch.Tensor) or st_step.dtype != torch.int64 or st_step.device != dev or st_step.ndim != 0:
+            raise ValueError("Capturable launch requires 0-D int64 step_t on param device.")
+    elif not isinstance(st_step, torch.Tensor):
+        st_step = torch.tensor(int(st_step or 0), dtype=torch.int64, device=dev)
+        if step_t is None:
+            st["step"] = st_step
+    elif st_step.device != dev or st_step.dtype != torch.int64 or st_step.ndim != 0:
+        st_step = st_step.to(device=dev, dtype=torch.int64).reshape(())
+        if step_t is None:
+            st["step"] = st_step
+    lr_t = lr.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr, torch.Tensor) else torch.full((), float(lr), dtype=torch.float32, device=dev)
+    ok_lr = torch.isfinite(lr_t) & (lr_t >= 0.0) & (lr_t < FP32_MAX)
+    lrs_d = unwrap_local(lr_scale).to(device=dev, dtype=torch.float32).reshape(()) if lr_scale is not None else None
+    if lrs_d is not None:
+        ok_lr = ok_lr & torch.isfinite(lrs_d) & (lrs_d > 0.0) & (lrs_d < FP32_MAX) & torch.isfinite(lr_t * lrs_d) & ((lr_t * lrs_d) >= 0.0) & ((lr_t * lrs_d).abs() < FP32_MAX)
+    st_step.add_(ok_lr.to(dtype=st_step.dtype))
+    return StepAdvance(True, True, 0.0 if isinstance(lr, torch.Tensor) else float(lr), lr_t, st_step, lrs_d, ok_lr, 0, False, 1.0, 1.0, 1.0)
 def advance_step_and_validate_lr(
     st: dict[str, Any], *, lr: float | torch.Tensor, beta1: float, beta2: float,
     dev: torch.device, lr_scale: torch.Tensor | None = None, capturable: bool = False,
     step_t: torch.Tensor | None = None, step_counter: int | None = None,
     is_first_step: bool | None = None, strict_step_t: bool = False,
-) -> StepAdvance:  # fmt: skip
+) -> StepAdvance:
     """Validate `lr`/`lr_scale` and advance step counter in capturable or eager mode."""
-    if not isinstance(lr, torch.Tensor):
-        lr_h = float(lr)
-        if not (math.isfinite(lr_h) and 0.0 <= lr_h < FP32_MAX):
-            return StepAdvance(False, bool(capturable), 0.0, None, None, None, None, 0, False, 1.0, 1.0, 1.0)  # fmt: skip
-    use_cap = bool(capturable or step_t is not None or lr_scale is not None or isinstance(lr, torch.Tensor) or is_xla_device(dev))  # fmt: skip
-    if use_cap:
-        st_step = st.get("step") if step_t is None else step_t
-        if strict_step_t:
-            if not isinstance(st_step, torch.Tensor) or st_step.dtype != torch.int64 or st_step.device != dev or st_step.ndim != 0:  # fmt: skip
-                raise ValueError("Capturable launch requires 0-D int64 step_t on param device.")
-        elif not isinstance(st_step, torch.Tensor):
-            st_step = torch.tensor(int(st_step or 0), dtype=torch.int64, device=dev)
-            if step_t is None:
-                st["step"] = st_step
-        elif st_step.device != dev or st_step.dtype != torch.int64 or st_step.ndim != 0:
-            st_step = st_step.to(device=dev, dtype=torch.int64).reshape(())
-            if step_t is None:
-                st["step"] = st_step
-        lr_t = lr.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(lr, torch.Tensor) else torch.full((), float(lr), dtype=torch.float32, device=dev)  # fmt: skip
-        ok_lr = torch.isfinite(lr_t) & (lr_t >= 0.0) & (lr_t < FP32_MAX)
-        if lr_scale is not None:
-            lrs_d = unwrap_local(lr_scale).to(device=dev, dtype=torch.float32).reshape(())
-            prod = lr_t * lrs_d
-            ok_lr = ok_lr & torch.isfinite(lrs_d) & (lrs_d > 0.0) & (lrs_d < FP32_MAX) & torch.isfinite(prod) & (prod >= 0.0) & (prod.abs() < FP32_MAX)  # fmt: skip
-        else:
-            lrs_d = None
-        st_step.add_(ok_lr.to(dtype=st_step.dtype))
-        return StepAdvance(True, True, 0.0 if isinstance(lr, torch.Tensor) else float(lr), lr_t, st_step, lrs_d, ok_lr, 0, False, 1.0, 1.0, 1.0)  # fmt: skip
-    lr_f = float(lr)
-    prev = (int(st_v.item()) if isinstance((st_v := st.get("step", 0)), torch.Tensor) else int(st_v)) if step_counter is None else (int(step_counter) - 1)  # fmt: skip
+    if not isinstance(lr, torch.Tensor) and not (math.isfinite(float(lr)) and 0.0 <= float(lr) < FP32_MAX):
+        return StepAdvance(False, bool(capturable), 0.0, None, None, None, None, 0, False, 1.0, 1.0, 1.0)
+    if capturable or step_t is not None or lr_scale is not None or isinstance(lr, torch.Tensor) or is_xla_device(dev):
+        return _advance_step_capturable(st, lr, dev, lr_scale, step_t, strict_step_t)
+    prev = (int(st_v.item()) if isinstance((st_v := st.get("step", 0)), torch.Tensor) else int(st_v)) if step_counter is None else (int(step_counter) - 1)
     step_next = prev + 1 if step_counter is None else int(step_counter)
     st["step"] = step_next
     bc1 = max(1.0 - (float(beta1) ** step_next), 1e-30)
-    bc2 = max(1.0 - (float(beta2) ** step_next), 1e-30)
-    return StepAdvance(True, False, lr_f, None, None, None, None, step_next, (prev == 0) if is_first_step is None else bool(is_first_step), 1.0 / bc1, bc1, 1.0 / (bc2**0.5))  # fmt: skip
+    return StepAdvance(True, False, float(lr), None, None, None, None, step_next, (prev == 0) if is_first_step is None else bool(is_first_step), 1.0 / bc1, bc1, 1.0 / (max(1.0 - (float(beta2) ** step_next), 1e-30) ** 0.5))
 def prepare_triton_launch_env(
     device: torch.device | str, *, kernel_fn: Any, blocks_per_program: int | None = None,
     use_mt_bpp: bool = False, use_l1_lut: bool = True, m_codebook: str = "nf4",

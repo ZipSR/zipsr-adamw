@@ -248,12 +248,11 @@ class PinnedSlabArena:
         for idx, (h_slot, d_slot) in enumerate(ring):
             if idx in protected:
                 continue
-            need_h, need_d = h_slot.cap_bytes < req, need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)
-            if need_h or need_d:
+            if h_slot.cap_bytes < req or (need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)):
                 new_cap = max(req, h_slot.cap_bytes, d_slot.cap_bytes if d_slot is not None else 0)
-                if need_h:
+                if h_slot.cap_bytes < req:
                     h_slot.ensure_capacity(new_cap, device=device, use_pin=use_pin_memory)
-                ring[idx] = (h_slot, SlabSlot(new_cap, device, slot_id=idx, align_bytes=self.align_bytes) if need_d else d_slot)
+                ring[idx] = (h_slot, SlabSlot(new_cap, device, slot_id=idx, align_bytes=self.align_bytes) if (need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)) else d_slot)
         return key, ring
     def _pick_or_grow_slot(self, key: tuple[str, int], ring: list[tuple[SlabSlot, SlabSlot | None]], protected: set[int], device: torch.device, min_bytes: int, slot_idx: int | None, need_device: bool, use_pin_memory: bool) -> int:
         start = (self._next_idx[key] if slot_idx is None else int(slot_idx)) % len(ring)

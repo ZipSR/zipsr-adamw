@@ -1,31 +1,20 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Consolidated CPU test suite (test_tri_silicon_bridge)."""
 from __future__ import annotations
-
-# --- consolidated from test_tri_silicon_bridge.py ---
 import json
 import struct
 from pathlib import Path
 from typing import Any
-
 import pytest
 import torch
-
 from zipsr_adamw.cli.convert import main as convert_main
 from zipsr_adamw.cli.tri_silicon import _check_disk_space, compute_weights_sha256
-from zipsr_adamw.integrations.split_mxfp8 import (
-    MXFP8_E4M3_SAFE_MAX,
-    quantize_split_mxfp8,
-)
-
-
+from zipsr_adamw.integrations.split_mxfp8 import MXFP8_E4M3_SAFE_MAX, quantize_split_mxfp8
 def _read_header(st_path: Path) -> tuple[dict[str, Any], int]:
     with st_path.open("rb") as fh:
         hdr_len = struct.unpack("<Q", fh.read(8))[0]
         header = json.loads(fh.read(hdr_len).decode("utf-8"))
     return header, 8 + hdr_len
-
-
 def test_bridge_split_mxfp8_formats_alignment_and_tied_dedup(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -49,7 +38,6 @@ def test_bridge_split_mxfp8_formats_alignment_and_tied_dedup(
         },
         src_pt,
     )
-
     out_hf = tmp_path / "out_hf"
     rc = convert_main(
         [
@@ -74,7 +62,6 @@ def test_bridge_split_mxfp8_formats_alignment_and_tied_dedup(
     hf_hdr, _ = _read_header(out_hf / "model.safetensors")
     assert hf_hdr["layers.0.global_scale"]["dtype"] == "F32"
     assert not any(k.startswith("__zipsr_pad_") for k in hf_hdr)
-
     out_mlx_align = tmp_path / "out_mlx_align"
     rc_m = convert_main(
         [
@@ -99,7 +86,6 @@ def test_bridge_split_mxfp8_formats_alignment_and_tied_dedup(
         if name == "__metadata__" or name.startswith("__zipsr_"):
             continue
         assert (m_start + int(meta["data_offsets"][0])) % 256 == 0
-
     out_mlx_plain = tmp_path / "out_mlx_plain"
     rc_p = convert_main(
         [
@@ -121,7 +107,6 @@ def test_bridge_split_mxfp8_formats_alignment_and_tied_dedup(
     assert mlx_res["weights_sha256"] == compute_weights_sha256(
         {"layers.0.global_scale": torch.tensor([1.0], dtype=torch.float32)}
     ) or len(mlx_res["weights_sha256"]) == 64
-
     out_sleek = tmp_path / "out_sleek"
     rc_s = convert_main(
         [
@@ -142,8 +127,6 @@ def test_bridge_split_mxfp8_formats_alignment_and_tied_dedup(
     alloc = json.loads((out_sleek / "quantization_allocation.json").read_text(encoding="utf-8"))
     assert "layers.0.weight" in alloc["formats"]
     assert alloc["formats"]["layers.0.weight"] == "bf16"
-
-
 def test_bridge_security_negatives_and_disk_check(tmp_path: Path) -> None:
     good_pt = tmp_path / "good.pt"
     torch.save({"w": torch.ones(8, 8, dtype=torch.bfloat16)}, good_pt)
@@ -161,7 +144,6 @@ def test_bridge_security_negatives_and_disk_check(tmp_path: Path) -> None:
                 "fp16",
             ]
         )
-
     bad_dir = tmp_path / "cve_dir"
     bad_dir.mkdir()
     (bad_dir / "model.safetensors.index.json").write_text(
@@ -180,7 +162,6 @@ def test_bridge_security_negatives_and_disk_check(tmp_path: Path) -> None:
                 "bf16-safetensors",
             ]
         )
-
     outside = tmp_path / "outside.safetensors"
     outside.write_bytes(b"x")
     sym_dir = tmp_path / "sym_idx"
@@ -202,7 +183,6 @@ def test_bridge_security_negatives_and_disk_check(tmp_path: Path) -> None:
                 "bf16-safetensors",
             ]
         )
-
     nan_pt = tmp_path / "nan_mxfp8.pt"
     torch.save(
         {
@@ -226,7 +206,6 @@ def test_bridge_security_negatives_and_disk_check(tmp_path: Path) -> None:
                 "split-mxfp8",
             ]
         )
-
     leak_pt = tmp_path / "leak.pt"
     torch.save({"layers.0.kahan_i8": torch.zeros(8, dtype=torch.int8)}, leak_pt)
     with pytest.raises(ValueError, match="ZipSR internal key"):
@@ -241,18 +220,13 @@ def test_bridge_security_negatives_and_disk_check(tmp_path: Path) -> None:
                 "bf16-safetensors",
             ]
         )
-
     with pytest.raises(OSError, match="Insufficient disk space"):
         _check_disk_space(tmp_path / "low_out", 10**18)
-
-
 def test_canonical_tensor_bytes_zero_numpy_and_empty_tensor() -> None:
     import os
     import subprocess
     import sys
-
     from tests.conftest import REPO_ROOT
-
     probe = (
         "import sys, torch\n"
         "sys.modules['numpy'] = None\n"

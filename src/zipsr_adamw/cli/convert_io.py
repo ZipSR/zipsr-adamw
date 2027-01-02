@@ -423,7 +423,8 @@ def _flat_order_shapes_align(
             return False
     return True
 def _greedy_match_flat_order(cand_params: list[tuple[str, torch.Tensor]], flat_order: list[tuple[Any, str]], opt_state: dict[Any, Any], meta_shapes: dict[Any, Any]) -> dict[Any, str]:
-    matched, used = {}, set()
+    matched: dict[Any, str] = {}
+    used: set[int] = set()
     for pid, _ in flat_order:
         sh, numel = _state_entry_shape_hint(opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid)))
         found = None if (sh is None and numel is None) else _find_matching_cand(cand_params, used, sh, numel)
@@ -463,7 +464,7 @@ def _apply_split_group_flags(
     keys = ("fp32_state", "is_moe_grouped", "cautious_exempt", "zipsr_emb", "zipsr_norm")
     for grp in groups:
         for nm in grp["param_names"]:
-            _stamp_pids(info, pid_by_name.get(nm, ()), grp, keys)
+            _stamp_pids(info, pid_by_name.get(nm, []), grp, keys)
 def _split_state_dict_named_params(
     named_items: list[tuple[str, torch.Tensor]], *, lr: float, weight_decay: float = 0.1,
     betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
@@ -495,7 +496,8 @@ def _infer_param_metadata(opt_sd: dict[str, Any], model_sd: dict[str, torch.Tens
     if not any(bool(n) for _, n in flat_order):
         for pid, mname in _match_model_names_to_flat_order(opt_sd, model_sd, flat_order).items():
             info[pid]["name"] = mname
-    named_split, pid_by_name = [], {}
+    named_split: list[tuple[str, torch.Tensor]] = []
+    pid_by_name: dict[str, list[Any]] = {}
     for pid, meta in info.items():
         if (nm := meta["name"]) and nm in model_sd:
             named_split.append((nm, model_sd[nm].detach().requires_grad_(True) if model_sd[nm].is_floating_point() else model_sd[nm]))

@@ -242,17 +242,17 @@ def export_zero3_bf16_safetensors(
 
 def validate_muon_dion_zero3_route(
     orig_shape: tuple[int, ...], partition_numel: int, *,
-    has_sharded_comm_hook: bool = False, use_dion_sharded: bool = False,
+    has_sharded_comm_hook: bool = False,
 ) -> tuple[bool, str]:
-    """Enforce row-divisibility (`partition_numel % cols == 0`) for Muon/Dion under ZeRO-3."""
+    """Enforce row-divisibility (`partition_numel % cols == 0`) for Muon under ZeRO-3."""
     if len(orig_shape) != 2:
         return False, "Non-2D tensor must use ZipSR-AdamW 1D / FP32 island route."
     cols = int(orig_shape[1])
     if cols <= 0 or int(partition_numel) % cols != 0:
         return False, f"partition_numel={partition_numel} not divisible by cols={cols}; switch to FSDP2 or fall back to ZipSR-AdamW 1D path."
     if not has_sharded_comm_hook:
-        return False, "Missing cross-DP sharded orthogonal/low-rank comm hook; attach dion_sharded/muon_async_overlap or fall back to ZipSR-AdamW."
-    return True, ("dion_sharded_row_aligned" if use_dion_sharded else "muon_row_aligned")
+        return False, "Missing cross-DP sharded orthogonal comm hook; attach muon_async_overlap or fall back to ZipSR-AdamW."
+    return True, "muon_row_aligned"
 
 
 def register_reshard_subparser(subparsers: Any) -> None:

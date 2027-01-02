@@ -110,165 +110,154 @@ __all__ = [
     "migrate_v1_state_dict",
 ]  # fmt: skip
 _UNSET: Any = object()
+_OPTIM_FLAT_KEYS = (
+    "weight_decay", "mode", "block_size", "min_numel", "use_cautious", "cautious_2d_only",
+    "m_nf4_sr", "m_codebook", "emb_state_fp32", "emb_state_mode", "eco_ef_gain", "eco_ef_cap",
+    "philox_rounds", "use_triton", "use_l1_lut", "triton_num_warps", "triton_num_stages",
+    "triton_maxnreg", "triton_waves_per_eu", "blocks_per_program", "mt_max_numel",
+    "mt_cache_max_entries", "use_hw_bf16_sr", "capturable", "expert_chunked_3d",
+    "lazy_expert_step", "cold_wd_policy", "cautious_max_scale", "fp32_island_cautious",
+)
+def _init_zipsr_attrs(opt: ZipSRAdamW, ns: dict[str, Any]) -> tuple[Any, float]:
+    if ns["warn_non_multiple"] not in ("summary", "once", "per_param", "silent"):
+        raise ValueError(f"Invalid warn_non_multiple={ns['warn_non_multiple']!r}")
+    if ns["state_format"] not in ("packed", "subclass", "auto"):
+        raise ValueError(f"state_format must be 'packed', 'subclass', or 'auto', got {ns['state_format']!r}")
+    flat = {k: ns[k] for k in _OPTIM_FLAT_KEYS}
+    flat["kernel_backend"] = ns["kernel_backend"] if ns["kernel_backend"] is not None else _UNSET
+    p_cfg, k_cfg, m_cfg, prof_name, eff_wd, emb_f32 = resolve_optimizer_configs(
+        profile=ns["profile"], preset=ns["preset"], precision=ns["precision"], kernel=ns["kernel"],
+        moe=ns["moe"], flat=flat, unset_token=_UNSET, lr=ns["lr"], resolve_legacy_preset=resolve_preset,
+    )
+    opt.precision_config, opt.kernel_config, opt.moe_config, opt.profile_name = p_cfg, k_cfg, m_cfg, prof_name
+    opt.mode, opt.weight_mode, opt.block_size, opt.min_numel = p_cfg.mode, _MODE_TO_INT[p_cfg.mode], p_cfg.block_size, p_cfg.min_numel
+    opt.use_cautious, opt.cautious_2d_only = p_cfg.use_cautious, p_cfg.cautious_2d_only
+    opt.cautious_max_scale, opt.fp32_island_cautious = p_cfg.cautious_max_scale, p_cfg.fp32_island_cautious
+    opt.exempt_cautious_param_ids = set(ns["exempt_cautious_param_ids"]) if ns["exempt_cautious_param_ids"] is not None else set()
+    opt.m_nf4_sr, opt.m_codebook = p_cfg.m_nf4_sr, validate_m_codebook(p_cfg.m_codebook, m_nf4_sr=p_cfg.m_nf4_sr)
+    opt.emb_state_fp32, opt.emb_state_mode = bool(emb_f32), p_cfg.emb_state_mode
+    opt.eco_ef_gain, opt.eco_ef_cap, opt.philox_rounds = float(p_cfg.eco_ef_gain or 0.0), p_cfg.eco_ef_cap, p_cfg.philox_rounds
+    opt.use_triton, opt.use_l1_lut, opt.triton_kernel_version = k_cfg.use_triton, k_cfg.use_l1_lut, str(ns["triton_kernel_version"])
+    opt.triton_num_warps, opt.triton_num_stages, opt.triton_maxnreg, opt.triton_waves_per_eu = k_cfg.num_warps, k_cfg.num_stages, k_cfg.maxnreg, k_cfg.waves_per_eu
+    opt.blocks_per_program, opt.mt_max_numel, opt._mt_cache_max_entries = k_cfg.blocks_per_program, k_cfg.mt_max_numel, k_cfg.mt_cache_max_entries
+    opt.use_hw_bf16_sr, opt.capturable, opt.global_seed = k_cfg.use_hw_bf16_sr, k_cfg.capturable, int(ns["global_seed"])
+    opt.sharded_optimizer, opt.rank, opt._step_controller = bool(ns["sharded_optimizer"]), int(ns["rank"]), ns["step_controller"]
+    opt.use_main_grad = validate_use_main_grad(ns["use_main_grad"])
+    validate_main_grad_controller_compat(opt.use_main_grad, ns["step_controller"])
+    opt._plugins, opt.monitor, opt._monitor_step_idx, opt._monitor_step_t, opt._monitor_step_begun = OrderedDict(), ns["monitor"], 0, None, False
+    opt._pending_step_fences, opt._global_step, opt._param_step_host = [], 0, {}
+    opt._fp8_epilogue_targets, opt._target_ema_targets = {}, {}
+    opt.expert_chunked_3d, opt.lazy_expert_step, opt.cold_wd_policy = m_cfg.expert_chunked_3d, m_cfg.lazy_expert_step, validate_cold_wd_policy(m_cfg.cold_wd_policy)
+    opt._active_expert_masks, opt._lazy_slot_tables, opt._warned_non_multiple_ids = {}, {}, set()
+    opt.warn_non_multiple, opt._odd_dim_fp32_fallback_map, opt._odd_dim_summary_emitted = str(ns["warn_non_multiple"]), {}, False
+    opt._state_format_requested, opt._warned_dtype_fallback, opt._warned_dtype_fallback_ids = ns["state_format"], False, set()
+    opt._warned_non_contig_ids, opt._warned_tp_moe3d_ids, opt._warned_dcp_stripped_meta = set(), set(), False
+    opt._warned_mode_risks, opt._fp32_state_decision_cache, opt._param_index_cache = set(), {}, {}
+    opt._mt_cache, opt._mt_cache_builds, opt._transient_grad_overrides = OrderedDict(), 0, {}
+    opt._plugin_mt_handles, opt._plugin_scalar_bufs = {}, {}
+    init_kernel_backend_state(opt, ns["kernel_backend"] if ns["kernel_backend"] is not None else (k_cfg.backend if ns["kernel"] is not None else None))
+    return p_cfg, eff_wd
 class ZipSRAdamW(Optimizer):
     """Masterless BF16 + 4-bit stochastic-rounded AdamW optimizer (`Schema v2`)."""
+    precision_config: PrecisionConfig
+    kernel_config: KernelConfig
+    moe_config: MoEConfig
+    profile_name: str | None
+    mode: str
+    weight_mode: int
+    block_size: int
+    min_numel: int
+    use_cautious: bool
+    cautious_2d_only: bool
+    cautious_max_scale: float | None
+    fp32_island_cautious: bool | None
+    exempt_cautious_param_ids: set[int]
+    m_nf4_sr: bool
+    m_codebook: str
+    emb_state_fp32: bool
+    emb_state_mode: str
+    eco_ef_gain: float
+    eco_ef_cap: float
+    philox_rounds: int
+    use_triton: bool
+    use_l1_lut: bool
+    triton_kernel_version: str
+    triton_num_warps: int | None
+    triton_num_stages: int | None
+    triton_maxnreg: int | None
+    triton_waves_per_eu: int | None
+    blocks_per_program: int | None
+    mt_max_numel: int | None
+    _mt_cache_max_entries: int
+    use_hw_bf16_sr: str | bool
+    capturable: bool
+    global_seed: int
+    sharded_optimizer: bool
+    rank: int
+    _step_controller: StepControllerProtocol | None
+    use_main_grad: bool
+    _plugins: dict[str, ZipSRPlugin]
+    monitor: Any | None
+    _monitor_step_idx: int
+    _monitor_step_t: torch.Tensor | None
+    _monitor_step_begun: bool
+    _pending_step_fences: list[Any]
+    _global_step: int
+    _param_step_host: dict[int, int]
+    _fp8_epilogue_targets: dict[int, Any]
+    _target_ema_targets: dict[int, Any]
+    expert_chunked_3d: bool
+    lazy_expert_step: bool
+    cold_wd_policy: str
+    _active_expert_masks: dict[int, torch.Tensor]
+    _lazy_slot_tables: dict[int, dict[str, Any]]
+    _warned_non_multiple_ids: set[int]
+    warn_non_multiple: str
+    _odd_dim_fp32_fallback_map: dict[int, tuple[str, int]]
+    _odd_dim_summary_emitted: bool
+    _state_format_requested: str
+    _warned_dtype_fallback: bool
+    _warned_dtype_fallback_ids: set[int]
+    _warned_non_contig_ids: set[int]
+    _warned_tp_moe3d_ids: set[int]
+    _warned_dcp_stripped_meta: bool
+    _warned_mode_risks: set[str]
+    _fp32_state_decision_cache: dict[int, bool]
+    _param_index_cache: dict[int, tuple[dict[str, Any], int, int]]
+    _mt_cache: OrderedDict[Any, Any]
+    _mt_cache_builds: int
+    _transient_grad_overrides: dict[int, torch.Tensor]
+    _plugin_mt_handles: dict[Any, Any]
+    _plugin_scalar_bufs: dict[Any, Any]
     def __init__(
-        self,
-        params: nn.Module | Iterable[torch.Tensor] | Iterable[tuple[str, torch.Tensor]] | Iterable[dict[str, Any]],
-        lr: float | torch.Tensor = 1e-3,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = _UNSET,
-        *,
-        profile: str | None = None,
-        precision: PrecisionConfig | None = None,
-        kernel: KernelConfig | None = None,
-        moe: MoEConfig | None = None,
-        quiet_startup_summary: bool = False,
-        mode: str | None = None,
-        block_size: int = _UNSET,
-        min_numel: int = _UNSET,
-        use_cautious: bool | None = None,
-        cautious_2d_only: bool = _UNSET,
-        exempt_cautious_param_ids: set[int] | None = None,
-        m_nf4_sr: bool = _UNSET,
-        m_codebook: str = _UNSET,
-        emb_state_fp32: bool = False,
-        emb_state_mode: str | None = None,
-        preset: str | None = None,
-        eco_ef_gain: float | None = None,
-        eco_ef_cap: float = _UNSET,
-        philox_rounds: int = _UNSET,
-        use_triton: bool = _UNSET,
-        use_l1_lut: bool = _UNSET,
-        triton_kernel_version: str = "v3",
-        triton_num_warps: int | None = None,
-        triton_num_stages: int | None = None,
-        triton_maxnreg: int | None = None,
-        triton_waves_per_eu: int | None = None,
-        blocks_per_program: int | None = None,
-        mt_max_numel: int | None = None,
-        mt_cache_max_entries: int = _UNSET,
-        use_hw_bf16_sr: str | bool = _UNSET,
-        capturable: bool = _UNSET,
-        global_seed: int = 0,
-        sharded_optimizer: bool = False,
-        rank: int = 0,
-        state_format: str = "packed",
-        step_controller: StepControllerProtocol | None = None,
-        monitor: Any | None = None,
-        warn_untagged_params: bool = True,
-        warn_non_multiple: str = "summary",
-        expert_chunked_3d: bool = _UNSET,
-        lazy_expert_step: bool = _UNSET,
-        cold_wd_policy: str = _UNSET,
-        kernel_backend: str | ZipSRKernelBackend | None = None,
-        cautious_max_scale: float | None = _UNSET,
-        fp32_island_cautious: bool | None = _UNSET,
-        use_main_grad: bool = False,
-    ) -> None:  # fmt: skip
-        if warn_non_multiple not in ("summary", "once", "per_param", "silent"):
-            raise ValueError(f"Invalid warn_non_multiple={warn_non_multiple!r}")
-        if state_format not in ("packed", "subclass", "auto"):
-            raise ValueError(f"state_format must be 'packed', 'subclass', or 'auto', got {state_format!r}")  # fmt: skip
-        p_cfg, k_cfg, m_cfg, prof_name, eff_wd, emb_state_fp32 = resolve_optimizer_configs(
-            profile=profile, preset=preset, precision=precision, kernel=kernel, moe=moe,
-            flat={
-                "weight_decay": weight_decay, "mode": mode, "block_size": block_size, "min_numel": min_numel,
-                "use_cautious": use_cautious, "cautious_2d_only": cautious_2d_only,
-                "m_nf4_sr": m_nf4_sr, "m_codebook": m_codebook, "emb_state_fp32": emb_state_fp32,
-                "emb_state_mode": emb_state_mode, "eco_ef_gain": eco_ef_gain, "eco_ef_cap": eco_ef_cap,
-                "philox_rounds": philox_rounds, "use_triton": use_triton, "use_l1_lut": use_l1_lut,
-                "triton_num_warps": triton_num_warps, "triton_num_stages": triton_num_stages,
-                "triton_maxnreg": triton_maxnreg, "triton_waves_per_eu": triton_waves_per_eu,
-                "blocks_per_program": blocks_per_program, "mt_max_numel": mt_max_numel,
-                "mt_cache_max_entries": mt_cache_max_entries, "use_hw_bf16_sr": use_hw_bf16_sr,
-                "capturable": capturable, "expert_chunked_3d": expert_chunked_3d,
-                "lazy_expert_step": lazy_expert_step, "cold_wd_policy": cold_wd_policy,
-                "kernel_backend": kernel_backend if kernel_backend is not None else _UNSET,
-                "cautious_max_scale": cautious_max_scale, "fp32_island_cautious": fp32_island_cautious,
-            },
-            unset_token=_UNSET, lr=lr, resolve_legacy_preset=resolve_preset,
-        )  # fmt: skip
-        self.precision_config, self.kernel_config, self.moe_config = p_cfg, k_cfg, m_cfg
-        self.profile_name = prof_name
-        self.mode, self.weight_mode = p_cfg.mode, _MODE_TO_INT[p_cfg.mode]
-        self.block_size, self.min_numel = p_cfg.block_size, p_cfg.min_numel
-        self.use_cautious, self.cautious_2d_only = p_cfg.use_cautious, p_cfg.cautious_2d_only
-        self.cautious_max_scale: float | None = p_cfg.cautious_max_scale
-        self.fp32_island_cautious: bool | None = p_cfg.fp32_island_cautious
-        self.exempt_cautious_param_ids = set(exempt_cautious_param_ids) if exempt_cautious_param_ids is not None else set()  # fmt: skip
-        self.m_nf4_sr = p_cfg.m_nf4_sr
-        self.m_codebook = validate_m_codebook(p_cfg.m_codebook, m_nf4_sr=self.m_nf4_sr)
-        self.emb_state_fp32, self.emb_state_mode = bool(emb_state_fp32), p_cfg.emb_state_mode
-        self.eco_ef_gain, self.eco_ef_cap = float(p_cfg.eco_ef_gain or 0.0), p_cfg.eco_ef_cap
-        self.philox_rounds = p_cfg.philox_rounds
-        self.use_triton, self.use_l1_lut = k_cfg.use_triton, k_cfg.use_l1_lut
-        self.triton_kernel_version = str(triton_kernel_version)
-        self.triton_num_warps, self.triton_num_stages = k_cfg.num_warps, k_cfg.num_stages
-        self.triton_maxnreg, self.triton_waves_per_eu = k_cfg.maxnreg, k_cfg.waves_per_eu
-        self.blocks_per_program, self.mt_max_numel = k_cfg.blocks_per_program, k_cfg.mt_max_numel
-        self._mt_cache_max_entries = k_cfg.mt_cache_max_entries
-        self.use_hw_bf16_sr = k_cfg.use_hw_bf16_sr
-        self.capturable, self.global_seed = k_cfg.capturable, int(global_seed)
-        self.sharded_optimizer, self.rank = bool(sharded_optimizer), int(rank)
-        self._step_controller: StepControllerProtocol | None = step_controller
-        self.use_main_grad: bool = validate_use_main_grad(use_main_grad)
-        validate_main_grad_controller_compat(self.use_main_grad, step_controller)
-        self._plugins: dict[str, ZipSRPlugin] = OrderedDict()
-        self.monitor = monitor
-        self._monitor_step_idx: int = 0
-        self._monitor_step_t: torch.Tensor | None = None
-        self._monitor_step_begun: bool = False
-        self._pending_step_fences: list[Any] = []
-        self._global_step: int = 0
-        self._param_step_host: dict[int, int] = {}
-        self._fp8_epilogue_targets: dict[int, Any] = {}
-        self._target_ema_targets: dict[int, Any] = {}
-        self.expert_chunked_3d, self.lazy_expert_step = m_cfg.expert_chunked_3d, m_cfg.lazy_expert_step  # fmt: skip
-        self.cold_wd_policy: str = validate_cold_wd_policy(m_cfg.cold_wd_policy)
-        self._active_expert_masks: dict[int, torch.Tensor] = {}
-        self._lazy_slot_tables: dict[int, dict[str, Any]] = {}
-        self._warned_non_multiple_ids: set[int] = set()
-        self.warn_non_multiple = str(warn_non_multiple)
-        self._odd_dim_fp32_fallback_map: dict[int, tuple[str, int]] = {}
-        self._odd_dim_summary_emitted: bool = False
-        self._state_format_requested: str = state_format
-        self._warned_dtype_fallback: bool = False
-        self._warned_dtype_fallback_ids: set[int] = set()
-        self._warned_non_contig_ids: set[int] = set()
-        self._warned_tp_moe3d_ids: set[int] = set()
-        self._warned_dcp_stripped_meta: bool = False
-        self._warned_mode_risks: set[str] = set()
-        self._fp32_state_decision_cache: dict[int, bool] = {}
-        self._param_index_cache: dict[int, tuple[dict[str, Any], int, int]] = {}
-        self._mt_cache: OrderedDict[Any, Any] = OrderedDict()
-        self._mt_cache_builds: int = 0
-        self._transient_grad_overrides: dict[int, torch.Tensor] = {}
-        self._plugin_mt_handles: dict[Any, Any] = {}
-        self._plugin_scalar_bufs: dict[Any, Any] = {}
-        eff_kb = kernel_backend if kernel_backend is not None else (k_cfg.backend if kernel is not None else None)  # fmt: skip
-        init_kernel_backend_state(self, eff_kb)
-        resolved_params, warned = resolve_init_param_groups(
-            params, lr=lr, weight_decay=eff_wd, betas=betas, eps=eps,
-            emb_state_fp32=self.emb_state_fp32, emb_state_mode=self.emb_state_mode,
-            warn_untagged_params=warn_untagged_params,
-        )  # fmt: skip
-        self._warned_untagged_params = warned
-        defaults = {"lr": lr, "betas": tuple(float(b) for b in betas), "eps": float(eps), "weight_decay": eff_wd, "capturable": self.capturable}  # fmt: skip
-        super().__init__(resolved_params, defaults)
-        if state_format == "auto":
-            self.state_format = "subclass" if any(_is_dtensor(p) for g in self.param_groups for p in g["params"]) else "packed"  # fmt: skip
-        else:
-            self.state_format = state_format
+        self, params: nn.Module | Iterable[torch.Tensor] | Iterable[tuple[str, torch.Tensor]] | Iterable[dict[str, Any]],
+        lr: float | torch.Tensor = 1e-3, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8, weight_decay: float = _UNSET, *,
+        profile: str | None = None, precision: PrecisionConfig | None = None, kernel: KernelConfig | None = None, moe: MoEConfig | None = None,
+        quiet_startup_summary: bool = False, mode: str | None = None, block_size: int = _UNSET, min_numel: int = _UNSET,
+        use_cautious: bool | None = None, cautious_2d_only: bool = _UNSET, exempt_cautious_param_ids: set[int] | None = None,
+        m_nf4_sr: bool = _UNSET, m_codebook: str = _UNSET, emb_state_fp32: bool = False, emb_state_mode: str | None = None,
+        preset: str | None = None, eco_ef_gain: float | None = None, eco_ef_cap: float = _UNSET, philox_rounds: int = _UNSET,
+        use_triton: bool = _UNSET, use_l1_lut: bool = _UNSET, triton_kernel_version: str = "v3",
+        triton_num_warps: int | None = None, triton_num_stages: int | None = None, triton_maxnreg: int | None = None,
+        triton_waves_per_eu: int | None = None, blocks_per_program: int | None = None, mt_max_numel: int | None = None,
+        mt_cache_max_entries: int = _UNSET, use_hw_bf16_sr: str | bool = _UNSET, capturable: bool = _UNSET,
+        global_seed: int = 0, sharded_optimizer: bool = False, rank: int = 0, state_format: str = "packed",
+        step_controller: StepControllerProtocol | None = None, monitor: Any | None = None,
+        warn_untagged_params: bool = True, warn_non_multiple: str = "summary",
+        expert_chunked_3d: bool = _UNSET, lazy_expert_step: bool = _UNSET, cold_wd_policy: str = _UNSET,
+        kernel_backend: str | ZipSRKernelBackend | None = None, cautious_max_scale: float | None = _UNSET,
+        fp32_island_cautious: bool | None = _UNSET, use_main_grad: bool = False,
+    ) -> None:
+        _, eff_wd = _init_zipsr_attrs(self, locals())
+        res, self._warned_untagged_params = resolve_init_param_groups(params, lr=lr, weight_decay=eff_wd, betas=betas, eps=eps, emb_state_fp32=self.emb_state_fp32, emb_state_mode=self.emb_state_mode, warn_untagged_params=warn_untagged_params)
+        super().__init__(res, {"lr": lr, "betas": tuple(float(b) for b in betas), "eps": float(eps), "weight_decay": eff_wd, "capturable": self.capturable})
+        self.state_format = ("subclass" if any(_is_dtensor(p) for g in self.param_groups for p in g["params"]) else "packed") if state_format == "auto" else state_format
         self._rebuild_param_index_cache()
         for g in self.param_groups:
             _validate_group_hparams(g)
         _warn_weight_mode_risks(self.param_groups, self.mode, self._warned_mode_risks)
         warn_mps_fallback_once(self)
-        emit_startup_summary(
-            self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary)
-        )
+        emit_startup_summary(self, profile_name=self.profile_name, quiet=bool(quiet_startup_summary))
     def _policy_kw(self, p_local: torch.Tensor, group: dict[str, Any] | None) -> dict[str, Any]:
         return {
             "eff_mode": self._effective_weight_mode(p_local, group),

@@ -562,28 +562,27 @@ def _prepare_slab_pair(pager: Any, hw: torch.Tensor, g_host: torch.Tensor, host_
     h_slot.view(torch.float32, g_host.shape).copy_(g_host)
     dev_st, transfers = _stage_slab_state_views(h_slot, d_slot, host_st, state_items, target_dev)
     return s_idx, h_slot, d_slot, h_w, d_slot.view(hw.dtype, hw.shape), d_slot.view(torch.float32, g_host.shape), dev_st, transfers
-def _step_paged_slab_dev(pager: Any, hw: torch.Tensor, g_host: torch.Tensor, host_st: dict[str, Any], state_items: list[tuple[str, torch.Tensor]], group: dict[str, Any], local_idx: int, global_idx: int, target_dev: torch.device, lr_sc_dev: torch.Tensor | None) -> None:
-    s_idx, h_slot, d_slot, h_w, d_w, d_g, dev_st, transfers = _prepare_slab_pair(pager, hw, g_host, host_st, state_items, target_dev)
-    mod, st_s = get_device_module(target_dev), pager._get_copy_streams(target_dev)[s_idx % len(pager._get_copy_streams(target_dev))]
-    cur_s = mod.current_stream(target_dev)
-    ev_alloc = create_device_event(target_dev, device_mod=mod)
+def _step_paged_slab_dev(pager: Any, hw: torch.Tensor, g_host: torch.Tensor, host_st: dict[str, Any], state_items: list[tuple[str, torch.Tensor]], step_ctx: tuple[dict[str, Any], int, int, torch.device, torch.Tensor | None]) -> None:
+    pair = _prepare_slab_pair(pager, hw, g_host, host_st, state_items, step_ctx[3])
+    mod, st_s = get_device_module(step_ctx[3]), pager._get_copy_streams(step_ctx[3])[pair[0] % len(pager._get_copy_streams(step_ctx[3]))]
+    cur_s, ev_alloc = mod.current_stream(step_ctx[3]), create_device_event(step_ctx[3], device_mod=mod)
     ev_alloc.record(cur_s)
     with mod.stream(st_s):
         st_s.wait_event(ev_alloc)
-        d_slot.used_slice().copy_(h_slot.used_slice(), non_blocking=h_slot.is_pinned)
-        ev_h2d = create_device_event(target_dev, device_mod=mod)
+        pair[2].used_slice().copy_(pair[1].used_slice(), non_blocking=pair[1].is_pinned)
+        ev_h2d = create_device_event(step_ctx[3], device_mod=mod)
         ev_h2d.record(st_s)
     cur_s.wait_event(ev_h2d)
-    pager.bytes_transferred_h2d += int(h_slot.cursor)
-    pager.base_optimizer.state[d_w] = dev_st
+    pager.bytes_transferred_h2d += int(pair[1].cursor)
+    pager.base_optimizer.state[pair[4]] = pair[6]
     try:
-        pager.base_optimizer._step_one_param(d_w, group, local_idx, global_idx, grad_override=d_g, lr_scale=lr_sc_dev)
-        _slab_d2h_sync(pager, mod, st_s, cur_s, target_dev, h_slot, d_slot)
-        hw.copy_(h_w)
-        _writeback_slab_host(host_st, dev_st, transfers)
+        pager.base_optimizer._step_one_param(pair[4], step_ctx[0], step_ctx[1], step_ctx[2], grad_override=pair[5], lr_scale=step_ctx[4])
+        _slab_d2h_sync(pager, mod, st_s, cur_s, step_ctx[3], pair[1], pair[2])
+        hw.copy_(pair[3])
+        _writeback_slab_host(host_st, pair[6], pair[7])
     finally:
-        pager.base_optimizer.state.pop(d_w, None)
-        pager.base_optimizer._fp32_state_decision_cache.pop(id(d_w), None)
+        pager.base_optimizer.state.pop(pair[4], None)
+        pager.base_optimizer._fp32_state_decision_cache.pop(id(pair[4]), None)
         pager.base_optimizer._mt_cache.clear()
 def _step_paged_param_impl(self, p: nn.Parameter, g_host: torch.Tensor, group: dict[str, Any], local_idx: int, global_idx: int, *, lr_scale: torch.Tensor | None, scale_val: float) -> None:
     target_dev = p.device if p.device.type != "cpu" else self._orig_meta[p][0]
@@ -606,4 +605,4 @@ def _step_paged_param_impl(self, p: nn.Parameter, g_host: torch.Tensor, group: d
     if has_sub:
         _step_paged_subclass_dev(self, p, hw, g_host, host_st, group, local_idx, global_idx, target_dev, lr_sc_dev)
     else:
-        _step_paged_slab_dev(self, hw, g_host, host_st, state_items, group, local_idx, global_idx, target_dev, lr_sc_dev)
+        _step_paged_slab_dev(self, hw, g_host, host_st, state_items, (group, local_idx, global_idx, target_dev, lr_sc_dev))

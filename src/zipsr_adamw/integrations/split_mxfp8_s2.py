@@ -1,5 +1,5 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Writeback soft limiter (`knee_c1`/`tanh`) and 10-bit `E4M5` `s2_wrap4` residual packing."""
+"""Writeback soft limiter (`knee_c1`) and 10-bit `E4M5` `s2_wrap4` residual packing."""
 from __future__ import annotations
 
 import math

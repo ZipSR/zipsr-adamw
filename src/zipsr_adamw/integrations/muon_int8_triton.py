@@ -437,7 +437,9 @@ def launch_muon_bf16_sr_writeback(
     )  # fmt: skip
 def _emit_mono_trit_ref(old_i32: torch.Tensor, new_i32: torch.Tensor, db: DeltaBuffers, block_size: int) -> None:
     assert db.cnt_b_u8 is not None
-    n_el, idx_l, val_l = int(old_i32.numel()), [], []
+    n_el = int(old_i32.numel())
+    idx_l: list[int] = []
+    val_l: list[int] = []
     for blk_id in range((n_el + block_size - 1) // block_size):
         s, e = blk_id * block_size, min((blk_id + 1) * block_size, n_el)
         cnts = _pack_mono_trit_block(blk_id, old_i32[s:e].tolist(), new_i32[s:e].tolist(), int(db.e_base), idx_l, val_l)

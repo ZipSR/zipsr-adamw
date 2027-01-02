@@ -147,10 +147,13 @@ class MuonWithZipSRAux(Optimizer):
         self.use_normuon, self.normuon_beta2, self.normuon_eps = bool(use_normuon), float(normuon_beta2), float(normuon_eps)
         self.normuon_dtype = torch.float32 if normuon_dtype == "float32" else torch.bfloat16
         self.normuon_dtype_name, self.cwd_2d_only, self.ortho_work_dtype = str(normuon_dtype), bool(cwd_2d_only), eff_ortho_dt
-        self._max_ortho_bucket_req, self.max_ortho_batch, self._step_free_vram_bytes, self.ortho_precond = max_ortho_bucket_bytes, int(max_ortho_batch), None, str(ortho_precond)
+        self._max_ortho_bucket_req, self.max_ortho_batch, self.ortho_precond = max_ortho_bucket_bytes, int(max_ortho_batch), str(ortho_precond)
+        self._step_free_vram_bytes: int | None = None
         self.max_ortho_bucket_bytes = resolve_max_ortho_bucket_bytes(max_ortho_bucket_bytes, total_vram_bytes=probe_groups_total_vram_bytes(muon_groups), free_vram_bytes=probe_groups_free_vram_bytes(muon_groups))
         self.lazy_expert_step, self.lazy_muon_mode = False, "inactive_wd_only"
-        self._lazy_moe3d_entries, self._delta_attachments, self._asm, self._r12 = {}, {}, AsmNormState(), MuonBiPreState(use_normuon=self.use_normuon)
+        self._lazy_moe3d_entries: dict[Any, Any] = {}
+        self._delta_attachments: dict[Any, Any] = {}
+        self._asm, self._r12 = AsmNormState(), MuonBiPreState(use_normuon=self.use_normuon)
         self._global_seed, self._philox_rounds = int(global_seed), int(philox_rounds)
         self._aux_lr, self._aux_wd = float(aux_lr), float(weight_decay if aux_weight_decay is None else aux_weight_decay)
         self._betas, self._eps, self._mode = (float(betas[0]), float(betas[1])), float(eps), mode

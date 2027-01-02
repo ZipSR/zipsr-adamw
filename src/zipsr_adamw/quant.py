@@ -51,102 +51,47 @@ INV_DSQRT_DYN4_TUPLE: tuple[float, ...] = tuple(
 NF4_MIDPOINTS_TUPLE: tuple[float, ...] = tuple(
     _float32_val(0.5 * (NF4_LEVELS_TUPLE[i] + NF4_LEVELS_TUPLE[i + 1])) for i in range(15)
 )
+def _philox_init_state(seed: int | torch.Tensor, offsets: torch.Tensor, step_counter: int | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int | torch.Tensor, int | torch.Tensor]:
+    offs_i64 = offsets.to(dtype=torch.int64)
+    c0, c1 = offs_i64 & _U32_MASK, (offs_i64 >> 32) & _U32_MASK
+    st = step_counter.to(device=offsets.device, dtype=torch.int64).reshape(()) if isinstance(step_counter, torch.Tensor) else int(step_counter)
+    c2 = (torch.full_like(c0, 0).add_(st & _U32_MASK)) if isinstance(st, torch.Tensor) else torch.full_like(c0, st & _U32_MASK)
+    c3 = (torch.full_like(c0, 0).add_((st >> 32) & _U32_MASK)) if isinstance(st, torch.Tensor) else torch.full_like(c0, (st >> 32) & _U32_MASK)
+    s_v: int | torch.Tensor = seed.to(device=offsets.device, dtype=torch.int64) if isinstance(seed, torch.Tensor) else int(seed)
+    return c0, c1, c2, c3, s_v & _U32_MASK, (s_v >> 32) & _U32_MASK
 def philox4x32(
-    seed: int | torch.Tensor,
-    offsets: torch.Tensor,
-    *,
-    step_counter: int | torch.Tensor = 0,
-    n_rounds: int = DEFAULT_PHILOX_ROUNDS,
+    seed: int | torch.Tensor, offsets: torch.Tensor, *,
+    step_counter: int | torch.Tensor = 0, n_rounds: int = DEFAULT_PHILOX_ROUNDS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pure-PyTorch 64-bit-key, 64-bit-offset Philox-4x32 counter-based PRNG.
-    - Uses the full 64-bit `seed` (scalar `int` or per-element `int64` Tensor) across `(k0, k1)`.
-    - Preserves full 64-bit `offsets` across `(ctr0, ctr1)`.
-    - Mixes `step_counter` (int or 0-D device Tensor, zero `.item()` sync) into `(ctr2, ctr3)`
-      so `capturable=True` replays advance RNG streams on-device without reusing draws.
-    """
+    """Pure-PyTorch 64-bit-key, 64-bit-offset Philox-4x32 counter-based PRNG."""
     if n_rounds <= 0:
         raise ValueError(f"n_rounds must be positive, got {n_rounds}")
     if is_xla_device(offsets.device):
         return _philox4x32_i32(seed, offsets, step_counter=step_counter, n_rounds=n_rounds)
-    offs_i64 = offsets.to(dtype=torch.int64)
-    ctr0 = offs_i64 & _U32_MASK
-    ctr1 = (offs_i64 >> 32) & _U32_MASK
-    if isinstance(step_counter, torch.Tensor):
-        st_i64 = step_counter.to(device=offsets.device, dtype=torch.int64).reshape(())
-        ctr2 = torch.full_like(ctr0, 0).add_(st_i64 & _U32_MASK)
-        ctr3 = torch.full_like(ctr0, 0).add_((st_i64 >> 32) & _U32_MASK)
-    else:
-        st_int = int(step_counter)
-        ctr2 = torch.full_like(ctr0, st_int & _U32_MASK)
-        ctr3 = torch.full_like(ctr0, (st_int >> 32) & _U32_MASK)
-    k0: int | torch.Tensor
-    k1: int | torch.Tensor
-    if isinstance(seed, torch.Tensor):
-        s_i64 = seed.to(device=offsets.device, dtype=torch.int64)
-        k0 = s_i64 & _U32_MASK
-        k1 = (s_i64 >> 32) & _U32_MASK
-    else:
-        k0 = int(seed) & _U32_MASK
-        k1 = (int(seed) >> 32) & _U32_MASK
+    c0, c1, c2, c3, k0, k1 = _philox_init_state(seed, offsets, step_counter)
     for r in range(n_rounds):
-        hi0, lo0 = _mul_hi_lo_u32(ctr0, _PHILOX_M0)
-        hi1, lo1 = _mul_hi_lo_u32(ctr2, _PHILOX_M1)
-        ctr0 = (hi1 ^ ctr1 ^ k0) & _U32_MASK
-        ctr1 = lo1
-        ctr2 = (hi0 ^ ctr3 ^ k1) & _U32_MASK
-        ctr3 = lo0
+        p0 = _mul_hi_lo_u32(c0, _PHILOX_M0)
+        p1 = _mul_hi_lo_u32(c2, _PHILOX_M1)
+        c0, c1, c2, c3 = (p1[0] ^ c1 ^ k0) & _U32_MASK, p1[1], (p0[0] ^ c3 ^ k1) & _U32_MASK, p0[1]
         if r + 1 < n_rounds:
-            k0 = (k0 + _PHILOX_W0) & _U32_MASK
-            k1 = (k1 + _PHILOX_W1) & _U32_MASK
-    return ctr0, ctr1, ctr2, ctr3
+            k0, k1 = (k0 + _PHILOX_W0) & _U32_MASK, (k1 + _PHILOX_W1) & _U32_MASK
+    return c0, c1, c2, c3
+def _tree_search_15(val: torch.Tensor, t: tuple[float, ...], offset: int, strict: bool) -> torch.Tensor:
+    cmp = (lambda a, b: a > b) if strict else (lambda a, b: a >= b)
+    g3 = cmp(val, t[offset + 7])
+    g2 = cmp(val, torch.where(g3, t[offset + 11], t[offset + 3]))
+    g1 = cmp(val, torch.where(g3, torch.where(g2, t[offset + 13], t[offset + 9]), torch.where(g2, t[offset + 5], t[offset + 1])))
+    t0_lo = torch.where(g2, torch.where(g1, t[offset + 6], t[offset + 4]), torch.where(g1, t[offset + 2], t[offset]))
+    t0_hi = torch.where(g2, torch.where(g1, t[offset + 14], t[offset + 12]), torch.where(g1, t[offset + 10], t[offset + 8]))
+    g0 = cmp(val, torch.where(g3, t0_hi, t0_lo))
+    dt = torch.int64 if strict else torch.uint8
+    return (g3.to(dt) << 3) | (g2.to(dt) << 2) | (g1.to(dt) << 1) | g0.to(dt)
 def quantize_nf4_rtn_codes(x_f32: torch.Tensor, inv_scale: torch.Tensor) -> torch.Tensor:
     """Exact balanced-threshold NF4 RTN quantization matching the Triton register tree."""
-    y = torch.clamp(x_f32 * inv_scale, -1.0, 1.0)
-    m = NF4_MIDPOINTS_TUPLE
-    ge3 = y >= m[7]
-    t2 = torch.where(ge3, m[11], m[3])
-    ge2 = y >= t2
-    t1_lo = torch.where(ge2, m[5], m[1])
-    t1_hi = torch.where(ge2, m[13], m[9])
-    t1 = torch.where(ge3, t1_hi, t1_lo)
-    ge1 = y >= t1
-    t0_0 = torch.where(ge1, m[2], m[0])
-    t0_1 = torch.where(ge1, m[6], m[4])
-    t0_2 = torch.where(ge1, m[10], m[8])
-    t0_3 = torch.where(ge1, m[14], m[12])
-    t0_lo = torch.where(ge2, t0_1, t0_0)
-    t0_hi = torch.where(ge2, t0_3, t0_2)
-    t0 = torch.where(ge3, t0_hi, t0_lo)
-    ge0 = y >= t0
-    return (
-        (ge3.to(torch.uint8) << 3)
-        | (ge2.to(torch.uint8) << 2)
-        | (ge1.to(torch.uint8) << 1)
-        | ge0.to(torch.uint8)
-    )
+    return _tree_search_15(torch.clamp(x_f32 * inv_scale, -1.0, 1.0), NF4_MIDPOINTS_TUPLE, 0, strict=False)
 def _bracket_lo_15(val: torch.Tensor, levels: tuple[float, ...]) -> torch.Tensor:
     """Find `lo in [0..14]` such that `val > levels[k]` matches the 4-step strict tree."""
-    gt3 = val > levels[8]
-    t2 = torch.where(gt3, levels[12], levels[4])
-    gt2 = val > t2
-    t1_lo = torch.where(gt2, levels[6], levels[2])
-    t1_hi = torch.where(gt2, levels[14], levels[10])
-    t1 = torch.where(gt3, t1_hi, t1_lo)
-    gt1 = val > t1
-    t0_0 = torch.where(gt1, levels[3], levels[1])
-    t0_1 = torch.where(gt1, levels[7], levels[5])
-    t0_2 = torch.where(gt1, levels[11], levels[9])
-    t0_3 = torch.where(gt1, levels[15], levels[13])
-    t0_lo = torch.where(gt2, t0_1, t0_0)
-    t0_hi = torch.where(gt2, t0_3, t0_2)
-    t0 = torch.where(gt3, t0_hi, t0_lo)
-    gt0 = val > t0
-    return (
-        (gt3.to(torch.int64) << 3)
-        | (gt2.to(torch.int64) << 2)
-        | (gt1.to(torch.int64) << 1)
-        | gt0.to(torch.int64)
-    )
+    return _tree_search_15(val, levels, 1, strict=True)
 def quantize_nf4_sr_codes(
     x_f32: torch.Tensor, inv_scale: torch.Tensor, u_rand: torch.Tensor
 ) -> torch.Tensor:
@@ -161,61 +106,33 @@ def quantize_nf4_sr_codes(
     prob_hi = torch.clamp((y - lo_val) / span, 0.0, 1.0)
     chosen = torch.where(u_rand < prob_hi, hi, lo)
     return (chosen.to(torch.uint8)) & 0x0F
-def dyn4_sr_prob_and_quant_nodiv(
-    v_pos: torch.Tensor,
-    sqrt_v_bc2: torch.Tensor,
-    inv_den: torch.Tensor,
-    inv_v_sc: torch.Tensor,
-    scale_sqrt_bc2: torch.Tensor,
-    inv_scale_sqrt_bc2: torch.Tensor,
-    eps: float,
-    u_rand: torch.Tensor,
-    *,
-    v_sc: torch.Tensor | None = None,
+def _dyn4_prob_finish(
+    v_f32: torch.Tensor, v_bar: torch.Tensor, lo: torch.Tensor,
+    tbls: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    s_f32: torch.Tensor, inv_s_f32: torch.Tensor, sqrt_v_f32: torch.Tensor,
+    inv_den_f32: torch.Tensor, eps_t: torch.Tensor, safe_v_sc: torch.Tensor, u_rand: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Canonical zero-elementwise-division Dyn4 preconditioner-space SR probability and code.
-    Includes:
-      - `d_r > d_l` guard for `eps`-dominated brackets (returns `prob_left = 1.0`).
-      - Exact endpoint guard `v_bar >= hi_lvl` (or exact `v_pos == hi_lvl * v_scale` tie)
-        returning `prob_left = 0.0`, eliminating spurious ~1e-6 downward flips (`P2-02`).
-      - Optional exact `v_sc` avoids FP32 `1.0 / (1.0 / v_sc)` 1-ULP roundoff (e.g., at `v_sc=1e3`).
-    """
-    v_f32 = v_pos.to(dtype=torch.float32)
-    inv_v_f32 = inv_v_sc.to(dtype=torch.float32)
-    s_f32 = scale_sqrt_bc2.to(dtype=torch.float32)
-    inv_s_f32 = inv_scale_sqrt_bc2.to(dtype=torch.float32)
-    sqrt_v_f32 = sqrt_v_bc2.to(dtype=torch.float32)
-    inv_den_f32 = inv_den.to(dtype=torch.float32)
-    eps_t = torch.tensor(eps, dtype=torch.float32, device=v_f32.device)
-    v_bar = torch.clamp(v_f32 * inv_v_f32, 0.0, 1.0)
-    lo = _bracket_lo_15(v_bar, DYN4_LEVELS_TUPLE)
     hi = lo + 1
-    dyn4_tbl = make_codebook_tensor(DYN4_LEVELS_TUPLE, v_f32.device)
-    sqrt_tbl = make_codebook_tensor(SQRT_DYN4_LEVELS_TUPLE, v_f32.device)
-    inv_dsqrt_tbl = make_codebook_tensor(INV_DSQRT_DYN4_TUPLE, v_f32.device)
-    lo_lvl = dyn4_tbl[lo]
-    hi_lvl = dyn4_tbl[hi]
-    sqrt_lo = sqrt_tbl[lo]
-    sqrt_hi = sqrt_tbl[hi]
-    inv_dsqrt = inv_dsqrt_tbl[lo]
-    d_l = sqrt_lo * s_f32 + eps_t
-    d_r = sqrt_hi * s_f32 + eps_t
-    diff_r = sqrt_hi * s_f32 - sqrt_v_f32
-    prob_raw = (inv_den_f32 * d_l) * (diff_r * inv_dsqrt) * inv_s_f32
+    d_l = tbls[2][lo] * s_f32 + eps_t
+    d_r = tbls[2][hi] * s_f32 + eps_t
+    prob_raw = (inv_den_f32 * d_l) * ((tbls[3][lo] * s_f32 - sqrt_v_f32) * tbls[4][lo]) * inv_s_f32
     valid = (s_f32 > 1e-30) & (d_r > d_l)
-    prob_left = torch.where(valid, torch.clamp(prob_raw, 0.0, 1.0), torch.ones_like(prob_raw))
-    # Eliminate 1-ULP downward and upward flips on exact Dyn4 codebook levels.
-    safe_v_sc = (
-        v_sc.to(dtype=torch.float32)
-        if v_sc is not None
-        else torch.where(inv_v_f32 > 0.0, 1.0 / inv_v_f32, torch.zeros_like(inv_v_f32))
-    )
-    at_lo = (v_bar <= lo_lvl) | ((safe_v_sc > 0.0) & (v_f32 <= lo_lvl * safe_v_sc))
-    at_hi = (v_bar >= hi_lvl) | ((safe_v_sc > 0.0) & (v_f32 >= hi_lvl * safe_v_sc))
-    prob_left = torch.where(valid & at_lo, torch.ones_like(prob_left), prob_left)
-    prob_left = torch.where(at_hi, torch.zeros_like(prob_left), prob_left)
-    chosen = torch.where(u_rand.to(dtype=torch.float32) < prob_left, lo, hi)
-    return (chosen.to(torch.uint8)) & 0x0F, prob_left
+    prob = torch.where(valid, torch.clamp(prob_raw, 0.0, 1.0), torch.ones_like(prob_raw))
+    prob = torch.where(valid & ((v_bar <= tbls[0][lo]) | ((safe_v_sc > 0.0) & (v_f32 <= tbls[0][lo] * safe_v_sc))), torch.ones_like(prob), prob)
+    prob = torch.where((v_bar >= tbls[1][lo]) | ((safe_v_sc > 0.0) & (v_f32 >= tbls[1][lo] * safe_v_sc)), torch.zeros_like(prob), prob)
+    return torch.where(u_rand.to(dtype=torch.float32) < prob, lo, hi).to(torch.uint8) & 0x0F, prob
+def dyn4_sr_prob_and_quant_nodiv(
+    v_pos: torch.Tensor, sqrt_v_bc2: torch.Tensor, inv_den: torch.Tensor,
+    inv_v_sc: torch.Tensor, scale_sqrt_bc2: torch.Tensor, inv_scale_sqrt_bc2: torch.Tensor,
+    eps: float, u_rand: torch.Tensor, *, v_sc: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Canonical zero-elementwise-division Dyn4 preconditioner-space SR probability and code."""
+    v_f32, inv_v = v_pos.to(dtype=torch.float32), inv_v_sc.to(dtype=torch.float32)
+    v_bar = torch.clamp(v_f32 * inv_v, 0.0, 1.0)
+    lo = _bracket_lo_15(v_bar, DYN4_LEVELS_TUPLE)
+    d4, sq = make_codebook_tensor(DYN4_LEVELS_TUPLE, v_f32.device), make_codebook_tensor(SQRT_DYN4_LEVELS_TUPLE, v_f32.device)
+    safe_s = v_sc.to(dtype=torch.float32) if v_sc is not None else torch.where(inv_v > 0.0, 1.0 / inv_v, torch.zeros_like(inv_v))
+    return _dyn4_prob_finish(v_f32, v_bar, lo, (d4, d4[1:], sq, sq[1:], make_codebook_tensor(INV_DSQRT_DYN4_TUPLE, v_f32.device)), scale_sqrt_bc2.to(dtype=torch.float32), inv_scale_sqrt_bc2.to(dtype=torch.float32), sqrt_v_bc2.to(dtype=torch.float32), inv_den.to(dtype=torch.float32), torch.tensor(eps, dtype=torch.float32, device=v_f32.device), safe_s, u_rand)
 def dyn4_sr_prob_and_quant_lut_ref(
     v_pos: torch.Tensor,
     v_scale: torch.Tensor,
@@ -245,44 +162,34 @@ def dyn4_sr_prob_and_quant_lut_ref(
         v_sc=safe_s,
     )
 def dyn4_sr_prob_and_quant_l1_nodiv_cpu(
-    v_pos: torch.Tensor,
-    v_scale: torch.Tensor,
-    inv_sqrt_bc2: float,
-    eps: float,
-    u_rand: torch.Tensor,
+    v_pos: torch.Tensor, v_scale: torch.Tensor, inv_sqrt_bc2: float, eps: float, u_rand: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU mirror of the Triton v3 L1-cached 256 B packed table Dyn4 SR path."""
-    packed_tbl, sqrt_pair_u64 = build_l1_tables(v_pos.device)
+    packed, sq64 = build_l1_tables(v_pos.device)
     v_f32 = v_pos.to(dtype=torch.float32)
     safe_s = torch.clamp(v_scale.to(dtype=torch.float32), min=GUARDED_ABSMAX_EPS, max=FP32_MAX)
-    inv_v_sc = 1.0 / safe_s
-    inv_sbc2_t = torch.tensor(inv_sqrt_bc2, dtype=torch.float32, device=v_f32.device)
+    sqrt_v = torch.sqrt(torch.clamp(v_f32, min=0.0)) * torch.tensor(inv_sqrt_bc2, dtype=torch.float32, device=v_f32.device)
+    s_f32 = torch.sqrt(safe_s) * torch.tensor(inv_sqrt_bc2, dtype=torch.float32, device=v_f32.device)
     eps_t = torch.tensor(eps, dtype=torch.float32, device=v_f32.device)
-    sqrt_v_bc2 = torch.sqrt(torch.clamp(v_f32, min=0.0)) * inv_sbc2_t
-    inv_den = 1.0 / (sqrt_v_bc2 + eps_t)
-    scale_sqrt_bc2 = torch.sqrt(safe_s) * inv_sbc2_t
-    inv_scale_sqrt_bc2 = 1.0 / torch.clamp(scale_sqrt_bc2, min=1e-30)
-    v_bar = torch.clamp(v_f32 * inv_v_sc, 0.0, 1.0)
-    lo = _bracket_lo_15(v_bar, DYN4_LEVELS_TUPLE)
-    hi = lo + 1
-    lo_lvl = packed_tbl[16 + lo]
-    hi_lvl = packed_tbl[16 + hi]
-    pair_u64 = sqrt_pair_u64[lo]
-    sqrt_lo = (pair_u64 & 0xFFFFFFFF).to(dtype=torch.int32).view(torch.float32)
-    sqrt_hi = ((pair_u64 >> 32) & 0xFFFFFFFF).to(dtype=torch.int32).view(torch.float32)
-    inv_dsqrt = packed_tbl[48 + lo]
-    d_l = sqrt_lo * scale_sqrt_bc2 + eps_t
-    d_r = sqrt_hi * scale_sqrt_bc2 + eps_t
-    diff_r = sqrt_hi * scale_sqrt_bc2 - sqrt_v_bc2
-    prob_raw = (inv_den * d_l) * (diff_r * inv_dsqrt) * inv_scale_sqrt_bc2
-    valid = (scale_sqrt_bc2 > 1e-30) & (d_r > d_l)
-    prob_left = torch.where(valid, torch.clamp(prob_raw, 0.0, 1.0), torch.ones_like(prob_raw))
-    at_lo = (v_bar <= lo_lvl) | (v_f32 <= lo_lvl * safe_s)
-    at_hi = (v_bar >= hi_lvl) | (v_f32 >= hi_lvl * safe_s)
-    prob_left = torch.where(valid & at_lo, torch.ones_like(prob_left), prob_left)
-    prob_left = torch.where(at_hi, torch.zeros_like(prob_left), prob_left)
-    chosen = torch.where(u_rand.to(dtype=torch.float32) < prob_left, lo, hi)
-    return (chosen.to(torch.uint8)) & 0x0F, prob_left
+    return _dyn4_prob_finish(
+        v_f32,
+        torch.clamp(v_f32 * (1.0 / safe_s), 0.0, 1.0),
+        _bracket_lo_15(torch.clamp(v_f32 * (1.0 / safe_s), 0.0, 1.0), DYN4_LEVELS_TUPLE),
+        (
+            packed[16:32],
+            packed[17:32],
+            (sq64 & 0xFFFFFFFF).to(dtype=torch.int32).view(torch.float32),
+            ((sq64 >> 32) & 0xFFFFFFFF).to(dtype=torch.int32).view(torch.float32),
+            packed[48:64],
+        ),
+        s_f32,
+        1.0 / torch.clamp(s_f32, min=1e-30),
+        sqrt_v,
+        1.0 / (sqrt_v + eps_t),
+        eps_t,
+        safe_s,
+        u_rand,
+    )
 def build_l1_tables(device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
     """Build cache-aligned `(packed_f32_tbl, sqrt_pair_u64_tbl)` on `device`."""
     packed = torch.zeros(64, dtype=torch.float32, device=device)
