@@ -175,56 +175,6 @@ def _param_shard0_group(p: torch.Tensor) -> Any | None:
     return mesh.get_group() if len(pls) == 1 else mesh.get_group(mesh_dim=s0[0])
 
 
-def _all_reduce_packed_col_sq(sq_vecs: list[torch.Tensor], params: Sequence[torch.Tensor]) -> None:
-    by_pg: dict[int, tuple[Any, list[int]]] = {}
-    for idx, p in enumerate(params):
-        pg = _param_shard0_group(p)
-        if pg is not None and dist.get_world_size(group=pg) > 1:
-            by_pg.setdefault(id(pg), (pg, []))[1].append(idx)
-    for pg, idxs in by_pg.values():
-        flat = torch.cat([sq_vecs[i] for i in idxs], dim=0).contiguous()
-        dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=pg)
-        off = 0
-        for i in idxs:
-            n_i = int(sq_vecs[i].numel())
-            sq_vecs[i] = flat[off : off + n_i]
-            off += n_i
-
-
-def reduce_packed_bi_normuon_col_means(
-    params: Sequence[torch.Tensor],
-    o_locals: Sequence[torch.Tensor],
-) -> list[torch.Tensor]:
-    """Compute exact global column mean-squares `[1, n]` via one packed `Shard(0)` SUM `all_reduce`."""
-    if not params:
-        return []
-    sq_vecs = [o.detach().to(torch.float32).square().sum(dim=0) for o in o_locals]
-    if dist.is_available() and dist.is_initialized():
-        _all_reduce_packed_col_sq(sq_vecs, params)
-    return [
-        (vec / float(max(1, int(p.shape[0])))).unsqueeze(0)
-        for p, vec in zip(params, sq_vecs, strict=True)
-    ]
-
-
-def reduce_packed_norm_sq_scalars(
-    orig_sq_list: Sequence[torch.Tensor],
-    tilde_sq_list: Sequence[torch.Tensor],
-    params: Sequence[torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single packed `SUM all_reduce` over `(||O||_F^2, ||O_tilde||_F^2)` scalars across sharded ranks."""
-    n = len(params)
-    if n == 0:
-        empty = torch.empty((0,), dtype=torch.float32)
-        return empty, empty
-    orig_loc = torch.stack([t.detach().to(torch.float32).reshape(()) for t in orig_sq_list])
-    tilde_loc = torch.stack([t.detach().to(torch.float32).reshape(()) for t in tilde_sq_list])
-    packed_loc = torch.cat([orig_loc, tilde_loc], dim=0)
-    packed_glob = packed_loc.clone()
-    packed_shard_sum_all_reduce(packed_loc, packed_glob, [*params, *params])
-    return packed_glob[:n], packed_glob[n:]
-
-
 def _compute_asm_rms_terms(
     params: list[torch.Tensor],
     o_locals: list[torch.Tensor],
@@ -450,8 +400,6 @@ __all__ = [
     "build_asm_meta",
     "compute_asm_eff_lr_vec_device",
     "packed_shard_sum_all_reduce",
-    "reduce_packed_bi_normuon_col_means",
-    "reduce_packed_norm_sq_scalars",
     "resolve_asm_eff_lr_scalar",
     "step_lazy_moe3d_asm_expert",
     "validate_asm_config",
