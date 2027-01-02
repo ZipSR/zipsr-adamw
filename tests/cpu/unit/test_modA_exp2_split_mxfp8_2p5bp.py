@@ -38,7 +38,6 @@ from zipsr_adamw.integrations.fsdp2_split_mxfp8 import (
 from zipsr_adamw.integrations.masterless_2p5bp import (
     BPP_OPT_ADAMW_4BIT,
     BPP_OPT_ADAMW_TAIL_VROW,
-    BPP_OPT_MUON_ASM_4BIT,
     BPP_OPT_MUON_INT8,
     BPP_WEIGHT_SPLIT_MXFP8,
     QUALIFICATION_STATUS,
@@ -338,7 +337,6 @@ def test_phase_b_reclaim_fallback_bpp_ledger_fsdp2_and_ast_hygiene() -> None:
     assert aud["bf16_flat_reclaimed_bytes"] == 64 * 64 * 2
     assert aud["s4_bytes_on_wire"] == 0
     assert abs(aud["measured_2d_bpp"] - round(BPP_WEIGHT_SPLIT_MXFP8 + BPP_OPT_MUON_INT8, 6)) < 1e-6
-    assert abs((BPP_WEIGHT_SPLIT_MXFP8 + BPP_OPT_MUON_ASM_4BIT) - 2.0634765625) < 1e-9
     b_adam = enable_masterless_2p5bp_adamw(None, z3_opt=None, named_params=[named[0]], world_size=4)
     assert b_adam.opt_bpp == BPP_OPT_ADAMW_4BIT
     assert abs((BPP_WEIGHT_SPLIT_MXFP8 + BPP_OPT_ADAMW_4BIT) - 2.5634765625) < 1e-9

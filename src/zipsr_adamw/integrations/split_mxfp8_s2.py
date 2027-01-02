@@ -24,13 +24,11 @@ from .split_mxfp8 import (
 )
 
 SOFTLIM_DEFAULT_K: float = 3.5
-SUPPORTED_SOFTLIM_MODES: tuple[str, ...] = ("none", "knee_c1", "tanh")
+SUPPORTED_SOFTLIM_MODES: tuple[str, ...] = ("none", "knee_c1")
 S2_WRAP4_DIVISOR: float = 4.0
 S2_ELEMS_PER_U8: int = 4
 S2_ELEMS_PER_U32: int = 16
 BPP_WEIGHT_SPLIT_MXFP8_S2_WRAP4: float = 1.0 + 1.0 / 1024.0 + 0.25
-BPP_OPT_MUON_4BIT_UE8M0: float = 0.5 + 1.0 / 128.0
-BPP_S1_S2_WRAP4_2D_TOTAL: float = BPP_WEIGHT_SPLIT_MXFP8_S2_WRAP4 + BPP_OPT_MUON_4BIT_UE8M0
 RESIDUAL_TRAFFIC_REDUCTION_VS_S4_PCT: float = -50.0
 SUB2BP_QUALIFICATION_STATUS: str = "EXPERIMENTAL_SUB2BP_SFT_RLVR"
 SUPPORTED_S2_RESIDUAL_MODES: tuple[str, ...] = ("s2_wrap4",)
@@ -79,21 +77,6 @@ def softlim_knee_c1(
     return torch.where(abs_u <= tau0, u, tail).to(dtype=delta_w.dtype)
 
 
-def softlim_tanh(
-    delta_w: torch.Tensor,
-    *,
-    sigma: float | torch.Tensor | None,
-    k: float = SOFTLIM_DEFAULT_K,
-) -> torch.Tensor:
-    """Global smooth `tanh` soft limiter (`k * sigma * tanh(u / (k * sigma))`) for ablations."""
-    k_f = float(k)
-    if not (math.isfinite(k_f) and k_f > 0.0):
-        raise ValueError(f"tanh soft limiter requires finite k > 0.0, got {k!r}.")
-    sig = _validate_softlim_sigma(sigma, device=delta_w.device)
-    tau = k_f * sig
-    return (tau * torch.tanh(delta_w.to(dtype=torch.float32) / tau)).to(dtype=delta_w.dtype)
-
-
 def apply_writeback_soft_limiter(
     delta_w: torch.Tensor,
     *,
@@ -101,13 +84,11 @@ def apply_writeback_soft_limiter(
     mode: str = "knee_c1",
     k: float = SOFTLIM_DEFAULT_K,
 ) -> torch.Tensor:
-    """Dispatch writeback soft limiter (`none`, `knee_c1`, or `tanh`); strictly `+0 B/p`."""
+    """Dispatch writeback soft limiter (`none` or `knee_c1`); strictly `+0 B/p`."""
     if mode == "none":
         return delta_w
     if mode == "knee_c1":
         return softlim_knee_c1(delta_w, sigma=sigma, k=k)
-    if mode == "tanh":
-        return softlim_tanh(delta_w, sigma=sigma, k=k)
     raise ValueError(f"Unsupported softlim mode={mode!r}; expected one of {SUPPORTED_SOFTLIM_MODES}.")
 
 
@@ -340,8 +321,6 @@ def apply_split_mxfp8_s2_writeback(
 
 
 __all__ = [
-    "BPP_OPT_MUON_4BIT_UE8M0",
-    "BPP_S1_S2_WRAP4_2D_TOTAL",
     "BPP_WEIGHT_SPLIT_MXFP8_S2_WRAP4",
     "REJECTED_S3_MODES",
     "RESIDUAL_TRAFFIC_REDUCTION_VS_S4_PCT",
@@ -361,7 +340,6 @@ __all__ = [
     "pack_s2_u8",
     "quantize_split_mxfp8_s2_wrap4",
     "softlim_knee_c1",
-    "softlim_tanh",
     "unpack_s2_u32",
     "unpack_s2_u8",
     "validate_s2_residual_spec",

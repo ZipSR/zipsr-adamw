@@ -163,9 +163,22 @@ class ZipSRMegatronDistributedOptimizer:
         return True
 
 
+def is_te_module_fp8_bind_allowed(mod: torch.nn.Module) -> bool:
+    """Return False for FSDP2-wrapped TE modules that must stay fail-closed."""
+    return not bool(getattr(mod, "is_fsdp2", False))
+
+
+def validate_te_v3_main_grad_alignment(tensor: torch.Tensor, align_bytes: int = MEGATRON_ALIGN_BYTES) -> None:
+    """Validate TE v3 `GroupedLinear` `main_grad` 16-byte alignment (`TE#3838`)."""
+    if tensor.data_ptr() % int(align_bytes) != 0:
+        raise ValueError(f"TE v3 main_grad data_ptr {tensor.data_ptr()} violates {align_bytes}-byte alignment.")
+
+
 __all__ = [
     "MEGATRON_ALIGN_BYTES",
     "ZIPSR_BLOCK_SIZE",
     "ZipSRMegatronDistributedOptimizer",
+    "is_te_module_fp8_bind_allowed",
     "validate_megatron_shard_contract",
+    "validate_te_v3_main_grad_alignment",
 ]

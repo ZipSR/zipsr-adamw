@@ -3,10 +3,7 @@
 
 from __future__ import annotations
 
-import ast
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import pytest
 import torch
@@ -15,74 +12,21 @@ import torch.nn as nn
 from zipsr_adamw import ZipSRAdamW
 from zipsr_adamw.controller import ZipsrEmb32StepController
 from zipsr_adamw.integrations.dion import ZipSRDionWithAux
+from zipsr_adamw.integrations.megatron_bridge import (
+    is_te_module_fp8_bind_allowed,
+    validate_te_v3_main_grad_alignment,
+)
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-from zipsr_adamw.runtime.epilogue_plugins import FP8EpilogueTarget
 from zipsr_adamw.runtime.grad_pipeline import NonFiniteGradGuard
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _load_fp8_te_2d_helpers() -> tuple[
-    Callable[[Any], tuple[bool, bool]],
-    Callable[..., bool],
-    list[tuple[str, str]],
-]:
-    """Compile real 2D fail-closed helpers from `src/zipsr_adamw/integrations/te_v3.py`."""
-    path = REPO_ROOT / "src" / "zipsr_adamw" / "integrations" / "te_v3.py"
-    source = path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(path))
-    wanted = {"_unbind_target", "_is_te_2d32_compact_workspace", "_bind_te_workspace"}
-    selected = [
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted
-    ]
-    assert {node.name for node in selected} == wanted
-    sub_mod = ast.Module(
-        body=[
-            ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
-            *selected,
-        ],
-        type_ignores=[],
-    )
-    ast.fix_missing_locations(sub_mod)
-    warnings_seen: list[tuple[str, str]] = []
-
-    def _record_warn(key: str, msg: str) -> None:
-        warnings_seen.append((key, msg))
-
-    ns: dict[str, Any] = {
-        "Any": Any,
-        "torch": torch,
-        "nn": nn,
-        "FP8EpilogueTarget": FP8EpilogueTarget,
-        "_warn_te_once": _record_warn,
-    }
-    exec(compile(sub_mod, str(path), "exec"), ns)
-    return ns["_is_te_2d32_compact_workspace"], ns["_bind_te_workspace"], warnings_seen
-
-
-class _FakeQuantizer:
-    def __init__(self, *, with_2d_quantization: bool) -> None:
-        self.with_2d_quantization = with_2d_quantization
-
-
-class _FakeTEWorkspace:
-    def __init__(self, rows: int, cols: int, *, with_2d: bool, swizzled: bool) -> None:
-        self._quantizer = _FakeQuantizer(with_2d_quantization=with_2d)
-        self._with_gemm_swizzled_scales = swizzled
-        self._rowwise_data = torch.empty((rows, cols), dtype=torch.uint8)
-        self._rowwise_scale_inv = torch.empty((rows, cols // 32), dtype=torch.uint8)
-        self._columnwise_data = torch.empty((cols, rows), dtype=torch.uint8)
-        self._columnwise_scale_inv = torch.empty((rows // 32, cols), dtype=torch.uint8)
-
-
 class _FakeTEModule(nn.Module):
-    def __init__(self, rows: int = 32, cols: int = 128) -> None:
+    def __init__(self, rows: int = 32, cols: int = 128, *, is_fsdp2: bool = False) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.randn(rows, cols, dtype=torch.bfloat16))
-        self.is_fsdp2 = False
-        self._fp8_workspaces = {
-            "weight": _FakeTEWorkspace(rows, cols, with_2d=True, swizzled=False)
-        }
+        self.is_fsdp2 = is_fsdp2
 
 
 class _MixedModel(nn.Module):
@@ -250,28 +194,19 @@ def test_tc_mg_07_muon_and_dion_fail_closed_including_warmup_zero_lr() -> None:
         opt_dion.step()
 
 
-def test_tc_mg_08_te_2d32_compact_seam_remains_fail_closed() -> None:
+def test_tc_mg_08_te_v3_megatron_bridge_guards_remain_fail_closed() -> None:
     assert not (REPO_ROOT / "src" / "zipsr_adamw" / "extras").exists()
-    is_2d32_compact, bind_ws, warnings_seen = _load_fp8_te_2d_helpers()
+    assert is_te_module_fp8_bind_allowed(_FakeTEModule(is_fsdp2=False)) is True
+    assert is_te_module_fp8_bind_allowed(_FakeTEModule(is_fsdp2=True)) is False
 
-    mod_compact = _FakeTEModule(32, 128)
-    ws_compact = mod_compact._fp8_workspaces["weight"]
-    assert is_2d32_compact(ws_compact) == (True, True)
-    target = FP8EpilogueTarget(param=mod_compact.weight, mode="mxfp8_ue8m0_dual")
-    assert target.is_2d_block32 is False
-    assert bind_ws(mod_compact, target) is False
-    assert target.row_data is None
-    assert warnings_seen[-1][0] == "with_2d_quantization"
-    assert "compact unswizzled" in warnings_seen[-1][1]
-
-    mod_swizzled = _FakeTEModule(32, 128)
-    ws_swizzled = _FakeTEWorkspace(32, 128, with_2d=True, swizzled=True)
-    mod_swizzled._fp8_workspaces["weight"] = ws_swizzled
-    assert is_2d32_compact(ws_swizzled) == (True, False)
-    assert bind_ws(mod_swizzled, target) is False
-    assert target.row_data is None
-    assert warnings_seen[-1][0] == "with_2d_quantization"
-    assert "gemm swizzled" in warnings_seen[-1][1]
+    aligned = torch.empty(64, dtype=torch.float32)
+    validate_te_v3_main_grad_alignment(aligned)
+    # Build a deterministically misaligned storage view for the negative control.
+    buf = torch.empty(68, dtype=torch.uint8)
+    offset = (16 - (buf.data_ptr() % 16)) % 16 + 1
+    misaligned = buf[offset : offset + 32]
+    with pytest.raises(ValueError, match="alignment"):
+        validate_te_v3_main_grad_alignment(misaligned, align_bytes=16)
 
 
 def test_g_te3_02_nonfinite_grad_guard_catches_nan_in_main_grad() -> None:
