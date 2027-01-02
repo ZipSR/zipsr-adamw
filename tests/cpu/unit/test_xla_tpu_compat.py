@@ -12,15 +12,12 @@ from zipsr_adamw import ZipSRAdamW, build_zipsr_adamw
 from zipsr_adamw import optim as _optim_mod, quant as _quant
 from zipsr_adamw.core import primitives as _prim, quant_codecs as _quant_codecs, schema as _schema, schema_meta as _schema_meta, step_cpu as _step_cpu, step_cpu_common as _step_cpu_common, step_moe_cpu as _step_moe_cpu
 from zipsr_adamw.kernels import backend as _backend, dispatch as _dispatch, emb_rowv as _emb_rowv
-
 _XLA_MODULES = (_prim, _quant_codecs, _schema, _schema_meta, _step_cpu, _step_cpu_common, _step_moe_cpu, _quant, _optim_mod, _backend, _dispatch, _emb_rowv)
-
 class _MockXLAObserver(TorchFunctionMode):
     def __init__(self) -> None:
         self.item_calls: list[str] = []
         self.dtype_view_calls: list[str] = []
         self.foreach_calls: list[str] = []
-
     def __torch_function__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
         name = getattr(func, "__name__", str(func))
         if name in ("item", "tolist", "__float__", "__int__", "__bool__"):
@@ -30,14 +27,12 @@ class _MockXLAObserver(TorchFunctionMode):
         if name.startswith("_foreach_"):
             self.foreach_calls.append(name)
         return func(*args, **(kwargs or {}))
-
 @contextmanager
 def _force_mock_xla(monkeypatch: pytest.MonkeyPatch, extra: tuple[Any, ...] = ()):
     for mod in (*_XLA_MODULES, *extra):
         if hasattr(mod, "is_xla_device"):
             monkeypatch.setattr(mod, "is_xla_device", lambda _d: True)
     yield
-
 def test_device_predicates_without_torch_xla(monkeypatch: pytest.MonkeyPatch) -> None:
     xla_dev = torch.device("xla:0")
     assert _prim.is_xla_device(xla_dev) and _prim.is_xla_device("xla:0") and not _prim.is_xla_device("cpu")
@@ -46,7 +41,6 @@ def test_device_predicates_without_torch_xla(monkeypatch: pytest.MonkeyPatch) ->
     with _force_mock_xla(monkeypatch), _MockXLAObserver() as obs:
         _schema.validate_group_hparams({"lr": torch.tensor(1e-3), "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01})
     assert obs.item_calls == []
-
 def test_bf16_mono_and_quant_math_bit_exact() -> None:
     all_u16 = torch.arange(65536, dtype=torch.int32)
     bf16_all = all_u16.to(torch.int16).view(torch.bfloat16)
@@ -68,7 +62,6 @@ def test_bf16_mono_and_quant_math_bit_exact() -> None:
         for step in (0, 1, 7, 1000):
             for rc, gc in zip(_quant.philox4x32(seed, offs.to(torch.int64), step_counter=step), _quant._philox4x32_i32(seed, offs, step_counter=step), strict=True):
                 assert torch.equal(rc & 0xFFFFFFFF, gc.to(torch.int64) & 0xFFFFFFFF)
-
 @pytest.mark.parametrize("mode", ("fp32_master", "bf16_sr_noeco", "bf16_int8_kahan", "bf16_rtn_eco050"))
 def test_zipsr_adamw_all_4_modes_zero_item_and_parity(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     def _mk() -> nn.Module:
@@ -91,7 +84,6 @@ def test_zipsr_adamw_all_4_modes_zero_item_and_parity(mode: str, monkeypatch: py
     assert obs.item_calls == [] and obs.dtype_view_calls == [] and obs.foreach_calls == []
     for pr, px in zip(mr.parameters(), mx.parameters(), strict=True):
         assert torch.equal(pr.detach().view(torch.int16), px.detach().view(torch.int16))
-
 def test_emb_rowv_moe3d_and_advance_step_xla_zero_item(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(42)
     emb = nn.Embedding(64, 128).to(torch.bfloat16)

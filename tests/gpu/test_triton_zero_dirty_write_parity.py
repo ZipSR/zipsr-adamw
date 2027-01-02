@@ -1,34 +1,18 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU 0-bit parity tests for Wave 1B/1C Triton kernels (skip-store, bitmap, Kahan, FSDP2, UE8M0)."""
-
 from __future__ import annotations
-
 import ctypes
 import hashlib
-
 import pytest
 import torch
-
-from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.epilogue_delta_ema import DeltaBuffers, launch_zipsr_delta_epilogue_step
 from zipsr_adamw.kernels.triton_v3 import launch_zipsr_single_step
-from zipsr_adamw.quant import (
-    WEIGHT_MODE_BF16_INT8_KAHAN,
-    WEIGHT_MODE_BF16_RTN_ECO050,
-    WEIGHT_MODE_BF16_SR_NOECO,
-    WEIGHT_MODE_FP32_MASTER,
-    pack_uint4,
-)
+from zipsr_adamw.quant import WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE_BF16_RTN_ECO050, WEIGHT_MODE_BF16_SR_NOECO, WEIGHT_MODE_FP32_MASTER, pack_uint4
 from zipsr_adamw.sync.delta_math import extract_dirty_block_ids_from_bitmap, reset_dirty_bitmap
-
 pytestmark = [pytest.mark.gpu]
-
-
 def _sha256(t: torch.Tensor) -> str:
     c = t.detach().cpu().contiguous()
     return hashlib.sha256(ctypes.string_at(c.data_ptr(), c.numel() * c.element_size())).hexdigest()
-
-
 def _mk_state(n_el: int, dev: torch.device) -> dict[str, torch.Tensor]:
     nb = n_el // 128
     return {
@@ -37,15 +21,11 @@ def _mk_state(n_el: int, dev: torch.device) -> dict[str, torch.Tensor]:
         "m_scale": torch.full((nb,), 1e-12, dtype=torch.float32, device=dev),
         "v_scale": torch.full((nb,), 1e-12, dtype=torch.float32, device=dev),
     }
-
-
 def _dirty_ref(before: torch.Tensor, after: torch.Tensor) -> list[int]:
     dt = torch.int32 if before.element_size() == 4 else torch.int16
     b = before.detach().cpu().reshape(-1).view(dt).view(-1, 128)
     a = after.detach().cpu().reshape(-1).view(dt).view(-1, 128)
     return torch.nonzero((a != b).any(dim=1), as_tuple=False).reshape(-1).tolist()
-
-
 @pytest.mark.parametrize(
     ("mode", "dtype"),
     [
@@ -90,8 +70,6 @@ def test_gpu_zero_dirty_skip_10step_0bit_and_bitmap(mode: int, dtype: torch.dtyp
         if k_ref is not None and k_skip is not None:
             assert _sha256(k_ref) == _sha256(k_skip)
         assert extract_dirty_block_ids_from_bitmap(bm, n_blk).cpu().tolist() == _dirty_ref(w_before, p_skip)
-
-
 def test_gpu_fsdp2_global_offset_and_epilogue4_bitmap_and_kahan_clean_p() -> None:
     dev = torch.device("cuda")
     # 1. FSDP2 rank0 + rank1 concat == single-GPU 0-bit parity.
@@ -109,7 +87,6 @@ def test_gpu_fsdp2_global_offset_and_epilogue4_bitmap_and_kahan_clean_p() -> Non
     assert _sha256(pf) == _sha256(torch.cat([p0, p1], dim=0))
     for k in ("m_q", "v_q", "m_scale", "v_scale"):
         assert _sha256(sf[k]) == _sha256(torch.cat([s0[k], s1[k]], dim=0))
-
     # 2. Kahan sub-ULP updates k_blk even when p_blk is clean (GPU kernel).
     pk = torch.ones(256, dtype=torch.bfloat16, device=dev)
     gk = torch.full((256,), 1e-2, dtype=torch.bfloat16, device=dev)
@@ -127,7 +104,6 @@ def test_gpu_fsdp2_global_offset_and_epilogue4_bitmap_and_kahan_clean_p() -> Non
     assert torch.equal(pk.cpu(), torch.ones(256, dtype=torch.bfloat16))
     assert extract_dirty_block_ids_from_bitmap(bmk, 2).numel() == 0
     assert bool((kk.cpu() != 0).any().item())
-
     # 3. EPILOGUE=4 + dirty_bitmap block alignment on GPU.
     pe = torch.ones(256, dtype=torch.bfloat16, device=dev)
     ge = torch.zeros(256, dtype=torch.bfloat16, device=dev)

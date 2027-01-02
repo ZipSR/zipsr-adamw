@@ -295,9 +295,10 @@ def _ce_chunk_dlogits(
 ) -> torch.Tensor:
     if cfg[2] != 1.0:
         logits_c.mul_(cfg[2])
-    tanh_c = torch.tanh(logits_c / float(cfg[1])) if (cfg[1] is not None and cfg[1] > 0.0) else None
-    if tanh_c is not None:
-        logits_c = float(cfg[1]) * tanh_c
+    sc = cfg[1]
+    tanh_c = torch.tanh(logits_c / float(sc)) if (sc is not None and sc > 0.0) else None
+    if tanh_c is not None and sc is not None:
+        logits_c = float(sc) * tanh_c
     lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
     probs_c = torch.exp(logits_c - lse_c)
     if cfg[3] > 0.0:
@@ -492,6 +493,14 @@ def _run_logps_fwd_loop(
             if compute_entropy and ent is not None:
                 ent_out[start:end] = ent
     return logps_out, ent_out
+def _logps_bwd_chunk(ctx: Any, hidden: torch.Tensor, w_comp: torch.Tensor, b_comp: torch.Tensor | None, targets: torch.Tensor, grad_logps: torch.Tensor | None, grad_ent: torch.Tensor | None, grads: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None], start: int) -> None:
+    end = min(start + ctx.chunk_size, hidden.shape[0])
+    t_c = targets[start:end]
+    vm = t_c != ctx.ignore_index
+    h_c = torch.where(vm.unsqueeze(-1), hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype), torch.zeros_like(hidden[start:end].to(dtype=ctx.compute_dtype)))
+    gl_c = grad_logps[start:end].float().unsqueeze(-1) if grad_logps is not None else None
+    ge_c = grad_ent[start:end].float().unsqueeze(-1) if (ctx.compute_entropy and grad_ent is not None) else None
+    _accum_chunk_grads(_logps_chunk_dlogits(F.linear(h_c, w_comp, b_comp).float(), torch.where(vm, t_c, torch.zeros_like(t_c)), vm, gl_c, ge_c, ctx.temperature, ctx.logit_softcapping, ctx.compute_dtype), h_c, w_comp, start, end, grads[0], grads[1], grads[2])
 def _run_logps_bwd_loop(
     ctx: Any, hidden: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, targets: torch.Tensor,
     grad_logps: torch.Tensor | None, grad_ent: torch.Tensor | None,
@@ -501,15 +510,7 @@ def _run_logps_bwd_loop(
     b_comp = _cast_opt(bias, ctx.compute_dtype)
     with torch.no_grad():
         for start in range(0, hidden.shape[0], ctx.chunk_size):
-            end = min(start + ctx.chunk_size, hidden.shape[0])
-            t_c = targets[start:end]
-            vm = t_c != ctx.ignore_index
-            hs = hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype)
-            h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
-            gl_c = grad_logps[start:end].float().unsqueeze(-1) if grad_logps is not None else None
-            ge_c = grad_ent[start:end].float().unsqueeze(-1) if (ctx.compute_entropy and grad_ent is not None) else None
-            d_l = _logps_chunk_dlogits(F.linear(h_c, w_comp, b_comp).float(), torch.where(vm, t_c, torch.zeros_like(t_c)), vm, gl_c, ge_c, ctx.temperature, ctx.logit_softcapping, ctx.compute_dtype)
-            _accum_chunk_grads(d_l, h_c, w_comp, start, end, grads[0], grads[1], grads[2])
+            _logps_bwd_chunk(ctx, hidden, w_comp, b_comp, targets, grad_logps, grad_ent, grads, start)
 class _ChunkedLogpsEntropyFn(torch.autograd.Function):
     """Exact zero-`.item()` chunked per-token log-probs and optional Shannon entropy."""
     @staticmethod
@@ -565,9 +566,9 @@ def _chunked_logps_module_fallback(
     lp_chunks, ent_chunks = [], []
     for start in range(0, hidden_2d.shape[0], chunk_size):
         hs = hidden_2d[start : min(start + chunk_size, hidden_2d.shape[0])]
-        vm, log_p, lp_c = _logps_mod_chunk(lm_head, hs if (head_dt is None or hs.dtype == head_dt) else hs.to(dtype=head_dt), targets_1d[start : min(start + chunk_size, hidden_2d.shape[0])], ext_bias, ignore_index, sc_f, float(temperature))
-        lp_chunks.append(torch.where(vm, lp_c, torch.zeros_like(lp_c)))
+        res = _logps_mod_chunk(lm_head, hs if (head_dt is None or hs.dtype == head_dt) else hs.to(dtype=head_dt), targets_1d[start : min(start + chunk_size, hidden_2d.shape[0])], ext_bias, ignore_index, sc_f, float(temperature))
+        lp_chunks.append(torch.where(res[0], res[2], torch.zeros_like(res[2])))
         if compute_entropy:
-            ent_chunks.append(torch.where(vm, -(torch.exp(log_p) * log_p).sum(dim=-1), torch.zeros_like(lp_c)))
+            ent_chunks.append(torch.where(res[0], -(torch.exp(res[1]) * res[1]).sum(dim=-1), torch.zeros_like(res[2])))
     z_fb = hidden_2d[:, 0].float() * 0.0
     return (torch.cat(lp_chunks, dim=0) if lp_chunks else z_fb, (torch.cat(ent_chunks, dim=0) if ent_chunks else z_fb) if compute_entropy else None)

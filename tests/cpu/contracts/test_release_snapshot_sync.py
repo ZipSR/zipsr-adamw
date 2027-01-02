@@ -1,18 +1,13 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Contract tests for `scripts/check_release_snapshot_sync.py` (`EXT-GAP-4`)."""
 from __future__ import annotations
-
 import json
 import subprocess
 import sys
 from pathlib import Path
-
 from tests.conftest import REPO_ROOT
-
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check_release_snapshot_sync.py"
 SEED_BASE = 4201
-
-
 def _write_clean_repo(root: Path, *, version: str = "0.3.2") -> Path:
     (root / "docs").mkdir(parents=True, exist_ok=True)
     (root / "pyproject.toml").write_text(
@@ -59,8 +54,6 @@ def _write_clean_repo(root: Path, *, version: str = "0.3.2") -> Path:
         encoding="utf-8",
     )
     return metrics_path
-
-
 def _run_checker(root: Path, metrics_path: Path | None = None) -> tuple[int, dict[str, object]]:
     cmd = [sys.executable, "-B", str(SCRIPT_PATH), "--repo-root", str(root)]
     if metrics_path is not None:
@@ -68,8 +61,6 @@ def _run_checker(root: Path, metrics_path: Path | None = None) -> tuple[int, dic
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     data = json.loads(proc.stdout)
     return proc.returncode, data
-
-
 def test_release_snapshot_sync_passes_on_consistent_repo(tmp_path: Path) -> None:
     """Positive: consistent docs, identical llms.txt/docs/llms.txt, and matching live metrics exit 0."""
     metrics_p = _write_clean_repo(tmp_path, version="0.3.2")
@@ -78,8 +69,6 @@ def test_release_snapshot_sync_passes_on_consistent_repo(tmp_path: Path) -> None
     assert report["ok"] is True
     assert report["errors"] == []
     assert report["version"] == "0.3.2"
-
-
 def test_release_snapshot_sync_catches_stale_markers_llms_drift_and_metric_mismatch(tmp_path: Path) -> None:
     """Negative: stale v0.3.0 markers, llms.txt drift, version mismatch, and live metric drift all fail loudly."""
     # Case 1: inject stale v0.3.0 markers into docs/architecture.md.
@@ -97,7 +86,6 @@ def test_release_snapshot_sync_catches_stale_markers_llms_drift_and_metric_misma
     assert any("docs/architecture.md:stale_marker:942e1c987f57" in e for e in errs1)
     assert any("docs/architecture.md:stale_marker:572 passed" in e for e in errs1)
     assert any("docs/architecture.md:stale_marker:0/165" in e for e in errs1)
-
     # Case 2: byte drift between llms.txt and docs/llms.txt.
     r2 = tmp_path / "llms_drift"
     m2 = _write_clean_repo(r2)
@@ -105,7 +93,6 @@ def test_release_snapshot_sync_catches_stale_markers_llms_drift_and_metric_misma
     rc2, rep2 = _run_checker(r2, m2)
     assert rc2 == 1 and rep2["ok"] is False
     assert any("docs/llms.txt:byte_mismatch_with_llms.txt" in e for e in rep2["errors"])  # type: ignore[operator]
-
     # Case 3: live metric mismatch (core_non_kernels_loc / pytest_passed / mypy_files).
     r3 = tmp_path / "metric_drift"
     m3 = _write_clean_repo(r3)
@@ -121,7 +108,6 @@ def test_release_snapshot_sync_catches_stale_markers_llms_drift_and_metric_misma
     assert any("llms.txt:core_total_loc_mismatch" in e for e in errs3)
     assert any("llms.txt:mypy_files_mismatch" in e for e in errs3)
     assert any("llms.txt:pytest_passed_mismatch" in e for e in errs3)
-
     # Case 4: version mismatch in README.md and CHANGELOG.md.
     r4 = tmp_path / "ver_drift"
     m4 = _write_clean_repo(r4, version="0.3.2")
@@ -133,8 +119,6 @@ def test_release_snapshot_sync_catches_stale_markers_llms_drift_and_metric_misma
     assert isinstance(errs4, list)
     assert any("README.md:at_a_glance_version_mismatch" in e for e in errs4)
     assert any("CHANGELOG.md:missing_section_header:[0.3.2]" in e for e in errs4)
-
-
 def test_repo_llms_parity_and_ci_wiring() -> None:
     """Repo llms.txt matches docs/llms.txt byte-for-byte and CI wires check_release_snapshot_sync.py."""
     assert (REPO_ROOT / "llms.txt").read_bytes() == (REPO_ROOT / "docs" / "llms.txt").read_bytes()

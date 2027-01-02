@@ -1,20 +1,6 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unit tests for emb_rowv (row_v_int8_m), RLVR/VLA presets, and precision islands."""
-
 from __future__ import annotations
-
 import copy
 import math
 import pytest
@@ -30,17 +16,14 @@ from zipsr_adamw.kernels.epilogue_fp8 import step_fp8_epilogue_cpu_ref
 from typing import Any
 from zipsr_adamw.grouping import split_zipsr_param_groups
 from zipsr_adamw.runtime.presets import PRESET_CONFIGS, VLA_CONTINUOUS_TOKENS, build_zipsr_preset
-
 class _TinyLM(nn.Module):
     def __init__(self, vocab: int = 32, dim: int = 128) -> None:
         super().__init__()
         self.embed_tokens = nn.Embedding(vocab, dim)
         self.norm = nn.LayerNorm(dim)
         self.fc = nn.Linear(dim, dim, bias=False)
-
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
         return self.fc(self.norm(self.embed_tokens(ids)))
-
 @pytest.mark.parametrize("shape", [(17, 128), (19, 300), (32, 768)])
 @pytest.mark.parametrize(
     "p_dtype,g_dtype",
@@ -78,7 +61,6 @@ def test_emb_rowv_eager_shapes_zero_rows_and_dynamic_range(
         assert torch.isfinite(st["v_row"]).all()
         assert torch.isfinite(st["m_scale_i8"]).all()
         assert ((st["m_scale_i8"] == 0.0) | (st["m_scale_i8"] >= 1e-35)).all()
-
 @pytest.mark.parametrize(
     ("v_dim", "d_dim", "expected_bpp"),
     [
@@ -92,13 +74,11 @@ def test_emb_rowv_exact_theoretical_byte_budget(v_dim: int, d_dim: int, expected
     total_bytes = 4 * v_dim + v_dim * d_dim + 4 * v_dim * n_blk
     bpp = total_bytes / (v_dim * d_dim)
     assert round(bpp, 6) == expected_bpp
-
 def test_emb_mode_alias_validation_and_contradictions() -> None:
     assert normalize_emb_state_mode("row_v_fp32_m_int8") == ("row_v_int8_m", False)
     assert normalize_emb_state_mode("row_v_int8_m") == ("row_v_int8_m", False)
     assert normalize_emb_state_mode(None, emb_state_fp32=True) == ("fp32", True)
     assert normalize_emb_state_mode(None, emb_state_fp32=False) == ("4bit", False)
-
     with pytest.raises(ValueError, match="Unsupported emb_state_mode"):
         normalize_emb_state_mode("int4_magic")
     with pytest.raises(ValueError, match="Contradictory"):
@@ -107,7 +87,6 @@ def test_emb_mode_alias_validation_and_contradictions() -> None:
         normalize_emb_state_mode("4bit", emb_state_fp32=True)
     with pytest.raises(ValueError, match="Unsupported preset"):
         build_zipsr_adamw(_TinyLM(), preset="unknown_preset")
-
 def test_emb_rowv_schema_v2_roundtrip_and_fail_closed() -> None:
     torch.manual_seed(0)
     m = _TinyLM(vocab=32, dim=128)
@@ -116,37 +95,31 @@ def test_emb_rowv_schema_v2_roundtrip_and_fail_closed() -> None:
     assert opt.mode == "bf16_int8_kahan"
     assert opt.use_cautious is False
     assert opt.emb_state_mode == "row_v_int8_m"
-
     ids = torch.randint(0, 32, (2, 4))
     m(ids).float().sum().backward()
     opt.step()
     opt.zero_grad(set_to_none=True)
-
     st_emb = opt.state[m.embed_tokens.weight]
     assert {"v_row", "m_q_i8", "m_scale_i8"} <= set(st_emb.keys())
     assert "m_q" not in st_emb and "v_q" not in st_emb
     sd = opt.state_dict()
     assert sd["zipsr_meta"]["emb_state_mode"] == "row_v_int8_m"
-
     m2 = _TinyLM(vocab=32, dim=128)
     opt2 = build_zipsr_adamw(m2, lr=1e-3, preset="rlvr", cast_2d_to_bf16=False).optimizer
     opt2.load_state_dict(copy.deepcopy(sd))
     for k in ("v_row", "m_q_i8", "m_scale_i8"):
         diff = float((opt2.state[m2.embed_tokens.weight][k].float() - st_emb[k].float()).abs().max().item())
         assert diff == 0.0
-
     # Fail-closed on emb_state_mode mismatch and wrong dtype.
     sd_bad_mode = copy.deepcopy(sd)
     sd_bad_mode["zipsr_meta"]["emb_state_mode"] = "4bit"
     with pytest.raises(ValueError, match="emb_state_mode"):
         opt2.load_state_dict(sd_bad_mode)
-
     sd_bad_dt = copy.deepcopy(sd)
     emb_pid = next(pid for pid, st in sd_bad_dt["state"].items() if "m_q_i8" in st)
     sd_bad_dt["state"][emb_pid]["m_q_i8"] = sd_bad_dt["state"][emb_pid]["m_q_i8"].to(torch.uint8)
     with pytest.raises(ValueError, match="dtype"):
         opt2.load_state_dict(sd_bad_dt)
-
 @pytest.mark.parametrize(
     "bad_scale",
     [0.0, float("nan"), float("inf"), float("-inf"), -1.0],
@@ -162,7 +135,6 @@ def test_emb_rowv_and_fp8_lr_scale_guards_leave_state_untouched(bad_scale: float
     m_ref = st["m_q_i8"].clone()
     s_ref = st["m_scale_i8"].clone()
     step_before = int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-
     g_nan = torch.full_like(p, float("nan"))
     step_emb_rowv_int8_m_eager(
         p,
@@ -180,7 +152,6 @@ def test_emb_rowv_and_fp8_lr_scale_guards_leave_state_untouched(bad_scale: float
     assert torch.equal(st["m_q_i8"], m_ref)
     assert torch.equal(st["m_scale_i8"], s_ref)
     assert int(st["step"].item()) == step_before
-
     # 2) RT022-09 FP8 CPU ref guard consistency check
     p_fp8 = torch.randn(64, 128, dtype=torch.bfloat16)
     nb = p_fp8.numel() // 128
@@ -217,7 +188,6 @@ def test_emb_rowv_and_fp8_lr_scale_guards_leave_state_untouched(bad_scale: float
     assert torch.isfinite(p_fp8.float()).all()
     assert torch.equal(p_fp8, p_snap)
     assert torch.equal(st_fp8["m_scale"], ms_snap)
-
 def test_rlvr_preset_across_all_surfaces_and_override_precedence() -> None:
     # 1) build_zipsr_adamw + step_in_backward=True
     m = _TinyLM(vocab=32, dim=128)
@@ -229,7 +199,6 @@ def test_rlvr_preset_across_all_surfaces_and_override_precedence() -> None:
     b.controller.step()
     assert torch.isfinite(m.embed_tokens.weight).all()
     assert "v_row" in b.optimizer.state[m.embed_tokens.weight]
-
     # Explicit override precedence
     b_ovr = build_zipsr_adamw(
         _TinyLM(32, 128),
@@ -241,7 +210,6 @@ def test_rlvr_preset_across_all_surfaces_and_override_precedence() -> None:
     assert b_ovr.optimizer.mode == "bf16_sr_noeco"
     assert b_ovr.optimizer.use_cautious is True
     assert b_ovr.optimizer.emb_state_mode == "row_v_int8_m"
-
     # 2) ZipSRTRLConfig
     class _TrainerHost:
         model = _TinyLM(32, 128)
@@ -254,30 +222,25 @@ def test_rlvr_preset_across_all_surfaces_and_override_precedence() -> None:
                 "adam_epsilon": 1e-8, "gradient_accumulation_steps": 1,
             },
         )()
-
     t = _TrainerHost()
     opt_trl = _create_zipsr_optimizer_for_trainer(t, ZipSRTRLConfig(preset="rlvr"))
     assert opt_trl.mode == "bf16_int8_kahan"
     assert opt_trl.use_cautious is False
     assert opt_trl.emb_state_mode == "row_v_int8_m"
-
     # 3) build_verl_tier0_config + ZipSRVerlAdamW
     vcfg = build_verl_tier0_config(preset="rlvr")
     assert vcfg["override_optimizer_config"]["mode"] == "bf16_int8_kahan"
     assert vcfg["override_optimizer_config"]["emb_state_mode"] == "row_v_int8_m"
     assert vcfg["override_optimizer_config"]["use_cautious"] is False
-
     mv = _TinyLM(32, 128)
     tag_verl_model_for_zipsr(mv)
     opt_v = ZipSRVerlAdamW(mv.parameters(), preset="rlvr", cast_2d_to_bf16=False)
     assert opt_v.mode == "bf16_int8_kahan"
     assert opt_v.use_cautious is False
     assert opt_v.emb_state_mode == "row_v_int8_m"
-
     # 4) Direct ZipSRAdamW(model, preset="rlvr")
     opt_d = ZipSRAdamW(_TinyLM(32, 128), preset="rlvr")
     assert opt_d.mode == "bf16_int8_kahan" and opt_d.use_cautious is False and opt_d.emb_state_mode == "row_v_int8_m"
-
 def _group_map(q_grps: list[dict[str, Any]], f_grps: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for kind, grps in (("quant", q_grps), ("fp32", f_grps)):
@@ -285,7 +248,6 @@ def _group_map(q_grps: list[dict[str, Any]], f_grps: list[dict[str, Any]]) -> di
             for p, nm in zip(g["params"], g["param_names"], strict=True):
                 out[nm] = {**g, "group_kind": kind, "param_dtype": p.dtype}
     return out
-
 def test_f2_tier1_tier2_precision_islands_and_vla_presets() -> None:
     class _HybridModel(nn.Module):
         def __init__(self) -> None:
@@ -315,13 +277,11 @@ def test_f2_tier1_tier2_precision_islands_and_vla_presets() -> None:
             layer.mlp = mlp
             layer.router = nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
             self.layers = nn.ModuleList([layer])
-
     m_def = _HybridModel()
     q_d, f_d, _, _ = split_zipsr_param_groups(
         m_def, lr=1e-3, weight_decay=0.1, promote_dtypes=True, conv_fp32_max_numel=1024
     )
     gd = _group_map(q_d, f_d)
-
     for nm in (
         "layers.0.mixer.A_log",
         "layers.0.mixer.dt_bias",
@@ -336,14 +296,12 @@ def test_f2_tier1_tier2_precision_islands_and_vla_presets() -> None:
         assert gd[nm]["fp32_state"] is True, nm
         assert gd[nm]["cautious_exempt"] is True, nm
         assert gd[nm]["group_kind"] == "fp32", nm
-
     # Unrelated .d and dense SwiGLU gate_proj MUST NOT be promoted.
     assert gd["layers.0.block.d"]["param_dtype"] is torch.bfloat16
     assert gd["layers.0.block.d"]["fp32_state"] is False
     assert gd["layers.0.mlp.gate_proj.weight"]["param_dtype"] is torch.bfloat16
     assert gd["layers.0.mlp.gate_proj.weight"]["fp32_state"] is False
     assert gd["layers.0.mlp.gate_proj.weight"]["cautious_exempt"] is False
-
     # Tier-2 default: fp32_state=True, cautious_exempt=True, BF16 weight preserved.
     tier2_names = (
         "layers.0.mixer.conv1d.weight", "layers.0.mixer.q_conv1d.weight", "layers.0.mixer.k_conv1d.weight",
@@ -354,7 +312,6 @@ def test_f2_tier1_tier2_precision_islands_and_vla_presets() -> None:
         assert gd[nm]["fp32_state"] is True, nm
         assert gd[nm]["cautious_exempt"] is True, nm
         assert gd[nm]["param_dtype"] is torch.bfloat16, nm
-
     # Tier-2 opt-in promote_ssm_conv_fp32=True promotes weights to FP32.
     m_prom = _HybridModel()
     q_p, f_p, _, _ = split_zipsr_param_groups(
@@ -369,7 +326,6 @@ def test_f2_tier1_tier2_precision_islands_and_vla_presets() -> None:
     for nm in tier2_names:
         assert gp[nm]["param_dtype"] is torch.float32, nm
         assert gp[nm]["group_kind"] == "fp32", nm
-
     # VLA continuous tokens and presets.
     for tok in (
         "action_head",

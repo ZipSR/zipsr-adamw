@@ -1,30 +1,12 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU-only tests for `row_v_int8_m` Triton kernel parity, `lr_scale` guards, and zero spills."""
-
 from __future__ import annotations
-
 import pytest
 import torch
-
-from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
 from zipsr_adamw.kernels.emb_rowv import (
     _emb_row_v_fp32_m_int8_kernel, init_emb_rowv_state, launch_emb_rowv_int8_m_step, step_emb_rowv_int8_m_eager,
 )
-
 pytestmark = [pytest.mark.gpu]
-
 @pytest.mark.parametrize("shape", [(17, 128), (19, 300), (32, 768)])
 @pytest.mark.parametrize(
     "p_dtype,g_dtype",
@@ -46,7 +28,6 @@ def test_emb_rowv_triton_vs_eager_parity_and_zero_spills_gpu(
     w_r = w_t.clone()
     st_t = init_emb_rowv_state(w_t, capturable=False)
     st_r = init_emb_rowv_state(w_r, capturable=False)
-
     for _ in range(3):
         g = torch.randn(shape, device=gpu_device, dtype=torch.float32).to(g_dtype)
         bk = launch_emb_rowv_int8_m_step(
@@ -68,7 +49,6 @@ def test_emb_rowv_triton_vs_eager_parity_and_zero_spills_gpu(
     assert torch.equal(st_t["m_q_i8"], st_r["m_q_i8"])
     assert torch.equal(st_t["m_scale_i8"].view(torch.int32), st_r["m_scale_i8"].view(torch.int32))
     assert_kernel_spills((_emb_row_v_fp32_m_int8_kernel,), f"emb_rowv_{shape}_{p_dtype}")
-
 @pytest.mark.parametrize("shape", [(17, 128), (19, 300)])
 def test_emb_rowv_bf16_sr_bit_exact_and_zero_spills_gpu(
     gpu_device: torch.device,
@@ -119,7 +99,6 @@ def test_emb_rowv_bf16_sr_bit_exact_and_zero_spills_gpu(
     assert torch.equal(st_t["m_q_i8"], st_r["m_q_i8"])
     assert torch.equal(st_t["m_scale_i8"].view(torch.int32), st_r["m_scale_i8"].view(torch.int32))
     assert_kernel_spills((_emb_row_v_fp32_m_int8_kernel,), f"emb_rowv_bf16sr_{shape}")
-
 def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) -> None:
     def _mk_pair(p_init: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, dict, dict]:
         wt = p_init.to(device=gpu_device).clone()
@@ -130,7 +109,6 @@ def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) 
             init_emb_rowv_state(wt, capturable=False),
             init_emb_rowv_state(wr, capturable=False),
         )
-
     # Class A: g^2 underflows to 0.0 in FP32 while g != 0.
     wt, wr, stt, str_ = _mk_pair(torch.full((1, 128), 1e-18, dtype=torch.bfloat16))
     ga = torch.full((1, 128), 2e-23, device=gpu_device, dtype=torch.bfloat16)
@@ -161,7 +139,6 @@ def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) 
     )
     assert torch.equal(wt.view(torch.uint16), wr.view(torch.uint16))
     assert torch.equal(stt["m_q_i8"], str_["m_q_i8"])
-
     # Class B: step-1 v_1 underflows to 0.0 with default betas=(0.9, 0.999), step-2 g=0 decays m.
     wt, wr, stt, str_ = _mk_pair(torch.full((1, 128), 1e-18, dtype=torch.bfloat16))
     gb = torch.full((1, 128), 5e-22, device=gpu_device, dtype=torch.bfloat16)
@@ -194,7 +171,6 @@ def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) 
         )
     assert torch.equal(wt.view(torch.uint16), wr.view(torch.uint16))
     assert torch.equal(stt["m_scale_i8"], str_["m_scale_i8"])
-
     # Class C: loaded state with v_row == 0.0 and m_scale_i8 > 0.0.
     wt, wr, stt, str_ = _mk_pair(torch.ones((1, 128), dtype=torch.bfloat16))
     for st in (stt, str_):
@@ -228,7 +204,6 @@ def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) 
         base_seed=42,
     )
     assert torch.equal(wt.view(torch.uint16), wr.view(torch.uint16))
-
     # Class D: negative zero (-0.0 / 0x8000) and eps == 0.0 parity.
     neg_z = torch.zeros((1, 128), dtype=torch.int16).fill_(-32768).view(torch.bfloat16)
     wt, wr, stt, str_ = _mk_pair(neg_z)
@@ -258,7 +233,6 @@ def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) 
         base_seed=42,
     )
     assert torch.equal(wt.view(torch.uint16), wr.view(torch.uint16))
-
     wt, wr, stt, str_ = _mk_pair(torch.ones((1, 128), dtype=torch.bfloat16))
     launch_emb_rowv_int8_m_step(
         wt,
@@ -286,7 +260,6 @@ def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) 
         base_seed=42,
     )
     assert torch.equal(torch.isnan(wt), torch.isnan(wr))
-
 @pytest.mark.parametrize("bad_lr", [-1e-3, float("nan"), float("inf")])
 def test_emb_rowv_gpu_illegal_scalar_lr_no_step_increment(gpu_device: torch.device, bad_lr: float) -> None:
     p = torch.randn(17, 128, device=gpu_device, dtype=torch.bfloat16)
@@ -306,7 +279,6 @@ def test_emb_rowv_gpu_illegal_scalar_lr_no_step_increment(gpu_device: torch.devi
     torch.cuda.synchronize()
     assert int(st["step"]) == 0
     assert torch.equal(p, p_ref)
-
 @pytest.mark.parametrize("bad_scale", [0.0, float("nan"), float("inf"), -1.0])
 def test_emb_rowv_gpu_lr_scale_guard(gpu_device: torch.device, bad_scale: float) -> None:
     p = torch.randn(17, 128, device=gpu_device, dtype=torch.float32)

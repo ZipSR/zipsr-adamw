@@ -1,27 +1,10 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Static contract checks for the TLA+ formal CI specs and workflow."""
-
 from __future__ import annotations
-
 import importlib.util
 import subprocess
-
 from tests.conftest import REPO_ROOT as _REPO_ROOT
-
 _EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
-
 _CFG_SPECS = {
     "AsyncDCP_safe.cfg": "SPECIFICATION SpecSafe",
     "AsyncDCP_bug_nofence.cfg": "SPECIFICATION SpecNoFence",
@@ -36,7 +19,6 @@ _CFG_SPECS = {
     "AsyncDeltaSync_bug_eplb_nofence.cfg": "SPECIFICATION SpecBugEplbNoFence",
     "AsyncDeltaSync_bug_eplb_stale_epoch.cfg": "SPECIFICATION SpecBugEplbStaleEpoch",
 }
-
 def _load_pin_checker():
     script_path = _REPO_ROOT / "scripts" / "check_github_actions_pins.py"
     spec = importlib.util.spec_from_file_location("check_github_actions_pins", script_path)
@@ -44,7 +26,6 @@ def _load_pin_checker():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
 def test_formal_tla_files_exist_and_bind_expected_specs() -> None:
     expected = [
         _REPO_ROOT / "formal" / "AsyncDCP.tla",
@@ -59,7 +40,6 @@ def test_formal_tla_files_exist_and_bind_expected_specs() -> None:
     for cfg_name, spec_line in _CFG_SPECS.items():
         cfg_text = (_REPO_ROOT / "formal" / cfg_name).read_text(encoding="utf-8")
         assert spec_line in cfg_text, f"{cfg_name} missing {spec_line!r}"
-
 def test_check_tla_script_hardening_and_syntax() -> None:
     script = _REPO_ROOT / "formal" / "check_tla.sh"
     res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
@@ -71,7 +51,6 @@ def test_check_tla_script_hardening_and_syntax() -> None:
     assert '"$rc" -eq 12' in txt
     for cfg in _CFG_SPECS:
         assert cfg in txt
-
 def test_ci_formal_workflow_permissions_and_sha_pins() -> None:
     wf_path = _REPO_ROOT / ".github" / "workflows" / "ci-formal.yml"
     wf_text = wf_path.read_text(encoding="utf-8")

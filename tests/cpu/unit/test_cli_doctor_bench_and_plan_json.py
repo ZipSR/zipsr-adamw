@@ -1,14 +1,10 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Consolidated CPU test suite (test_cli_doctor_bench_and_plan_json, test_scripts_imports)."""
 from __future__ import annotations
-
-# --- consolidated from test_cli_doctor_bench_and_plan_json.py ---
 import json
 import os
 from pathlib import Path
-
 import pytest
-
 from zipsr_adamw import __version__
 from zipsr_adamw.cli.bench import main as bench_main
 from zipsr_adamw.cli.doctor import main as doctor_main
@@ -16,7 +12,6 @@ from zipsr_adamw.cli.main import main as zipsr_main
 from zipsr_adamw.cli.plan_memory import main as plan_main
 from zipsr_adamw.runtime.memory_planner import plan_memory
 from zipsr_adamw.sync.checkpoint_io import _validate_safe_path
-
 _COMMON_KEYS = frozenset(
     {
         "schema_version",
@@ -28,8 +23,6 @@ _COMMON_KEYS = frozenset(
         "capabilities",
     }
 )
-
-
 def _assert_no_privacy_leaks(raw_json: str) -> None:
     home_dir = str(Path.home())
     if home_dir and len(home_dir) > 1:
@@ -38,8 +31,6 @@ def _assert_no_privacy_leaks(raw_json: str) -> None:
     secret_marker = os.environ.get("ZIPSR_TEST_ENV_CANARY", "")
     if secret_marker:
         assert secret_marker not in raw_json
-
-
 def test_doctor_json_envelope_and_privacy_isolation(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -61,13 +52,10 @@ def test_doctor_json_envelope_and_privacy_isolation(
     assert data["smoke_step_ok"] is True
     assert "executable" not in data["environment"]
     assert "env" not in data["environment"]
-
     rc_direct = doctor_main(["--cpu-only", "--json"])
     assert rc_direct == 0
     direct_data = json.loads(capsys.readouterr().out)
     assert direct_data["command"] == "zipsr-doctor"
-
-
 def test_bench_cpu_json_markdown_and_warmup_guard(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -79,7 +67,6 @@ def test_bench_cpu_json_markdown_and_warmup_guard(
     bad_io = capsys.readouterr()
     assert bad_io.out == ""
     assert "warmup-ms" in bad_io.err
-
     rc = zipsr_main(
         [
             "bench",
@@ -118,8 +105,6 @@ def test_bench_cpu_json_markdown_and_warmup_guard(
     assert row["optimizer_state_bytes_per_param"] > 0.0
     assert row["step_ms_p90"] >= row["step_ms_p50"]
     assert "| Arm |" in io_out.err
-
-
 def test_plan_memory_json_preserves_legacy_17_keys(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -139,7 +124,6 @@ def test_plan_memory_json_preserves_legacy_17_keys(
     expected_legacy = expected_all - added_bounds_keys
     assert len(expected_legacy) == 17
     assert len(expected_all) == 19
-
     rc = plan_main(["--config", str(cfg_path), "--vram-budget-gb", "12", "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
@@ -148,46 +132,33 @@ def test_plan_memory_json_preserves_legacy_17_keys(
     assert payload["schema_version"] == "1.0"
     assert payload["command"] == "zipsr-plan-memory"
     assert payload["ok"] is True
-
-
 def test_validate_safe_path_rejects_traversal_absolute_and_symlinks(tmp_path: Path) -> None:
     root = tmp_path / "sandbox"
     root.mkdir()
     good = root / "model.safetensors"
     good.write_bytes(b"ok")
     assert _validate_safe_path(Path("model.safetensors"), "shard", base_dir=root) == good.resolve()
-
     with pytest.raises(ValueError, match="traversal"):
         _validate_safe_path(Path("../outside.safetensors"), "shard", base_dir=root)
-
     with pytest.raises(ValueError, match="absolute"):
         _validate_safe_path(good.resolve(), "shard", base_dir=root)
-
     outside = tmp_path / "secret.bin"
     outside.write_bytes(b"x")
     sym = root / "escape.safetensors"
     sym.symlink_to(outside)
     with pytest.raises(ValueError, match="symlink"):
         _validate_safe_path(Path("escape.safetensors"), "shard", base_dir=root)
-
     sym_dir = tmp_path / "sym_dir"
     sym_dir.symlink_to(root)
     with pytest.raises(ValueError, match="symlink"):
         _validate_safe_path(sym_dir / "model.safetensors", "input")
-
-# --- consolidated from test_scripts_imports.py ---
 import ast
 import importlib
-from pathlib import Path
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
 def test_scripts_zipsr_adamw_imports_resolve() -> None:
     scripts_dir = REPO_ROOT / "scripts"
     py_files = sorted(scripts_dir.glob("*.py"))
     assert py_files, f"No scripts found under {scripts_dir}"
-
     checked = 0
     broken: list[str] = []
     for path in py_files:
@@ -204,11 +175,8 @@ def test_scripts_zipsr_adamw_imports_resolve() -> None:
                 checked += 1
                 if not hasattr(mod, alias.name):
                     broken.append(f"{path.name}:{node.lineno}: {node.module}.{alias.name}")
-
     assert checked > 0
     assert not broken, "Broken zipsr_adamw imports in scripts/: " + ", ".join(broken)
-
-
 def _collect_broken_zipsr_imports(root: Path) -> tuple[int, list[str]]:
     checked = 0
     broken: list[str] = []
@@ -225,8 +193,6 @@ def _collect_broken_zipsr_imports(root: Path) -> tuple[int, list[str]]:
                 if not hasattr(mod, alias.name):
                     broken.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}: {node.module}.{alias.name}")
     return checked, broken
-
-
 def test_gpu_bench_examples_zipsr_adamw_imports_resolve() -> None:
     total_checked = 0
     broken: list[str] = []

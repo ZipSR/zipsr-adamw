@@ -333,21 +333,21 @@ class LayerPagedZipSR(torch.optim.Optimizer):
     def _copy_hw_to_device_slot(self, hw: torch.Tensor, target_dev: torch.device, compute_dtype: torch.dtype, slot_hint: int) -> torch.Tensor:
         s_idx, h_slot, d_slot = self._slab_pool.acquire_slot(target_dev, self._slab_pool.estimate_packed_bytes([(hw.dtype, hw.shape)]), slot_idx=slot_hint, need_device=True, use_pin_memory=self.use_pin_memory)
         assert d_slot is not None
-        h_used, d_used, d_v = _stage_hw_to_slab_pair(h_slot, d_slot, hw)
-        mod, st_s = get_device_module(target_dev), self._get_copy_streams(target_dev)[s_idx % len(self._get_copy_streams(target_dev))]
+        bufs = _stage_hw_to_slab_pair(h_slot, d_slot, hw)
+        mod = get_device_module(target_dev)
+        st_s = self._get_copy_streams(target_dev)[s_idx % len(self._get_copy_streams(target_dev))]
         cur_s = mod.current_stream(target_dev)
         ev_alloc = create_device_event(target_dev, device_mod=mod)
         ev_alloc.record(cur_s)
         with mod.stream(st_s):
             st_s.wait_event(ev_alloc)
-            d_used.copy_(h_used, non_blocking=h_slot.is_pinned)
+            bufs[1].copy_(bufs[0], non_blocking=h_slot.is_pinned)
             h_slot.event = create_device_event(target_dev, device_mod=mod)
             h_slot.event.record(st_s)
         cur_s.wait_event(h_slot.event)
-        w_out = d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
         d_slot.event = create_device_event(target_dev, device_mod=mod)
         d_slot.event.record(cur_s)
-        return w_out
+        return bufs[2].to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else bufs[2].clone()
     def _materialize_param_for_forward(self, layer_id: int, param: nn.Parameter, *, compute_dtype: torch.dtype, grad_enabled_outer: bool, slot_hint: int, is_recompute: bool = False) -> torch.Tensor:
         if is_recompute and (pm := self._bwd_weight_pin.get(layer_id)) is not None and param in pm and pm[param].dtype == compute_dtype:
             return pm[param]

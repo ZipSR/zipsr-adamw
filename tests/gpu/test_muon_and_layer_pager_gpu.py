@@ -1,43 +1,24 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU-only M2.1-M2.6 and Scope B parity, continuity, and zero-spill tests."""
-
 from __future__ import annotations
-
 import gc
-
 from pathlib import Path
-
 import pytest
-
 import torch
-
 import torch.nn as nn
-
 import torch.nn.functional as F
-
 from zipsr_adamw import HostPolyakEMA, ZipSRAdamW
-
 from zipsr_adamw.cli.convert import main as convert_main
-
 from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
-
 from zipsr_adamw.integrations.muon import MuonWithZipSRAux
-
-from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE
-
 from zipsr_adamw.integrations.muon_int8_triton import (
     _muon_bf16_sr_writeback_kernel, _muon_int8_momentum_prepare_kernel, launch_muon_bf16_sr_writeback, launch_muon_int8_prepare,
 )
-
 from zipsr_adamw.losses import chunked_per_token_logps_and_entropy
-
 from zipsr_adamw.sync.bridges import _sr_cast_fp32_to_bf16_triton_kernel, sr_cast_fp32_to_bf16
-
 pytestmark = [pytest.mark.gpu]
-
 def _check_kernel_cache_spills(kern: object, label: str, assert_kernel_spills) -> None:
     assert_kernel_spills((kern,), label)
-
 def test_m22_synthetic_adamw_convert_continuity_gpu(gpu_device: torch.device, tmp_path: Path) -> None:
     torch.manual_seed(0)
     model = nn.Sequential(
@@ -52,13 +33,11 @@ def test_m22_synthetic_adamw_convert_continuity_gpu(gpu_device: torch.device, tm
         adamw.step()
         adamw.zero_grad(set_to_none=True)
     torch.cuda.synchronize()
-
     in_pt = tmp_path / "adamw.pt"
     out_pt = tmp_path / "zipsr.pt"
     torch.save(adamw.state_dict(), in_pt)
     rc = convert_main(["from-adamw", "--in", str(in_pt), "--out", str(out_pt), "--mode", "bf16_sr_noeco"])
     assert rc == 0
-
     w_handoff = model[0].weight.detach().clone()
     opt_z = ZipSRAdamW(model.parameters(), lr=1e-3, mode="bf16_sr_noeco", min_numel=128)
     z_sd = torch.load(out_pt, map_location=gpu_device, weights_only=True)
@@ -69,7 +48,6 @@ def test_m22_synthetic_adamw_convert_continuity_gpu(gpu_device: torch.device, tm
     opt_z.step()
     torch.cuda.synchronize()
     assert torch.isfinite(model[0].weight).all()
-
 def test_m23_sr_cast_parity_decorrelation_and_zero_spills_gpu(gpu_device: torch.device, assert_kernel_spills) -> None:
     torch.manual_seed(11)
     x = torch.randn(65_536, dtype=torch.float32, device=gpu_device)
@@ -83,7 +61,6 @@ def test_m23_sr_cast_parity_decorrelation_and_zero_spills_gpu(gpu_device: torch.
     _check_kernel_cache_spills(
         _sr_cast_fp32_to_bf16_triton_kernel, "_sr_cast_fp32_to_bf16_triton_kernel", assert_kernel_spills,
     )
-
 @pytest.mark.parametrize("shape", [(128, 128), (256, 128), (128, 256)])
 @pytest.mark.parametrize("scale_dtype", ("fp32", "e8m0"))
 def test_m25_muon_int8_kernels_and_neg_mm_01_gpu(
@@ -101,7 +78,6 @@ def test_m25_muon_int8_kernels_and_neg_mm_01_gpu(
     ms_g = torch.zeros(rows, n_blk, device=gpu_device, dtype=ms_dt)
     out_g = torch.empty_like(g)
     launch_muon_int8_prepare(g, mq_g, ms_g, out_g, beta=0.95, is_first=True, scale_dtype=scale_dtype, use_triton=True)
-
     mq_c = torch.zeros_like(mq_g, device="cpu")
     ms_c = torch.zeros_like(ms_g, device="cpu")
     out_c = torch.empty_like(out_g, device="cpu")
@@ -118,7 +94,6 @@ def test_m25_muon_int8_kernels_and_neg_mm_01_gpu(
     torch.cuda.synchronize()
     assert torch.isfinite(out_g.float()).all()
     assert float((out_g.cpu().float() - out_c.float()).abs().max().item()) <= 1e-2
-
     p = torch.randn(rows, cols, device=gpu_device, dtype=torch.bfloat16)
     launch_muon_bf16_sr_writeback(
         p,
@@ -138,11 +113,9 @@ def test_m25_muon_int8_kernels_and_neg_mm_01_gpu(
     _check_kernel_cache_spills(
         _muon_bf16_sr_writeback_kernel, "_muon_bf16_sr_writeback_kernel", assert_kernel_spills,
     )
-
     toy = nn.Sequential(nn.Linear(128, 128, bias=False).to(device=gpu_device, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="NEG-MM-01"):
         MuonWithZipSRAux(toy, muon_momentum_mode="4bit")  # type: ignore[arg-type]
-
 def test_m26_layer_paged_smoke_gpu(gpu_device: torch.device) -> None:
     model = nn.Sequential(
         nn.Linear(128, 128, bias=False),
@@ -157,7 +130,6 @@ def test_m26_layer_paged_smoke_gpu(gpu_device: torch.device) -> None:
         assert torch.isfinite(model[0].weight.float()).all()
     finally:
         opt.detach_layer_hooks()
-
 def test_scope_b_softcap_and_ema_0b_vram_gpu(gpu_device: torch.device) -> None:
     torch.manual_seed(7)
     b, t, h, v, sc = 2, 32, 128, 4096, 30.0
@@ -171,7 +143,6 @@ def test_scope_b_softcap_and_ema_0b_vram_gpu(gpu_device: torch.device) -> None:
     wl, we = torch.randn_like(lp_c), torch.randn_like(ent_c)
     (lp_c * wl + ent_c * we).sum().backward()
     gh_c, gw_c = hid.grad.detach().clone(), head.weight.grad.detach().clone()
-
     hr = hid.detach().clone().requires_grad_(True)
     wr = head.weight.detach().clone().requires_grad_(True)
     z = sc * torch.tanh(F.linear(hr[:, :-1, :], wr) / sc)
@@ -192,14 +163,12 @@ def test_scope_b_softcap_and_ema_0b_vram_gpu(gpu_device: torch.device) -> None:
         )
         < 1e-4
     )
-
     class _M(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.embed_tokens = nn.Embedding(128, 64)
             self.proj = nn.Linear(64, 128, bias=False)
             self.norm = nn.LayerNorm(64)
-
     em = _M().to(device=gpu_device, dtype=torch.bfloat16)
     gc.collect()
     torch.cuda.synchronize()

@@ -354,74 +354,37 @@ class SliceGuardTable:
             raise AnchorFullSyncRequired(f"unfence_slot_mutation_forbidden:{key}", worker_ver=cur_ver, target_ver=cur_ver)
         if slice_ver is not None and int(slice_ver) < cur_ver and tok <= prev.epoch_token:
             raise AnchorFullSyncRequired(f"slice_ver_rewind:{key}:{slice_ver}<{cur_ver}", worker_ver=cur_ver, target_ver=cur_ver)
+    def _validate_release_guard(self, key: str, tok: int, prev: ExpertSliceGuard | None, cur_ver: int, physical_slot_id: int | None, data_ptr: int | None, slice_ver: int | None) -> ExpertSliceGuard:
+        if prev is None:
+            raise AnchorFullSyncRequired(f"unknown_slice_guard:{key}")
+        if prev.state != SLICE_GUARD_FENCED:
+            raise AnchorFullSyncRequired(f"slice_not_fenced:{key}", worker_ver=cur_ver, target_ver=cur_ver)
+        if tok != prev.epoch_token:
+            raise AnchorFullSyncRequired(f"epoch_token_mismatch_on_release:{key}:{tok}!={prev.epoch_token}", worker_ver=cur_ver, target_ver=cur_ver)
+        if physical_slot_id is not None and int(physical_slot_id) != prev.physical_slot_id:
+            raise AnchorFullSyncRequired(f"slot_mutation_on_release_forbidden:{key}:{physical_slot_id}!={prev.physical_slot_id}", worker_ver=cur_ver, target_ver=cur_ver)
+        if data_ptr is not None and int(data_ptr) != prev.data_ptr:
+            raise AnchorFullSyncRequired(f"data_ptr_mutation_on_release_forbidden:{key}:{data_ptr}!={prev.data_ptr}", worker_ver=cur_ver, target_ver=cur_ver)
+        if slice_ver is not None and int(slice_ver) < 0:
+            raise ValueError(f"slice_ver must be >= 0, got {slice_ver}.")
+        if slice_ver is not None and int(slice_ver) < cur_ver:
+            raise AnchorFullSyncRequired(f"slice_ver_rewind_on_release:{key}:{int(slice_ver)}<{cur_ver}", worker_ver=cur_ver, target_ver=cur_ver)
+        return prev
     def release_guard(
-        self,
-        slice_key: str,
-        epoch_token: int,
-        *,
-        physical_slot_id: int | None = None,
-        data_ptr: int | None = None,
-        slice_ver: int | None = None,
+        self, slice_key: str, epoch_token: int, *,
+        physical_slot_id: int | None = None, data_ptr: int | None = None, slice_ver: int | None = None,
     ) -> ExpertSliceGuard:
         """Open a fenced slice guard after authoritative resync matching `epoch_token`."""
-        key = str(slice_key)
-        tok = int(epoch_token)
+        key, tok = str(slice_key), int(epoch_token)
         self._assert_not_reentrant_apply("release_guard")
         with self._lock:
-            prev = self._guards.get(key)
-            if prev is None:
-                raise AnchorFullSyncRequired(f"unknown_slice_guard:{key}")
-            cur_ver = self._slice_vers.get(key, 0)
-            if prev.state != SLICE_GUARD_FENCED:
-                raise AnchorFullSyncRequired(
-                    f"slice_not_fenced:{key}",
-                    worker_ver=cur_ver,
-                    target_ver=cur_ver,
-                )
-            if tok != prev.epoch_token:
-                raise AnchorFullSyncRequired(
-                    f"epoch_token_mismatch_on_release:{key}:{tok}!={prev.epoch_token}",
-                    worker_ver=cur_ver,
-                    target_ver=cur_ver,
-                )
-            if physical_slot_id is not None and int(physical_slot_id) != prev.physical_slot_id:
-                raise AnchorFullSyncRequired(
-                    f"slot_mutation_on_release_forbidden:{key}:{physical_slot_id}!={prev.physical_slot_id}",
-                    worker_ver=cur_ver,
-                    target_ver=cur_ver,
-                )
-            if data_ptr is not None and int(data_ptr) != prev.data_ptr:
-                raise AnchorFullSyncRequired(
-                    f"data_ptr_mutation_on_release_forbidden:{key}:{data_ptr}!={prev.data_ptr}",
-                    worker_ver=cur_ver,
-                    target_ver=cur_ver,
-                )
-            if slice_ver is not None:
-                sv = int(slice_ver)
-                if sv < 0:
-                    raise ValueError(f"slice_ver must be >= 0, got {slice_ver}.")
-                if sv < cur_ver:
-                    raise AnchorFullSyncRequired(
-                        f"slice_ver_rewind_on_release:{key}:{sv}<{cur_ver}",
-                        worker_ver=cur_ver,
-                        target_ver=cur_ver,
-                    )
-            slot_id = prev.physical_slot_id
-            ptr = prev.data_ptr
-            self._assert_disjoint_locked(key, layer_name=prev.layer_name, physical_slot_id=slot_id, data_ptr=ptr, slice_offset=prev.slice_offset, slice_numel=prev.slice_numel, storage_ptr=prev.storage_ptr, byte_offset=prev.byte_offset, byte_len=prev.byte_len)
+            prev = self._validate_release_guard(key, tok, self._guards.get(key), self._slice_vers.get(key, 0), physical_slot_id, data_ptr, slice_ver)
+            self._assert_disjoint_locked(key, layer_name=prev.layer_name, physical_slot_id=prev.physical_slot_id, data_ptr=prev.data_ptr, slice_offset=prev.slice_offset, slice_numel=prev.slice_numel, storage_ptr=prev.storage_ptr, byte_offset=prev.byte_offset, byte_len=prev.byte_len)
             guard = ExpertSliceGuard(
-                slice_key=key,
-                layer_name=prev.layer_name,
-                logical_expert_id=prev.logical_expert_id,
-                physical_slot_id=slot_id,
-                slice_offset=prev.slice_offset,
-                slice_numel=prev.slice_numel,
-                epoch_token=prev.epoch_token,
-                data_ptr=ptr,
-                state=SLICE_GUARD_OPEN,
-                storage_ptr=prev.storage_ptr,
-                byte_offset=prev.byte_offset,
-                byte_len=prev.byte_len,
+                slice_key=key, layer_name=prev.layer_name, logical_expert_id=prev.logical_expert_id,
+                physical_slot_id=prev.physical_slot_id, slice_offset=prev.slice_offset, slice_numel=prev.slice_numel,
+                epoch_token=prev.epoch_token, data_ptr=prev.data_ptr, state=SLICE_GUARD_OPEN,
+                storage_ptr=prev.storage_ptr, byte_offset=prev.byte_offset, byte_len=prev.byte_len,
             )
             self._guards[key] = guard
             if slice_ver is not None:

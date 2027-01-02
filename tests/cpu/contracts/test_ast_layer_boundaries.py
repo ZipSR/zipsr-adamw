@@ -1,29 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """AST guard enforcing unidirectional 6-layer DAG boundaries and `core` LOC ceiling."""
-
 from __future__ import annotations
-
 import ast
 from pathlib import Path
-
 from tests.conftest import SRC_ROOT
-
 _CORE_TOP_LEVEL_FILES = frozenset({"grouping.py", "quant.py"})
-
 _KERNELS_TOP_LEVEL_FILES = frozenset({"optim.py"})
-
 _RUNTIME_TOP_LEVEL_FILES = frozenset(
     {
         "anchor.py",
@@ -31,7 +13,6 @@ _RUNTIME_TOP_LEVEL_FILES = frozenset(
         "monitor.py",
     }
 )
-
 _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "core": frozenset({"core"}),
     "kernels": frozenset({"core", "kernels"}),
@@ -41,18 +22,14 @@ _ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "integrations": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations"}),
     "cli": frozenset({"core", "kernels", "losses", "sync", "runtime", "integrations", "cli"}),
 }
-
 # Wave 1 R3 burned every legacy upward edge down to zero.
 _WAVE0_LEGACY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
-
 # Wave 2 unified single canonical `kernels/` (absorbed `runtime/kernels/*` and `muon_int8.py`):
 # non-kernel core (Layer 0 + `optim.py`) < 8,000; Layer 0 + Layer 1 total <= 16,000.
 _CORE_NON_KERNELS_LOC_MAX = 8000
 _CORE_TOTAL_LOC_MAX = 16000
-
 def _iter_python_files(root: Path) -> list[Path]:
     return sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
-
 def _classify_layer(rel: str) -> str:
     if rel.startswith("core/") or rel in _CORE_TOP_LEVEL_FILES:
         return "core"
@@ -69,7 +46,6 @@ def _classify_layer(rel: str) -> str:
     if rel.startswith("cli/"):
         return "cli"
     raise AssertionError(f"Unclassified source file in layer DAG: {rel}")
-
 def _module_to_relpath(module_name: str) -> str | None:
     if not module_name.startswith("zipsr_adamw."):
         return None
@@ -82,7 +58,6 @@ def _module_to_relpath(module_name: str) -> str | None:
     if pkg_init.is_file():
         return pkg_init.relative_to(SRC_ROOT).as_posix()
     return None
-
 def _resolve_relative_module(cur_rel: str, level: int, module: str | None) -> str | None:
     pkg_parts = list(Path(cur_rel).parts[:-1])
     if level > 1:
@@ -94,7 +69,6 @@ def _resolve_relative_module(cur_rel: str, level: int, module: str | None) -> st
     if module:
         segments.append(module)
     return _module_to_relpath(".".join(segments))
-
 def _resolve_internal_import_targets(cur_rel: str, node: ast.AST) -> set[str]:
     targets: set[str] = set()
     if isinstance(node, ast.Import):
@@ -127,13 +101,11 @@ def _resolve_internal_import_targets(cur_rel: str, node: ast.AST) -> set[str]:
                     targets.add(sub_hit)
     targets.discard("__init__.py")
     return targets
-
 def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
     actual_upward: set[tuple[str, str]] = set()
     edge_details: list[str] = []
     core_non_kernels_loc = 0
     core_total_loc = 0
-
     for path in _iter_python_files(SRC_ROOT):
         rel = path.relative_to(SRC_ROOT).as_posix()
         if rel == "__init__.py":
@@ -154,7 +126,6 @@ def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
                     actual_upward.add(edge)
                     lineno = getattr(node, "lineno", 0)
                     edge_details.append(f"{rel}:{lineno} [{src_layer}] -> {tgt} [{tgt_layer}]")
-
     unexpected = sorted(actual_upward - _WAVE0_LEGACY_ALLOWLIST)
     stale = sorted(_WAVE0_LEGACY_ALLOWLIST - actual_upward)
     assert not unexpected, (
@@ -170,7 +141,6 @@ def test_ast_unidirectional_layer_boundaries_and_core_loc() -> None:
         f"core total (including kernels/ and core/kernels/) exceeded LOC ceiling "
         f"({_CORE_TOTAL_LOC_MAX}): {core_total_loc}"
     )
-
 def test_ast_single_triton_adamw_core() -> None:
     """Assert exactly one `@triton.jit` function in `src/` implements 4-bit AdamW moment updates."""
     fourbit_helpers = frozenset(
@@ -192,10 +162,8 @@ def test_ast_single_triton_adamw_core() -> None:
         ("kernels/triton_adamw/widevec_step.py", "_zipsr_adamw_widevec_step_device"),
     }
     allowed_moment_non4bit = {("kernels/emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")}
-
     found_4bit: set[tuple[str, str]] = set()
     found_moment: set[tuple[str, str]] = set()
-
     for path in _iter_python_files(SRC_ROOT):
         rel = path.relative_to(SRC_ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
@@ -221,7 +189,6 @@ def test_ast_single_triton_adamw_core() -> None:
             if has_ema_vars and ({"one_m_b1", "one_m_b2"} <= all_syms or {"one_m_beta1", "one_m_beta2"} <= all_syms):
                 if (rel, node.name) not in allowed_4bit_core:
                     found_moment.add((rel, node.name))
-
     assert found_4bit == allowed_4bit_core, (
         f"Expected exactly one @triton.jit 4-bit AdamW core {sorted(allowed_4bit_core)}, got {sorted(found_4bit)}"
     )
@@ -229,7 +196,6 @@ def test_ast_single_triton_adamw_core() -> None:
         f"Unexpected @triton.jit AdamW moment-update function(s): {sorted(found_moment)} "
         f"(allowed non-4-bit row-v/INT8-m kernel: {sorted(allowed_moment_non4bit)})"
     )
-
 def _const_str_bindings(tree: ast.AST) -> dict[str, str]:
     out: dict[str, str] = {}
     for node in ast.walk(tree):
@@ -251,17 +217,14 @@ def _const_str_bindings(tree: ast.AST) -> dict[str, str]:
             ):
                 out[node.target.id] = node.value.value
     return out
-
 def test_ast_zero_zipsr_attr_writes_and_zero_method_type() -> None:
     violations: list[str] = []
     allowed_owned = {("integrations/rlvr.py", "_zipsr_cfg")}
-
     for path in _iter_python_files(SRC_ROOT):
         rel = path.relative_to(SRC_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
         tree = ast.parse(text, filename=rel)
         zipsr_consts = _const_str_bindings(tree)
-
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Attribute)
@@ -290,14 +253,11 @@ def test_ast_zero_zipsr_attr_writes_and_zero_method_type() -> None:
                     isinstance(fn, ast.Name) and fn.id == "MethodType"
                 ):
                     violations.append(f"{rel}:{node.lineno}: MethodType call forbidden")
-
     assert not violations, "Forbidden _zipsr_* attribute write(s) / MethodType:\n" + "\n".join(sorted(violations))
-
 def test_ast_no_raw_pin_or_cuda_streams() -> None:
     """Forbid raw `.pin_memory(`, `pin_memory=True` kwargs, and `.Stream(`/`.Event(` outside `runtime/host_dma.py`."""
     allowlist = frozenset({"runtime/host_dma.py"})
     violations: list[str] = []
-
     for path in _iter_python_files(SRC_ROOT):
         rel = path.relative_to(SRC_ROOT).as_posix()
         if rel in allowlist:
@@ -320,5 +280,4 @@ def test_ast_no_raw_pin_or_cuda_streams() -> None:
             for kw in node.keywords:
                 if kw.arg == "pin_memory" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                     violations.append(f"{rel}:{node.lineno}: raw pin_memory=True kwarg")
-
     assert not violations, "Raw pinning / stream / event outside runtime/host_dma.py:\n" + "\n".join(sorted(violations))

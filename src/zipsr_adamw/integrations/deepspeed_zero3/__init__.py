@@ -7,7 +7,7 @@ from typing import Any
 
 __all__ = [
     "MIN_DEEPSPEED_VERSION", "ZipSRDeepSpeedOptimizer", "ZipSRDeepSpeedZero3Bridge",
-    "apply_openrlhf_zipsr_ds_policy", "assert_zero_copy_alias", "build_zipsr_ds_config",
+    "assert_zero_copy_alias", "build_zipsr_ds_config",
     "classify_zero3_param", "export_zero3_bf16_safetensors", "make_zipsr_ds_optimizer",
     "reshard_4bit_state", "reshard_4bit_state_direct", "route_axolotl_zipsr_ds",
     "route_llamafactory_zipsr_ds", "validate_deepspeed_version",
@@ -21,7 +21,7 @@ _MAP: dict[str, tuple[str, ...]] = {
     ),
     ".partition_bridge": ("ZipSRDeepSpeedZero3Bridge", "classify_zero3_param"),
     ".optimizer_wrapper": (
-        "ZipSRDeepSpeedOptimizer", "apply_openrlhf_zipsr_ds_policy", "build_zipsr_ds_config",
+        "ZipSRDeepSpeedOptimizer", "build_zipsr_ds_config",
         "make_zipsr_ds_optimizer", "route_axolotl_zipsr_ds", "route_llamafactory_zipsr_ds",
     ),
     ".ckpt_reshard": (

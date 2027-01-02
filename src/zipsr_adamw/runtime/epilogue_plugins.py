@@ -123,8 +123,8 @@ def step_target_ema_eager(
 register_target_ema_cpu_ref(step_target_ema_eager)
 def _register_all_fp8_targets(matched: list[Any], optimizer: Any, mode: str, scale_is_inv: bool, ao_base: Any, ao_sub: Any) -> tuple[list[Any], list[Any], list[Any]]:
     reg, targets, hooks, on_detach = _bind_optimizer_fp8_registry(optimizer), [], [], []
-    for item in matched:
-        res = _register_fp8_module_target(*item, optimizer, reg, mode, scale_is_inv, ao_base, ao_sub)
+    for mod, w, wl, is_ao in matched:
+        res = _register_fp8_module_target(mod, w, wl, is_ao, optimizer, reg, mode, scale_is_inv, ao_base, ao_sub)
         targets.append(res[0])
         hooks.extend(res[1])
         on_detach.append(res[2])
@@ -145,7 +145,8 @@ def attach_torchao_fp8_epilogue(model: nn.Module, optimizer: Any, *, mode: str =
     if any(not is_ao for _, _, _, is_ao in matched) and allow_shadow_cache:
         warnings.warn("attach_torchao_fp8_epilogue(..., allow_shadow_cache=True) attached shadow FP8 buffers.", UserWarning, stacklevel=2)
     ao_sub = make_precomputed_fp8_weight_cls(ao_base) if ao_base is not None else None
-    return FP8EpilogueHandle(optimizer, *_register_all_fp8_targets(matched, optimizer, mode, scale_is_inv, ao_base, ao_sub))
+    targets, hooks, on_detach = _register_all_fp8_targets(matched, optimizer, mode, scale_is_inv, ao_base, ao_sub)
+    return FP8EpilogueHandle(optimizer, targets, hooks, on_detach=on_detach)
 @dataclass
 class TargetEMAEpilogueTarget:
     """Registered Student -> Target-Encoder EMA pair bound into `optimizer._target_ema_targets`."""

@@ -1,8 +1,6 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Consolidated CPU test suite (test_agent_skill_and_packaging, test_skill_cli_and_sm75_hints)."""
 from __future__ import annotations
-
-# --- consolidated from test_agent_skill_and_packaging.py ---
 import ast
 import re
 import shutil
@@ -10,20 +8,15 @@ import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
-
 from tests.conftest import REPO_ROOT, SRC_ROOT
 from zipsr_adamw import __version__
-
 try:
     import tomllib
 except ImportError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
-
 _ALLOWED_FRONTMATTER_KEYS = frozenset(
     {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
 )
-
-
 def _parse_simple_frontmatter(text: str) -> dict[str, object]:
     lines = text.splitlines()
     assert lines and lines[0].strip() == "---", "SKILL.md must begin with YAML frontmatter '---'."
@@ -49,8 +42,6 @@ def _parse_simple_frontmatter(text: str) -> dict[str, object]:
             cur_map = None
             out[key] = val.strip('"').strip("'")
     return out
-
-
 def test_skill_frontmatter_references_and_copy_guard() -> None:
     skill_dir = REPO_ROOT / "skills" / "zipsr-adamw"
     skill_md = skill_dir / "SKILL.md"
@@ -65,7 +56,6 @@ def test_skill_frontmatter_references_and_copy_guard() -> None:
     meta = fm["metadata"]
     assert isinstance(meta, dict)
     assert meta["version"] == __version__
-
     # Referenced markdown files must exist and sit strictly one level under references/.
     ref_paths = re.findall(r"references/[A-Za-z0-9_.-]+\.md", raw)
     assert len(ref_paths) >= 3
@@ -73,15 +63,12 @@ def test_skill_frontmatter_references_and_copy_guard() -> None:
         p = skill_dir / rel
         assert p.is_file(), f"Missing reference file: {rel}"
         assert len(Path(rel).parts) == 2
-
     # Enforce search F4 copy boundary across SKILL.md and llms.txt.
     llms_txt = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
     for label, body in (("SKILL.md", raw), ("llms.txt", llms_txt)):
         assert "first sparse bf16 rl sync" not in body.lower(), label
         assert "2602.03839" in body, label
         assert "vime" in body.lower(), label
-
-
 def test_pyproject_pep639_dependencies_and_sdist_only_skill(tmp_path: Path) -> None:
     cfg = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     reqs = list(cfg["build-system"]["requires"])
@@ -90,7 +77,6 @@ def test_pyproject_pep639_dependencies_and_sdist_only_skill(tmp_path: Path) -> N
     scripts = cfg["project"]["scripts"]
     for name in ("zipsr", "zipsr-doctor", "zipsr-bench", "zipsr-convert", "zipsr-export-delta", "zipsr-plan-memory"):
         assert name in scripts
-
     uv_bin = shutil.which("uv")
     if uv_bin is not None:
         out_dir = tmp_path / "dist"
@@ -117,8 +103,6 @@ def test_pyproject_pep639_dependencies_and_sdist_only_skill(tmp_path: Path) -> N
             assert not any("skills/" in n for n in wnames)
             assert "zipsr_adamw/data/skill/SKILL.md" in wnames
             assert "zipsr_adamw/data/skill/references/cli_json_schema.md" in wnames
-
-
 def _is_unsafe_torch_load(node: ast.Call) -> bool:
     fn = node.func
     if not (isinstance(fn, ast.Attribute) and fn.attr == "load"):
@@ -129,8 +113,6 @@ def _is_unsafe_torch_load(node: ast.Call) -> bool:
         if kw.arg == "weights_only" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
             return False
     return True
-
-
 def _check_ast_security(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8")
     tree = ast.parse(text, filename=str(path))
@@ -141,7 +123,6 @@ def _check_ast_security(path: Path) -> list[str]:
             for child in ast.walk(node):
                 if isinstance(child, ast.Call):
                     safe_opt_in_lines.add(getattr(child, "lineno", -1))
-
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -162,8 +143,6 @@ def _check_ast_security(path: Path) -> list[str]:
         if _is_unsafe_torch_load(node) and lineno not in safe_opt_in_lines:
             findings.append(f"{path.name}:{lineno}: torch.load missing weights_only=True")
     return findings
-
-
 def test_stdlib_ast_security_gate_on_cli_integrations_and_checkpoint_io() -> None:
     targets = [
         *sorted((SRC_ROOT / "cli").glob("*.py")),
@@ -174,28 +153,17 @@ def test_stdlib_ast_security_gate_on_cli_integrations_and_checkpoint_io() -> Non
     for path in targets:
         violations.extend(_check_ast_security(path))
     assert not violations, "Security AST violations:\n" + "\n".join(violations)
-
     # plan_memory CLI must route config path through _validate_safe_path.
     plan_txt = (SRC_ROOT / "cli" / "plan_memory.py").read_text(encoding="utf-8")
     assert "_validate_safe_path" in plan_txt
-
     # Verify external tools note cleanly without failing when absent.
     assert shutil.which("python3") is not None
-
-# --- consolidated from test_skill_cli_and_sm75_hints.py ---
 import importlib.util
-from pathlib import Path
-
 import pytest
-
-from tests.conftest import REPO_ROOT
-from zipsr_adamw import __version__
 from zipsr_adamw.cli.doctor import _build_sm75_finding
 from zipsr_adamw.cli.main import main as cli_main
 from zipsr_adamw.cli.skill import export_skill_bundle, print_skill_markdown
 from zipsr_adamw.integrations.auto_config import _sm75_throughput_notice
-
-
 def test_zipsr_skill_print_and_export_safe(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli_main(["skill", "--print"])
     assert rc == 0
@@ -203,18 +171,14 @@ def test_zipsr_skill_print_and_export_safe(tmp_path: Path, capsys: pytest.Captur
     assert out == print_skill_markdown()
     assert "name: zipsr-adamw" in out
     assert f'version: "{__version__}"' in out
-
     dest = tmp_path / "exported_skill"
     written = export_skill_bundle(dest)
     assert len(written) >= 4
     assert (dest / "SKILL.md").read_bytes() == (REPO_ROOT / "skills" / "zipsr-adamw" / "SKILL.md").read_bytes()
     assert (dest / "references" / "cli_json_schema.md").is_file()
-
     rc_exp = cli_main(["skill", "--export", str(tmp_path / "exported_cli")])
     assert rc_exp == 0
     assert (tmp_path / "exported_cli" / "SKILL.md").is_file()
-
-
 def test_zipsr_skill_export_rejects_traversal_nul_and_symlink(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="empty or whitespace"):
         export_skill_bundle("")
@@ -224,14 +188,12 @@ def test_zipsr_skill_export_rejects_traversal_nul_and_symlink(tmp_path: Path) ->
         export_skill_bundle(tmp_path / ".." / "escape")
     with pytest.raises(ValueError, match="NUL byte"):
         export_skill_bundle(str(tmp_path / "ok") + "\x00bad")
-
     real_dir = tmp_path / "real"
     real_dir.mkdir()
     link_dir = tmp_path / "sym_link"
     link_dir.symlink_to(real_dir)
     with pytest.raises(ValueError, match="symlink"):
         export_skill_bundle(link_dir)
-
     pre = tmp_path / "prefilled"
     pre.mkdir()
     target_file = tmp_path / "outside.md"
@@ -240,8 +202,6 @@ def test_zipsr_skill_export_rejects_traversal_nul_and_symlink(tmp_path: Path) ->
     with pytest.raises(ValueError, match="symlink"):
         export_skill_bundle(pre)
     assert target_file.read_text(encoding="utf-8") == "do-not-overwrite"
-
-
 def test_sm75_throughput_hints_doctor_and_auto_config() -> None:
     assert _build_sm75_finding((8, 0)) == []
     findings = _build_sm75_finding((7, 5))
@@ -249,15 +209,12 @@ def test_sm75_throughput_hints_doctor_and_auto_config() -> None:
     assert findings[0]["code"] == "SM75_THROUGHPUT_NOTE"
     assert "2.3x-4.8x" in findings[0]["detail"]
     assert "2x decode" in findings[0]["detail"]
-
     assert _sm75_throughput_notice("cpu", capability=(7, 5)) == ""
     assert _sm75_throughput_notice("cuda", capability=(8, 9)) == ""
     with pytest.warns(UserWarning, match=r"2\.3x-4\.8x"):
         note = _sm75_throughput_notice("cuda", capability=(7, 5))
     assert "sm_75" in note
     assert "2x decode" in note
-
-
 def test_summarize_pytest_skips_categories() -> None:
     spec = importlib.util.spec_from_file_location("summarize_pytest_skips", REPO_ROOT / "scripts" / "summarize_pytest_skips.py")
     assert spec is not None and spec.loader is not None

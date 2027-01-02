@@ -54,7 +54,7 @@ def _all_gather_shard_ortho(
     rms_out: dict[int, float] | None,
 ) -> torch.Tensor:
     from torch.distributed.tensor import DTensor, Replicate
-    mesh, placements = p.device_mesh, p.placements
+    mesh, placements = p.device_mesh, p.placements  # type: ignore[attr-defined]
     g_shape = torch.Size(tuple(int(d) for d in p.shape))
     g_stride = (max(1, int(g_shape[1])), 1)
     upd_dt = DTensor.from_local(

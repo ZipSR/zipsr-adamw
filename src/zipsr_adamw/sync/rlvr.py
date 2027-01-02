@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import inspect
-import threading
+import os
 import time
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
@@ -19,6 +20,11 @@ from ..core.primitives import (
     unwrap_local as _unwrap_local,
 )
 from ..core.runtime_hooks import get_expert_pager, get_layer_pager, get_logical_shape
+from ..kernels.epilogue_delta_ema import (
+    DELTA_MODE_OVERWRITE_U16,
+    DELTA_MODE_XOR_U16,
+    DeltaBuffers,
+)
 from .bridges import (
     _VALID_BACKENDS,
     _VALID_CAST_MODES,
@@ -29,8 +35,13 @@ from .bridges import (
     _sync_accelerator_stream,
     _unwrap_global,
     default_moe_weight_mapper,
-    pack_flattened_bucket_payloads,
+    notify_post_inplace_sync,
     sr_cast_fp32_to_bf16,
+)
+from .bridges_buckets import (
+    flush_sglang_bucket as _flush_sglang_bucket_impl,
+    send_colocate_sglang as _send_colocate_sglang_impl,
+    send_colocate_vllm as _send_colocate_vllm_impl,
 )
 from .delta_math import (
     _UNSAFE_REPACKED_MOE_BACKENDS,
@@ -233,64 +244,16 @@ class ZipSRWeightSync:
                 )
             return t.to(dtype=torch.bfloat16), False
         return t.to(dtype=self.target_dtype), False
-    def _inspect_sglang_update_sig(self, upd_fn: Any) -> tuple[bool, bool]:
-        try:
-            sig = inspect.signature(upd_fn)
-        except (TypeError, ValueError):
-            return False, False
-        params = sig.parameters
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        has_lf = "load_format" in params
-        return ("named_tensors" in params and has_lf), ("serialized_named_tensors" in params and (has_lf or has_varkw))
     def _send_colocate_vllm(self, eng: Any, named_tensors: list[tuple[str, torch.Tensor]]) -> tuple[bool, bool] | None:
-        assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync._send_colocate_vllm")
-        runner = getattr(self.engine, "model_runner", None)
-        if runner is None:
-            ex = getattr(eng, "model_executor", None) if eng is not None else None
-            drv = getattr(ex, "driver_worker", None) if ex is not None else None
-            runner = getattr(drv, "model_runner", None) if drv is not None else None
-        if runner is not None and hasattr(getattr(runner, "model", None), "load_weights"):
-            runner.model.load_weights(named_tensors)
-            return False, False
-        eng_model = getattr(self.engine, "model", None) or getattr(eng, "model", None)
-        if eng_model is not None and hasattr(eng_model, "load_weights"):
-            eng_model.load_weights(named_tensors)
-            return False, False
-        rpc_fn = getattr(self.engine, "collective_rpc", None) or getattr(eng, "collective_rpc", None)
-        if not callable(rpc_fn):
-            return None
-        if self.use_flattened_bucket and (getattr(self.engine, "supports_flattened_bucket", False) or getattr(eng, "supports_flattened_bucket", False)):
-            payloads, _ka, _sg = pack_flattened_bucket_payloads(named_tensors, prefer_sglang=False, serialize=False)
-            rpc_fn("update_weights_flattened_bucket", args=(payloads,))
-            return True, False
-        rpc_fn("update_weights", args=(named_tensors,))
-        return False, False
-    def _send_colocate_sglang(self, eng: Any, named_tensors: list[tuple[str, torch.Tensor]]) -> tuple[bool, bool] | None:
-        upd_fn = getattr(self.engine, "update_weights_from_tensor", None) or getattr(eng, "update_weights_from_tensor", None)
-        if not callable(upd_fn):
-            eng_model = getattr(self.engine, "model", None) or getattr(eng, "model", None)
-            if eng_model is not None and hasattr(eng_model, "load_weights"):
-                eng_model.load_weights(named_tensors)
-                return False, False
-            return None
-        if not self.use_flattened_bucket:
-            upd_fn(named_tensors)
-            return False, False
-        acc_named, acc_ser = self._inspect_sglang_update_sig(upd_fn)
-        if not (acc_named or acc_ser):
-            upd_fn(named_tensors)
-            return False, False
-        nr = self._sglang_num_ranks()
-        per_rank = acc_named or nr > 1
-        payloads, _ka, used_sg = pack_flattened_bucket_payloads(named_tensors, prefer_sglang=True, serialize=True, num_ranks=nr, per_rank_list=per_rank)
-        key = "named_tensors" if acc_named else "serialized_named_tensors"
-        for item in payloads:
-            upd_fn(**{key: item if per_rank else [item], "load_format": "flattened_bucket"})
-        return True, used_sg
+        return _send_colocate_vllm_impl(self.engine, self.model, eng, named_tensors, use_flattened_bucket=self.use_flattened_bucket, pool_guard=assert_vllm_static_buffer_pool_safe)
     def _send_colocate(self, named_tensors: list[tuple[str, torch.Tensor]]) -> tuple[bool, bool]:
         _sync_accelerator_stream()
         eng = self._unwrap_engine()
-        res = self._send_colocate_vllm(eng, named_tensors) if self.backend == "vllm_v1" else self._send_colocate_sglang(eng, named_tensors)
+        res = (
+            _send_colocate_vllm_impl(self.engine, self.model, eng, named_tensors, use_flattened_bucket=self.use_flattened_bucket, pool_guard=assert_vllm_static_buffer_pool_safe)
+            if self.backend == "vllm_v1"
+            else _send_colocate_sglang_impl(self.engine, eng, named_tensors, use_flattened_bucket=self.use_flattened_bucket, num_ranks=self._sglang_num_ranks())
+        )
         if res is not None:
             return res
         msg = f"ZipSRWeightSync(backend={self.backend!r}, transport='colocate_ipc') found no compatible weight-loading entrypoint (expected model_runner.model.load_weights, model.load_weights, collective_rpc, or update_weights_from_tensor) — weights were NOT delivered."
@@ -298,34 +261,13 @@ class ZipSRWeightSync:
             raise RuntimeError(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return False, False
-    def _flush_sglang_bucket(self, eng: Any, payload: torch.Tensor, meta: list[dict[str, Any]]) -> None:
-        dist_fn = getattr(self.engine, "update_weights_from_distributed", None) or getattr(eng, "update_weights_from_distributed", None)
-        if not callable(dist_fn):
-            return
-        bcast_fn = getattr(self._group, "broadcast", None) if self._group is not None else None
-        if not callable(bcast_fn):
-            raise RuntimeError("ZipSRWeightSync(backend='sglang', transport='nccl_bucketed') has no broadcast-capable communicator (StatelessProcessGroup is metadata-only; wrap with PyNcclCommunicator); refusing to call update_weights_from_distributed (would deadlock).")
-        bcast_err: list[BaseException] = []
-        def _do_bcast() -> None:
-            try:
-                bcast_fn(payload, src=0)
-            except BaseException as exc:  # pragma: no cover
-                bcast_err.append(exc)
-        t = threading.Thread(target=_do_bcast, daemon=True)
-        t.start()
-        try:
-            dist_fn(names=[m["name"] for m in meta], dtypes=[m["dtype"] for m in meta], shapes=[m["shape"] for m in meta], group_name=self._group_name)
-        finally:
-            t.join()
-        if bcast_err:
-            raise bcast_err[0]
     def _flush_bucket(self, bucket_buf: torch.Tensor, used_elems: int, meta: list[dict[str, Any]]) -> None:
         if used_elems <= 0:
             return
         _sync_accelerator_stream()
         payload, eng = bucket_buf[:used_elems], self._unwrap_engine()
         if self.backend != "vllm_v1":
-            self._flush_sglang_bucket(eng, payload, meta)
+            _flush_sglang_bucket_impl(self.engine, eng, self._group, self._group_name, payload, meta)
             return
         assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync._flush_bucket")
         wt_upd = self._vllm_wt_attr("update_weights")
@@ -521,7 +463,8 @@ class ZipSRWeightSync:
         self._sync_step += 1
         if wake_tags is not None:
             self.wake_rollout(tags=wake_tags)
-        st, seen = self._init_push_state(), (set(), set(), set())
+        st = self._init_push_state()
+        seen: tuple[set[Any], set[Any], set[Any]] = (set(), set(), set())
         begin_fn, end_fn = self._resolve_sync_lifecycle_hooks()
         if begin_fn is not None:
             begin_fn()
@@ -551,13 +494,106 @@ class ZipSRWeightSync:
         from .rollout_verify import RolloutStamp
         sig = compute_layout_signature(set(), moe_backend=self.moe_backend, w13_layout_tag=self.w13_layout_tag, process_weights_applied=self.process_weights_applied)
         self.rollout_hash_hook.begin_step(self._sync_step, RolloutStamp(self.branch_tag, self.head_ver, int(str(sig["layer_set_hash"])[:16], 16)))
+class AnchorFullSyncRequired(RuntimeError):
+    """Raised when `DeltaBuffers` overflows and sparse delta emission cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class BF16SparseDelta:
+    """Zero-snapshot BF16 carry-flip sparse delta emitted by `EPILOGUE=4`."""
+
+    name: str
+    shape: tuple[int, ...]
+    indices_i64: torch.Tensor
+    values_u16: torch.Tensor
+    delta_mode: int
+    total_numel: int
+    host_snapshot_bytes: int = 0
+
+    def payload_bytes(self) -> int:
+        return int(self.indices_i64.numel() * 8 + self.values_u16.numel() * 2)
+
+
+def pack_bf16_sparse_delta(
+    name: str, shape: tuple[int, ...], delta_buffers: DeltaBuffers,
+    *, delta_mode: int = DELTA_MODE_OVERWRITE_U16,
+) -> BF16SparseDelta | None:
+    """Pack `DeltaBuffers` into a sparse BF16 delta payload, refusing overflow."""
+    if int(delta_mode) not in (DELTA_MODE_OVERWRITE_U16, DELTA_MODE_XOR_U16):
+        raise ValueError(f"Unsupported delta_mode={delta_mode}.")
+    count, overflow = delta_buffers.read_count_and_overflow()
+    if overflow or count < 0 or count > int(delta_buffers.max_entries):
+        raise AnchorFullSyncRequired(f"DeltaBuffers invalid/overflow (count={count}, overflow={overflow}) for {name!r}; full dense sync required.")
+    if count == 0:
+        return None
+    total_n = 1
+    for dim in shape:
+        total_n *= int(dim)
+    return BF16SparseDelta(
+        str(name), tuple(int(d) for d in shape),
+        delta_buffers.idx_i32[:count].to(dtype=torch.int64).contiguous(),
+        delta_buffers.val_u16[:count].contiguous(),
+        int(delta_mode), total_n,
+    )
+
+
+def apply_bf16_sparse_delta_inplace(
+    dst_weight: torch.Tensor, delta: BF16SparseDelta,
+    *, weight_version: int | None = None,
+    post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
+) -> None:
+    """Apply `BF16SparseDelta` strictly in-place preserving `dst_weight.data_ptr()`."""
+    if dst_weight.dtype != torch.bfloat16 or not dst_weight.is_contiguous():
+        raise ValueError("BF16 sparse scatter requires contiguous bfloat16 destination weight.")
+    if tuple(int(d) for d in dst_weight.shape) != delta.shape:
+        raise ValueError(f"Destination shape {tuple(dst_weight.shape)} != delta shape {delta.shape}.")
+    ptr_before = int(dst_weight.data_ptr())
+    flat_i16 = dst_weight.view(torch.int16).reshape(-1)
+    idx = delta.indices_i64.to(device=dst_weight.device, dtype=torch.int64)
+    vals_i16 = delta.values_u16.to(device=dst_weight.device, dtype=torch.uint16).view(torch.int16)
+    if delta.delta_mode == DELTA_MODE_XOR_U16:
+        flat_i16.index_copy_(0, idx, flat_i16.index_select(0, idx) ^ vals_i16)
+    elif delta.delta_mode == DELTA_MODE_OVERWRITE_U16:
+        flat_i16.index_copy_(0, idx, vals_i16)
+    else:
+        raise ValueError(f"Unsupported delta_mode={delta.delta_mode}.")
+    if int(dst_weight.data_ptr()) != ptr_before:
+        raise RuntimeError("Destination weight data_ptr shifted during in-place BF16 scatter.")
+    notify_post_inplace_sync(post_inplace_sync_hooks, weight_version, {delta.name: dst_weight})
+
+
+def finish_weight_update_versioned(
+    engine: Any, weight_version: int, *, last_version: int = -1,
+    offload_group_size: int = 0, reload_mode: str | None = None,
+) -> dict[str, Any]:
+    """Idempotent `finish_weight_update(weight_version=...)` with `F-PT-06` offload guard."""
+    if isinstance(weight_version, bool) or not isinstance(weight_version, int) or weight_version < 0:
+        raise ValueError(f"weight_version must be a non-negative int, got {weight_version!r}.")
+    if int(offload_group_size) != 0:
+        raise ValueError(f"F-PT-06 violation: offload_group_size must be 0 for direct sparse reload, got {offload_group_size!r}.")
+    eff_mode = os.environ.get("VLLM_RELOAD_MODE", "direct") if reload_mode is None else str(reload_mode)
+    if eff_mode != "direct":
+        raise ValueError(f"F-PT-06 violation: VLLM_RELOAD_MODE must be 'direct', got {eff_mode!r}.")
+    if weight_version <= int(last_version):
+        return {"applied": False, "weight_version": int(last_version), "skipped_reason": "stale_or_duplicate"}
+    fn = getattr(engine, "finish_weight_update", None)
+    if callable(fn):
+        fn(weight_version=int(weight_version))
+    return {"applied": True, "weight_version": int(weight_version), "reload_mode": eff_mode}
+
+
 __all__ = [
+    "AnchorFullSyncRequired",
+    "BF16SparseDelta",
     "FlattenedTensorMetadata",
     "ZipSRFlattenedTensorBucket",
     "ZipSRWeightSync",
     "_UNSAFE_REPACKED_MOE_BACKENDS",
+    "apply_bf16_sparse_delta_inplace",
     "compute_layout_signature",
     "default_moe_weight_mapper",
+    "finish_weight_update_versioned",
+    "pack_bf16_sparse_delta",
     "sr_cast_fp32_to_bf16",
     "validate_sparse_delta_layout",
 ]

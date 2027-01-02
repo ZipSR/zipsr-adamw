@@ -46,7 +46,17 @@ fn_hard_locals = 15
 triton_fn_soft_loc = 150
 triton_fn_hard_loc = 240
 max_elif_chain = 4
-fossil_test_regex = '(?i)(?:^test_(?:v\d+|m\d[\dx]|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|path[a-z]|redteam|modA|exp\d+|probe_fu|b8_b9|r3_p2|track_d|rc_phaseb|d2_bf16|fourth_silicon|v2_engine)|_(?:redteam|wave\d+|patch\d+|rc\d+|modA|exp\d+|probe_fu|b8_b9|r3_p2|track_d|rc_phaseb|d2_bf16|fourth_silicon|v2_engine)(?:_|\.py$))'
+max_src_total_loc = 49000
+max_tests_total_loc = 33000
+fossil_test_regex = '(?i)(?:^test_(?:v\d+|m\d[\dx]|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|path[a-z]|redteam|mod[a-z]|exp\d+|probe_fu|b8_b9|r3_p2|track_[a-z]|r\d+_p\d+|rc_phase|zdr\d+|d2_bf16|fourth_silicon|v2_engine)|_(?:redteam|wave\d+|patch\d+|rc\d+|b\d+_b\d+|d\d+_bf16|fourth_silicon|v\d+_engine)(?:_|\.py$))'
+
+[adapter_gate]
+manifest_path = "docs/SILICON_VERIFIED_ADAPTERS.json"
+forbidden_src_keywords = [
+  "cloud_contracts", "skypilot", "modal_app", "runpod", "lambda_launch",
+  "vast_ai", "prime_rl", "vime_skyrl", "nemo_rl", "slime_rl", "areal_rl",
+  "miles_plugin", "engram", "loopcd", "tetraback",
+]
 
 [antimock]
 max_stubs_per_optional_dep_file = 3

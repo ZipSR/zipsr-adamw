@@ -1,27 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unit tests for chunked_linear_cross_entropy and ZipSRFSDP2LMHead plain parity."""
-
 from __future__ import annotations
-
 import pytest
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from zipsr_adamw.losses import chunked_linear_cross_entropy
-
 def _reference_ce(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -57,7 +41,6 @@ def _reference_ce(
         ce_sum = ce_sum + z_loss_weight * (lse * lse).sum()
     denom = float(n_items) if n_items is not None else max(1.0, float(valid.sum().item()))
     return ce_sum / denom
-
 @pytest.mark.parametrize("shift_labels", [False, True])
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
 @pytest.mark.parametrize("logit_softcapping", [None, 30.0])
@@ -75,12 +58,10 @@ def test_chunked_ce_fwd_bwd_parity_all_features(
     lm_ref = nn.Linear(d, vocab, bias=True)
     lm_chk = nn.Linear(d, vocab, bias=True)
     lm_chk.load_state_dict(lm_ref.state_dict())
-
     labels = torch.randint(0, vocab, (bsz, seq))
     labels[0, 3] = -100
     labels[1, -1] = -100
     n_items = torch.tensor(25.0)
-
     loss_ref = _reference_ce(
         h_ref,
         lm_ref.weight,
@@ -95,7 +76,6 @@ def test_chunked_ce_fwd_bwd_parity_all_features(
         z_loss_weight=z_loss_weight,
     )
     loss_ref.backward()
-
     loss_chk = chunked_linear_cross_entropy(
         h_chk,
         lm_chk,
@@ -110,12 +90,10 @@ def test_chunked_ce_fwd_bwd_parity_all_features(
         chunk_size=5,
     )
     loss_chk.backward()
-
     assert abs(float(loss_ref.item()) - float(loss_chk.item())) < 1e-5
     assert float((h_ref.grad - h_chk.grad).abs().max().item()) < 1e-5
     assert float((lm_ref.weight.grad - lm_chk.weight.grad).abs().max().item()) < 1e-5
     assert float((lm_ref.bias.grad - lm_chk.bias.grad).abs().max().item()) < 1e-5
-
 def test_chunked_ce_bf16_hidden_fp32_head_wrapped_fallback_and_fsdp2_hook() -> None:
     torch.manual_seed(77)
     h_bf16 = torch.randn(2, 8, 32, dtype=torch.bfloat16, requires_grad=True)
@@ -124,34 +102,27 @@ def test_chunked_ce_bf16_hidden_fp32_head_wrapped_fallback_and_fsdp2_hook() -> N
     head_ref = nn.Linear(32, 64, bias=False)
     head_ref.load_state_dict(head_plain.state_dict())
     labels = torch.randint(0, 64, (2, 8))
-
     loss_ref = _reference_ce(h_ref.float(), head_ref.weight, None, labels, shift_labels=True)
     loss_ref.backward()
     loss_chk = chunked_linear_cross_entropy(h_bf16, head_plain, labels, shift_labels=True, target_mb=1.0)
     loss_chk.backward()
     assert abs(float(loss_ref.item()) - float(loss_chk.item())) < 1e-5
     assert float((head_ref.weight.grad - head_plain.weight.grad).abs().max().item()) < 1e-5
-
     # Wrapped/non-plain lm_head must route through forward() instead of reading `.weight` directly.
     events: list[str] = []
-
     class _WrappedHead(nn.Module):
         def __init__(self, inner: nn.Linear) -> None:
             super().__init__()
             self.inner = inner
             self.out_features = inner.out_features
             self.called = 0
-
         def unshard(self) -> None:
             events.append("unshard")
-
         def reshard(self) -> None:
             events.append("reshard")
-
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             self.called += 1
             return self.inner(x.to(dtype=self.inner.weight.dtype))
-
     wrapped = _WrappedHead(nn.Linear(32, 64, bias=False))
     wrapped.inner.load_state_dict(head_ref.state_dict())
     h_w = h_bf16.detach().clone().requires_grad_(True)

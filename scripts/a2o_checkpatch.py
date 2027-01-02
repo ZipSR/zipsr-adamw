@@ -51,6 +51,7 @@ ALL_RULES: frozenset[str] = frozenset(
         "A2O-E07",
         "A2O-E08",
         "A2O-E09",
+        "A2O-E10",
         "A2O-W01",
         "A2O-W02",
         "A2O-W03",
@@ -58,10 +59,10 @@ ALL_RULES: frozenset[str] = frozenset(
     }
 )
 FORBIDDEN_INLINE_IGNORES: frozenset[str] = frozenset(
-    {"A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05", "A2O-E09"}
+    {"A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05", "A2O-E09", "A2O-E10"}
 )
 UNSUPPRESSIBLE_RULES: frozenset[str] = FORBIDDEN_INLINE_IGNORES
-ZERO_BASELINE_EXEMPT_RULES: frozenset[str] = frozenset({"A2O-E05", "A2O-E09"})
+ZERO_BASELINE_EXEMPT_RULES: frozenset[str] = frozenset({"A2O-E05", "A2O-E09", "A2O-E10"})
 ANTIMOCK_BOUNDARY_ENUM: frozenset[str] = frozenset(
     {
         "vllm",
@@ -184,6 +185,10 @@ class Config:
     fossil_test_regex: re.Pattern[str]
     max_stubs_per_optional_dep_file: int = 3
     optional_dep_allowlist: frozenset[str] = frozenset()
+    max_src_total_loc: int | None = None
+    max_tests_total_loc: int | None = None
+    adapter_manifest_path: str | None = None
+    forbidden_src_keywords: tuple[str, ...] = ()
 
 
 def _parse_iso_date(raw: str, ctx: str) -> dt.date:
@@ -232,6 +237,17 @@ def load_config(config_path: Path, repo_root: Path | None) -> Config:
     antimock = raw.get("antimock", {})
     if not isinstance(antimock, dict):
         raise CheckpatchFatalError("Config `[antimock]` must be a table")
+    adapter_gate = raw.get("adapter_gate", {})
+    if not isinstance(adapter_gate, dict):
+        raise CheckpatchFatalError("Config `[adapter_gate]` must be a table")
+    kw_raw = adapter_gate.get("forbidden_src_keywords", [])
+    if not isinstance(kw_raw, list) or not all(isinstance(x, str) for x in kw_raw):
+        raise CheckpatchFatalError("`[adapter_gate].forbidden_src_keywords` must be a list of strings")
+    manifest_raw = adapter_gate.get("manifest_path")
+    if manifest_raw is not None and (not isinstance(manifest_raw, str) or not manifest_raw):
+        raise CheckpatchFatalError("`[adapter_gate].manifest_path` must be a non-empty string")
+    max_src_loc = int(th["max_src_total_loc"]) if "max_src_total_loc" in th else None
+    max_tests_loc = int(th["max_tests_total_loc"]) if "max_tests_total_loc" in th else None
     allow_raw = antimock.get("optional_dep_allowlist", [])
     if not isinstance(allow_raw, list) or not all(isinstance(x, str) for x in allow_raw):
         raise CheckpatchFatalError("`[antimock].optional_dep_allowlist` must be a list of strings")
@@ -290,6 +306,10 @@ def load_config(config_path: Path, repo_root: Path | None) -> Config:
         fossil_test_regex=fossil_re,
         max_stubs_per_optional_dep_file=max_stubs,
         optional_dep_allowlist=frozenset(allow_raw),
+        max_src_total_loc=max_src_loc,
+        max_tests_total_loc=max_tests_loc,
+        adapter_manifest_path=manifest_raw,
+        forbidden_src_keywords=tuple(kw_raw),
     )
 
 
@@ -1559,6 +1579,93 @@ def _audit_test_ast_antimock(
     return findings
 
 
+_REQUIRED_ADAPTER_KEYS = (
+    "module", "framework", "status", "hardware_target",
+    "e2e_test_path", "evidence_anchor", "verified_date", "max_loc",
+)
+
+
+def _check_one_verified_adapter(
+    idx: int, ent: Any, cfg: Config, findings: list[Finding],
+    allowed_files: set[str], allowed_dirs: list[tuple[str, int]],
+) -> None:
+    mp = cfg.adapter_manifest_path or ""
+    if not isinstance(ent, dict):
+        findings.append(Finding("A2O-E10", "ERROR", mp, 1, f"schema:{idx}", "Adapter entry must be a JSON object"))
+        return
+    missing = [k for k in _REQUIRED_ADAPTER_KEYS if not ent.get(k)]
+    if missing:
+        findings.append(Finding("A2O-E10", "ERROR", mp, 1, f"schema:{idx}", f"Missing required keys {missing}"))
+        return
+    mod = str(ent["module"])
+    if ent["status"] != "SILICON_VERIFIED":
+        findings.append(Finding("A2O-E10", "ERROR", mp, 1, f"unverified_status:{mod}", f"Adapter {mod} has status={ent['status']!r}; only SILICON_VERIFIED may reside in src/ (move to examples/)."))
+    if not re.fullmatch(r"[0-9a-f]{16}|https://github\.com/\S+", str(ent["evidence_anchor"])):
+        findings.append(Finding("A2O-E10", "ERROR", mp, 1, f"bad_anchor:{mod}", "evidence_anchor must be a sealed 16-hex receipt sha16 or GitHub CI/PR URL."))
+    if not (cfg.repo_root / str(ent["e2e_test_path"])).is_file():
+        findings.append(Finding("A2O-E10", "ERROR", mp, 1, f"missing_e2e:{mod}", f"e2e_test_path does not exist: {ent['e2e_test_path']}"))
+    mod_rel = mod.rstrip("/")
+    target = cfg.package_root / mod_rel
+    if mod.endswith("/"):
+        if not target.is_dir():
+            findings.append(Finding("A2O-E10", "ERROR", mp, 1, f"stale_dir:{mod_rel}", f"Stale adapter directory: {mod_rel}"))
+            return
+        dir_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in target.rglob("*.py") if "__pycache__" not in p.parts)
+        if dir_loc > int(ent["max_loc"]):
+            findings.append(Finding("A2O-E10", "ERROR", mod_rel, 1, f"loc_cap:{mod_rel}", f"Adapter {mod_rel} LOC {dir_loc} > max_loc {ent['max_loc']}"))
+        allowed_dirs.append((mod_rel + "/", int(ent["max_loc"])))
+    elif not target.is_file():
+        findings.append(Finding("A2O-E10", "ERROR", mp, 1, f"stale_file:{mod_rel}", f"Stale adapter file: {mod_rel}"))
+    else:
+        f_loc = len(target.read_text(encoding="utf-8").splitlines())
+        if f_loc > int(ent["max_loc"]):
+            findings.append(Finding("A2O-E10", "ERROR", mod_rel, 1, f"loc_cap:{mod_rel}", f"Adapter {mod_rel} LOC {f_loc} > max_loc {ent['max_loc']}"))
+        allowed_files.add(mod_rel)
+
+
+def _check_silicon_verified_adapters_e10(cfg: Config) -> list[Finding]:
+    """A2O-E10: forbid unverified third-party adapters, cloud recipes, and total LOC bloat."""
+    findings: list[Finding] = []
+    if cfg.max_src_total_loc is not None:
+        src_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in _iter_py_files(cfg.package_root))
+        if src_loc > cfg.max_src_total_loc:
+            findings.append(Finding("A2O-E10", "ERROR", cfg.package_root.relative_to(cfg.repo_root).as_posix(), 1, "max_src_total_loc", f"src total LOC {src_loc} > max_src_total_loc {cfg.max_src_total_loc}"))
+    if cfg.max_tests_total_loc is not None and cfg.tests_root.is_dir():
+        tests_loc = sum(
+            len(p.read_text(encoding="utf-8").splitlines())
+            for ext in ("*.py", "*.json")
+            for p in sorted(cfg.tests_root.rglob(ext))
+            if "__pycache__" not in p.parts
+        )
+        if tests_loc > cfg.max_tests_total_loc:
+            findings.append(Finding("A2O-E10", "ERROR", cfg.tests_root.relative_to(cfg.repo_root).as_posix(), 1, "max_tests_total_loc", f"tests text LOC (.py+.json) {tests_loc} > max_tests_total_loc {cfg.max_tests_total_loc}"))
+    if cfg.adapter_manifest_path is None:
+        return findings
+    manifest_p = cfg.repo_root / cfg.adapter_manifest_path
+    if not manifest_p.is_file():
+        return findings + [Finding("A2O-E10", "ERROR", cfg.adapter_manifest_path, 1, "missing_manifest", "Missing SILICON_VERIFIED_ADAPTERS.json")]
+    data = json.loads(manifest_p.read_text(encoding="utf-8"))
+    exempt = set(data.get("core_non_adapter_exemptions", ()))
+    allowed_files: set[str] = set()
+    allowed_dirs: list[tuple[str, int]] = []
+    for idx, ent in enumerate(data.get("verified_adapters", [])):
+        _check_one_verified_adapter(idx, ent, cfg, findings, allowed_files, allowed_dirs)
+    integ_root = cfg.package_root / "integrations"
+    if integ_root.is_dir():
+        for py_p in _iter_py_files(integ_root):
+            rel = py_p.relative_to(cfg.package_root).as_posix()
+            if rel in exempt or rel in allowed_files or any(rel.startswith(d) for d, _ in allowed_dirs):
+                continue
+            findings.append(Finding("A2O-E10", "ERROR", rel, 1, f"unverified_adapter:{rel}", f"Unverified adapter {rel} is forbidden in src/; relocate to examples/ until real-silicon E2E verified."))
+    for py_p in _iter_py_files(cfg.package_root):
+        rel = py_p.relative_to(cfg.package_root).as_posix()
+        low_name = py_p.stem.lower()
+        for kw in cfg.forbidden_src_keywords:
+            if kw in low_name:
+                findings.append(Finding("A2O-E10", "ERROR", rel, 1, f"forbidden_src_kw:{kw}", f"Cloud/unverified adapter module {rel} matches forbidden keyword {kw!r}; move to examples/."))
+    return findings
+
+
 def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
     findings: list[Finding] = []
     trees: dict[str, ast.Module] = {}
@@ -1608,6 +1715,9 @@ def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
 
     # A2O-E06: Single canonical subsystem tree.
     findings.extend(_check_canonical_dirs(cfg))
+
+    # A2O-E10: Silicon-verified adapter whitelist & total LOC ratchet.
+    findings.extend(_check_silicon_verified_adapters_e10(cfg))
 
     # A2O-E08: staging manifests.
     staging_root = cfg.package_root / cfg.staging_dir_name

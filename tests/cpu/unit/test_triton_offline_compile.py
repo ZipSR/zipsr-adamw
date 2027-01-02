@@ -1,16 +1,4 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Pure offline CPU-only Triton compilation gate (zero GPU execution!).
 
 Covers all production Triton kernels:
@@ -782,7 +770,6 @@ def test_offline_compile_w2_1_tile2d_eight_arch_zero_spills() -> None:
                     assert ".wavefront_size: 64" in cs.asm["amdgcn"] and ".wavefront_size: 64" in cm.asm["amdgcn"]
                 _assert_zero_spills(cs, f"w21_single_wm{wm}_ep{ep}_tr{tr}@{arch}")
                 _assert_zero_spills(cm, f"w21_mt_wm{wm}_ep{ep}_tr{tr}@{arch}")
-
 def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
     import re
     import triton
@@ -791,12 +778,10 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
     from zipsr_adamw.kernels.backend import supports_cuda_reflect_ftz
     from zipsr_adamw.kernels.shells import _zipsr_mt_cap_prep_kernel
     from zipsr_adamw.kernels.triton_moe3d import _apply_lazy_wd_catchup_kernel
-
     ptx_bad_rx = re.compile(r"\.(approx|ftz)\b")
     amd_bad_rx = re.compile(r"denormal-fp-math.*preserve-sign|\bv_rcp_f32\b|\bv_rsq_f32\b")
     leak_tokens = ("div.rn.f32", "sqrt.rn.f32", "cvt.rmi.f32.f32", "cvt.rpi.f32.f32")
     has_t1 = supports_cuda_reflect_ftz(available=True)
-
     s_sig = {
         "p_ptr": "*bf16", "g_ptr": "*bf16", "m_q_ptr": "*u8", "m_scale_ptr": "*fp32", "v_q_ptr": "*u8",
         "v_scale_ptr": "*fp32", "kahan_ptr": "*i8", "packed_tbl_ptr": "*u32", "sqrt_pair_u64_ptr": "*u64",
@@ -826,7 +811,6 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
         "g_ptr": "*bf16", "mq_ptr": "*i8", "ms_ptr": "*u8", "out_ptr": "*bf16",
         "rows": "i64", "cols": "i64", "n_blk": "i64", "beta": "fp32", "one_m_beta": "fp32",
     }
-
     cuda_targets = []
     if "nvidia" in tb.backends:
         for cc in (89, 90, 100, 120):
@@ -840,7 +824,6 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
             if tb.backends["amd"].compiler.supports_target(tgt):
                 hip_targets.append(tgt)
     require_triton_cond(cuda_targets and not hip_targets, "No offline CUDA or HIP Triton backends available.")
-
     def _check_asm(comp: object, is_hip: bool, label: str) -> None:
         _assert_zero_spills(comp, label)
         asm = getattr(comp, "asm", {}) or {}
@@ -854,11 +837,9 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
             ptx = asm.get("ptx", "")
             assert ptx, f"{label}: empty PTX"
             assert not ptx_bad_rx.search(ptx), f"{label}: found .approx/.ftz in PTX"
-
     modes_cuda = [(True, {}, "t2")]
     if has_t1:
         modes_cuda.append((False, {"enable_reflect_ftz": False}, "t1"))
-
     for tgt in cuda_targets:
         for nv_ptx, extra_opt, tag in modes_cuda:
             opts_1 = {"num_warps": 1, "num_stages": 1, **extra_opt}
@@ -884,7 +865,6 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
                 triton.compile(_make_ast_source(fn=_muon_int8_momentum_prepare_kernel, signature=muon_sig, constexprs={"IS_FIRST": False, "NESTEROV": True, "IS_E8M0": True, "BLOCK_C": 128, "NV_NOFTZ_PTX": nv_ptx}), target=tgt, options=opts_1),
                 False, f"muon_prep_e8m0_{tag}@{tgt}",
             )
-
     for tgt in hip_targets:
         cmod = "" if getattr(tgt, "arch", "") in ("gfx942", "gfx950") else ".ca"
         nw_emb = 1 if getattr(tgt, "warp_size", 32) == 64 else 4
@@ -908,8 +888,6 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
             triton.compile(_make_ast_source(fn=_muon_int8_momentum_prepare_kernel, signature=muon_sig, constexprs={"IS_FIRST": False, "NESTEROV": True, "IS_E8M0": True, "BLOCK_C": 128, "NV_NOFTZ_PTX": False}), target=tgt, options={"num_warps": 1, "num_stages": 1}),
             True, f"muon_prep_e8m0_hip@{tgt}",
         )
-
-
 def test_offline_compile_c1_nv_noftz_zero_add_zero_regression() -> None:
     import re
     import triton
@@ -917,9 +895,7 @@ def test_offline_compile_c1_nv_noftz_zero_add_zero_regression() -> None:
     from triton.backends.compiler import GPUTarget
     from zipsr_adamw.kernels.backend import tl
     from zipsr_adamw.kernels.nv_noftz_math import nv_ceil, nv_div_rn, nv_floor, nv_sqrt_rn
-
     require_triton_cond(not ("nvidia" not in tb.backends), "No offline NVIDIA Triton backend available.")
-
     @triton.jit
     def _c1_ops_regression_kernel(
         x_ptr, div_ptr, sqrt_ptr, flr_ptr, ceil_ptr, n,
@@ -937,7 +913,6 @@ def test_offline_compile_c1_nv_noftz_zero_add_zero_regression() -> None:
         tl.store(sqrt_ptr + offs, sq, mask=m)
         tl.store(flr_ptr + offs, fl, mask=m)
         tl.store(ceil_ptr + offs, ce, mask=m)
-
     add_zero_rx = re.compile(r"add\.(?:rn\.)?(?:ftz\.)?f32[^\n]*0f00000000")
     ptx_bad_rx = re.compile(r"\.(approx|ftz)\b")
     sig = {
@@ -961,28 +936,3 @@ def test_offline_compile_c1_nv_noftz_zero_add_zero_regression() -> None:
         assert add_zero_rx.search(ptx) is None, f"c1_ops_t2@{tgt}: found add.f32 ..., 0f00000000"
         assert ptx_bad_rx.search(ptx) is None, f"c1_ops_t2@{tgt}: found .approx/.ftz"
     require_triton_cond(compiled_any, "No supported offline NVIDIA sm_89+ target available.")
-
-
-def test_probe_signed_zero_and_subnormal_ulp_distance() -> None:
-    import importlib.util
-    from pathlib import Path
-    import torch
-
-    probe_path = Path(__file__).resolve().parents[3] / "scripts" / "probe_fu_w1_nv_noftz_l4.py"
-    spec = importlib.util.spec_from_file_location("probe_fu_w1_nv_noftz_l4", probe_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    pos0 = torch.tensor([0x00000000], dtype=torch.int32).view(torch.float32)
-    neg0 = torch.tensor([-0x80000000], dtype=torch.int32).view(torch.float32)
-    r_zero = mod._compare_tensors("neg0_vs_pos0", {"x": neg0}, {"x": pos0})
-    assert r_zero["diff_bits"] == 1
-    assert r_zero["max_ulp"] == 0
-    assert r_zero["pass"] is False
-
-    pos_sub = torch.tensor([0x00000001], dtype=torch.int32).view(torch.float32)
-    neg_sub = torch.tensor([-0x7FFFFFFF], dtype=torch.int32).view(torch.float32)
-    r_sub = mod._compare_tensors("neg_sub_vs_pos_sub", {"x": neg_sub}, {"x": pos_sub})
-    assert r_sub["max_ulp"] == 2
-    assert r_sub["pass"] is False

@@ -2,7 +2,6 @@
 """Unit tests for atomic checkpoint IO, strict SafeTensors headers, ZDR2 deltas, and TLA+ traces."""
 from __future__ import annotations
 from tests.conftest import require_optional_module
-
 import importlib.util
 import json
 import os
@@ -10,17 +9,11 @@ import stat
 import struct
 from pathlib import Path
 from typing import Any
-
 import pytest
 import torch
 import torch.nn as nn
-
 import zipsr_adamw
-from zipsr_adamw.sync.checkpoint_io import (
-    _atomic_torch_save,
-    _atomic_write_bytes,
-    _reject_symlink,
-)
+from zipsr_adamw.sync.checkpoint_io import _atomic_torch_save, _atomic_write_bytes, _reject_symlink
 from zipsr_adamw.sync.delta_artifact import (
     ZDELTA_MAGIC,
     _apply_bf16_ulp_int64_inplace,
@@ -32,31 +25,23 @@ from zipsr_adamw.sync.delta_artifact import (
     unpack_ulp_diff_bytes,
 )
 from zipsr_adamw.sync.safetensors_stream import atomic_stream_write, read_safetensors_stream
-
 SEED_BASE = 4201
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
 def _write_raw_st(path: Path, header_bytes: bytes, payload: bytes) -> None:
     path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + payload)
-
-
 def test_atomic_fsync_order_and_failure_cleanup(tmp_path: Path) -> None:
     events: list[tuple[str, str]] = []
     orig_fsync = os.fsync
     orig_replace = os.replace
     target = tmp_path / "ckpt.bin"
-
     def _rec_fsync(fd: int) -> None:
         st_mode = os.fstat(fd).st_mode
         kind = "dir_fsync" if stat.S_ISDIR(st_mode) else "file_fsync"
         events.append((kind, str(fd)))
         orig_fsync(fd)
-
     def _rec_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
         events.append(("replace", Path(dst).name))
         orig_replace(src, dst)
-
     os.fsync = _rec_fsync  # type: ignore[assignment]
     os.replace = _rec_replace  # type: ignore[assignment]
     try:
@@ -71,12 +56,9 @@ def test_atomic_fsync_order_and_failure_cleanup(tmp_path: Path) -> None:
     finally:
         os.fsync = orig_fsync  # type: ignore[assignment]
         os.replace = orig_replace  # type: ignore[assignment]
-
     target.write_bytes(b"original")
-
     def _fail_replace(_src: str | os.PathLike[str], _dst: str | os.PathLike[str]) -> None:
         raise OSError("injected rename failure")
-
     os.replace = _fail_replace  # type: ignore[assignment]
     try:
         with pytest.raises(OSError, match="injected rename failure"):
@@ -85,8 +67,6 @@ def test_atomic_fsync_order_and_failure_cleanup(tmp_path: Path) -> None:
         os.replace = orig_replace  # type: ignore[assignment]
     assert target.read_bytes() == b"original"
     assert not [p for p in tmp_path.iterdir() if p.name.startswith(".ckpt.bin.tmp.")]
-
-
 def test_atomic_write_respects_umask_modes(tmp_path: Path) -> None:
     prev_umask = os.umask(0o022)
     try:
@@ -105,8 +85,6 @@ def test_atomic_write_respects_umask_modes(tmp_path: Path) -> None:
         assert stat.S_IMODE(s_077.stat().st_mode) == 0o600
     finally:
         os.umask(prev_umask)
-
-
 def test_strict_safetensors_header_rejects_all_malformed(tmp_path: Path) -> None:
     bad_cases: list[tuple[str, bytes, bytes]] = [
         ("neg_shape_even", json.dumps({"w": {"dtype": "BF16", "shape": [-2, -2], "data_offsets": [0, 8]}}).encode(), b"\x00" * 8),
@@ -125,14 +103,11 @@ def test_strict_safetensors_header_rejects_all_malformed(tmp_path: Path) -> None
         _write_raw_st(p, hdr, pay)
         with pytest.raises(ValueError):
             read_safetensors_stream(p)
-
     good = tmp_path / "good.safetensors"
     good_hdr = json.dumps({"__metadata__": {"ver": "1"}, "a": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode()
     _write_raw_st(good, good_hdr, b"\x00" * 4)
     tensors, md = read_safetensors_stream(good)
     assert "a" in tensors and md == {"ver": "1"}
-
-
 def test_zdr2_int64_index_bounds_and_no_truncation() -> None:
     torch.manual_seed(SEED_BASE)
     w = torch.randn(16, dtype=torch.bfloat16)
@@ -145,8 +120,6 @@ def test_zdr2_int64_index_bounds_and_no_truncation() -> None:
         with pytest.raises(ValueError, match="out of bounds"):
             _apply_bf16_ulp_int64_inplace(w, "w", torch.tensor([bad_idx], dtype=torch.int64), torch.tensor([1], dtype=torch.int16), 1)
         assert torch.equal(w.view(torch.uint16), snap.view(torch.uint16))
-
-
 class _TiedBufModule(nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -157,13 +130,10 @@ class _TiedBufModule(nn.Module):
         self.proj = nn.Linear(8, 8, bias=False)
         self.proj.weight.data = self.proj.weight.data.to(torch.bfloat16)
         self.register_buffer("scale_buf", torch.tensor([1.0, 2.0], dtype=torch.float32))
-
-
 def test_delta_buffers_tied_atomic_swap_version_and_guards(tmp_path: Path) -> None:
     require_optional_module("safetensors")
     from safetensors import safe_open
     from safetensors.torch import save_file
-
     torch.manual_seed(SEED_BASE + 1)
     base = _TiedBufModule()
     ft_a = _TiedBufModule()
@@ -183,20 +153,17 @@ def test_delta_buffers_tied_atomic_swap_version_and_guards(tmp_path: Path) -> No
     assert meta["zipsr_version"] == zipsr_adamw.__version__
     assert meta["include_buffers"] == "true"
     assert "0.2.9p1" not in meta["zipsr_version"]
-
     # Roundtrip with buffer + tied weights (must not double-apply tied weight).
     w_base = {k: v.detach().clone() for k, v in base.state_dict().items()}
     apply_zipsr_delta(base, d_a)
     assert torch.equal(base.embed.weight.view(torch.uint16), ft_a.embed.weight.view(torch.uint16))
     assert base.head.weight is base.embed.weight
-
     # Tampered buffer triggers base fingerprint mismatch.
     bad_buf_m = _TiedBufModule()
     bad_buf_m.load_state_dict(w_base)
     bad_buf_m.scale_buf.add_(1.0)
     with pytest.raises(ValueError, match="fingerprint mismatch"):
         apply_zipsr_delta(bad_buf_m, d_a)
-
     # Atomic swap failure leaves every parameter bit-identical to pre-swap state.
     d_bad = tmp_path / "dbad.safetensors"
     with safe_open(str(d_b), framework="pt", device="cpu") as fh:
@@ -209,13 +176,11 @@ def test_delta_buffers_tied_atomic_swap_version_and_guards(tmp_path: Path) -> No
     b_tensors["proj.weight.__zdr2_ulp"] = torch.tensor([1], dtype=torch.int16)
     b_meta["tensor_manifest_json"] = json.dumps(b_manifest, sort_keys=True)
     save_file(b_tensors, str(d_bad), metadata=b_meta)
-
     pre_swap = {k: v.detach().clone() for k, v in base.state_dict().items()}
     with pytest.raises(ValueError, match="out of bounds"):
         swap_zipsr_delta(base, d_a, d_bad)
     for k, v in base.state_dict().items():
         assert torch.equal(v.view(torch.uint8), pre_swap[k].view(torch.uint8)), f"non-atomic swap mutated {k}"
-
     # Missing sha256 in .zdelta raises ValueError (never KeyError); unknown kwargs rejected.
     b_sd = {"w": torch.randn(4, dtype=torch.bfloat16)}
     f_sd = {"w": b_sd["w"] + 0.1}
@@ -229,7 +194,6 @@ def test_delta_buffers_tied_atomic_swap_version_and_guards(tmp_path: Path) -> No
         unpack_ulp_diff_bytes(b_sd, ZDELTA_MAGIC + struct.pack("<Q", len(hb)) + hb + blob[pos + 8 + hlen :])
     with pytest.raises(ValueError, match="Unsupported export_delta kwargs"):
         export_delta(b_sd, f_sd, tmp_path / "x.zdelta", fmt="ulp-diff", unknown_kw=123)
-
     # Parent symlink rejection with base_dir=None.
     real_dir = tmp_path / "real_dir"
     real_dir.mkdir()
@@ -237,8 +201,6 @@ def test_delta_buffers_tied_atomic_swap_version_and_guards(tmp_path: Path) -> No
     sym_dir.symlink_to(real_dir)
     with pytest.raises(ValueError, match="symlink"):
         _reject_symlink(sym_dir / "file.bin", "output")
-
-
 def test_formal_readme_paths_and_tla_reshard_bijection() -> None:
     readme = (_REPO_ROOT / "formal" / "README.md").read_text(encoding="utf-8")
     assert "async_dcp.py" not in readme and "delta_sync.py" not in readme
@@ -249,7 +211,6 @@ def test_formal_readme_paths_and_tla_reshard_bijection() -> None:
         "src/zipsr_adamw/sync/ring_slice_table.py",
     ):
         assert rel in readme and (_REPO_ROOT / rel).is_file()
-
     script_p = _REPO_ROOT / "scripts" / "verify_tla_trace_refinement.py"
     spec = importlib.util.spec_from_file_location("verify_tla_trace_refinement", script_p)
     assert spec is not None and spec.loader is not None

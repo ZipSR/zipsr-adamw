@@ -275,6 +275,232 @@ def _canonical_sum_g2_eager(g2d: torch.Tensor, block_c: int = EMB_ROWV_BLOCK_C) 
     return ((((((((slots[0] + slots[1]) + slots[2]) + slots[3]) + slots[4]) + slots[5]) + slots[6]) + slots[7]) + slots[8])
 
 
+def _emb_rowv_eager_sched(
+    st: dict[str, Any], dev: torch.device, cfg: dict[str, Any]
+) -> dict[str, Any] | None:
+    lr_b = (
+        cfg["lr"].to(device=dev, dtype=torch.float32).reshape(())
+        if isinstance(cfg["lr"], torch.Tensor)
+        else torch.tensor(float(cfg["lr"]), dtype=torch.float32, device=dev)
+    )
+    if cfg["lr_scale"] is not None:
+        ls = cfg["lr_scale"].to(device=dev, dtype=torch.float32).reshape(())
+        eff_lr = lr_b * ls
+        do_t = torch.isfinite(ls) & (ls > 0.0) & torch.isfinite(eff_lr) & (eff_lr >= 0.0)
+    else:
+        eff_lr = lr_b
+        do_t = torch.isfinite(lr_b) & (lr_b >= 0.0)
+    if cfg["cap"] or (cfg["lr_scale"] is not None) or isinstance(cfg["lr"], torch.Tensor) or is_xla_device(dev):
+        st_t = (
+            st["step"].to(device=dev, dtype=torch.float32).reshape(())
+            if isinstance(st["step"], torch.Tensor)
+            else torch.tensor(float(st["step"]), dtype=torch.float32, device=dev)
+        )
+        st["step"] = st_t
+        st_t.add_(do_t.to(dtype=torch.float32))
+        ib1: float | torch.Tensor = (
+            1.0
+            if cfg["rvo"]
+            else (1.0 / torch.clamp(1.0 - (cfg["eff_b1"] ** st_t), min=1e-30))
+        )
+        return {
+            "use_ts": True,
+            "eff_lr": eff_lr,
+            "do_t": do_t,
+            "is_first_t": st_t <= 1.5,
+            "is_first_flag": False,
+            "ib1": ib1,
+            "ib2": torch.rsqrt(torch.clamp(1.0 - (float(cfg["b2"]) ** st_t), min=1e-30)),
+            "step_val": st_t,
+        }
+    if not bool(do_t.item()):
+        return None
+    step_next = (
+        int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
+    ) + 1
+    st["step"] = step_next
+    return {
+        "use_ts": False,
+        "eff_lr": eff_lr,
+        "do_t": do_t,
+        "is_first_t": torch.tensor(step_next == 1, dtype=torch.bool, device=dev),
+        "is_first_flag": step_next == 1,
+        "ib1": 1.0 if cfg["rvo"] else (1.0 / max(1.0 - (cfg["eff_b1"] ** step_next), 1e-30)),
+        "ib2": 1.0 / math.sqrt(max(1.0 - (float(cfg["b2"]) ** step_next), 1e-30)),
+        "step_val": step_next,
+    }
+
+
+def _emb_rowv_eager_m_prev(
+    g2d: torch.Tensor,
+    st: dict[str, Any],
+    geom: tuple[int, ...],
+    sc: dict[str, Any],
+    cfg: dict[str, Any],
+) -> torch.Tensor:
+    v_dim, d_dim, n_blk, pad = geom
+    if sc["is_first_flag"] or cfg["rvo"]:
+        return torch.zeros_like(g2d)
+    mq_f = (
+        _unpack_i4_nibbles(st["m_q_i8"], d_dim)
+        if cfg["is_4bit"]
+        else st["m_q_i8"].to(dtype=torch.float32)
+    )
+    mq_pad = F.pad(mq_f, (0, pad)) if pad else mq_f
+    m_scaled = mq_pad.view(v_dim, n_blk, cfg["bc"]) * st["m_scale_i8"].view(v_dim, n_blk, 1)
+    m_all = m_scaled.reshape(v_dim, n_blk * cfg["bc"])[:, :d_dim]
+    return torch.where(sc["is_first_t"], torch.zeros_like(g2d), m_all)
+
+
+def _emb_rowv_eager_update_p(
+    p: torch.Tensor,
+    w_out: torch.Tensor,
+    sc: dict[str, Any],
+    cfg: dict[str, Any],
+    geom: tuple[int, ...],
+) -> torch.Tensor:
+    v_dim, d_dim = geom[0], geom[1]
+    if not (cfg["sr"] and p.dtype == torch.bfloat16):
+        return w_out.to(dtype=p.dtype).reshape_as(p)
+    ppr = (d_dim + 1) // 2
+    dev = p.device
+    pair_dt = torch.int32 if is_xla_device(dev) else torch.int64
+    rids = torch.arange(v_dim, device=dev, dtype=torch.int64).view(v_dim, 1)
+    pc = torch.arange(ppr, device=dev, dtype=pair_dt).view(1, ppr)
+    st_c: int | torch.Tensor = sc["step_val"].to(dtype=pair_dt) if sc["use_ts"] else sc["step_val"]
+    r0 = philox4x32(
+        int(cfg["seed"]), rids * ppr + pc, step_counter=st_c, n_rounds=int(cfg["rounds"])
+    )[0]
+    r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=-1).reshape(v_dim, -1)[:, :d_dim]
+    return fp32_to_bf16_sr_u16(w_out, r16).reshape_as(p)
+
+
+def _pad_emb_m_blocks(m_new: torch.Tensor, bc: int, geom: tuple[int, ...]) -> torch.Tensor:
+    if not geom[3]:
+        return m_new.view(geom[0], geom[2], bc)
+    cm = (torch.arange(geom[2] * bc, device=m_new.device) < geom[1]).view(1, -1)
+    return (F.pad(m_new, (0, geom[3])) * cm).view(geom[0], geom[2], bc)
+
+
+def _quant_emb_m_codes(
+    m_new: torch.Tensor,
+    is_4bit: bool,
+    bc: int,
+    geom: tuple[int, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m_blk = _pad_emb_m_blocks(m_new, bc, geom)
+    amax = m_blk.abs().amax(dim=-1)
+    qmax = 7.0 if is_4bit else 127.0
+    is_z = amax == 0.0
+    s_new = torch.where(
+        is_z, torch.zeros_like(amax), torch.clamp(amax * (1.0 / qmax), min=1e-35)
+    )
+    scaled = torch.clamp(
+        m_blk / torch.where(is_z, torch.ones_like(amax), s_new).view(geom[0], geom[2], 1),
+        -qmax,
+        qmax,
+    )
+    q_f = torch.where(scaled >= 0.0, torch.floor(scaled + 0.5), torch.ceil(scaled - 0.5))
+    q_2d = (
+        torch.where(is_z.view(geom[0], geom[2], 1), torch.zeros_like(q_f), q_f)
+        .reshape(geom[0], geom[2] * bc)[:, : geom[1]]
+    )
+    q_out = _pack_i4_nibbles(q_2d.to(dtype=torch.int32)) if is_4bit else q_2d.to(dtype=torch.int8)
+    return q_out, s_new.to(dtype=torch.float32)
+
+
+def _emb_rowv_eager_quant_m(
+    m_new: torch.Tensor,
+    st: dict[str, Any],
+    is_cold: torch.Tensor,
+    sc: dict[str, Any],
+    cfg: dict[str, Any],
+    geom: tuple[int, ...],
+) -> None:
+    q_raw, s_raw = _quant_emb_m_codes(m_new, cfg["is_4bit"], cfg["bc"], geom)
+    cold_v = is_cold.view(geom[0], 1)
+    q_out = torch.where(cold_v, st["m_q_i8"], q_raw)
+    s_out = torch.where(cold_v, st["m_scale_i8"], s_raw)
+    st["m_q_i8"].copy_(torch.where(sc["do_t"], q_out, st["m_q_i8"]) if sc["use_ts"] else q_out)
+    st["m_scale_i8"].copy_(
+        torch.where(sc["do_t"], s_out, st["m_scale_i8"]) if sc["use_ts"] else s_out
+    )
+
+
+def _emb_rowv_cold_mask(
+    g2d: torch.Tensor,
+    mean_g2: torch.Tensor,
+    v_prev: torch.Tensor,
+    st: dict[str, Any],
+    sc: dict[str, Any],
+    cfg: dict[str, Any],
+) -> torch.Tensor:
+    if cfg["rvo"]:
+        ms_z = torch.ones((int(g2d.shape[0]),), dtype=torch.bool, device=g2d.device)
+    elif sc["is_first_flag"]:
+        ms_z = sc["is_first_t"]
+    else:
+        ms_z = sc["is_first_t"] | (st["m_scale_i8"] == 0.0).all(dim=1)
+    return (
+        (mean_g2 == 0.0)
+        & (g2d.abs().amax(dim=1) == 0.0)
+        & (float(cfg["wd"]) == 0.0)
+        & (v_prev == 0.0)
+        & (float(cfg["eps"]) > 0.0)
+        & ms_z
+    )
+
+
+def _emb_rowv_eager_moments(
+    g2d: torch.Tensor,
+    st: dict[str, Any],
+    geom: tuple[int, ...],
+    sc: dict[str, Any],
+    cfg: dict[str, Any],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    mean_g2 = _canonical_sum_g2_eager(g2d, cfg["bc"]) * (1.0 / float(geom[1]))
+    v_prev = torch.where(sc["is_first_t"], torch.zeros_like(st["v_row"]), st["v_row"])
+    v_new = float(cfg["b2"]) * v_prev + (1.0 - float(cfg["b2"])) * mean_g2
+    inv_den = 1.0 / (torch.sqrt(torch.clamp(v_new, min=0.0)) * sc["ib2"] + float(cfg["eps"]))
+    m_new = (
+        g2d
+        if cfg["rvo"]
+        else cfg["eff_b1"] * _emb_rowv_eager_m_prev(g2d, st, geom, sc, cfg)
+        + (1.0 - cfg["eff_b1"]) * g2d
+    )
+    return m_new, v_new, inv_den, v_prev, mean_g2
+
+
+def _emb_rowv_eager_step_body(
+    p: torch.Tensor,
+    g: torch.Tensor,
+    st: dict[str, Any],
+    geom: tuple[int, ...],
+    sc: dict[str, Any],
+    cfg: dict[str, Any],
+) -> None:
+    g2d = g.detach().reshape(geom[0], geom[1]).to(dtype=torch.float32)
+    mom = _emb_rowv_eager_moments(g2d, st, geom, sc, cfg)
+    w2d = p.detach().reshape(geom[0], geom[1]).to(dtype=torch.float32)
+    w_dec = w2d - (sc["eff_lr"] * float(cfg["wd"])) * w2d
+    w_out = torch.where(
+        sc["eff_lr"] != 0.0,
+        w_dec - sc["eff_lr"] * ((mom[0] * sc["ib1"]) * mom[2].view(geom[0], 1)),
+        w_dec,
+    )
+    is_cold = _emb_rowv_cold_mask(g2d, mom[4], mom[3], st, sc, cfg)
+    p_new = torch.where(
+        is_cold.view(geom[0], 1),
+        p.reshape(geom[0], geom[1]),
+        _emb_rowv_eager_update_p(p, w_out, sc, cfg, geom).reshape(geom[0], geom[1]),
+    ).reshape_as(p)
+    if not cfg["rvo"]:
+        _emb_rowv_eager_quant_m(mom[0], st, is_cold, sc, cfg, geom)
+    v_out = torch.where(is_cold, torch.zeros_like(mom[1]), mom[1])
+    st["v_row"].copy_(torch.where(sc["do_t"], v_out, st["v_row"]) if sc["use_ts"] else v_out)
+    p.copy_(torch.where(sc["do_t"], p_new, p) if sc["use_ts"] else p_new)
+
+
 def step_emb_rowv_int8_m_eager(
     p: torch.Tensor, g: torch.Tensor, st: dict[str, Any], *,
     lr: float | torch.Tensor, beta1: float, beta2: float, eps: float, weight_decay: float,
@@ -284,122 +510,52 @@ def step_emb_rowv_int8_m_eager(
 ) -> None:
     """Exact CPU/eager parity reference for `_emb_row_v_fp32_m_int8_kernel` with `lr_scale` guard."""
     canon = validate_emb_rowv_mode(mode, is_lm_head=is_lm_head, scale_format=scale_format, block_c=block_c)
-    is_4bit, is_row_v_only = canon == "row_v_4bit_m_fp32s", canon == "row_v_only"
-    dev, v_dim = p.device, int(p.shape[0])
-    d_dim = p.numel() // v_dim
+    v_dim, d_dim = int(p.shape[0]), p.numel() // int(p.shape[0])
     n_blk = (d_dim + block_c - 1) // block_c
-    pad, eff_b1 = n_blk * block_c - d_dim, (0.0 if is_row_v_only else float(beta1))
-    v_row = st["v_row"]
-    m_q: torch.Tensor | None = None if is_row_v_only else st["m_q_i8"]
-    m_scale: torch.Tensor | None = None if is_row_v_only else st["m_scale_i8"]
-    if m_q is not None and tuple(m_q.shape) != (v_dim, (d_dim + 1) // 2 if is_4bit else d_dim):
-        raise ValueError(f"{canon} expects m_q_i8 shape {(v_dim, (d_dim + 1) // 2 if is_4bit else d_dim)}, got {tuple(m_q.shape)}")
-    lr_base = (
-        lr.to(device=dev, dtype=torch.float32).reshape(())
-        if isinstance(lr, torch.Tensor)
-        else torch.tensor(float(lr), dtype=torch.float32, device=dev)
-    )
-    use_tensor_step = capturable or (lr_scale is not None) or isinstance(lr, torch.Tensor) or is_xla_device(dev)  # fmt: skip
-    if lr_scale is not None:
-        ls_f = lr_scale.to(device=dev, dtype=torch.float32).reshape(())
-        eff_lr = lr_base * ls_f
-        do_step_t = torch.isfinite(ls_f) & (ls_f > 0.0) & torch.isfinite(eff_lr) & (eff_lr >= 0.0)
-    else:
-        eff_lr = lr_base
-        do_step_t = torch.isfinite(eff_lr) & (eff_lr >= 0.0)
-    if use_tensor_step:
-        prev_raw = st["step"]
-        step_t = (
-            prev_raw.to(device=dev, dtype=torch.float32).reshape(())
-            if isinstance(prev_raw, torch.Tensor)
-            else torch.tensor(float(prev_raw), dtype=torch.float32, device=dev)
-        )
-        st["step"] = step_t
-        step_t.add_(do_step_t.to(dtype=torch.float32))
-        is_first_t = step_t <= 1.5
-        bc2 = torch.clamp(1.0 - (float(beta2) ** step_t), min=1e-30)
-        inv_bc1: float | torch.Tensor = 1.0 if is_row_v_only else (1.0 / torch.clamp(1.0 - (eff_b1 ** step_t), min=1e-30))
-        inv_sqrt_bc2: float | torch.Tensor = torch.rsqrt(bc2)
-        is_first_flag = False
-    else:
-        if not bool(do_step_t.item()):
-            return
-        prev_step = (
-            int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-        )
-        step_next = prev_step + 1
-        st["step"] = step_next
-        is_first_flag = step_next == 1
-        is_first_t = torch.tensor(is_first_flag, dtype=torch.bool, device=dev)
-        bc2_f = 1.0 - (float(beta2) ** step_next)
-        inv_bc1 = 1.0 if is_row_v_only else (1.0 / max(1.0 - (eff_b1 ** step_next), 1e-30))
-        inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2_f, 1e-30))
-    g2d = g.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
-    w2d = p.detach().reshape(v_dim, d_dim).to(dtype=torch.float32)
-    mean_g2 = _canonical_sum_g2_eager(g2d, block_c) * (1.0 / float(d_dim))
-    v_prev = torch.where(is_first_t, torch.zeros_like(v_row), v_row)
-    v_new = float(beta2) * v_prev + (1.0 - float(beta2)) * mean_g2
-    inv_den = 1.0 / (torch.sqrt(torch.clamp(v_new, min=0.0)) * inv_sqrt_bc2 + float(eps))
-    if is_first_flag or m_q is None or m_scale is None:
-        m_prev = torch.zeros_like(g2d)
-    else:
-        mq_f = _unpack_i4_nibbles(m_q, d_dim) if is_4bit else m_q.to(dtype=torch.float32)
-        mq_pad = F.pad(mq_f, (0, pad)) if pad else mq_f
-        m_prev_all = (mq_pad.view(v_dim, n_blk, block_c) * m_scale.view(v_dim, n_blk, 1)).reshape(
-            v_dim, n_blk * block_c
-        )[:, :d_dim]
-        m_prev = torch.where(is_first_t, torch.zeros_like(g2d), m_prev_all)
-    m_new = g2d if is_row_v_only else (eff_b1 * m_prev + (1.0 - eff_b1) * g2d)
-    upd = (m_new * inv_bc1) * inv_den.view(v_dim, 1)
-    w_dec = w2d - (eff_lr * float(weight_decay)) * w2d
-    w_out = torch.where(eff_lr != 0.0, w_dec - eff_lr * upd, w_dec)
-    # Exact cold-row guard mirrored from Triton kernel (preserves -0.0 / 0x8000 bits & eps=0 NaN).
-    max_abs_g = g2d.abs().amax(dim=1)
-    if m_scale is None:
-        ms_zero = torch.ones((v_dim,), dtype=torch.bool, device=dev)
-    else:
-        ms_zero = is_first_t if is_first_flag else (is_first_t | (m_scale == 0.0).all(dim=1))
-    is_cold_r = (
-        (mean_g2 == 0.0) & (max_abs_g == 0.0) & (float(weight_decay) == 0.0)
-        & (v_prev == 0.0) & (float(eps) > 0.0) & ms_zero
-    )
-    if use_bf16_sr and p.dtype == torch.bfloat16:
-        pairs_per_row = (d_dim + 1) // 2
-        row_ids = torch.arange(v_dim, device=dev, dtype=torch.int64).view(v_dim, 1)
-        pair_dt = torch.int32 if is_xla_device(dev) else torch.int64
-        pair_c = torch.arange(pairs_per_row, device=dev, dtype=pair_dt).view(1, pairs_per_row)
-        st_ctr: int | torch.Tensor = step_t.to(dtype=pair_dt) if use_tensor_step else step_next
-        r0, _r1, _r2, _r3 = philox4x32(
-            int(base_seed), row_ids * pairs_per_row + pair_c,
-            step_counter=st_ctr, n_rounds=int(philox_rounds),
-        )
-        r16 = torch.stack((r0 & 0xFFFF, (r0 >> 16) & 0xFFFF), dim=-1).reshape(v_dim, -1)[:, :d_dim]
-        p_new = fp32_to_bf16_sr_u16(w_out, r16).reshape_as(p)
-    else:
-        p_new = w_out.to(dtype=p.dtype).reshape_as(p)
-    v_new = torch.where(is_cold_r, torch.zeros_like(v_new), v_new)
-    p_new = torch.where(
-        is_cold_r.view(v_dim, 1), p.reshape(v_dim, d_dim), p_new.reshape(v_dim, d_dim)
-    ).reshape_as(p)
-    if m_q is not None and m_scale is not None:
-        if pad:
-            col_mask = (torch.arange(n_blk * block_c, device=dev) < d_dim).view(1, -1)
-            m_blk = (F.pad(m_new, (0, pad)) * col_mask).view(v_dim, n_blk, block_c)
+    cfg = {
+        "lr": lr, "b2": beta2, "eps": eps, "wd": weight_decay, "cap": capturable,
+        "bc": block_c, "lr_scale": lr_scale, "seed": base_seed, "rounds": philox_rounds,
+        "sr": use_bf16_sr, "is_4bit": canon == "row_v_4bit_m_fp32s",
+        "rvo": canon == "row_v_only", "eff_b1": 0.0 if canon == "row_v_only" else float(beta1),
+    }
+    exp_cols = (d_dim + 1) // 2 if cfg["is_4bit"] else d_dim
+    if not cfg["rvo"] and tuple(st["m_q_i8"].shape) != (v_dim, exp_cols):
+        raise ValueError(f"{canon} expects m_q_i8 shape {(v_dim, exp_cols)}, got {tuple(st['m_q_i8'].shape)}")
+    sc = _emb_rowv_eager_sched(st, p.device, cfg)
+    if sc is not None:
+        _emb_rowv_eager_step_body(p, g, st, (v_dim, d_dim, n_blk, n_blk * block_c - d_dim), sc, cfg)
+
+
+def _emb_rowv_triton_sched(
+    st: dict[str, Any], dev: torch.device, lr: float | torch.Tensor,
+    eff_b1: float, beta2: float, capturable: bool, lr_scale: torch.Tensor | None, rvo: bool,
+) -> tuple[Any, ...] | None:
+    if capturable or (lr_scale is not None):
+        prev = st["step"]
+        st_t = prev.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(prev, torch.Tensor) else torch.tensor(float(prev), dtype=torch.float32, device=dev)
+        st["step"] = st_t
+        if lr_scale is not None:
+            ls = lr_scale.to(device=dev, dtype=torch.float32).reshape(())
+            lr_f = float(lr) * ls
+            st_t.add_((torch.isfinite(ls) & (ls > 0.0) & torch.isfinite(lr_f) & (lr_f >= 0.0)).to(dtype=torch.float32))
+        elif not (math.isfinite(float(lr)) and 0.0 <= float(lr) < 3.4028234663852886e38):
+            return None
         else:
-            m_blk = m_new.view(v_dim, n_blk, block_c)
-        amax, qmax_f = m_blk.abs().amax(dim=-1), (7.0 if is_4bit else 127.0)
-        is_zero = amax == 0.0
-        s_new = torch.where(is_zero, torch.zeros_like(amax), torch.clamp(amax * (1.0 / qmax_f), min=1e-35))
-        scaled = torch.clamp(m_blk / torch.where(is_zero, torch.ones_like(amax), s_new).view(v_dim, n_blk, 1), -qmax_f, qmax_f)
-        q_f = torch.where(scaled >= 0.0, torch.floor(scaled + 0.5), torch.ceil(scaled - 0.5))
-        q_vals = torch.where(is_zero.view(v_dim, n_blk, 1), torch.zeros_like(q_f), q_f).reshape(v_dim, n_blk * block_c)[:, :d_dim]
-        q_out = _pack_i4_nibbles(q_vals.to(dtype=torch.int32)) if is_4bit else q_vals.to(dtype=torch.int8)
-        q_out = torch.where(is_cold_r.view(v_dim, 1), m_q, q_out)
-        s_new = torch.where(is_cold_r.view(v_dim, 1), m_scale, s_new.to(dtype=torch.float32))
-        m_q.copy_(torch.where(do_step_t, q_out, m_q) if use_tensor_step else q_out)
-        m_scale.copy_(torch.where(do_step_t, s_new, m_scale) if use_tensor_step else s_new)
-    v_row.copy_(torch.where(do_step_t, v_new, v_row) if use_tensor_step else v_new)
-    p.copy_(torch.where(do_step_t, p_new, p) if use_tensor_step else p_new)
+            st_t.add_(1.0)
+        return True, 1.0, 1.0, False, st_t, 0
+    if not (math.isfinite(float(lr)) and 0.0 <= float(lr) < 3.4028234663852886e38):
+        return None
+    step_next = (int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])) + 1
+    st["step"] = step_next
+    ib1 = 1.0 if rvo else (1.0 / max(1.0 - (eff_b1 ** step_next), 1e-30))
+    return False, ib1, 1.0 / math.sqrt(max(1.0 - (float(beta2) ** step_next), 1e-30)), step_next == 1, st["v_row"], step_next
+
+
+def _emb_rowv_is_w64(dev: torch.device) -> bool:
+    return (
+        dev.type == "cuda" and getattr(torch.version, "hip", None) is not None
+        and torch.cuda.is_available() and getattr(torch.cuda.get_device_properties(dev), "warp_size", 32) == 64
+    )
 
 
 def launch_emb_rowv_int8_m_step(
@@ -412,124 +568,39 @@ def launch_emb_rowv_int8_m_step(
 ) -> str:
     """Launch `_emb_row_v_fp32_m_int8_kernel` on GPU or fall back to exact eager reference."""
     canon = validate_emb_rowv_mode(mode, is_lm_head=is_lm_head, scale_format=scale_format, block_c=block_c)
-    is_4bit, is_row_v_only = canon == "row_v_4bit_m_fp32s", canon == "row_v_only"
-    tag = "emb_rowv_int8_m" if canon == "row_v_int8_m" else f"emb_{canon}"
-    dev = p_local.device
+    rvo, tag, dev = canon == "row_v_only", ("emb_rowv_int8_m" if canon == "row_v_int8_m" else f"emb_{canon}"), p_local.device
     can_triton = (
-        bool(use_triton)
-        and TRITON_ZIPSR_AVAILABLE
-        and dev.type in ("cuda", "xpu")
-        and p_local.ndim >= 2
-        and p_local.is_contiguous()
-        and g_local.is_contiguous()
-        and p_local.dtype in (torch.float32, torch.bfloat16)
-        and g_local.dtype in (torch.float32, torch.bfloat16)
+        bool(use_triton) and TRITON_ZIPSR_AVAILABLE and dev.type in ("cuda", "xpu")
+        and p_local.ndim >= 2 and p_local.is_contiguous() and g_local.is_contiguous()
+        and p_local.dtype in (torch.float32, torch.bfloat16) and g_local.dtype in (torch.float32, torch.bfloat16)
         and not isinstance(lr, torch.Tensor)
-        and (
-            lr_scale is None
-            or (
-                isinstance(lr_scale, torch.Tensor) and lr_scale.ndim == 0 and lr_scale.device == dev
-            )
-        )
+        and (lr_scale is None or (isinstance(lr_scale, torch.Tensor) and lr_scale.ndim == 0 and lr_scale.device == dev))
     )
     if not can_triton:
         step_emb_rowv_int8_m_eager(
-            p_local, g_local, st, lr=lr, beta1=beta1, beta2=beta2, eps=eps,
-            weight_decay=weight_decay, capturable=capturable, block_c=block_c,
-            lr_scale=lr_scale, base_seed=base_seed, philox_rounds=philox_rounds,
-            use_bf16_sr=use_bf16_sr, mode=canon, is_lm_head=is_lm_head, scale_format=scale_format,
+            p_local, g_local, st, lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=weight_decay,
+            capturable=capturable, block_c=block_c, lr_scale=lr_scale, base_seed=base_seed,
+            philox_rounds=philox_rounds, use_bf16_sr=use_bf16_sr, mode=canon,
+            is_lm_head=is_lm_head, scale_format=scale_format,
         )
         return f"eager_{tag}"
-    v_dim = int(p_local.shape[0])
-    d_dim = p_local.numel() // v_dim
-    n_blk = (d_dim + block_c - 1) // block_c
-    has_lr_scale = lr_scale is not None
-    captured_step = bool(capturable or has_lr_scale)
-    eff_b1 = 0.0 if is_row_v_only else float(beta1)
-    if captured_step:
-        prev_raw = st["step"]
-        step_t = (
-            prev_raw.to(device=dev, dtype=torch.float32).reshape(())
-            if isinstance(prev_raw, torch.Tensor)
-            else torch.tensor(float(prev_raw), dtype=torch.float32, device=dev)
-        )
-        st["step"] = step_t
-        if has_lr_scale:
-            assert lr_scale is not None
-            ls_f = lr_scale.to(device=dev, dtype=torch.float32).reshape(())
-            lr_f = float(lr) * ls_f
-            inc = (torch.isfinite(ls_f) & (ls_f > 0.0) & torch.isfinite(lr_f) & (lr_f >= 0.0)).to(
-                dtype=torch.float32
-            )
-            step_t.add_(inc)
-        else:
-            lr_s = float(lr)
-            if not (math.isfinite(lr_s) and lr_s >= 0.0 and lr_s < 3.4028234663852886e38):
-                return f"triton_{tag}"
-            step_t.add_(1.0)
-        inv_bc1 = 1.0
-        inv_sqrt_bc2 = 1.0
-        is_first = False
-        step_ptr = step_t
-    else:
-        lr_s = float(lr)
-        if not (math.isfinite(lr_s) and lr_s >= 0.0 and lr_s < 3.4028234663852886e38):
-            return f"triton_{tag}"
-        prev_step = (
-            int(st["step"].item()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-        )
-        step_next = prev_step + 1
-        st["step"] = step_next
-        bc2 = 1.0 - (float(beta2) ** step_next)
-        inv_bc1 = 1.0 if is_row_v_only else (1.0 / max(1.0 - (eff_b1 ** step_next), 1e-30))
-        inv_sqrt_bc2 = 1.0 / math.sqrt(max(bc2, 1e-30))
-        is_first = step_next == 1
-        step_ptr = st["v_row"]
-    lr_scale_ptr = lr_scale if has_lr_scale else st["v_row"]
-    is_w64 = (
-        dev.type == "cuda"
-        and getattr(torch.version, "hip", None) is not None
-        and torch.cuda.is_available()
-        and getattr(torch.cuda.get_device_properties(dev), "warp_size", 32) == 64
-    )
-    lk = triton_launch_kwargs(
-        dev, num_warps=(1 if is_w64 else 4), num_stages=1, kernel_fn=_emb_row_v_fp32_m_int8_kernel
-    )
+    eff_b1 = 0.0 if rvo else float(beta1)
+    sc = _emb_rowv_triton_sched(st, dev, lr, eff_b1, beta2, capturable, lr_scale, rvo)
+    if sc is None:
+        return f"triton_{tag}"
+    v_dim, d_dim = int(p_local.shape[0]), p_local.numel() // int(p_local.shape[0])
+    lk = triton_launch_kwargs(dev, num_warps=(1 if _emb_rowv_is_w64(dev) else 4), num_stages=1, kernel_fn=_emb_row_v_fp32_m_int8_kernel)
     _emb_row_v_fp32_m_int8_kernel[(v_dim,)](
-        p_local,
-        g_local,
-        st["v_row"],
-        st["v_row"] if is_row_v_only else st["m_q_i8"],
-        st["v_row"] if is_row_v_only else st["m_scale_i8"],
-        v_dim,
-        d_dim,
-        n_blk,
-        1.0 / float(d_dim),
-        float(lr),
-        eff_b1,
-        1.0 - eff_b1,
-        float(beta2),
-        1.0 - float(beta2),
-        inv_bc1,
-        inv_sqrt_bc2,
-        float(eps),
-        float(weight_decay),
-        lr_scale_ptr,
-        step_ptr,
-        to_signed_i64(int(base_seed)),
-        0 if captured_step else int(step_next),
-        IS_FIRST=is_first,
-        IS_BF16_P=(p_local.dtype == torch.bfloat16),
-        IS_BF16_G=(g_local.dtype == torch.bfloat16),
-        BLOCK_C=block_c,
-        HAS_LR_SCALE=has_lr_scale,
-        CAPTURED_STEP=captured_step,
+        p_local, g_local, st["v_row"], st["v_row"] if rvo else st["m_q_i8"],
+        st["v_row"] if rvo else st["m_scale_i8"], v_dim, d_dim, (d_dim + block_c - 1) // block_c,
+        1.0 / float(d_dim), float(lr), eff_b1, 1.0 - eff_b1, float(beta2), 1.0 - float(beta2),
+        sc[1], sc[2], float(eps), float(weight_decay), lr_scale if lr_scale is not None else st["v_row"],
+        sc[4], to_signed_i64(int(base_seed)), int(sc[5]),
+        IS_FIRST=sc[3], IS_BF16_P=(p_local.dtype == torch.bfloat16), IS_BF16_G=(g_local.dtype == torch.bfloat16),
+        BLOCK_C=block_c, HAS_LR_SCALE=(lr_scale is not None), CAPTURED_STEP=sc[0],
         USE_BF16_SR=bool(use_bf16_sr and p_local.dtype == torch.bfloat16),
-        PHILOX_ROUNDS=int(philox_rounds),
-        NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev),
-        IS_4BIT_M=is_4bit,
-        ROW_V_ONLY=is_row_v_only,
-        **lk,
+        PHILOX_ROUNDS=int(philox_rounds), NV_NOFTZ_PTX=needs_nv_noftz_ptx(dev),
+        IS_4BIT_M=(canon == "row_v_4bit_m_fp32s"), ROW_V_ONLY=rvo, **lk,
     )
     return f"triton_{tag}"
 

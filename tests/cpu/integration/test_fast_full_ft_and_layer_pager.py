@@ -1,56 +1,28 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """CPU unit tests for Phase 2 (`enable_fast_full_ft` + `LayerPagedZipSR.for_consumer_gpu`)."""
-
 from __future__ import annotations
-
 import subprocess
 import sys
 import types
 from pathlib import Path
 from typing import Any
-
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 # antimock-boundary: meminfo
 from tests.conftest import REPO_ROOT
-
 import zipsr_adamw
-from zipsr_adamw import (
-    FastFullFTBundle,
-    HostAnchorW0,
-    HostPolyakEMA,
-    LayerPagedZipSR,
-    activation_offload_context,
-    enable_fast_full_ft,
-)
-
-
+from zipsr_adamw import FastFullFTBundle, HostAnchorW0, HostPolyakEMA, LayerPagedZipSR, activation_offload_context, enable_fast_full_ft
 class _TinyBlock(nn.Module):
     def __init__(self, d: int = 64) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(d)
         self.proj_in = nn.Linear(d, d, bias=False)
         self.proj_out = nn.Linear(d, d, bias=False)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = F.silu(self.proj_in(self.norm(x)))
         return x + self.proj_out(h)
-
 class _TinyLM(nn.Module):
     def __init__(self, vocab: int = 128, d: int = 64, n_layers: int = 2) -> None:
         super().__init__()
@@ -59,21 +31,17 @@ class _TinyLM(nn.Module):
         self.norm = nn.LayerNorm(d)
         self.lm_head = nn.Linear(d, vocab, bias=False)
         self.ckpt_calls: list[Any] = []
-
     def gradient_checkpointing_enable(self, **kwargs: Any) -> None:
         self.ckpt_calls.append(kwargs)
-
     def forward(self, idx: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(idx)
         for layer in self.layers:
             x = layer(x)
         return self.lm_head(self.norm(x))
-
 def _install_mock_liger(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]) -> None:
     pkg = types.ModuleType("liger_kernel")
     tf_mod = types.ModuleType("liger_kernel.transformers")
     mp_mod = types.ModuleType("liger_kernel.transformers.monkey_patch")
-
     def _apply_liger_kernel_to_instance(
         model: nn.Module,
         *,
@@ -93,12 +61,10 @@ def _install_mock_liger(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, A
                 "fused_linear_cross_entropy": fused_linear_cross_entropy,
             }
         )
-
     mp_mod._apply_liger_kernel_to_instance = _apply_liger_kernel_to_instance  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "liger_kernel", pkg)
     monkeypatch.setitem(sys.modules, "liger_kernel.transformers", tf_mod)
     monkeypatch.setitem(sys.modules, "liger_kernel.transformers.monkey_patch", mp_mod)
-
 def test_phase2_lazy_exports_and_no_eager_liger_import() -> None:
     assert "enable_fast_full_ft" in zipsr_adamw.__all__
     for name in ("FastFullFTBundle", "activation_offload_context"):
@@ -122,11 +88,9 @@ def test_phase2_lazy_exports_and_no_eager_liger_import() -> None:
         text=True,
     )
     assert f"P2_LAZY_OK {len(zipsr_adamw.__all__)}" in proc.stdout
-
 def test_liger_conflict_guard_zipsr_vs_liger_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict[str, Any]] = []
     _install_mock_liger(monkeypatch, calls)
-
     m1 = _TinyLM()
     b1 = enable_fast_full_ft(m1, use_liger=True, lm_head_backend="zipsr")
     assert b1.liger_applied is True
@@ -137,54 +101,45 @@ def test_liger_conflict_guard_zipsr_vs_liger_lm_head(monkeypatch: pytest.MonkeyP
     assert calls[0]["rms_norm"] is True
     assert calls[0]["swiglu"] is True
     b1.detach()
-
     m2 = _TinyLM()
     b2 = enable_fast_full_ft(m2, use_liger=True, lm_head_backend="standard")
     assert b2.liger_applied is True
     assert calls[1]["cross_entropy"] is False
     assert calls[1]["fused_linear_cross_entropy"] is False
     b2.detach()
-
     m3 = _TinyLM()
     b3 = enable_fast_full_ft(m3, use_liger=True, lm_head_backend="liger")
     assert b3.liger_applied is True
     assert calls[2]["cross_entropy"] is False
     assert calls[2]["fused_linear_cross_entropy"] is True
     b3.detach()
-
     m4 = _TinyLM()
     b4 = enable_fast_full_ft(m4, use_liger=False, lm_head_backend="zipsr")
     assert b4.liger_applied is False
     assert len(calls) == 3
     b4.detach()
-
 def test_activation_offload_context_exact_grad_parity_and_min_bytes() -> None:
     torch.manual_seed(0)
     m_ref = _TinyLM(vocab=64, d=64, n_layers=2)
     m_off = _TinyLM(vocab=64, d=64, n_layers=2)
     m_off.load_state_dict(m_ref.state_dict())
-
     idx = torch.randint(0, 64, (4, 32))
     loss_ref = m_ref(idx).pow(2).mean()
     loss_ref.backward()
-
     with activation_offload_context(enabled=True, pin_memory=False, min_bytes=128, model=m_off):
         loss_off = m_off(idx).pow(2).mean()
     loss_off.backward()
-
     assert torch.equal(loss_ref.detach(), loss_off.detach())
     for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_off.named_parameters(), strict=True):
         assert n1 == n2
         assert p1.grad is not None and p2.grad is not None
         assert torch.equal(p1.grad, p2.grad), f"grad mismatch on {n1}"
-
     m_noop = _TinyLM(vocab=64, d=64, n_layers=2)
     m_noop.load_state_dict(m_ref.state_dict())
     with activation_offload_context(enabled=False, min_bytes=0):
         loss_noop = m_noop(idx).pow(2).mean()
     loss_noop.backward()
     assert torch.equal(loss_ref.detach(), loss_noop.detach())
-
     # Threshold higher than any activation tensor still preserves exact parity.
     m_hi = _TinyLM(vocab=64, d=64, n_layers=2)
     m_hi.load_state_dict(m_ref.state_dict())
@@ -192,10 +147,8 @@ def test_activation_offload_context_exact_grad_parity_and_min_bytes() -> None:
         loss_hi = m_hi(idx).pow(2).mean()
     loss_hi.backward()
     assert torch.equal(loss_ref.detach(), loss_hi.detach())
-
     with pytest.raises(ValueError, match="min_bytes"):
         activation_offload_context(enabled=True, min_bytes=-1)
-
 def test_enable_fast_full_ft_full_bundle_and_detach() -> None:
     torch.manual_seed(7)
     model = _TinyLM(vocab=64, d=64, n_layers=2)
@@ -217,7 +170,6 @@ def test_enable_fast_full_ft_full_bundle_and_detach() -> None:
     assert isinstance(bundle.anchor, HostAnchorW0)
     assert isinstance(bundle.ema, HostPolyakEMA)
     assert bundle.estimated_vram_gb > 0.0
-
     idx = torch.randint(0, 64, (2, 16))
     with bundle.activation_offload_ctx(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
         loss = model(idx).float().pow(2).mean()
@@ -225,11 +177,9 @@ def test_enable_fast_full_ft_full_bundle_and_detach() -> None:
     bundle.optimizer.step()
     bundle.ema.update()
     bundle.optimizer.zero_grad(set_to_none=True)
-
     bundle.detach()
     # Idempotent second detach.
     bundle.detach()
-
     # Wave 2 R2+R3: Consumer-GPU paged branch now composes cleanly with Anchor and EMA plugins.
     paged_model_anc = _TinyLM(vocab=64, d=64, n_layers=2)
     paged_anc_bundle = enable_fast_full_ft(
@@ -244,7 +194,6 @@ def test_enable_fast_full_ft_full_bundle_and_detach() -> None:
     assert isinstance(paged_anc_bundle.optimizer, LayerPagedZipSR)
     assert paged_anc_bundle.anchor is not None
     paged_anc_bundle.detach()
-
     paged_model_ema = _TinyLM(vocab=64, d=64, n_layers=2)
     paged_ema_bundle = enable_fast_full_ft(
         paged_model_ema,
@@ -258,7 +207,6 @@ def test_enable_fast_full_ft_full_bundle_and_detach() -> None:
     assert isinstance(paged_ema_bundle.optimizer, LayerPagedZipSR)
     assert paged_ema_bundle.ema is not None
     paged_ema_bundle.detach()
-
     paged_model = _TinyLM(vocab=64, d=64, n_layers=2)
     paged_bundle = enable_fast_full_ft(
         paged_model,
@@ -273,15 +221,12 @@ def test_enable_fast_full_ft_full_bundle_and_detach() -> None:
     assert paged_bundle.ema is None
     assert paged_bundle.estimated_vram_gb >= 0.0
     paged_bundle.detach()
-
     with pytest.raises(ValueError, match="lm_head_backend"):
         enable_fast_full_ft(_TinyLM(), lm_head_backend="invalid")  # type: ignore[arg-type]
-
 def test_layer_paged_for_consumer_gpu_presets_and_meminfo_guard(tmp_path: Path) -> None:
     # 16.0 GB & 24.0 GB presets succeed with ample MemAvailable.
     ok_mem = tmp_path / "meminfo_ok"
     ok_mem.write_text("MemTotal:       65536000 kB\nMemAvailable:   32768000 kB\n", encoding="utf-8")
-
     m16 = _TinyLM(vocab=64, d=64, n_layers=2)
     opt16 = LayerPagedZipSR.for_consumer_gpu(
         m16,
@@ -296,7 +241,6 @@ def test_layer_paged_for_consumer_gpu_presets_and_meminfo_guard(tmp_path: Path) 
     assert len(m16.ckpt_calls) == 1
     assert opt16.base_optimizer.emb_state_mode == "row_v_int8_m"
     opt16.detach_layer_hooks()
-
     m24 = _TinyLM(vocab=64, d=64, n_layers=2)
     opt24 = LayerPagedZipSR.for_consumer_gpu(
         m24,
@@ -308,7 +252,6 @@ def test_layer_paged_for_consumer_gpu_presets_and_meminfo_guard(tmp_path: Path) 
     )
     assert opt24.prefetch_depth == 2
     opt24.detach_layer_hooks()
-
     m8 = _TinyLM(vocab=64, d=64, n_layers=2)
     opt8 = LayerPagedZipSR.for_consumer_gpu(
         m8,
@@ -320,7 +263,6 @@ def test_layer_paged_for_consumer_gpu_presets_and_meminfo_guard(tmp_path: Path) 
     )
     assert opt8.prefetch_depth == 1
     opt8.detach_layer_hooks()
-
     # Fail-closed MemoryError when MemAvailable is smaller than required host pool / 0.85.
     low_mem = tmp_path / "meminfo_low"
     low_mem.write_text("MemTotal:       1024 kB\nMemAvailable:   64 kB\n", encoding="utf-8")
@@ -333,7 +275,6 @@ def test_layer_paged_for_consumer_gpu_presets_and_meminfo_guard(tmp_path: Path) 
             check_host_ram=True,
             meminfo_path=str(low_mem),
         )
-
     # check_host_ram=False bypasses the meminfo guard cleanly.
     opt_bypass = LayerPagedZipSR.for_consumer_gpu(
         m_fail,
@@ -343,7 +284,6 @@ def test_layer_paged_for_consumer_gpu_presets_and_meminfo_guard(tmp_path: Path) 
         meminfo_path=str(low_mem),
     )
     opt_bypass.detach_layer_hooks()
-
     with pytest.raises(ValueError, match="vram_gb"):
         LayerPagedZipSR.for_consumer_gpu(_TinyLM(), vram_gb=0.0, check_host_ram=False)
 def test_s1_vram_budget_auto_emb_rowv_chunked_ce_and_conflict() -> None:
@@ -383,19 +323,14 @@ def test_s1_layer_paged_sib_resident_split() -> None:
         assert torch.isfinite(m.layers[0].proj_in.weight).all() and torch.isfinite(opt.host_weights[paged_p]).all()
     finally:
         opt.detach_layer_hooks()
-
-
-
 def test_layer_pager_slab_h2d_staging_matches_host_bytes_4718592() -> None:
     """Zero-mock regression test for v0.2.9p2 _stage_hw_to_slab_pair (BG-W1-08)."""
     from zipsr_adamw.distributed.layer_pager import _stage_hw_to_slab_pair
     from zipsr_adamw.runtime.host_dma_arena import SlabSlot
-
     class _TwoLayerBF16(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.layers = nn.ModuleList([nn.Linear(1536, 1536, bias=False)])
-
     torch.manual_seed(11)
     model = _TwoLayerBF16().to(torch.bfloat16)
     opt = LayerPagedZipSR(
@@ -436,13 +371,10 @@ def test_layer_pager_slab_h2d_staging_matches_host_bytes_4718592() -> None:
             )
     finally:
         opt.detach_layer_hooks()
-
-
 def test_paged_fast_ft_registers_emb_rowv_without_manual_import() -> None:
     import os
     import subprocess
     import sys
-
     src_dir = str(Path(__file__).resolve().parents[3] / "src")
     env = dict(os.environ)
     env["PYTHONPATH"] = src_dir
@@ -470,22 +402,16 @@ def test_paged_fast_ft_registers_emb_rowv_without_manual_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stderr={proc.stderr}"
-
-
 def test_use_reentrant_false_checkpoint_detection_and_no_double_ckpt() -> None:
     from torch.utils.checkpoint import checkpoint
     from zipsr_adamw.distributed.layer_pager_hooks import _is_inside_checkpoint_forward
-
     seen_flags: list[bool] = []
-
     def _probe(t: torch.Tensor) -> torch.Tensor:
         seen_flags.append(_is_inside_checkpoint_forward())
         return t * 2.0
-
     inp = torch.randn(4, requires_grad=True)
     checkpoint(_probe, inp, use_reentrant=False).sum().backward()
     assert seen_flags and seen_flags[0] is True
-
     m = _TinyLM(vocab=64, d=64, n_layers=2)
     b = enable_fast_full_ft(
         m,
@@ -504,22 +430,17 @@ def test_use_reentrant_false_checkpoint_detection_and_no_double_ckpt() -> None:
         assert len(m.ckpt_calls) == 1
     finally:
         b.detach()
-
-
 def test_copy_hw_to_device_slot_orders_cur_to_copy_stream_event() -> None:
     import inspect
     import textwrap
     from zipsr_adamw.distributed.layer_pager import LayerPagedZipSR
     from zipsr_adamw.distributed.layer_pager_hooks import _step_paged_slab_dev
-
     for fn in (LayerPagedZipSR._copy_hw_to_device_slot, _step_paged_slab_dev):
         src = textwrap.dedent(inspect.getsource(fn))
         i_rec = src.index("ev_alloc.record(cur_s)")
         i_wait = src.index("st_s.wait_event(ev_alloc)")
         i_copy = src.index(".copy_(", i_wait)
         assert i_rec < i_wait < i_copy, f"{fn.__name__}: missing WAR/WAW alloc event fence before H2D copy"
-
-
 def test_paged_fast_full_ft_pops_grad_accum_and_accumulates() -> None:
     torch.manual_seed(11)
     model = _TinyLM(vocab=64, d=64, n_layers=2)
@@ -551,7 +472,6 @@ def test_paged_fast_full_ft_pops_grad_accum_and_accumulates() -> None:
         assert len(bundle.optimizer.host_state) > 0
     finally:
         bundle.detach()
-
     # grad_accum=1 is popped cleanly without disabling step_in_backward.
     m1 = _TinyLM(vocab=64, d=64, n_layers=2)
     b1 = enable_fast_full_ft(
@@ -571,7 +491,6 @@ def test_paged_fast_full_ft_pops_grad_accum_and_accumulates() -> None:
         assert b1.optimizer.step_in_backward is True
     finally:
         b1.detach()
-
     with pytest.raises(ValueError, match="grad_accum"):
         enable_fast_full_ft(
             _TinyLM(vocab=64, d=64, n_layers=2),
@@ -582,15 +501,11 @@ def test_paged_fast_full_ft_pops_grad_accum_and_accumulates() -> None:
             use_liger=False,
             use_triton=False,
         )
-
-
 def test_enable_grad_checkpointing_switches_eval_to_train_and_disables_use_cache() -> None:
     from zipsr_adamw.runtime.presets import _enable_grad_checkpointing
-
     class _ModelConfig:
         def __init__(self) -> None:
             self.use_cache = True
-
     m = _TinyLM(vocab=64, d=64, n_layers=2)
     m.config = _ModelConfig()  # type: ignore[attr-defined]
     m.eval()
@@ -600,8 +515,6 @@ def test_enable_grad_checkpointing_switches_eval_to_train_and_disables_use_cache
     assert m.training is True
     assert m.config.use_cache is False
     assert len(m.ckpt_calls) == 1
-
-
 def test_activation_offload_guards_and_pending_host_pool() -> None:
     from zipsr_adamw.distributed.layer_pager_hooks import _MATERIALIZED_PAGED_WEIGHTS
     from zipsr_adamw.runtime.activation_offload import (
@@ -609,7 +522,6 @@ def test_activation_offload_guards_and_pending_host_pool() -> None:
         _allow_async_h2d,
         _should_skip_offload,
     )
-
     base = torch.randn(4, 8, 16, 8)
     # Non-contiguous transposed SDPA Q/K/V view must be skipped.
     assert _should_skip_offload(base.transpose(1, 2), 0, set()) is True
@@ -628,7 +540,6 @@ def test_activation_offload_guards_and_pending_host_pool() -> None:
     assert _should_skip_offload(torch.randn(128, dtype=torch.float32), 0, set()) is False
     # CPU device permits async flag query cleanly without error.
     assert _allow_async_h2d(torch.device("cpu")) is True
-
     # Real event-like lifecycle object (no MagicMock): reap keeps busy head, drains on exit.
     class _DoneEvent:
         def __init__(self, ready: bool) -> None:
@@ -639,7 +550,6 @@ def test_activation_offload_guards_and_pending_host_pool() -> None:
         def synchronize(self) -> None:
             self.synced = True
             self.ready = True
-
     pool = _PendingHostPool()
     e1, e2 = _DoneEvent(ready=False), _DoneEvent(ready=True)
     pool.keep(e1, torch.zeros(4))
@@ -653,18 +563,14 @@ def test_activation_offload_guards_and_pending_host_pool() -> None:
     pool.keep(e3, torch.zeros(4))
     pool.drain()
     assert e3.synced is True and len(pool._pending) == 0
-
-
 def test_layer_pager_hf_gradient_checkpointing_layer_reentrant() -> None:
     import functools
     from torch.utils.checkpoint import checkpoint as _ckpt
-
     class _HFGCBase(nn.Module):
         def __call__(self, *args: Any, **kw: Any) -> Any:
             if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
                 return self._gradient_checkpointing_func(super().__call__, *args, **kw)
             return super().__call__(*args, **kw)
-
     class _HFGCLayer(_HFGCBase):
         def __init__(self, d: int) -> None:
             super().__init__()
@@ -673,7 +579,6 @@ def test_layer_pager_hf_gradient_checkpointing_layer_reentrant() -> None:
             self._gradient_checkpointing_func = functools.partial(_ckpt, use_reentrant=False)
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return torch.tanh(self.fc(x))
-
     class _HFGCModel(nn.Module):
         def __init__(self, d: int = 32, n_layers: int = 3) -> None:
             super().__init__()
@@ -689,14 +594,12 @@ def test_layer_pager_hf_gradient_checkpointing_layer_reentrant() -> None:
             for lyr in self.layers:
                 h = lyr(h)
             return h
-
     torch.manual_seed(23)
     ref = _HFGCModel()
     paged = _HFGCModel()
     paged.load_state_dict(ref.state_dict())
     idx = torch.randint(0, 32, (2, 6))
     ref(idx).pow(2).mean().backward()
-
     # Pre-attach gradient_checkpointing_enable via enable_fast_full_ft with mixed resident/paged layers.
     bundle = enable_fast_full_ft(
         paged,
@@ -728,18 +631,14 @@ def test_layer_pager_hf_gradient_checkpointing_layer_reentrant() -> None:
         bundle.optimizer.step()
     finally:
         bundle.detach()
-
-
 def test_sft_low_forget_resident_defaults_4bit_vs_budgeted_rowv() -> None:
     class _BigVocabTiny(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.embed_tokens = nn.Embedding(32768, 8)
             self.layers = nn.ModuleList([nn.Linear(8, 8, bias=False)])
-
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.layers[0](self.embed_tokens(x))
-
     m_res = _BigVocabTiny().to(torch.bfloat16)
     b_res = enable_fast_full_ft(m_res, preset="sft_low_forget", use_liger=False, pin_memory=False)
     try:
@@ -752,18 +651,15 @@ def test_sft_low_forget_resident_defaults_4bit_vs_budgeted_rowv() -> None:
         assert emb_modes == {"4bit"}
     finally:
         b_res.detach()
-
     m_bud = _BigVocabTiny().to(torch.bfloat16)
     b_bud = enable_fast_full_ft(m_bud, preset="sft_low_forget", vram_budget_gb=16.0, use_liger=False, pin_memory=False)
     try:
         assert getattr(b_bud.optimizer, "emb_state_mode", None) == "row_v_int8_m"
     finally:
         b_bud.detach()
-
     m_rlvr = _BigVocabTiny().to(torch.bfloat16)
     b_rlvr = enable_fast_full_ft(m_rlvr, preset="llm_rlvr", use_liger=False, pin_memory=False)
     try:
         assert getattr(b_rlvr.optimizer, "emb_state_mode", None) == "row_v_int8_m"
     finally:
         b_rlvr.detach()
-

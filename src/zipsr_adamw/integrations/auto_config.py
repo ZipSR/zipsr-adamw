@@ -16,7 +16,6 @@ from ..distributed.fsdp2_controller import (
     check_not_graph_capturing,
 )
 from ..runtime.memory_planner import plan_memory
-from .masterless_2p5bp import maybe_adjust_auto_plan_for_2p5bp
 
 AC_FALLBACK_ORDER: tuple[str, ...] = (
     "full_ac_off",
@@ -103,7 +102,7 @@ class ACFallbackController:
                 if callable(on_policy_change):
                     on_policy_change(nxt)
 
-AutoPreset = Literal["balanced", "max_memory", "max_speed", "masterless_bf16", "pretrain_2p5bp"]
+AutoPreset = Literal["balanced", "max_memory", "max_speed", "masterless_bf16"]
 AutoBackend = Literal["auto", "cuda", "rocm", "xpu", "cpu"]
 
 _PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -127,12 +126,6 @@ _PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
     },
     "masterless_bf16": {
         "mode": "bf16_int8_kahan",
-        "emb_state_mode": "row_v_int8_m",
-        "lr": 1e-4,
-        "weight_decay": 0.01,
-    },
-    "pretrain_2p5bp": {
-        "mode": "split_mxfp8_wrec",
         "emb_state_mode": "row_v_int8_m",
         "lr": 1e-4,
         "weight_decay": 0.01,
@@ -249,16 +242,17 @@ def _plan_auto_zipsr(
     mem_plan = plan_memory(
         model,
         optimizer="zipsr_adamw",
-        mode="bf16_sr_noeco" if key == "pretrain_2p5bp" else str(cfg["mode"]),
+        mode=str(cfg["mode"]),
         emb_state_mode=str(cfg["emb_state_mode"]),
         vram_budget_gb=vram_budget_gb,
         dp_world_size=dp_world_size,
         auto_ac_off=auto_ac_off,
     )
     mem_bytes = (
-        maybe_adjust_auto_plan_for_2p5bp(model, key, mem_plan, dp_world_size=dp_world_size)
-        if key == "pretrain_2p5bp"
-        else (int(mem_plan.static_weight_bytes), int(mem_plan.static_optimizer_state_bytes), int(mem_plan.estimated_total_peak_bytes), str(mem_plan.reason))
+        int(mem_plan.static_weight_bytes),
+        int(mem_plan.static_optimizer_state_bytes),
+        int(mem_plan.estimated_total_peak_bytes),
+        str(mem_plan.reason),
     )
     sm75_note = _sm75_throughput_notice(resolved_backend)
     return AutoZipSRPlan(
@@ -464,12 +458,6 @@ def auto_zipsr(
     if dry_run:
         return plan
     clean_excl = tuple(tok.strip() for tok in exclude_modules if tok.strip())
-    if plan.preset == "pretrain_2p5bp":
-        from .masterless_2p5bp import assemble_auto_pretrain_2p5bp
-
-        return assemble_auto_pretrain_2p5bp(
-            model, plan, clean_excl=clean_excl, kwargs=kwargs, handle_cls=ZipSRAutoHandle
-        )
     if want_z3:
         return _build_zero3_handle(plan, clean_excl, kwargs)
     if plan.recommended_tier == "infeasible":

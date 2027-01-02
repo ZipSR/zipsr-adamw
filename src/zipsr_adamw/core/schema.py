@@ -53,51 +53,48 @@ def validate_state_tensor_dtypes(state_map: dict[Any, dict[str, Any]]) -> None:
     for pid, st in state_map.items():
         for k, v in st.items():
             _validate_one_state_entry(pid, k, v)
+def _pack_one_serialized_state(
+    pid: Any, st: dict[str, Any], ws: int, pid_to_shape: dict[Any, list[int]], param_shapes: dict[str, list[int]],
+) -> dict[str, Any] | None:
+    needs_copy, st_copy = False, st
+    if "ema_grad_norm" in st and "ema_world_size" not in st:
+        st_copy, needs_copy = {**st_copy, "ema_world_size": ws}, True
+    cur_ps = st.get("param_shape")
+    if "param_shape" in st:
+        st_copy = dict(st_copy) if needs_copy else dict(st)
+        st_copy.pop("param_shape", None)
+        needs_copy = True
+    if "m_q" in st_copy:
+        if cur_ps is not None and tuple(int(d) for d in cur_ps) != (0,):
+            param_shapes[str(pid)] = [int(d) for d in cur_ps]
+        elif pid in pid_to_shape:
+            param_shapes[str(pid)] = pid_to_shape[pid]
+    for k, v in st_copy.items():
+        if not isinstance(v, (torch.Tensor, int, float)):
+            raise ValueError(f"Non-DCP-safe state leaf for param {pid}[{k}]: got {type(v).__name__}; expected torch.Tensor, int, or float.")
+    return st_copy if needs_copy else None
+def _collect_pid_to_shape(optimizer: Any, sd: dict[str, Any]) -> dict[Any, list[int]]:
+    return {
+        pid_s: [int(d) for d in resolve_logical_param_shape(p_l)]
+        for g_l, g_s in zip(optimizer.param_groups, sd.get("param_groups", []), strict=False)
+        for p_l, pid_s in zip(g_l.get("params", ()), g_s.get("params", ()), strict=False)
+    }
+
+
 def serialize_state_dict(optimizer: Any, sd: dict[str, Any]) -> dict[str, Any]:
     """Attach Schema v2 `zipsr_meta`, `ema_world_size`, and JSON-safe `param_shapes` metadata."""
     meta = optimizer._build_meta()
-    ws = int(meta["ema_world_size"])
-    pid_to_shape: dict[Any, list[int]] = {}
-    for g_live, g_saved in zip(optimizer.param_groups, sd.get("param_groups", []), strict=False):
-        for p_live, pid_saved in zip(
-            g_live.get("params", ()), g_saved.get("params", ()), strict=False
-        ):
-            pid_to_shape[pid_saved] = [int(d) for d in resolve_logical_param_shape(p_live)]
     param_shapes: dict[str, list[int]] = {}
+    pid_to_shape = _collect_pid_to_shape(optimizer, sd)
     for pid, st in list(sd.get("state", {}).items()):
-        if not isinstance(st, dict):
-            continue
-        needs_copy = False
-        st_copy = st
-        if "ema_grad_norm" in st and "ema_world_size" not in st:
-            st_copy = dict(st_copy)
-            st_copy["ema_world_size"] = ws
-            needs_copy = True
-        cur_ps = st.get("param_shape")
-        if "param_shape" in st:
-            st_copy = dict(st_copy) if needs_copy else dict(st)
-            st_copy.pop("param_shape", None)
-            needs_copy = True
-        if "m_q" in st_copy:
-            if cur_ps is not None and tuple(int(d) for d in cur_ps) != (0,):
-                param_shapes[str(pid)] = [int(d) for d in cur_ps]
-            elif pid in pid_to_shape:
-                param_shapes[str(pid)] = pid_to_shape[pid]
-        for k, v in st_copy.items():
-            if not isinstance(v, (torch.Tensor, int, float)):
-                raise ValueError(
-                    f"Non-DCP-safe state leaf for param {pid}[{k}]: got {type(v).__name__}; "
-                    "expected torch.Tensor, int, or float."
-                )
-        if needs_copy:
-            sd["state"][pid] = st_copy
+        if isinstance(st, dict) and (rep := _pack_one_serialized_state(pid, st, int(meta["ema_world_size"]), pid_to_shape, param_shapes)) is not None:
+            sd["state"][pid] = rep
     if param_shapes:
         meta["param_shapes"] = param_shapes
     _assert_no_dataclasses(meta, "zipsr_meta")
     _assert_no_dataclasses(sd.get("param_groups", ()), "param_groups")
     sd["zipsr_meta"] = meta
-    slot_tables = _serialize_slot_tables(optimizer)
-    if slot_tables:
+    if (slot_tables := _serialize_slot_tables(optimizer)):
         sd["zipsr_slot_tables"] = slot_tables
     return sd
 def _scan_dcp_stripped_meta(saved_st_scan: Any, live_cb: str) -> Any:
@@ -228,95 +225,42 @@ def deserialize_load_state_dict(
         optimizer._param_step_host.clear()
     for _tgt in (getattr(optimizer, "_fp8_epilogue_targets", None) or {}).values():
         _tgt.invalidate()
+def _validate_loaded_emb_rowv_shape(k: str, v_local: torch.Tensor, saved_pid: Any, logical_shape: tuple[int, ...], p_numel: int, block_size: int) -> None:
+    if k == "v_row":
+        if len(logical_shape) < 2 or tuple(v_local.shape) != (int(logical_shape[0]),):
+            raise ValueError(f"State shape mismatch for param {saved_pid}[v_row]: got {tuple(v_local.shape)} for param shape {logical_shape}")
+        return
+    v_dim = int(logical_shape[0]) if len(logical_shape) >= 2 else 0
+    d_dim = p_numel // v_dim if v_dim > 0 else -1
+    exp = (v_dim, d_dim) if k == "m_q_i8" else (v_dim, (d_dim + block_size - 1) // block_size if d_dim >= 0 else -1)
+    if len(logical_shape) < 2 or tuple(v_local.shape) != exp:
+        raise ValueError(f"State shape mismatch for param {saved_pid}[{k}]: got {tuple(v_local.shape)} for param shape {logical_shape}")
 def _validate_loaded_plain_state_shape(
-    k: str,
-    v_local: torch.Tensor,
-    saved_pid: Any,
-    st_dict: dict[str, Any],
-    logical_shape: tuple[int, ...],
-    p_numel: int,
-    block_size: int,
+    k: str, v_local: torch.Tensor, saved_pid: Any, st_dict: dict[str, Any],
+    logical_shape: tuple[int, ...], p_numel: int, block_size: int,
 ) -> None:
     is_moe_st = "expert_steps" in st_dict and len(logical_shape) >= 3
     if k in ("ema_grad_norm", "ema_norm_step"):
         if v_local.ndim != 0:
-            raise ValueError(
-                f"State shape mismatch for param {saved_pid}[{k}]: "
-                f"expected 0-D scalar tensor, got shape {tuple(v_local.shape)}"
-            )
+            raise ValueError(f"State shape mismatch for param {saved_pid}[{k}]: expected 0-D scalar tensor, got shape {tuple(v_local.shape)}")
     elif k == "expert_steps":
         if len(logical_shape) < 3 or tuple(v_local.shape) != (int(logical_shape[0]),):
-            raise ValueError(
-                f"State shape mismatch for param {saved_pid}[{k}]: "
-                f"got {tuple(v_local.shape)} for param shape {logical_shape}"
-            )
-    elif is_moe_st and k in ("m_q", "v_q"):
-        n_e, _e_ne, b_e = moe_expert_state_geometry(logical_shape)
-        exp_sh = (n_e, b_e, block_size // 2)
+            raise ValueError(f"State shape mismatch for param {saved_pid}[{k}]: got {tuple(v_local.shape)} for param shape {logical_shape}")
+    elif is_moe_st and k in ("m_q", "v_q", "m_scale", "v_scale", "kahan_i8"):
+        n_e, e_ne, b_e = moe_expert_state_geometry(logical_shape)
+        exp_sh = (n_e, b_e, block_size // 2) if k in ("m_q", "v_q") else ((n_e, b_e) if k in ("m_scale", "v_scale") else (n_e, e_ne))
         if tuple(v_local.shape) != exp_sh:
-            raise ValueError(
-                f"MoE state shape mismatch for param {saved_pid}[{k}]: "
-                f"got {tuple(v_local.shape)}, expected {exp_sh}"
-            )
-    elif is_moe_st and k in ("m_scale", "v_scale"):
-        n_e, _e_ne, b_e = moe_expert_state_geometry(logical_shape)
-        exp_sh2 = (n_e, b_e)
-        if tuple(v_local.shape) != exp_sh2:
-            raise ValueError(
-                f"MoE state shape mismatch for param {saved_pid}[{k}]: "
-                f"got {tuple(v_local.shape)}, expected {exp_sh2}"
-            )
+            raise ValueError(f"MoE state shape mismatch for param {saved_pid}[{k}]: got {tuple(v_local.shape)}, expected {exp_sh}")
     elif k in ("m_q", "v_q") and v_local.numel() * 2 != p_numel:
-        raise ValueError(
-            f"State shape mismatch for param {saved_pid}[{k}]: "
-            f"got {v_local.numel()} bytes, expected {p_numel // 2}"
-        )
+        raise ValueError(f"State shape mismatch for param {saved_pid}[{k}]: got {v_local.numel()} bytes, expected {p_numel // 2}")
     elif k in ("m_scale", "v_scale") and v_local.numel() * block_size != p_numel:
-        raise ValueError(
-            f"State block_size/shape mismatch for param {saved_pid}[{k}]: "
-            f"got {v_local.numel()} scales for numel={p_numel}, block_size={block_size}"
-        )
-    elif is_moe_st and k == "kahan_i8":
-        n_e, e_ne, _b_e = moe_expert_state_geometry(logical_shape)
-        exp_ksh = (n_e, e_ne)
-        if tuple(v_local.shape) != exp_ksh:
-            raise ValueError(
-                f"MoE state shape mismatch for param {saved_pid}[{k}]: "
-                f"got {tuple(v_local.shape)}, expected {exp_ksh}"
-            )
+        raise ValueError(f"State block_size/shape mismatch for param {saved_pid}[{k}]: got {v_local.numel()} scales for numel={p_numel}, block_size={block_size}")
     elif k == "kahan_i8" and v_local.numel() != p_numel:
-        raise ValueError(
-            f"State shape mismatch for param {saved_pid}[{k}]: "
-            f"got {v_local.numel()}, expected {p_numel}"
-        )
+        raise ValueError(f"State shape mismatch for param {saved_pid}[{k}]: got {v_local.numel()}, expected {p_numel}")
     elif k in ("exp_avg", "exp_avg_sq") and tuple(v_local.shape) != logical_shape:
-        raise ValueError(
-            f"State shape mismatch for param {saved_pid}[{k}]: "
-            f"got {tuple(v_local.shape)}, expected {logical_shape}"
-        )
-    elif k == "v_row":
-        if len(logical_shape) < 2 or tuple(v_local.shape) != (int(logical_shape[0]),):
-            raise ValueError(
-                f"State shape mismatch for param {saved_pid}[v_row]: "
-                f"got {tuple(v_local.shape)} for param shape {logical_shape}"
-            )
-    elif k == "m_q_i8":
-        v_dim = int(logical_shape[0]) if len(logical_shape) >= 2 else 0
-        d_dim = p_numel // v_dim if v_dim > 0 else -1
-        if len(logical_shape) < 2 or tuple(v_local.shape) != (v_dim, d_dim):
-            raise ValueError(
-                f"State shape mismatch for param {saved_pid}[m_q_i8]: "
-                f"got {tuple(v_local.shape)} for param shape {logical_shape}"
-            )
-    elif k == "m_scale_i8":
-        v_dim = int(logical_shape[0]) if len(logical_shape) >= 2 else 0
-        d_dim = p_numel // v_dim if v_dim > 0 else -1
-        n_blk = (d_dim + block_size - 1) // block_size if d_dim >= 0 else -1
-        if len(logical_shape) < 2 or tuple(v_local.shape) != (v_dim, n_blk):
-            raise ValueError(
-                f"State shape mismatch for param {saved_pid}[m_scale_i8]: "
-                f"got {tuple(v_local.shape)} for param shape {logical_shape}"
-            )
+        raise ValueError(f"State shape mismatch for param {saved_pid}[{k}]: got {tuple(v_local.shape)}, expected {logical_shape}")
+    elif k in ("v_row", "m_q_i8", "m_scale_i8"):
+        _validate_loaded_emb_rowv_shape(k, v_local, saved_pid, logical_shape, p_numel, block_size)
 from .state_subclass import (  # noqa: E402, F401
     _StateProbeStats,
     compute_state_probe_stats,

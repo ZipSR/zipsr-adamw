@@ -1,27 +1,11 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unit tests for packed 4-bit FP32-scale and row-v-only embedding optimizer modes."""
-
 from __future__ import annotations
-
 import inspect
 import math
-
 import pytest
 import torch
 import torch.nn.functional as F
-
 from zipsr_adamw.kernels.emb_rowv import (
     EMB_ROWV_BLOCK_C,
     EMB_ROWV_UE8M0_Q4_FORBIDDEN_ERR,
@@ -33,8 +17,6 @@ from zipsr_adamw.kernels.emb_rowv import (
     step_emb_rowv_int8_m_eager,
     validate_emb_rowv_mode,
 )
-
-
 def _reference_int8_step(
     p: torch.Tensor,
     g: torch.Tensor,
@@ -99,8 +81,6 @@ def _reference_int8_step(
     s_out = torch.where(is_cold.view(v_dim, 1), m_scale, s_new.to(dtype=torch.float32))
     p_out = torch.where(is_cold.view(v_dim, 1), p.reshape(v_dim, d_dim), w_out.to(dtype=p.dtype)).reshape_as(p)
     return p_out, v_out, q_out, s_out
-
-
 def test_nibble_pack_unpack_bijection_and_odd_padding() -> None:
     vals = torch.arange(-7, 8, dtype=torch.int32)
     grid_lo, grid_hi = torch.meshgrid(vals, vals, indexing="ij")
@@ -110,15 +90,12 @@ def test_nibble_pack_unpack_bijection_and_odd_padding() -> None:
     assert packed.shape == (pairs.shape[0], 1)
     unpacked = _unpack_i4_nibbles(packed, 2)
     assert torch.equal(unpacked, pairs.to(dtype=torch.float32))
-
     # Odd width keeps padded high nibble strictly zero.
     odd = torch.tensor([[-7, 7, -1], [0, -3, 5]], dtype=torch.int32)
     packed_odd = _pack_i4_nibbles(odd)
     assert packed_odd.shape == (2, 2)
     assert torch.equal(_unpack_i4_nibbles(packed_odd, 3), odd.to(dtype=torch.float32))
     assert torch.equal(_unpack_i4_nibbles(packed_odd, 4)[:, 3], torch.zeros(2, dtype=torch.float32))
-
-
 @pytest.mark.parametrize("d_dim", [1, 2, 17, 127, 128, 129, 255, 256, 301])
 def test_fourbit_fp32_scale_packed_shape_odd_boundaries_and_keys(d_dim: int) -> None:
     torch.manual_seed(42)
@@ -131,7 +108,6 @@ def test_fourbit_fp32_scale_packed_shape_odd_boundaries_and_keys(d_dim: int) -> 
     assert st["m_scale_i8"].dtype is torch.float32
     assert st["m_scale_i8"].shape == (v_dim, (d_dim + EMB_ROWV_BLOCK_C - 1) // EMB_ROWV_BLOCK_C)
     assert st["v_row"].dtype is torch.float32
-
     for step_idx in range(1, 5):
         g = torch.randn(v_dim, d_dim, dtype=torch.float32) * 0.05
         g[0].zero_()
@@ -150,8 +126,6 @@ def test_fourbit_fp32_scale_packed_shape_odd_boundaries_and_keys(d_dim: int) -> 
         assert unpacked.abs().max().item() <= 7.0
         if d_dim & 1:
             assert torch.equal(_unpack_i4_nibbles(st["m_q_i8"], d_dim + 1)[:, d_dim], torch.zeros(v_dim))
-
-
 def test_fourbit_fp32_scale_and_row_v_only_byte_budget() -> None:
     v_dim, d_dim = 151_936, 5120
     n_blk = math.ceil(d_dim / EMB_ROWV_BLOCK_C)
@@ -165,23 +139,18 @@ def test_fourbit_fp32_scale_and_row_v_only_byte_budget() -> None:
     assert round(bpp_4bit, 4) == 0.5320
     assert round(reduction_pct, 1) == -48.4
     assert round(bpp_vonly, 4) == 0.0008
-
-
 def test_sparse_zipf_1000_steps_no_tail_explosion_and_mse_ratio_below_2() -> None:
     torch.manual_seed(42)
     v_dim, d_dim = 256, 256
     target = torch.randn(v_dim, d_dim, dtype=torch.float32) * 0.1
     init_w = torch.randn(v_dim, d_dim, dtype=torch.float32) * 0.05
-
     ranks = torch.arange(v_dim, dtype=torch.float32)
     probs = (ranks + 2.0).pow(-1.05)
     probs = probs / probs.sum()
-
     p_i8, p_i4, p_vo = init_w.clone(), init_w.clone(), init_w.clone()
     st_i8 = init_emb_rowv_state(p_i8, mode="row_v_int8_m")
     st_i4 = init_emb_rowv_state(p_i4, mode="row_v_4bit_m_fp32s")
     st_vo = init_emb_rowv_state(p_vo, mode="row_v_only", is_lm_head=False)
-
     gen = torch.Generator().manual_seed(42)
     for _ in range(1000):
         active = torch.multinomial(probs, num_samples=16, replacement=True, generator=gen).unique()
@@ -192,7 +161,6 @@ def test_sparse_zipf_1000_steps_no_tail_explosion_and_mse_ratio_below_2() -> Non
         g_i8[active] = (p_i8[active] - target[active]) + noise
         g_i4[active] = (p_i4[active] - target[active]) + noise
         g_vo[active] = (p_vo[active] - target[active]) + noise
-
         step_emb_rowv_int8_m_eager(
             p_i8, g_i8, st_i8, lr=1e-2, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.0,
             mode="row_v_int8_m",
@@ -205,10 +173,8 @@ def test_sparse_zipf_1000_steps_no_tail_explosion_and_mse_ratio_below_2() -> Non
             p_vo, g_vo, st_vo, lr=1e-2, beta1=0.0, beta2=0.95, eps=1e-8, weight_decay=0.0,
             mode="row_v_only", is_lm_head=False,
         )
-
     for tensor in (p_i8, p_i4, p_vo, st_i4["v_row"], st_i4["m_scale_i8"], st_vo["v_row"]):
         assert torch.isfinite(tensor).all()
-
     mse_i8 = float((p_i8 - target).pow(2).mean().item())
     mse_i4 = float((p_i4 - target).pow(2).mean().item())
     tail_mse_i8 = float((p_i8[64:] - target[64:]).pow(2).mean().item())
@@ -218,7 +184,6 @@ def test_sparse_zipf_1000_steps_no_tail_explosion_and_mse_ratio_below_2() -> Non
     assert tail_mse_i4 / tail_mse_i8 < 2.0
     assert tail_mse_vo / tail_mse_i8 < 2.0
     assert float(p_i4.abs().max().item()) < 5.0
-
     # Explicit idle-row geometric decay check: FP32 block scale decays smoothly (no q=4 fixed point).
     p_dec = torch.zeros(4, 128, dtype=torch.float32)
     st_dec = init_emb_rowv_state(p_dec, mode="row_v_4bit_m_fp32s")
@@ -238,14 +203,11 @@ def test_sparse_zipf_1000_steps_no_tail_explosion_and_mse_ratio_below_2() -> Non
     assert float(st_dec["m_scale_i8"].max().item()) < s0 * 1e-15
     assert torch.isfinite(p_dec).all()
     assert float(p_dec.abs().max().item()) < 1.0
-
-
 def test_fail_closed_guards_for_ue8m0_lm_head_and_invalid_args() -> None:
     p = torch.randn(8, 128, dtype=torch.float32)
     g = torch.randn_like(p)
     st_i4 = init_emb_rowv_state(p, mode="row_v_4bit_m_fp32s")
     st_vo = init_emb_rowv_state(p, mode="row_v_only", is_lm_head=False)
-
     # Hard reject UE8M0 4-bit across all entrypoints.
     for bad_kw in (
         {"mode": "row_v_4bit_m_ue8m0"},
@@ -266,7 +228,6 @@ def test_fail_closed_guards_for_ue8m0_lm_head_and_invalid_args() -> None:
                 p, g, st_i4, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0,
                 use_triton=False, **bad_kw,
             )
-
     # Hard reject row_v_only on dense lm_head across all entrypoints.
     with pytest.raises(ValueError, match="lm_head"):
         validate_emb_rowv_mode("row_v_only", is_lm_head=True)
@@ -282,7 +243,6 @@ def test_fail_closed_guards_for_ue8m0_lm_head_and_invalid_args() -> None:
             p, g, st_vo, lr=1e-3, beta1=0.0, beta2=0.999, eps=1e-8, weight_decay=0.0,
             use_triton=False, mode="row_v_only", is_lm_head=True,
         )
-
     # Allowed: row_v_4bit_m_fp32s on lm_head=True; row_v_only on sparse embed_tokens (is_lm_head=False).
     assert validate_emb_rowv_mode("row_v_4bit_m_fp32s", is_lm_head=True) == "row_v_4bit_m_fp32s"
     assert set(st_vo.keys()) == {"step", "v_row"}
@@ -290,7 +250,6 @@ def test_fail_closed_guards_for_ue8m0_lm_head_and_invalid_args() -> None:
         p.clone(), g, st_vo, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0,
         use_triton=False, mode="row_v_only", is_lm_head=False,
     ) == "eager_emb_row_v_only"
-
     # Other fail-closed checks: scale_format, mode, odd block_c, 1D tensor, mismatched m_q shape.
     with pytest.raises(ValueError, match="scale_format"):
         validate_emb_rowv_mode("row_v_4bit_m_fp32s", scale_format="e4m3")
@@ -306,15 +265,12 @@ def test_fail_closed_guards_for_ue8m0_lm_head_and_invalid_args() -> None:
             p, g, st_wrong_shape, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0,
             mode="row_v_4bit_m_fp32s",
         )
-
-
 def test_emb32_precision_preservation_cold_rows_bf16_sr_and_lr_scale_guards() -> None:
     torch.manual_seed(42)
     p = torch.ones(8, 129, dtype=torch.float32)
     p[0].fill_(-0.0)
     st4 = init_emb_rowv_state(p, mode="row_v_4bit_m_fp32s", capturable=True)
     p_before = p.clone()
-
     # Sub-BF16 FP32 update (delta ~ 1e-6) must stay exact in FP32 master copy (Emb32 invariant).
     g = torch.randn(8, 129, dtype=torch.float32)
     g[0].zero_()
@@ -329,7 +285,6 @@ def test_emb32_precision_preservation_cold_rows_bf16_sr_and_lr_scale_guards() ->
     # Cold row 0 preserves -0.0 sign bits exactly.
     assert torch.equal(p[0].view(torch.int32), p_before[0].view(torch.int32))
     assert float(st4["v_row"][0].item()) == 0.0
-
     # Invalid lr_scale leaves state bit-exact untouched for both 4-bit and row_v_only.
     p_snap, v_snap = p.clone(), st4["v_row"].clone()
     mq_snap, ms_snap = st4["m_q_i8"].clone(), st4["m_scale_i8"].clone()
@@ -345,7 +300,6 @@ def test_emb32_precision_preservation_cold_rows_bf16_sr_and_lr_scale_guards() ->
         assert torch.equal(st4["m_q_i8"], mq_snap)
         assert torch.equal(st4["m_scale_i8"], ms_snap)
         assert torch.equal(st4["step"], step_snap)
-
     # row_v_only capturable + lr_scale guard + cold-row invariance + BF16 SR.
     p_vo = torch.ones(6, 130, dtype=torch.bfloat16)
     st_vo = init_emb_rowv_state(p_vo, mode="row_v_only", capturable=True)
@@ -366,7 +320,6 @@ def test_emb32_precision_preservation_cold_rows_bf16_sr_and_lr_scale_guards() ->
     )
     assert torch.equal(p_vo, p_vo_snap)
     assert torch.equal(st_vo["v_row"], v_vo_snap)
-
     # Non-capturable invalid lr (-1.0) returns early leaving state untouched.
     p_nc = torch.ones(4, 128, dtype=torch.float32)
     st_nc = init_emb_rowv_state(p_nc, mode="row_v_4bit_m_fp32s", capturable=False)
@@ -376,8 +329,6 @@ def test_emb32_precision_preservation_cold_rows_bf16_sr_and_lr_scale_guards() ->
         capturable=False, mode="row_v_4bit_m_fp32s",
     )
     assert st_nc["step"] == 0 and torch.equal(p_nc, torch.ones_like(p_nc))
-
-
 @pytest.mark.parametrize("shape", [(16, 256), (13, 131)])
 def test_int8_default_path_zero_ulp_exact_parity_and_kernel_constexpr_signature(
     shape: tuple[int, int],
@@ -393,7 +344,6 @@ def test_int8_default_path_zero_ulp_exact_parity_and_kernel_constexpr_signature(
     n_blk = (d_dim + EMB_ROWV_BLOCK_C - 1) // EMB_ROWV_BLOCK_C
     mq_ref = torch.zeros(v_dim, d_dim, dtype=torch.int8)
     ms_ref = torch.zeros(v_dim, n_blk, dtype=torch.float32)
-
     for step_idx in range(1, 6):
         g = torch.randn(v_dim, d_dim, dtype=torch.float32) * 0.05
         g[:3].zero_()
@@ -416,7 +366,6 @@ def test_int8_default_path_zero_ulp_exact_parity_and_kernel_constexpr_signature(
         assert torch.equal(st_cur["m_scale_i8"], ms_ref)
         assert torch.equal(p_alias, p_ref)
         assert torch.equal(st_alias["m_q_i8"], mq_ref)
-
     # Single parameterized Triton kernel exposes IS_4BIT_M=False and ROW_V_ONLY=False defaults.
     raw_fn = getattr(_emb_row_v_fp32_m_int8_kernel, "fn", _emb_row_v_fp32_m_int8_kernel)
     params = inspect.signature(raw_fn).parameters

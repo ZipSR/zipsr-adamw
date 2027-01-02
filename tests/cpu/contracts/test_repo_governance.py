@@ -1,22 +1,7 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Repository governance contracts: PEP 562 warnings, LOC budgets, PERM-REJ, CI pins, nightly bench."""
-
 from __future__ import annotations
-
 import pytest
-
 import ast
 import importlib.util
 import json
@@ -24,11 +9,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-
 from tests.conftest import REPO_ROOT, SRC_ROOT
-
 _CORE_TOP_LEVEL_FILES = frozenset({"grouping.py", "optim.py", "quant.py"})
-
 def _measure_core_loc() -> tuple[int, int]:
     core_non_kernels = 0
     core_total = 0
@@ -42,7 +24,6 @@ def _measure_core_loc() -> tuple[int, int]:
             if not rel.startswith("kernels/"):
                 core_non_kernels += n_lines
     return core_non_kernels, core_total
-
 @pytest.mark.parametrize(
     ("mod_name", "attr_name", "target_hint"),
     [
@@ -89,7 +70,6 @@ print("SHIM_OK")
     )
     assert proc.returncode == 0, f"Shim probe failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     assert "SHIM_OK" in proc.stdout
-
 def test_public_ema_and_emb_rowv_config_do_not_warn() -> None:
     probe = r"""
 import sys, warnings
@@ -119,7 +99,6 @@ print("SILENT_OK")
     )
     assert proc.returncode == 0, f"Silent probe failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     assert "SILENT_OK" in proc.stdout
-
 def test_emb_rowv_registration_contract_isolated() -> None:
     direct_probe = r"""
 import sys, torch, torch.nn as nn
@@ -151,7 +130,6 @@ print("UNREG_ERR_OK")
     )
     assert p1.returncode == 0, f"Unregistered probe failed:\nstdout={p1.stdout}\nstderr={p1.stderr}"
     assert "UNREG_ERR_OK" in p1.stdout
-
     top_probe = r"""
 import sys, torch, torch.nn as nn
 sys.path[:0] = [sys.argv[1]]
@@ -177,14 +155,12 @@ print("AUTO_REG_OK")
     )
     assert p2.returncode == 0, f"Auto-reg probe failed:\nstdout={p2.stdout}\nstderr={p2.stderr}"
     assert "AUTO_REG_OK" in p2.stdout
-
 def test_core_loc_strictly_reduced_and_zero_core_to_runtime_imports() -> None:
     core_non_kernels, core_total = _measure_core_loc()
     assert core_non_kernels < 8000, f"core_non_kernels_loc={core_non_kernels} >= 8000"
     # Wave 2 unified single canonical `kernels/` (absorbed `runtime/kernels/*` and `muon_int8.py`).
     assert core_total <= 16000, f"core_total_loc={core_total} > 16000"
     assert not (SRC_ROOT / "kernels" / "_epilogue_launch.py").exists(), "Removed _epilogue_launch.py must not exist"
-
     for path in sorted((SRC_ROOT / "core").rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
@@ -197,7 +173,6 @@ def test_core_loc_strictly_reduced_and_zero_core_to_runtime_imports() -> None:
                 for alias in node.names:
                     if alias.name.startswith("zipsr_adamw.runtime"):
                         raise AssertionError(f"core -> runtime import in {path}:{node.lineno}: {alias.name}")
-
 def test_ema_aggregators_decoupled_and_engine_loc_budget() -> None:
     agg_path = SRC_ROOT / "runtime" / "ema" / "aggregators.py"
     eng_path = SRC_ROOT / "runtime" / "ema" / "engine.py"
@@ -211,7 +186,6 @@ def test_ema_aggregators_decoupled_and_engine_loc_budget() -> None:
             raise AssertionError("HostPolyakEMA Attribute AST node found in aggregators.py")
     eng_lines = len(eng_path.read_text(encoding="utf-8").splitlines())
     assert eng_lines <= 650, f"runtime/ema/engine.py must be <= 650 LOC, got {eng_lines}"
-
 def test_epilogue_launcher_registration_contract_isolated() -> None:
     unreg_probe = r"""
 import sys
@@ -236,7 +210,6 @@ print("EPILOGUE_UNREG_OK")
     )
     assert p1.returncode == 0, f"stdout={p1.stdout}\nstderr={p1.stderr}"
     assert "EPILOGUE_UNREG_OK" in p1.stdout
-
     reg_probe = r"""
 import sys
 sys.path[:0] = [sys.argv[1]]
@@ -255,11 +228,12 @@ print("EPILOGUE_REG_OK")
     )
     assert p2.returncode == 0, f"stdout={p2.stdout}\nstderr={p2.stderr}"
     assert "EPILOGUE_REG_OK" in p2.stdout
-
 def test_perm_rej_no_smooth_cautious_no_dion_no_staging_and_pep440_version() -> None:
     """Enforce PERM-REJ-1..3, zero staging/ in src/, and legal PEP 440 version string."""
     assert not (SRC_ROOT / "staging").exists(), "staging/ must remain archived in extras/"
     assert not (SRC_ROOT / "dion.py").exists(), "dion.py is permanently rejected (PERM-REJ)"
+    assert not (SRC_ROOT / "integrations" / "dion.py").exists(), "integrations/dion.py is permanently removed (Wave A)"
+    assert not (SRC_ROOT / "integrations" / "engram").exists(), "integrations/engram is permanently removed (Wave A)"
     for py_path in sorted(p for p in SRC_ROOT.rglob("*.py") if "__pycache__" not in p.parts):
         txt = py_path.read_text(encoding="utf-8")
         assert not re.search(r"smooth_cautious|Smooth-Cautious|SF-U3", txt, re.I), (
@@ -273,7 +247,6 @@ def test_perm_rej_no_smooth_cautious_no_dion_no_staging_and_pep440_version() -> 
     assert m_pyproj.group(1) == m_init.group(1), f"Version mismatch: {m_pyproj.group(1)} vs {m_init.group(1)}"
     assert re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?(?:(?:a|b|rc)\d+)?", m_pyproj.group(1)), f"Illegal PEP 440 version: {m_pyproj.group(1)}"
     assert 'where = ["src"]' in pyproj and 'include = ["zipsr_adamw*"]' in pyproj
-
 def test_line_budgets_and_zero_duplicate_dtensor_defs() -> None:
     optim_lines = len((SRC_ROOT / "optim.py").read_text(encoding="utf-8").splitlines())
     triton_lines = len((SRC_ROOT / "kernels" / "triton_v3.py").read_text(encoding="utf-8").splitlines())
@@ -285,7 +258,6 @@ def test_line_budgets_and_zero_duplicate_dtensor_defs() -> None:
         if "__pycache__" not in p.parts and len(p.read_text(encoding="utf-8").splitlines()) > 800
     ]
     assert not gt800, f"Source files > 800 raw lines found: {gt800}"
-
     dup_hits: list[str] = []
     for path in sorted(SRC_ROOT.rglob("*.py")):
         if "__pycache__" in path.parts:
@@ -294,18 +266,14 @@ def test_line_budgets_and_zero_duplicate_dtensor_defs() -> None:
             if re.search(r"def (_unwrap_local|_is_dtensor|_unwrap_plain_tensor)\b", line):
                 dup_hits.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
     assert not dup_hits, f"Duplicate DTensor helper defs found: {dup_hits}"
-
 _PINS_SCRIPT_PATH = REPO_ROOT / "scripts" / "check_github_actions_pins.py"
-
 FUZZ_PATH = REPO_ROOT / "fuzz" / "fuzz_schema.py"
-
 def _load_pins_mod(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
 def test_accepts_40_hex_local_docker_and_block_scalar_run_forms() -> None:
     mod = _load_pins_mod(_PINS_SCRIPT_PATH, "check_github_actions_pins")
     good_yaml = """
@@ -324,7 +292,6 @@ jobs:
           uses: another/example@v2
 """
     assert mod.scan_workflow_text(good_yaml, source="good.yml") == []
-
 def test_rejects_mutable_tags_and_rt022_10_yaml_bypasses() -> None:
     mod = _load_pins_mod(_PINS_SCRIPT_PATH, "check_github_actions_pins")
     bad_yaml = """
@@ -346,14 +313,12 @@ jobs:
 """
     errors = mod.scan_workflow_text(bad_yaml, source="bad.yml")
     assert len(errors) == 10, errors
-
 def test_all_repo_workflows_strictly_sha_pinned() -> None:
     mod = _load_pins_mod(_PINS_SCRIPT_PATH, "check_github_actions_pins")
     wf_dir = REPO_ROOT / ".github" / "workflows"
     wf_files = sorted(wf_dir.glob("*.yml"))
     assert len(wf_files) >= 9, f"Expected >= 9 workflows, got {[p.name for p in wf_files]}"
     assert mod.main([str(p) for p in wf_files]) == 0
-
 def test_all_src_modules_carry_apache2_header() -> None:
     """Mirror `security.yml` `license-audit` Apache-2.0 header check (RT022-01)."""
     missing = []
@@ -362,7 +327,6 @@ def test_all_src_modules_carry_apache2_header() -> None:
         if "Apache License, Version 2.0" not in head:
             missing.append(str(p.relative_to(REPO_ROOT)))
     assert missing == [], f"Missing Apache-2.0 header: {missing}"
-
 def test_fuzz_schema_handles_deeply_nested_json_without_recursion_error() -> None:
     """Verify RT022-05 recursion-bomb hardening on 560-level nested JSON."""
     mod = _load_pins_mod(FUZZ_PATH, "fuzz_schema")
@@ -370,16 +334,13 @@ def test_fuzz_schema_handles_deeply_nested_json_without_recursion_error() -> Non
     mod.TestOneInput(payload)
     payload_dict = (b'{"a":' * 560) + b"0" + (b"}" * 560)
     mod.TestOneInput(payload_dict)
-
 _NIGHTLY_SCRIPT_PATH = REPO_ROOT / "scripts" / "compare_nightly_bench.py"
-
 def _load_nightly_mod():
     spec = importlib.util.spec_from_file_location("compare_nightly_bench", _NIGHTLY_SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
 def _sample(**overrides):
     base = {
         "schema_version": 1, "backend": "cuda", "git_sha": "abcdef123456", "zipsr_median_ms": 2.0,
@@ -387,7 +348,6 @@ def _sample(**overrides):
     }
     base.update(overrides)
     return base
-
 def test_seeds_baseline_when_absent(tmp_path: Path) -> None:
     mod = _load_nightly_mod()
     cur_p = tmp_path / "cur.json"
@@ -406,29 +366,22 @@ def test_seeds_baseline_when_absent(tmp_path: Path) -> None:
     assert rc == 0
     summary = json.loads(out_p.read_text(encoding="utf-8"))
     assert summary["baseline_seeded"] is True and summary["regressed"] is False
-
 def test_flags_latency_spills_nonfinite_and_speedup_floor() -> None:
     mod = _load_nightly_mod()
     base = _sample(zipsr_median_ms=2.0)
-
     assert mod.compare_nightly_metrics(_sample(zipsr_median_ms=2.08), base)["regressed"] is False
     lat_bad = mod.compare_nightly_metrics(_sample(zipsr_median_ms=2.12), base)
     assert lat_bad["regressed"] is True and any("latency_regression" in r for r in lat_bad["reasons"])
-
     sp_bad = mod.compare_nightly_metrics(_sample(max_register_spills=2), base)
     assert sp_bad["regressed"] is True and "register_spills:2" in sp_bad["reasons"]
-
     nf_bad = mod.compare_nightly_metrics(_sample(nonfinite_params=1), base)
     assert nf_bad["regressed"] is True and "nonfinite_params:1" in nf_bad["reasons"]
-
     spd_bad = mod.compare_nightly_metrics(_sample(speedup_x=1.20), base)
     assert spd_bad["regressed"] is True and any("speedup_below_floor" in r for r in spd_bad["reasons"])
-
 def test_fails_closed_on_nan_inf_negative_sentinels_and_malformed_json(tmp_path: Path) -> None:
     """Regression test for RT022-06: strict RFC-8259 output + zero fail-open bypasses."""
     mod = _load_nightly_mod()
     base = _sample(zipsr_median_ms=2.0)
-
     for bad_cur in (
         _sample(zipsr_median_ms=float("nan")),
         _sample(zipsr_median_ms=float("inf")),
@@ -444,7 +397,6 @@ def test_fails_closed_on_nan_inf_negative_sentinels_and_malformed_json(tmp_path:
         assert res["regressed"] is True, f"Failed open on {bad_cur!r}: {res}"
         raw = json.dumps(res, allow_nan=False)
         assert "NaN" not in raw and "Infinity" not in raw
-
     cur_p = tmp_path / "nan.json"
     out_p = tmp_path / "alert_nan.json"
     cur_p.write_text(

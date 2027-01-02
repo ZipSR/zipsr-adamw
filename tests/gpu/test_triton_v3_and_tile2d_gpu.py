@@ -1,16 +1,4 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU Triton v3, capturable multitensor, and dyn_signed codebook parity tests."""
 from __future__ import annotations
 from zipsr_adamw.kernels.backend import _triton_jit
@@ -19,7 +7,7 @@ import pytest
 import torch
 import torch.nn as nn
 from zipsr_adamw import ZipSRAdamW
-from zipsr_adamw.kernels import TRITON_ZIPSR_AVAILABLE, build_zipsr_v3_l1_tables, launch_zipsr_single_step
+from zipsr_adamw.kernels import build_zipsr_v3_l1_tables, launch_zipsr_single_step
 from zipsr_adamw.quant import DYN4_LEVELS_TUPLE, dyn4_sr_prob_and_quant_l1_nodiv_cpu, dyn4_sr_prob_and_quant_lut_ref
 import os
 import re

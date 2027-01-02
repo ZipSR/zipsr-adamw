@@ -1,22 +1,17 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """GPU conformance tests for `ZipSRKernelBackend` built-in Triton backend (`v0.2.8 Task B3`)."""
-
 from __future__ import annotations
-
 import pytest
 import torch
 from tests._helpers.backend_conformance import verify_backend_conformance
-
-from zipsr_adamw.kernels.backend import TRITON_ZIPSR_AVAILABLE, WEIGHT_MODE_BF16_SR_NOECO
+from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_SR_NOECO
 from zipsr_adamw.kernels.epilogue_delta_ema import (
     DELTA_MODE_OVERWRITE_U16, allocate_delta_buffers, launch_zipsr_delta_epilogue_step,
 )
 from zipsr_adamw.kernels.plugin_api import TritonZipSRKernelBackend, make_step_scalars_0d, resolve_kernel_backend
 from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from zipsr_adamw.sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
-
 pytestmark = [pytest.mark.gpu]
-
 def test_triton_backend_gpu_conformance_and_resolver() -> None:
     bk = resolve_kernel_backend(
         device="cuda",
@@ -38,7 +33,6 @@ def test_triton_backend_gpu_conformance_and_resolver() -> None:
     assert report.passed, f"GPU conformance failed: {report.failures} checks={report.checks}"
     assert report.checks.get("epilogue_delta_roundtrip") is True
     assert report.checks.get("zero_host_sync") is True
-
 def test_delta_epilogue_cudagraph_capture_and_replay() -> None:
     torch.manual_seed(41)
     n_el = 8192
@@ -96,7 +90,6 @@ def test_delta_epilogue_cudagraph_capture_and_replay() -> None:
             SparseTensorDelta("p", buf.idx_i32[:cnt], buf.val_u16[:cnt], DELTA_MODE_OVERWRITE_U16),
         )
         assert torch.equal(w_rec, p)
-
     # Confirm built-in supports() declines FP32_MASTER with EPILOGUE=4.
     bk = TritonZipSRKernelBackend()
     assert not bk.supports(

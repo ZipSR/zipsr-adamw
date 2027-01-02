@@ -2,7 +2,9 @@
 """vLLM V1 / SGLang sparse delta bridges, flattened buckets, Philox-7 SR cast, MoE & FSDP helpers."""
 from __future__ import annotations
 
+import inspect
 import re
+import threading
 import contextlib
 import math
 from collections.abc import Iterable, Iterator, Sequence
@@ -165,9 +167,8 @@ def _iter_fsdp_scopes(
     covered: set[str] = set()
     for m_name, mod in fsdp_layers:
         with _maybe_unshard_module(mod):
-            items = [(f"{m_name}.{pn}" if m_name else pn, p) for pn, p in mod.named_parameters()]
-            covered.update(n for n, _ in items)
-            yield True, items
+            covered.update(f"{m_name}.{pn}" if m_name else pn for pn, _ in mod.named_parameters())
+            yield True, [(f"{m_name}.{pn}" if m_name else pn, p) for pn, p in mod.named_parameters()]
     rem: list[tuple[str, torch.Tensor]] = [(n, p) for n, p in model.named_parameters() if n not in covered]
     if rem:
         yield False, rem
@@ -321,15 +322,7 @@ def _group_bucket_by_dtype(items: list[tuple[str, torch.Tensor]], b_cls: type[An
     for nm, t in items:
         by_dt.setdefault(t.dtype, []).append((nm, t))
     return list(by_dt.values())
-def pack_flattened_bucket_payloads(named_tensors: Sequence[tuple[str, torch.Tensor]] | Iterable[tuple[str, torch.Tensor]], *, prefer_sglang: bool = True, serialize: bool = True, num_ranks: int = 1, per_rank_list: bool = False) -> tuple[list[Any], list[dict[str, Any]], bool]:
-    ranks, items = int(num_ranks), list(named_tensors)
-    if ranks < 1:
-        raise ValueError(f"num_ranks must be >= 1, got {num_ranks}")
-    if not items:
-        raise ValueError("Cannot create empty tensor bucket")
-    sg_b, sg_s = resolve_sglang_bucket_primitives() if prefer_sglang else (None, None)
-    b_cls: type[Any] = sg_b if sg_b is not None else ZipSRFlattenedTensorBucket
-    per_rank, use_ser = bool(per_rank_list) or ranks > 1, bool(prefer_sglang and serialize and sg_s is not None)
+def _pack_bucket_groups(items: list[tuple[str, torch.Tensor]], b_cls: type[Any], sg_s: Any, use_ser: bool, per_rank: bool, ranks: int) -> tuple[list[Any], list[dict[str, Any]]]:
     payloads: list[Any] = []
     keep_alive: list[dict[str, Any]] = []
     with _ipc_shareable_allocations():
@@ -341,4 +334,119 @@ def pack_flattened_bucket_payloads(named_tensors: Sequence[tuple[str, torch.Tens
                 payloads.append([sg_s.serialize(data, output_str=True) if (use_ser and sg_s is not None) else data for _ in range(ranks)])
             else:
                 payloads.append(sg_s.serialize(data, output_str=True) if (use_ser and sg_s is not None) else data)
+    return payloads, keep_alive
+def pack_flattened_bucket_payloads(named_tensors: Sequence[tuple[str, torch.Tensor]] | Iterable[tuple[str, torch.Tensor]], *, prefer_sglang: bool = True, serialize: bool = True, num_ranks: int = 1, per_rank_list: bool = False) -> tuple[list[Any], list[dict[str, Any]], bool]:
+    if int(num_ranks) < 1:
+        raise ValueError(f"num_ranks must be >= 1, got {num_ranks}")
+    items = list(named_tensors)
+    if not items:
+        raise ValueError("Cannot create empty tensor bucket")
+    sg_b, sg_s = resolve_sglang_bucket_primitives() if prefer_sglang else (None, None)
+    payloads, keep_alive = _pack_bucket_groups(items, sg_b if sg_b is not None else ZipSRFlattenedTensorBucket, sg_s, bool(prefer_sglang and serialize and sg_s is not None), bool(per_rank_list) or int(num_ranks) > 1, int(num_ranks))
     return payloads, keep_alive, sg_b is not None
+
+
+def inspect_sglang_update_sig(upd_fn: Any) -> tuple[bool, bool]:
+    """Return `(accepts_named_tensors_lf, accepts_serialized_named_tensors_lf)`."""
+    try:
+        params = inspect.signature(upd_fn).parameters
+    except (TypeError, ValueError):
+        return False, False
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    has_lf = "load_format" in params
+    return ("named_tensors" in params and has_lf), ("serialized_named_tensors" in params and (has_lf or has_varkw))
+
+
+def _resolve_vllm_runner(engine: Any, eng: Any) -> Any:
+    runner = getattr(engine, "model_runner", None)
+    if runner is not None:
+        return runner
+    ex = getattr(eng, "model_executor", None) if eng is not None else None
+    drv = getattr(ex, "driver_worker", None) if ex is not None else None
+    return getattr(drv, "model_runner", None) if drv is not None else None
+
+
+def send_colocate_vllm(
+    engine: Any, model: Any, eng: Any, named_tensors: list[tuple[str, torch.Tensor]],
+    *, use_flattened_bucket: bool, pool_guard: Any,
+) -> tuple[bool, bool] | None:
+    """Deliver colocated weights to vLLM V1 runner, model, or collective_rpc."""
+    pool_guard(engine, model, context="ZipSRWeightSync._send_colocate_vllm")
+    runner = _resolve_vllm_runner(engine, eng)
+    if runner is not None and hasattr(getattr(runner, "model", None), "load_weights"):
+        runner.model.load_weights(named_tensors)
+        return False, False
+    eng_model = getattr(engine, "model", None) or getattr(eng, "model", None)
+    if eng_model is not None and hasattr(eng_model, "load_weights"):
+        eng_model.load_weights(named_tensors)
+        return False, False
+    rpc_fn = getattr(engine, "collective_rpc", None) or getattr(eng, "collective_rpc", None)
+    if not callable(rpc_fn):
+        return None
+    if use_flattened_bucket and (getattr(engine, "supports_flattened_bucket", False) or getattr(eng, "supports_flattened_bucket", False)):
+        payloads, _ka, _sg = pack_flattened_bucket_payloads(named_tensors, prefer_sglang=False, serialize=False)
+        rpc_fn("update_weights_flattened_bucket", args=(payloads,))
+        return True, False
+    rpc_fn("update_weights", args=(named_tensors,))
+    return False, False
+
+
+def send_colocate_sglang(
+    engine: Any, eng: Any, named_tensors: list[tuple[str, torch.Tensor]],
+    *, use_flattened_bucket: bool, num_ranks: int,
+) -> tuple[bool, bool] | None:
+    """Deliver colocated weights to SGLang using tensor or flattened_bucket transport."""
+    upd_fn = getattr(engine, "update_weights_from_tensor", None) or getattr(eng, "update_weights_from_tensor", None)
+    if not callable(upd_fn):
+        eng_model = getattr(engine, "model", None) or getattr(eng, "model", None)
+        if eng_model is not None and hasattr(eng_model, "load_weights"):
+            eng_model.load_weights(named_tensors)
+            return False, False
+        return None
+    if not use_flattened_bucket:
+        upd_fn(named_tensors)
+        return False, False
+    acc_named, acc_ser = inspect_sglang_update_sig(upd_fn)
+    if not (acc_named or acc_ser):
+        upd_fn(named_tensors)
+        return False, False
+    per_rank = acc_named or num_ranks > 1
+    payloads, _ka, used_sg = pack_flattened_bucket_payloads(
+        named_tensors, prefer_sglang=True, serialize=True, num_ranks=num_ranks, per_rank_list=per_rank,
+    )
+    key = "named_tensors" if acc_named else "serialized_named_tensors"
+    for item in payloads:
+        upd_fn(**{key: item if per_rank else [item], "load_format": "flattened_bucket"})
+    return True, used_sg
+
+
+def flush_sglang_bucket(
+    engine: Any, eng: Any, group: Any, group_name: str,
+    payload: torch.Tensor, meta: list[dict[str, Any]],
+) -> None:
+    """Broadcast a packed bucket to SGLang via `update_weights_from_distributed`."""
+    dist_fn = getattr(engine, "update_weights_from_distributed", None) or getattr(eng, "update_weights_from_distributed", None)
+    if not callable(dist_fn):
+        return
+    bcast_fn = getattr(group, "broadcast", None) if group is not None else None
+    if not callable(bcast_fn):
+        raise RuntimeError(
+            "ZipSRWeightSync(backend='sglang', transport='nccl_bucketed') has no broadcast-capable "
+            "communicator (StatelessProcessGroup is metadata-only; wrap with PyNcclCommunicator to avoid deadlock)."
+        )
+    bcast_err: list[BaseException] = []
+
+    def _do_bcast() -> None:
+        try:
+            bcast_fn(payload, src=0)
+        except BaseException as exc:  # pragma: no cover
+            bcast_err.append(exc)
+
+    t = threading.Thread(target=_do_bcast, daemon=True)
+    t.start()
+    try:
+        dist_fn(names=[m["name"] for m in meta], dtypes=[m["dtype"] for m in meta], shapes=[m["shape"] for m in meta], group_name=group_name)
+    finally:
+        t.join()
+    if bcast_err:
+        raise bcast_err[0]

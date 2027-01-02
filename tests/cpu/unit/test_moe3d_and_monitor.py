@@ -1,22 +1,7 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Unit tests for MoE3D lazy Kahan/WD, ZipSRMonitor ring buffers, and kw-MT bridge."""
-
 from __future__ import annotations
-
 from tests.conftest import REPO_ROOT
-
 import math
 import torch
 import torch.nn as nn
@@ -29,7 +14,6 @@ from zipsr_adamw.kernels.backend import WEIGHT_MODE_BF16_INT8_KAHAN, WEIGHT_MODE
 from zipsr_adamw.kernels.dispatch import flush_mt_buckets, try_launch_triton_single
 from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_MONITOR
 from zipsr_adamw.monitor import ZipSRMonitor
-
 def test_moe3d_negative_and_overflow_tensor_lr_do_not_advance_state() -> None:
     p = torch.randn(4, 16, 16, dtype=torch.bfloat16)
     g = torch.randn_like(p)
@@ -50,13 +34,11 @@ def test_moe3d_negative_and_overflow_tensor_lr_do_not_advance_state() -> None:
     assert float(st["log_decay_acc"].item()) == 0.0
     assert float(st["expert_log_decay_acc"].abs().sum().item()) == 0.0
     assert torch.equal(p, p0)
-
 def test_moe3d_state_dict_auto_flushes_lazy_exact_wd() -> None:
     class _MoE(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.experts_w13 = nn.Parameter(torch.ones(2, 64, 64, dtype=torch.bfloat16))
-
     m = _MoE()
     opt = ZipSRAdamW(
         m,
@@ -76,7 +58,6 @@ def test_moe3d_state_dict_auto_flushes_lazy_exact_wd() -> None:
     st = opt.state[m.experts_w13]
     assert float(st["log_decay_acc"].item()) < 0.0
     assert float(st["expert_log_decay_acc"][1].item()) == 0.0
-
     # Calling state_dict() must automatically flush pending lazy WD on cold expert 1.
     _sd = opt.state_dict()
     assert math.isclose(
@@ -85,21 +66,16 @@ def test_moe3d_state_dict_auto_flushes_lazy_exact_wd() -> None:
         rel_tol=1e-6,
         abs_tol=1e-6,
     )
-
 def test_kw_multitensor_bridge_forwards_kahan_and_keys_cache() -> None:
     calls: list[dict[str, object]] = []
-
     class _KwPluginProbe:
         name = "fake_kw_mt"
         priority = 10
         min_mt = 1
-
         def supports(self, **kw: object) -> bool:
             return True
-
         def step_single(self, **kw: object) -> None:
             pass
-
         def prepare_multi(
             self,
             *,
@@ -121,10 +97,8 @@ def test_kw_multitensor_bridge_forwards_kahan_and_keys_cache() -> None:
             }
             calls.append(rec)
             return rec
-
         def step_multi(self, **kw: object) -> None:
             pass
-
     wrapped = adapt_kw_multitensor_backend(_KwPluginProbe())
     p = torch.randn(128, dtype=torch.bfloat16)
     g = torch.randn_like(p)
@@ -176,11 +150,9 @@ def test_kw_multitensor_bridge_forwards_kahan_and_keys_cache() -> None:
     assert len(calls) == 2
     assert calls[0] == {"has_kahan": True, "weight_mode": 2, "use_cautious": True}
     assert calls[1] == {"has_kahan": True, "weight_mode": 1, "use_cautious": False}
-
 def test_f3_zero_scan_active_mask_lazy_exact_and_flush() -> None:
     with pytest.raises(ValueError, match="cold_wd_policy"):
         ZipSRAdamW([nn.Parameter(torch.ones(128))], cold_wd_policy="bogus", use_triton=False)
-
     # 1. Zero-scan tokens_per_expert skips detect_active_expert_mask completely.
     p_tok = nn.Parameter(torch.ones(4, 32, 32, dtype=torch.float32))
     opt_tok = ZipSRAdamW(
@@ -195,7 +167,6 @@ def test_f3_zero_scan_active_mask_lazy_exact_and_flush() -> None:
     p_tok.grad = torch.ones_like(p_tok)
     opt_tok.step()
     assert opt_tok.state[p_tok]["expert_steps"].tolist() == [1, 0, 1, 0]
-
     # 2. set_active_expert_mask + lazy_exact matches exact closed-form WD + standalone t_e=1 wake (FP32)
     # and matches dense AdamW g=0 cold experts on flush_lazy_expert_decay().
     torch.manual_seed(0)
@@ -264,10 +235,8 @@ def test_f3_zero_scan_active_mask_lazy_exact_and_flush() -> None:
     assert flushed == 2
     assert torch.allclose(p_lazy[2], p_dense[2], atol=1e-6, rtol=1e-6)
     assert opt_lazy.flush_lazy_expert_decay() == 0
-
     # 3. BF16 Kahan lazy_exact matches dense (g=0 cold) + Kahan-preserving wake ref (atol <= 1e-3).
     from zipsr_adamw.core.step_cpu import _apply_lazy_wd_to_row, flush_lazy_expert_decay_state
-
     w0_bf = torch.randn(4, 32, 32, dtype=torch.bfloat16)
     st_kl = init_moe3d_expert_state(w0_bf, weight_mode=WEIGHT_MODE_BF16_INT8_KAHAN)
     st_kd = init_moe3d_expert_state(w0_bf, weight_mode=WEIGHT_MODE_BF16_INT8_KAHAN)
@@ -317,7 +286,6 @@ def test_f3_zero_scan_active_mask_lazy_exact_and_flush() -> None:
     assert flush_lazy_expert_decay_state(p_kl, st_kl) == 2
     assert float((p_kl[2].float() - p_kd[2].float()).abs().max().item()) <= 1e-3
     assert math.isclose(float(st_kl["log_decay_acc"].item()), 4.0 * math.log1p(-lr * wd), rel_tol=1e-5)
-
     # 4. cold_wd_policy="skip" leaves cold experts untouched across cold steps and wake-up.
     p_skip = nn.Parameter(w0.clone())
     opt_skip = ZipSRAdamW(
@@ -337,7 +305,6 @@ def test_f3_zero_scan_active_mask_lazy_exact_and_flush() -> None:
         opt_skip.step()
     assert opt_skip.flush_lazy_expert_decay() == 0
     assert torch.equal(p_skip[1:], w0[1:])
-
     # Sanity check direct FP32 step_moe3d_cpu_ref parity.
     p_ref_a, p_ref_b = w0.clone(), w0.clone()
     st_a = init_moe3d_expert_state(p_ref_a, weight_mode=WEIGHT_MODE_FP32_MASTER)
@@ -364,7 +331,6 @@ def test_f3_zero_scan_active_mask_lazy_exact_and_flush() -> None:
     )
     assert torch.equal(p_ref_a[1], w0[1])
     assert not torch.equal(p_ref_b[1], w0[1])
-
 def test_f3_lazy_exact_overflow_skip_does_not_double_decay() -> None:
     """Skipped overflow steps (lr_scale=0/inf) must not apply catch-up or mutate e_acc."""
     torch.manual_seed(7)
@@ -374,7 +340,6 @@ def test_f3_lazy_exact_overflow_skip_does_not_double_decay() -> None:
     p = w0.clone()
     st = init_moe3d_expert_state(p, weight_mode=WEIGHT_MODE_BF16_INT8_KAHAN)
     st["step"] = torch.tensor(0.0, dtype=torch.float32)
-
     g_hot0 = torch.zeros_like(w0)
     g_hot0[0] = 0.5
     # Two valid steps where expert 1 stays cold -> log_decay_acc accumulates 2 steps.
@@ -395,7 +360,6 @@ def test_f3_lazy_exact_overflow_skip_does_not_double_decay() -> None:
     assert math.isclose(float(st["log_decay_acc"].item()), expected_ld, rel_tol=1e-5)
     assert float(st["expert_log_decay_acc"][1].item()) == 0.0
     p1_before_skip = p[1].clone()
-
     # Skipped overflow steps (lr_scale=0.0 and inf) with expert 1 marked active.
     g_hot1 = torch.zeros_like(w0)
     g_hot1[1] = 0.25
@@ -415,7 +379,6 @@ def test_f3_lazy_exact_overflow_skip_does_not_double_decay() -> None:
         assert torch.equal(p[1], p1_before_skip)
         assert float(st["expert_log_decay_acc"][1].item()) == 0.0
         assert math.isclose(float(st["log_decay_acc"].item()), expected_ld, rel_tol=1e-5)
-
     # Next valid step catches up exactly once (3 steps total decay, not 5).
     step_moe3d_cpu_ref(
         p,
@@ -439,12 +402,10 @@ def test_f3_lazy_exact_overflow_skip_does_not_double_decay() -> None:
         3.0 * math.log1p(-lr * wd),
         rel_tol=1e-5,
     )
-
     # Verify the Triton launch path guards catchup_t with eff_sc_ok / lr_ok_f.
     moe_src = (REPO_ROOT / "src" / "zipsr_adamw" / "kernels" / "triton_moe3d.py").read_text(encoding="utf-8")
     assert "torch.where(\n                eff_sc_ok," in moe_src
     assert "if lr_ok_f else torch.ones_like(e_acc)" in moe_src
-
 def _make_dense_opt(params: list[torch.nn.Parameter], **kw: Any) -> ZipSRAdamW:
     return ZipSRAdamW(
         params,
@@ -454,7 +415,6 @@ def _make_dense_opt(params: list[torch.nn.Parameter], **kw: Any) -> ZipSRAdamW:
         warn_untagged_params=False,
         **kw,
     )
-
 def test_try_launch_triton_single_monitor_dispatch_and_omission() -> None:
     p = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
     p.grad = torch.randn_like(p) * 0.1
@@ -463,13 +423,10 @@ def test_try_launch_triton_single_monitor_dispatch_and_omission() -> None:
     opt = _make_dense_opt([p], monitor=mon)
     st = opt._init_param_state(p, opt.param_groups[0], use_fp32_state=False, capturable=False)
     opt.state[p] = st
-
     calls: list[dict[str, Any]] = []
-
     def _rec_single(*args: Any, **kwargs: Any) -> None:
         del args
         calls.append(dict(kwargs))
-
     ok = try_launch_triton_single(
         opt,
         p,
@@ -495,7 +452,6 @@ def test_try_launch_triton_single_monitor_dispatch_and_omission() -> None:
     assert calls[0]["epilogue"] == EPILOGUE_MONITOR
     assert calls[0]["monitor_row"].data_ptr() == mon.ring[1].data_ptr()
     assert calls[0]["monitor_cnt"].data_ptr() == mon.counts[1].data_ptr()
-
     calls.clear()
     mon.enabled = False
     ok = try_launch_triton_single(
@@ -520,7 +476,6 @@ def test_try_launch_triton_single_monitor_dispatch_and_omission() -> None:
         launch_single_fn=_rec_single,
     )
     assert ok is True and "epilogue" not in calls[0] and "monitor_row" not in calls[0]
-
     calls.clear()
     mon.enabled = True
     st_cap = opt._init_param_state(p, opt.param_groups[0], use_fp32_state=False, capturable=True)
@@ -546,7 +501,6 @@ def test_try_launch_triton_single_monitor_dispatch_and_omission() -> None:
         launch_single_fn=_rec_single,
     )
     assert ok is True and "epilogue" not in calls[0] and "monitor_row" not in calls[0]
-
 def test_flush_mt_buckets_single_and_multi_monitor_dispatch() -> None:
     p1 = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
     p2 = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
@@ -556,7 +510,6 @@ def test_flush_mt_buckets_single_and_multi_monitor_dispatch() -> None:
     mon = ZipSRMonitor(device="cpu", ring_capacity=8, flush_every=100)
     mon.begin_step(2)
     opt = _make_dense_opt([p1, p2, p3], monitor=mon)
-
     def _item(p: nn.Parameter, *, capturable: bool = False) -> dict[str, Any]:
         st = opt._init_param_state(p, opt.param_groups[0], use_fp32_state=False, capturable=capturable)
         return {
@@ -586,7 +539,6 @@ def test_flush_mt_buckets_single_and_multi_monitor_dispatch() -> None:
             "group_key": 0,
             "global_idx": 0,
         }
-
     single_calls: list[dict[str, Any]] = []
     mt_calls: list[dict[str, Any]] = []
     buckets = {("b1",): [_item(p1)], ("b2",): [_item(p2), _item(p3)]}
@@ -603,7 +555,6 @@ def test_flush_mt_buckets_single_and_multi_monitor_dispatch() -> None:
         assert c["epilogue"] == EPILOGUE_MONITOR
         assert c["monitor_row"].data_ptr() == mon.ring[2].data_ptr()
         assert c["monitor_cnt"].data_ptr() == mon.counts[2].data_ptr()
-
     single_calls.clear()
     mt_calls.clear()
     mon.enabled = False
@@ -616,7 +567,6 @@ def test_flush_mt_buckets_single_and_multi_monitor_dispatch() -> None:
         launch_mt_fn=lambda *a, **kw: mt_calls.append(dict(kw)),
     )
     assert "epilogue" not in single_calls[0] and "epilogue" not in mt_calls[0]
-
     single_calls.clear()
     mt_calls.clear()
     mon.enabled = True

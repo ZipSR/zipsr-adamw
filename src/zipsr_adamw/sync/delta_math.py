@@ -149,15 +149,20 @@ def _coalesce_one_signed_group(name: str, grp: list[SparseTensorDelta]) -> tuple
         return None, 0, 0, 0
     if int(all_idx.min().item()) < 0:
         raise ValueError(f"Negative index in signed delta patch for {name!r}: min={int(all_idx.min().item())}.")
-    all_du = torch.cat([p.values_u16.detach().to(device=dev, dtype=torch.uint16).to(torch.int64) for p in grp], dim=0)
     uniq_idx, inv = torch.unique(all_idx, sorted=True, return_inverse=True)
     acc = torch.zeros(int(uniq_idx.numel()), dtype=torch.int64, device=dev)
-    acc.scatter_add_(0, inv, all_du)
+    acc.scatter_add_(0, inv, torch.cat([p.values_u16.detach().to(device=dev, dtype=torch.uint16).to(torch.int64) for p in grp], dim=0))
     net = acc & _MOD16_MASK
     nz = net != 0
-    surv_idx = uniq_idx[nz].to(torch.int32)
-    patch = SparseTensorDelta(name, surv_idx, net[nz].to(torch.uint16), DELTA_MODE_SIGNED_ULP_MOD16) if surv_idx.numel() > 0 else None
-    return patch, int(all_idx.numel()), int(uniq_idx.numel()), int(surv_idx.numel())
+    return (SparseTensorDelta(name, uniq_idx[nz].to(torch.int32), net[nz].to(torch.uint16), DELTA_MODE_SIGNED_ULP_MOD16) if (uniq_idx[nz]).numel() > 0 else None), int(all_idx.numel()), int(uniq_idx.numel()), int((uniq_idx[nz]).numel())
+def _merge_signed_groups(grouped: dict[str, list[SparseTensorDelta]]) -> tuple[list[SparseTensorDelta], int, int, int]:
+    merged, n_in, n_uniq, n_surv = [], 0, 0, 0
+    for name, grp in grouped.items():
+        patch, di, du, ds = _coalesce_one_signed_group(name, grp)
+        n_in, n_uniq, n_surv = n_in + di, n_uniq + du, n_surv + ds
+        if patch is not None:
+            merged.append(patch)
+    return merged, n_in, n_uniq, n_surv
 def coalesce_signed_delta_patches(patches: Iterable[SparseTensorDelta], *, from_ver: int = 0, to_ver: int = 0) -> CoalescedSignedDeltaResult:
     """Accumulate `DELTA_MODE_SIGNED_ULP_MOD16` patches mod 65536 and drop zero cancellations."""
     grouped: dict[str, list[SparseTensorDelta]] = {}
@@ -166,14 +171,8 @@ def coalesce_signed_delta_patches(patches: Iterable[SparseTensorDelta], *, from_
             raise ValueError(f"coalesce_signed_delta_patches requires DELTA_MODE_SIGNED_ULP_MOD16 ({DELTA_MODE_SIGNED_ULP_MOD16}), got {p.delta_mode} for {p.name!r}.")
         _validate_sparse_pair(p.indices_i32, p.values_u16, name=p.name, expected_val_dtype=torch.uint16)
         grouped.setdefault(p.name, []).append(p)
-    merged, n_in, n_uniq, n_surv = [], 0, 0, 0
-    for name, grp in grouped.items():
-        patch, di, du, ds = _coalesce_one_signed_group(name, grp)
-        n_in, n_uniq, n_surv = n_in + di, n_uniq + du, n_surv + ds
-        if patch is not None:
-            merged.append(patch)
-    cancelled = n_uniq - n_surv
-    return CoalescedSignedDeltaResult(int(from_ver), int(to_ver), tuple(merged), n_in, n_uniq, cancelled, n_surv, (cancelled / n_uniq) if n_uniq > 0 else 0.0)
+    merged, n_in, n_uniq, n_surv = _merge_signed_groups(grouped)
+    return CoalescedSignedDeltaResult(int(from_ver), int(to_ver), tuple(merged), n_in, n_uniq, n_uniq - n_surv, n_surv, ((n_uniq - n_surv) / n_uniq) if n_uniq > 0 else 0.0)
 def _fnv1a64_hex(items: Iterable[str]) -> str:
     """Pure-Python deterministic FNV-1a-64 hex digest over sorted unique layer names."""
     h = 0xCBF29CE484222325

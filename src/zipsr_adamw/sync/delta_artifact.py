@@ -175,13 +175,11 @@ def _encode_all_delta_entries(common_keys: list[str], base_sd: Mapping[str, torc
     return entries, b"".join(chunks), offset, raw_total
 def pack_ulp_diff_bytes(base_sd: Mapping[str, torch.Tensor], ft_sd: Mapping[str, torch.Tensor], *, compression: str = "auto") -> tuple[bytes, dict[str, Any]]:
     """Serialize lossless 0-ULP diff container (`.zdelta`) covering all matched tensor keys."""
-    common_keys = sorted(k for k in ft_sd if k in base_sd)
-    if not common_keys:
+    if not (common_keys := sorted(k for k in ft_sd if k in base_sd)):
         raise ValueError("pack_ulp_diff_bytes found 0 matching keys between base and ft state.")
     entries, raw_planes, offset, raw_total = _encode_all_delta_entries(common_keys, base_sd, ft_sd)
     compressed, codec = _compress(raw_planes, compression=compression)
-    header = {"format": "ulp-diff", "version": 1, "codec": codec, "raw_total_bytes": raw_total, "uncompressed_plane_bytes": offset, "compressed_bytes": len(compressed), "entries": entries}
-    h_bytes = json.dumps(header, sort_keys=True).encode("utf-8")
+    h_bytes = json.dumps({"format": "ulp-diff", "version": 1, "codec": codec, "raw_total_bytes": raw_total, "uncompressed_plane_bytes": offset, "compressed_bytes": len(compressed), "entries": entries}, sort_keys=True).encode("utf-8")
     blob = ZDELTA_MAGIC + struct.pack("<Q", len(h_bytes)) + h_bytes + compressed
     return blob, {"format": "ulp-diff", "codec": codec, "n_tensors": len(entries), "base_bytes": raw_total, "delta_bytes": len(blob), "compression_ratio": (len(blob) / raw_total) if raw_total > 0 else 1.0}
 def _parse_zdelta_header(blob: bytes) -> tuple[dict[str, Any], bytes]:
@@ -213,27 +211,33 @@ def _validate_one_zdelta_entry(
     if key in seen or key not in base_sd or not isinstance(sha, str) or not sha:
         raise ValueError(f"Duplicate, missing base key, or invalid sha256 for {key!r} in .zdelta.")
     seen.add(key)
-    raw_sh = entry["shape"]
-    if not isinstance(raw_sh, list) or any(
-        not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in raw_sh
+    if not isinstance(entry["shape"], list) or any(
+        not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in entry["shape"]
     ):
         raise ValueError(f"Invalid shape for .zdelta key {key!r}.")
-    off_r, ln_r = entry["offset"], entry["length"]
     if (
-        not isinstance(off_r, int)
-        or isinstance(off_r, bool)
-        or not isinstance(ln_r, int)
-        or isinstance(ln_r, bool)
+        not isinstance(entry["offset"], int)
+        or isinstance(entry["offset"], bool)
+        or not isinstance(entry["length"], int)
+        or isinstance(entry["length"], bool)
     ):
         raise ValueError(f"Invalid offset/length type for .zdelta key {key!r}.")
     dt = _STR_TO_DTYPE.get(str(entry["dtype"]))
-    sh = tuple(int(d) for d in raw_sh)
+    sh = tuple(int(d) for d in entry["shape"])
     w0 = base_sd[key].detach().cpu().contiguous()
-    if dt is None or off_r != cursor or ln_r < 0 or w0.shape != sh or w0.dtype != dt:
+    if (
+        dt is None
+        or entry["offset"] != cursor
+        or entry["length"] < 0
+        or w0.shape != sh
+        or w0.dtype != dt
+    ):
         raise ValueError(f"Bounds or base mismatch for .zdelta key {key!r}.")
-    return (key, dt, sh, str(entry["encoding"]), int(off_r), int(ln_r), sha, w0)
+    return (key, dt, sh, str(entry["encoding"]), int(entry["offset"]), int(entry["length"]), sha, w0)
 def _validate_zdelta_entries(entries: list[dict[str, Any]], base_sd: Mapping[str, torch.Tensor]) -> tuple[list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]], int]:
-    validated, seen, cursor = [], set(), 0
+    validated: list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]] = []
+    seen: set[str] = set()
+    cursor = 0
     for entry in entries:
         tup = _validate_one_zdelta_entry(entry, base_sd, seen, cursor)
         validated.append(tup)

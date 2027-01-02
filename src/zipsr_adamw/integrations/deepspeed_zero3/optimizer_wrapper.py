@@ -131,10 +131,6 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
         self.use_cautious = bool(use_cautious)
         self.use_triton = _resolve_use_triton(use_triton)
         self.step_num: int = 0
-        self._smx_registry: Any = None
-        self._smx_reclaim: Any = None
-        self._smx_update_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
-        self._smx_steps_routed: int = 0
         self._param_to_group_idx: dict[int, int] = {}
         self._rebuild_param_group_map()
 
@@ -193,36 +189,6 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
             return self._group_hparams(self.param_groups[g_idx])
         return self._unique_all_group_hparams()
 
-    def attach_split_mxfp8_reclaim(
-        self,
-        registry: Any,
-        reclaim: Any,
-        *,
-        update_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-    ) -> None:
-        """Bind Phase-B reclaimed `smx_2d` subgroup routing (`NOTE-MODA-WAVE2-01`)."""
-        self._smx_registry = registry
-        self._smx_reclaim = reclaim
-        self._smx_update_fn = update_fn
-
-    def _resolve_smx_update_fn(
-        self,
-        *,
-        lr: float | None = None,
-        weight_decay: float | None = None,
-    ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-        if self._smx_update_fn is not None:
-            return self._smx_update_fn
-        if lr is None or weight_decay is None:
-            g_lr, _betas, _eps, g_wd = self._resolve_subgroup_hparams(getattr(self.bridge, "_active_sg", None))
-            eff_lr = g_lr if lr is None else float(lr)
-            eff_wd = g_wd if weight_decay is None else float(weight_decay)
-        else:
-            eff_lr, eff_wd = float(lr), float(weight_decay)
-        if eff_lr == 0.0:
-            return lambda w, _g: w
-        return lambda w, g: w * (1.0 - eff_lr * eff_wd) - eff_lr * g
-
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
         """Execute active ZeRO-3 subgroup step; fail closed if `bridge.attach()` was not called."""
         if not self.bridge.attached:
@@ -236,20 +202,6 @@ class ZipSRDeepSpeedOptimizer(torch.optim.Optimizer):
                 loss = closure()
         active_sg = self.bridge._active_sg
         lr, betas, eps, wd = self._resolve_subgroup_hparams(active_sg)
-        if active_sg is not None and self._smx_reclaim is not None and self._smx_registry is not None and active_sg in self._smx_reclaim.smx_subgroups:
-            sg_id = int(active_sg)
-            if lr == 0.0 and self._smx_update_fn is None:
-                self._smx_reclaim.captured_grads.pop(sg_id, None)
-                return loss
-            n_upd = self._smx_reclaim.step_reclaimed_subgroup(
-                sg_id,
-                self._smx_registry,
-                update_fn=self._resolve_smx_update_fn(lr=lr, weight_decay=wd),
-                base_seed=self.bridge.global_seed,
-            )
-            self._smx_steps_routed += int(n_upd)
-            self.step_num = max(self.step_num, max(self._smx_reclaim._step_counts.values(), default=0))
-            return loss
         if lr == 0.0:
             if active_sg is not None:
                 for attr in ("_captured_param_grads", "captured_fp32_grads"):
@@ -358,19 +310,8 @@ def route_axolotl_zipsr_ds(
     return route_llamafactory_zipsr_ds(ds_config, lr=lr, weight_decay=weight_decay)
 
 
-def apply_openrlhf_zipsr_ds_policy(
-    ds_config: Mapping[str, Any],
-    *,
-    lr: float = 1e-5,
-    weight_decay: float = 0.0,
-) -> tuple[dict[str, Any], ZipSRDeepSpeedOptimizer]:
-    """OpenRLHF Actor 3-line policy: strip `'optimizer'`, allow untested, return ZeRO-3 opt."""
-    return route_llamafactory_zipsr_ds(ds_config, lr=lr, weight_decay=weight_decay)
-
-
 __all__ = [
     "ZipSRDeepSpeedOptimizer",
-    "apply_openrlhf_zipsr_ds_policy",
     "build_zipsr_ds_config",
     "make_zipsr_ds_optimizer",
     "route_axolotl_zipsr_ds",

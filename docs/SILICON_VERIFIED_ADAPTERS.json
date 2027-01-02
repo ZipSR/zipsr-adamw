@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "policy": "Unverified third-party framework adapters MUST live in examples/ or external contrib repos, NEVER in src/zipsr_adamw/.",
+  "core_non_adapter_exemptions": [
+    "integrations/__init__.py",
+    "integrations/auto_config.py",
+    "integrations/moe_grouped.py",
+    "integrations/muon.py",
+    "integrations/muon_asm.py",
+    "integrations/muon_asm_clamp.py",
+    "integrations/muon_async_overlap.py",
+    "integrations/muon_damped_polar.py",
+    "integrations/muon_graph_ops.py",
+    "integrations/muon_int8_helpers.py",
+    "integrations/muon_int8_triton.py",
+    "integrations/muon_ops.py",
+    "integrations/muon_ortho.py",
+    "integrations/muon_ortho_tight.py",
+    "integrations/muon_state.py",
+    "integrations/muon_syrk_triton.py",
+    "integrations/rlvr.py",
+    "integrations/split_mxfp8.py",
+    "integrations/split_mxfp8_bridge.py",
+    "integrations/split_mxfp8_s2.py",
+    "integrations/telemetry_callbacks.py",
+    "integrations/torchtitan_adapter.py",
+    "integrations/trainer_setup.py",
+    "integrations/trainers.py"
+  ],
+  "verified_adapters": [
+    {
+      "module": "integrations/lerobot.py",
+      "framework": "huggingface/lerobot (PR #5829)",
+      "status": "SILICON_VERIFIED",
+      "hardware_target": "CPU PR lock / safetensors_compat contract",
+      "e2e_test_path": "tests/cpu/integration/test_lerobot_pr_lock_integration.py",
+      "evidence_anchor": "https://github.com/ZipSR/zipsr-adamw/releases/tag/v0.2.6",
+      "verified_date": "2027-01-02",
+      "max_loc": 400
+    },
+    {
+      "module": "integrations/deepspeed_zero3/",
+      "framework": "deepspeed ZeRO-3 (EXP-1)",
+      "status": "SILICON_VERIFIED",
+      "hardware_target": "4x NVIDIA A100-SXM4-80GB / 4-rank Gloo E2E",
+      "e2e_test_path": "tests/cpu/integration/test_fsdp2_and_zero3_distributed.py",
+      "evidence_anchor": "2475f500fda1d3c1",
+      "verified_date": "2027-01-02",
+      "max_loc": 2000
+    }
+  ]
+}

@@ -95,7 +95,7 @@ class StreamingRolloutHasher:
         self._chunk_hasher_fn = chunk_hasher_fn
         if algorithm == "chunked_blake3" and chunk_hasher_fn is None:
             try:
-                import blake3  # type: ignore[import-not-found]
+                import blake3
             except ImportError as exc:
                 raise ImportError(
                     "algorithm='chunked_blake3' requires either chunk_hasher_fn or optional 'blake3' package; "

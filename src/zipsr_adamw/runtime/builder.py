@@ -81,20 +81,65 @@ def _cast_quant_groups_to_bf16(
             elif p_loc.dtype == torch.bfloat16:
                 has_bf16 = True
     if warn and (cast_count > 0 or has_bf16) and (emb_ids or norm_ids):
-        warnings.warn(f"build_zipsr_adamw cast {cast_count} 2D parameter(s) to BF16 while keeping promoted embeddings/norms in FP32. Run forward passes under torch.amp.autocast(..., dtype=torch.bfloat16) or pass cast_2d_to_bf16=False to avoid mixed-dtype Linear errors.", UserWarning, stacklevel=3)
+        warnings.warn(
+            f"build_zipsr_adamw cast {cast_count} 2D parameter(s) to BF16 while keeping promoted "
+            "embeddings/norms in FP32. Run forward passes under torch.amp.autocast(..., dtype=torch.bfloat16) "
+            "or pass cast_2d_to_bf16=False to avoid mixed-dtype Linear errors.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _emit_grouping_logs(summary: dict[str, Any], mode: str, fp32_warn_threshold: float) -> None:
     _GROUPING_LOGGER.info(
         "ZipSR grouping (mode=%s, trainable=%d): quant_4bit=%d (%.2f%%), row_v_int8_m=%d (%.2f%%), fp32_state=%d (%.2f%%)",
-        mode, summary["total_trainable_params"], summary["quant_4bit_params"], summary["quant_4bit_fraction"] * 100.0,
-        summary["row_v_int8_m_params"], summary["row_v_int8_m_fraction"] * 100.0, summary["fp32_state_params"], summary["fp32_state_fraction"] * 100.0,
+        mode,
+        summary["total_trainable_params"],
+        summary["quant_4bit_params"],
+        summary["quant_4bit_fraction"] * 100.0,
+        summary["row_v_int8_m_params"],
+        summary["row_v_int8_m_fraction"] * 100.0,
+        summary["fp32_state_params"],
+        summary["fp32_state_fraction"] * 100.0,
     )
     bd = summary["fp32_breakdown"]
-    _GROUPING_LOGGER.info("ZipSR fp32 breakdown: embeddings=%d, norms=%d, ssm=%d, adaln=%d, conv=%d, modality=%d, other=%d", bd["embeddings"], bd["norms"], bd["ssm"], bd["adaln"], bd["conv"], bd["modality"], bd["other"])
-    top_str = ", ".join(f"{it['pattern']}(n={it['count']}, {it['params']} params, {it['fraction'] * 100.0:.2f}%)" for it in summary["top_fp32_patterns"]) if summary["top_fp32_patterns"] else "none"
+    _GROUPING_LOGGER.info(
+        "ZipSR fp32 breakdown: embeddings=%d, norms=%d, ssm=%d, adaln=%d, conv=%d, modality=%d, other=%d",
+        bd["embeddings"],
+        bd["norms"],
+        bd["ssm"],
+        bd["adaln"],
+        bd["conv"],
+        bd["modality"],
+        bd["other"],
+    )
+    top_items = summary["top_fp32_patterns"]
+    top_str = (
+        ", ".join(
+            f"{it['pattern']}(n={it['count']}, {it['params']} params, {it['fraction'] * 100.0:.2f}%)"
+            for it in top_items
+        )
+        if top_items
+        else "none"
+    )
     _GROUPING_LOGGER.info("ZipSR top fp32 patterns: %s", top_str)
-    if float(fp32_warn_threshold) > 0.0 and mode != "fp32_master" and summary["total_trainable_params"] > 0 and summary["fp32_state_fraction"] > float(fp32_warn_threshold):
-        top_w = ", ".join(f"{it['pattern']} ({it['params']} params, {it['fraction'] * 100.0:.2f}%)" for it in summary["top_fp32_patterns"])
-        warnings.warn(f"ZipSR FP32-state trainable parameters are {summary['fp32_state_fraction'] * 100.0:.2f}% ({summary['fp32_state_params']}/{summary['total_trainable_params']}), exceeding fp32_warn_threshold={float(fp32_warn_threshold) * 100.0:.1f}%. Top FP32 patterns: {top_w or 'none'}.", UserWarning, stacklevel=3)
+    if (
+        float(fp32_warn_threshold) > 0.0
+        and mode != "fp32_master"
+        and summary["total_trainable_params"] > 0
+        and summary["fp32_state_fraction"] > float(fp32_warn_threshold)
+    ):
+        top_w = ", ".join(
+            f"{it['pattern']} ({it['params']} params, {it['fraction'] * 100.0:.2f}%)"
+            for it in top_items
+        )
+        warnings.warn(
+            f"ZipSR FP32-state trainable parameters are {summary['fp32_state_fraction'] * 100.0:.2f}% "
+            f"({summary['fp32_state_params']}/{summary['total_trainable_params']}), exceeding "
+            f"fp32_warn_threshold={float(fp32_warn_threshold) * 100.0:.1f}%. Top FP32 patterns: {top_w or 'none'}.",
+            UserWarning,
+            stacklevel=3,
+        )
 def _collect_unfreeze_targets(model: nn.Module, module_or_prefix: nn.Module | str | Iterable[nn.Parameter], existing_ids: set[int]) -> list[tuple[str, nn.Parameter]]:
     prefix = module_or_prefix.rstrip(".") if isinstance(module_or_prefix, str) else ""
     target_ids = set() if isinstance(module_or_prefix, str) else {id(p) for p in (module_or_prefix.parameters() if isinstance(module_or_prefix, nn.Module) else module_or_prefix)}
@@ -113,14 +158,13 @@ def _collect_unfreeze_targets(model: nn.Module, module_or_prefix: nn.Module | st
 def _promote_adaln_in_groups(q_grps: list[dict[str, Any]], f_grps: list[dict[str, Any]], promo_ids: set[int]) -> list[dict[str, Any]]:
     split_q, flags = [], {"zipsr_norm": True, "fp32_state": True, "cautious_exempt": True, "weight_decay": 0.0}
     for grp in q_grps:
-        hits = [id(p) in promo_ids for p in grp["params"]]
-        if any(hits) and not all(hits):
-            pairs = list(zip(grp["params"], grp.get("param_names") or [""] * len(grp["params"]), hits, strict=False))
+        if any(id(p) in promo_ids for p in grp["params"]) and not all(id(p) in promo_ids for p in grp["params"]):
+            pairs = list(zip(grp["params"], grp.get("param_names") or [""] * len(grp["params"]), [id(p) in promo_ids for p in grp["params"]], strict=False))
             if (reg := [(p, n) for p, n, h in pairs if not h]):
                 split_q.append({**grp, "params": [x[0] for x in reg], "param_names": [x[1] for x in reg]})
             f_grps.append({**grp, "params": [p for p, _, h in pairs if h], "param_names": [n for _, n, h in pairs if h], **flags})
         else:
-            if any(hits):
+            if any(id(p) in promo_ids for p in grp["params"]):
                 grp.update(flags)
             split_q.append(grp)
     for grp in f_grps:
@@ -233,99 +277,142 @@ def _build_bundle_controllers(model: nn.Module, optimizer: ZipSRAdamW, ctl_kw: d
     if step_ctl is not None:
         optimizer._step_controller = step_ctl
     return ddp_ctl, step_ctl
-def _report_grouping_summary(summary: dict[str, Any], mode: str, log_summary: bool, warn_thr: float) -> None:
+def _report_grouping_summary(
+    summary: dict[str, Any],
+    mode: str,
+    log_summary: bool,
+    warn_thr: float,
+) -> None:
     if log_summary:
         _emit_grouping_logs(summary, mode, warn_thr)
         return
-    if float(warn_thr) > 0.0 and mode != "fp32_master" and summary["total_trainable_params"] > 0 and summary["fp32_state_fraction"] > float(warn_thr):
-        top_w = ", ".join(f"{it['pattern']} ({it['params']} params, {it['fraction'] * 100.0:.2f}%)" for it in summary["top_fp32_patterns"])
-        warnings.warn(f"ZipSR FP32-state trainable parameters are {summary['fp32_state_fraction'] * 100.0:.2f}% ({summary['fp32_state_params']}/{summary['total_trainable_params']}), exceeding fp32_warn_threshold={float(warn_thr) * 100.0:.1f}%. Top FP32 patterns: {top_w or 'none'}.", UserWarning, stacklevel=3)
-def _build_and_wire_zipsr(model: nn.Module, flat: dict[str, Any], cfgs: tuple[Any, ...], grp_kw: dict[str, Any], opt_kw: dict[str, Any], ctl_kw: dict[str, Any]) -> ZipSRBundle:
-    pats = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS if grp_kw["exempt_cautious_patterns"] is None else tuple(grp_kw["exempt_cautious_patterns"])
-    q_grps, f_grps, emb_ids, norm_ids = split_zipsr_param_groups(model, lr=opt_kw["lr"], weight_decay=cfgs[8], betas=opt_kw["betas"], eps=opt_kw["eps"], promote_embeddings=grp_kw["promote_embeddings"], promote_norms=grp_kw["promote_norms"], emb_state_fp32=cfgs[7], emb_state_mode=cfgs[6], exempt_cautious_patterns=pats, conv_fp32_max_numel=grp_kw["conv_fp32_max_numel"], adaln_fp32_max_numel=grp_kw["adaln_fp32_max_numel"], promote_ssm_conv_fp32=grp_kw["promote_ssm_conv_fp32"], lr_rules=grp_kw["lr_rules"], param_overrides=grp_kw["param_overrides"])
+    if (
+        float(warn_thr) > 0.0
+        and mode != "fp32_master"
+        and summary["total_trainable_params"] > 0
+        and summary["fp32_state_fraction"] > float(warn_thr)
+    ):
+        top_w = ", ".join(
+            f"{it['pattern']} ({it['params']} params, {it['fraction'] * 100.0:.2f}%)"
+            for it in summary["top_fp32_patterns"]
+        )
+        warnings.warn(
+            f"ZipSR FP32-state trainable parameters are {summary['fp32_state_fraction'] * 100.0:.2f}% "
+            f"({summary['fp32_state_params']}/{summary['total_trainable_params']}), exceeding "
+            f"fp32_warn_threshold={float(warn_thr) * 100.0:.1f}%. Top FP32 patterns: {top_w or 'none'}.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _build_and_wire_zipsr(
+    model: nn.Module,
+    flat: dict[str, Any],
+    cfgs: tuple[Any, ...],
+    grp_kw: dict[str, Any],
+    opt_kw: dict[str, Any],
+    ctl_kw: dict[str, Any],
+) -> ZipSRBundle:
+    pats = (
+        DEFAULT_EXEMPT_CAUTIOUS_PATTERNS
+        if grp_kw["exempt_cautious_patterns"] is None
+        else tuple(grp_kw["exempt_cautious_patterns"])
+    )
+    grps = split_zipsr_param_groups(
+        model,
+        lr=opt_kw["lr"],
+        weight_decay=cfgs[8],
+        betas=opt_kw["betas"],
+        eps=opt_kw["eps"],
+        promote_embeddings=grp_kw["promote_embeddings"],
+        promote_norms=grp_kw["promote_norms"],
+        emb_state_fp32=cfgs[7],
+        emb_state_mode=cfgs[6],
+        exempt_cautious_patterns=pats,
+        conv_fp32_max_numel=grp_kw["conv_fp32_max_numel"],
+        adaln_fp32_max_numel=grp_kw["adaln_fp32_max_numel"],
+        promote_ssm_conv_fp32=grp_kw["promote_ssm_conv_fp32"],
+        lr_rules=grp_kw["lr_rules"],
+        param_overrides=grp_kw["param_overrides"],
+    )
     if cfgs[4] != "fp32_master" and grp_kw["cast_2d_to_bf16"]:
-        _cast_quant_groups_to_bf16(q_grps, cfgs[4], emb_ids, norm_ids, warn=True)
-    _, conv_ids, adaln_ids = _collect_module_maps(model)
-    summary = _compute_grouping_summary(q_grps + f_grps, mode=cfgs[4], adaln_ids=adaln_ids, conv_ids=conv_ids)
-    _report_grouping_summary(summary, cfgs[4], grp_kw["log_grouping_summary"], grp_kw["fp32_warn_threshold"])
-    opt = _instantiate_built_optimizer(q_grps + f_grps, cfgs, flat, {**opt_kw, "exempt_cautious_param_ids": match_exempt_cautious_param_ids(model, patterns=pats)})
-    ddp_ctl, step_ctl = _build_bundle_controllers(model, opt, ctl_kw)
-    return ZipSRBundle(optimizer=opt, controller=step_ctl, ddp_controller=ddp_ctl, emb_param_ids=emb_ids, norm_param_ids=norm_ids, grouping_summary=summary)
+        _cast_quant_groups_to_bf16(grps[0], cfgs[4], grps[2], grps[3], warn=True)
+    maps = _collect_module_maps(model)
+    summary = _compute_grouping_summary(grps[0] + grps[1], mode=cfgs[4], adaln_ids=maps[2], conv_ids=maps[1])
+    _report_grouping_summary(
+        summary, cfgs[4], grp_kw["log_grouping_summary"], grp_kw["fp32_warn_threshold"]
+    )
+    exempt_ids = match_exempt_cautious_param_ids(model, patterns=pats)
+    opt = _instantiate_built_optimizer(
+        grps[0] + grps[1], cfgs, flat, {**opt_kw, "exempt_cautious_param_ids": exempt_ids}
+    )
+    ctls = _build_bundle_controllers(model, opt, ctl_kw)
+    return ZipSRBundle(
+        optimizer=opt,
+        controller=ctls[1],
+        ddp_controller=ctls[0],
+        emb_param_ids=grps[2],
+        norm_param_ids=grps[3],
+        grouping_summary=summary,
+    )
+def _pack_build_dicts(ns: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    fk = (
+        "weight_decay", "mode", "use_cautious", "cautious_2d_only",
+        "cautious_max_scale", "fp32_island_cautious", "m_nf4_sr", "m_codebook",
+        "emb_state_fp32", "emb_state_mode", "eco_ef_gain", "eco_ef_cap",
+        "use_triton", "use_l1_lut", "triton_num_warps", "triton_num_stages",
+        "triton_maxnreg", "triton_waves_per_eu", "blocks_per_program",
+        "mt_max_numel", "capturable", "expert_chunked_3d",
+        "lazy_expert_step", "cold_wd_policy",
+    )
+    gk = (
+        "exempt_cautious_patterns", "promote_embeddings", "promote_norms",
+        "cast_2d_to_bf16", "conv_fp32_max_numel", "adaln_fp32_max_numel",
+        "promote_ssm_conv_fp32", "lr_rules", "param_overrides",
+        "log_grouping_summary", "fp32_warn_threshold",
+    )
+    ok = (
+        "lr", "betas", "eps", "global_seed", "sharded_optimizer",
+        "rank", "state_format", "monitor", "warn_non_multiple",
+    )
+    ck = (
+        "grad_accum", "use_transient_fp32_grad", "transient_fp32_min_grad_accum",
+        "scale_grads_by_inv_ga", "step_in_backward", "max_grad_norm",
+        "per_param_clip_norm", "lagged_global_clip", "lagged_clip_ema_beta",
+        "use_ddp_transient_hook", "ddp_async_comm", "process_group",
+        "scaler", "create_step_controller", "monitor",
+    )
+    return (
+        {k: ns[k] for k in fk},
+        {k: ns[k] for k in gk},
+        {**{k: ns[k] for k in ok}, "quiet_startup_summary": True},
+        {k: ns[k] for k in ck},
+    )
 def build_zipsr_adamw(
-    model: nn.Module, *, lr: float = 1e-3, weight_decay: float = _UNSET,
-    betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
-    profile: str | None = None, precision: PrecisionConfig | None = None,
-    kernel: KernelConfig | None = None, moe: MoEConfig | None = None,
-    mode: str | None = None, use_cautious: bool | None = None,
-    cautious_2d_only: bool = _UNSET, cautious_max_scale: float | None = _UNSET,
-    fp32_island_cautious: bool | None = _UNSET,
-    exempt_cautious_patterns: Sequence[str] | None = None,
-    promote_embeddings: bool = True, promote_norms: bool = True,
-    cast_2d_to_bf16: bool = True, m_nf4_sr: bool = _UNSET, m_codebook: str = _UNSET,
-    emb_state_fp32: bool = False, emb_state_mode: str | None = None, preset: str | None = None,
-    eco_ef_gain: float | None = None, eco_ef_cap: float = _UNSET,
-    use_triton: bool = _UNSET, use_l1_lut: bool = _UNSET,
-    triton_num_warps: int | None = None, triton_num_stages: int | None = None,
-    triton_maxnreg: int | None = None, triton_waves_per_eu: int | None = None,
-    blocks_per_program: int | None = None, mt_max_numel: int | None = None,
-    capturable: bool = _UNSET, grad_accum: int = 1,
-    use_transient_fp32_grad: bool | str = "auto",
-    transient_fp32_min_grad_accum: int = DEFAULT_TRANSIENT_FP32_MIN_GA,
-    scale_grads_by_inv_ga: bool = False, step_in_backward: bool = False,
-    max_grad_norm: float | None = None, per_param_clip_norm: float | None = None,
-    lagged_global_clip: bool = False, lagged_clip_ema_beta: float = 0.0,
-    use_ddp_transient_hook: bool = False, ddp_async_comm: bool = True,
-    process_group: Any | None = None, scaler: Any | None = None,
-    global_seed: int = 0, sharded_optimizer: bool = False, rank: int = 0,
-    state_format: str = "packed", create_step_controller: bool = True,
-    expert_chunked_3d: bool = _UNSET, lazy_expert_step: bool = _UNSET,
-    cold_wd_policy: str = _UNSET, monitor: Any | None = None,
-    conv_fp32_max_numel: int | None = 65536, adaln_fp32_max_numel: int | None = 1_048_576,
-    promote_ssm_conv_fp32: bool = False,
+    model: nn.Module, *, lr: float = 1e-3, weight_decay: float = _UNSET, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
+    profile: str | None = None, precision: PrecisionConfig | None = None, kernel: KernelConfig | None = None, moe: MoEConfig | None = None,
+    mode: str | None = None, use_cautious: bool | None = None, cautious_2d_only: bool = _UNSET, cautious_max_scale: float | None = _UNSET,
+    fp32_island_cautious: bool | None = _UNSET, exempt_cautious_patterns: Sequence[str] | None = None,
+    promote_embeddings: bool = True, promote_norms: bool = True, cast_2d_to_bf16: bool = True, m_nf4_sr: bool = _UNSET, m_codebook: str = _UNSET,
+    emb_state_fp32: bool = False, emb_state_mode: str | None = None, preset: str | None = None, eco_ef_gain: float | None = None, eco_ef_cap: float = _UNSET,
+    use_triton: bool = _UNSET, use_l1_lut: bool = _UNSET, triton_num_warps: int | None = None, triton_num_stages: int | None = None,
+    triton_maxnreg: int | None = None, triton_waves_per_eu: int | None = None, blocks_per_program: int | None = None, mt_max_numel: int | None = None,
+    capturable: bool = _UNSET, grad_accum: int = 1, use_transient_fp32_grad: bool | str = "auto",
+    transient_fp32_min_grad_accum: int = DEFAULT_TRANSIENT_FP32_MIN_GA, scale_grads_by_inv_ga: bool = False, step_in_backward: bool = False,
+    max_grad_norm: float | None = None, per_param_clip_norm: float | None = None, lagged_global_clip: bool = False, lagged_clip_ema_beta: float = 0.0,
+    use_ddp_transient_hook: bool = False, ddp_async_comm: bool = True, process_group: Any | None = None, scaler: Any | None = None,
+    global_seed: int = 0, sharded_optimizer: bool = False, rank: int = 0, state_format: str = "packed", create_step_controller: bool = True,
+    expert_chunked_3d: bool = _UNSET, lazy_expert_step: bool = _UNSET, cold_wd_policy: str = _UNSET, monitor: Any | None = None,
+    conv_fp32_max_numel: int | None = 65536, adaln_fp32_max_numel: int | None = 1_048_576, promote_ssm_conv_fp32: bool = False,
     lr_rules: Sequence[ParamOverrideRule | Mapping[str, Any]] | Mapping[str, float | ParamOverrideRule | Mapping[str, Any]] | None = None,
-    param_overrides: Mapping[str, Mapping[str, Any]] | None = None,
-    warn_non_multiple: str = "summary", log_grouping_summary: bool = True,
-    fp32_warn_threshold: float = 0.15,
+    param_overrides: Mapping[str, Mapping[str, Any]] | None = None, warn_non_multiple: str = "summary", log_grouping_summary: bool = True, fp32_warn_threshold: float = 0.15,
 ) -> ZipSRBundle:
     """Build a configured `ZipSRAdamW` optimizer plus optional step/DDP controllers."""
     if use_ddp_transient_hook and step_in_backward:
         raise ValueError("use_ddp_transient_hook=True cannot be combined with step_in_backward=True.")
     from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
-    flat = {
-        "weight_decay": weight_decay, "mode": mode, "use_cautious": use_cautious,
-        "cautious_2d_only": cautious_2d_only, "cautious_max_scale": cautious_max_scale,
-        "fp32_island_cautious": fp32_island_cautious, "m_nf4_sr": m_nf4_sr, "m_codebook": m_codebook,
-        "emb_state_fp32": emb_state_fp32, "emb_state_mode": emb_state_mode, "eco_ef_gain": eco_ef_gain,
-        "eco_ef_cap": eco_ef_cap, "use_triton": use_triton, "use_l1_lut": use_l1_lut,
-        "triton_num_warps": triton_num_warps, "triton_num_stages": triton_num_stages,
-        "triton_maxnreg": triton_maxnreg, "triton_waves_per_eu": triton_waves_per_eu,
-        "blocks_per_program": blocks_per_program, "mt_max_numel": mt_max_numel,
-        "capturable": capturable, "expert_chunked_3d": expert_chunked_3d,
-        "lazy_expert_step": lazy_expert_step, "cold_wd_policy": cold_wd_policy,
-    }
+    flat, grp_kw, opt_kw, ctl_kw = _pack_build_dicts(locals())
     cfgs = _resolve_build_cfgs(flat, profile=profile, preset=preset, precision=precision, kernel=kernel, moe=moe, lr=lr)
-    grp_kw = {
-        "exempt_cautious_patterns": exempt_cautious_patterns, "promote_embeddings": promote_embeddings,
-        "promote_norms": promote_norms, "cast_2d_to_bf16": cast_2d_to_bf16,
-        "conv_fp32_max_numel": conv_fp32_max_numel, "adaln_fp32_max_numel": adaln_fp32_max_numel,
-        "promote_ssm_conv_fp32": promote_ssm_conv_fp32, "lr_rules": lr_rules,
-        "param_overrides": param_overrides, "log_grouping_summary": log_grouping_summary,
-        "fp32_warn_threshold": fp32_warn_threshold,
-    }
-    opt_kw = {
-        "lr": lr, "betas": betas, "eps": eps, "global_seed": global_seed,
-        "sharded_optimizer": sharded_optimizer, "rank": rank, "state_format": state_format,
-        "monitor": monitor, "warn_non_multiple": warn_non_multiple, "quiet_startup_summary": True,
-    }
-    ctl_kw = {
-        "grad_accum": grad_accum, "use_transient_fp32_grad": use_transient_fp32_grad,
-        "transient_fp32_min_grad_accum": transient_fp32_min_grad_accum,
-        "scale_grads_by_inv_ga": scale_grads_by_inv_ga, "step_in_backward": step_in_backward,
-        "max_grad_norm": max_grad_norm, "per_param_clip_norm": per_param_clip_norm,
-        "lagged_global_clip": lagged_global_clip, "lagged_clip_ema_beta": lagged_clip_ema_beta,
-        "use_ddp_transient_hook": use_ddp_transient_hook, "ddp_async_comm": ddp_async_comm,
-        "process_group": process_group, "scaler": scaler, "create_step_controller": create_step_controller, "monitor": monitor,
-    }
     return _build_and_wire_zipsr(model, flat, cfgs, grp_kw, opt_kw, ctl_kw)
 def _notify_unfreeze_hooks(matched: list[tuple[str, nn.Parameter]], optimizer: ZipSRAdamW, appended: list[dict[str, Any]], ema: Any, controller: Any, scheduler: Any) -> None:
     if ema is not None and hasattr(ema, "register_module"):
@@ -337,6 +424,54 @@ def _notify_unfreeze_hooks(matched: list[tuple[str, nn.Parameter]], optimizer: Z
             warnings.warn("unfreeze_module_for_zipsr updated controller backward hooks for newly unfrozen parameters; verify grad_accum microstep boundaries before next backward().", UserWarning, stacklevel=3)
     if scheduler is not None and hasattr(scheduler, "base_lrs") and len(scheduler.base_lrs) < len(optimizer.param_groups):
         warnings.warn(f"unfreeze_module_for_zipsr appended {len(appended)} param group(s), so optimizer has {len(optimizer.param_groups)} groups while LRScheduler tracks {len(scheduler.base_lrs)} base_lrs; rebuild the LRScheduler for Phase 2.", UserWarning, stacklevel=3)
+def _unfreeze_impl(
+    model: nn.Module,
+    module_or_prefix: nn.Module | str | Iterable[nn.Parameter],
+    optimizer: ZipSRAdamW,
+    lr: float | None,
+    weight_decay: float | None,
+    betas: tuple[float, float] | None,
+    eps: float | None,
+    lr_rules: Any,
+    param_overrides: Any,
+    cast_2d_to_bf16: bool,
+    conv_fp32_max_numel: int | None,
+    adaln_fp32_max_numel: int | None,
+    ema: Any,
+    controller: Any,
+    scheduler: Any,
+) -> list[dict[str, Any]]:
+    matched = _collect_unfreeze_targets(
+        model,
+        module_or_prefix,
+        set(optimizer._param_index_cache.keys()),
+    )
+    if not matched:
+        return []
+    maps = _collect_module_maps(model)
+    promo_ids = {
+        id(p) for nm, p in matched
+        if id(p) in maps[2] and not (adaln_fp32_max_numel is not None and _is_inside_repeating_block(nm) and p.ndim >= 2 and int(p.numel()) >= int(adaln_fp32_max_numel))
+    }
+    grps = split_zipsr_named_params(
+        matched, lr=float(optimizer.defaults["lr"] if lr is None else lr),
+        weight_decay=float(optimizer.defaults["weight_decay"] if weight_decay is None else weight_decay),
+        betas=tuple(optimizer.defaults["betas"]) if betas is None else (float(betas[0]), float(betas[1])),
+        eps=float(optimizer.defaults["eps"] if eps is None else eps),
+        promote_embeddings=True, promote_norms=True, emb_state_fp32=optimizer.emb_state_fp32,
+        emb_state_mode=optimizer.emb_state_mode, conv_fp32_max_numel=conv_fp32_max_numel,
+        adaln_fp32_max_numel=adaln_fp32_max_numel, lr_rules=lr_rules, param_overrides=param_overrides,
+        param_module_map=maps[0], conv_ids=maps[1], adaln_ids=maps[2],
+    )
+    q_grps = _promote_adaln_in_groups(grps[0], grps[1], promo_ids)
+    if optimizer.mode != "fp32_master" and cast_2d_to_bf16:
+        _cast_quant_groups_to_bf16(q_grps, optimizer.mode, grps[2], grps[3], extra_skip=promo_ids, warn=False)
+    appended: list[dict[str, Any]] = []
+    for grp in q_grps + grps[1]:
+        optimizer.add_param_group(grp)
+        appended.append(optimizer.param_groups[-1])
+    _notify_unfreeze_hooks(matched, optimizer, appended, ema, controller, scheduler)
+    return appended
 def unfreeze_module_for_zipsr(
     model: nn.Module, module_or_prefix: nn.Module | str | Iterable[nn.Parameter],
     optimizer: ZipSRAdamW, *, lr: float | None = None, weight_decay: float | None = None,
@@ -348,24 +483,4 @@ def unfreeze_module_for_zipsr(
     ema: Any | None = None, controller: Any | None = None, scheduler: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Hot-unfreeze a frozen submodule or prefix and append tagged ZipSR param groups."""
-    matched = _collect_unfreeze_targets(model, module_or_prefix, set(optimizer._param_index_cache.keys()))
-    if not matched:
-        return []
-    pm_map, conv_ids, adaln_ids = _collect_module_maps(model)
-    promo_ids = {id(p) for nm, p in matched if id(p) in adaln_ids and not (adaln_fp32_max_numel is not None and _is_inside_repeating_block(nm) and p.ndim >= 2 and int(p.numel()) >= int(adaln_fp32_max_numel))}
-    grps = split_zipsr_named_params(
-        matched, lr=float(optimizer.defaults["lr"] if lr is None else lr),
-        weight_decay=float(optimizer.defaults["weight_decay"] if weight_decay is None else weight_decay),
-        betas=tuple(optimizer.defaults["betas"]) if betas is None else (float(betas[0]), float(betas[1])),
-        eps=float(optimizer.defaults["eps"] if eps is None else eps),
-        promote_embeddings=True, promote_norms=True, emb_state_fp32=optimizer.emb_state_fp32,
-        emb_state_mode=optimizer.emb_state_mode, conv_fp32_max_numel=conv_fp32_max_numel,
-        adaln_fp32_max_numel=adaln_fp32_max_numel, lr_rules=lr_rules, param_overrides=param_overrides,
-        param_module_map=pm_map, conv_ids=conv_ids, adaln_ids=adaln_ids,
-    )
-    q_grps = _promote_adaln_in_groups(grps[0], grps[1], promo_ids)
-    if optimizer.mode != "fp32_master" and cast_2d_to_bf16:
-        _cast_quant_groups_to_bf16(q_grps, optimizer.mode, grps[2], grps[3], extra_skip=promo_ids, warn=False)
-    appended = [optimizer.param_groups[-1] for grp in q_grps + grps[1] if optimizer.add_param_group(grp) is None]
-    _notify_unfreeze_hooks(matched, optimizer, appended, ema, controller, scheduler)
-    return appended
+    return _unfreeze_impl(model, module_or_prefix, optimizer, lr, weight_decay, betas, eps, lr_rules, param_overrides, cast_2d_to_bf16, conv_fp32_max_numel, adaln_fp32_max_numel, ema, controller, scheduler)

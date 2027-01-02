@@ -18,14 +18,13 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Compute zero-load 0-byte static weight/optimizer memory plan and tier.",
     )
     p.add_argument("--config", required=True, help="Path to HF config.json file.")
-    p.add_argument("--optimizer", default="zipsr_adamw", choices=["zipsr_adamw", "muon", "dion"])
+    p.add_argument("--optimizer", default="zipsr_adamw", choices=["zipsr_adamw", "muon"])
     p.add_argument("--mode", default="bf16_sr_noeco", help="ZipSR weight/state mode.")
     p.add_argument("--emb-state-mode", default="4bit", choices=["4bit", "fp32", "row_v_int8_m"])
     p.add_argument("--vram-budget-gb", type=float, default=None)
     p.add_argument("--host-ram-budget-gb", type=float, default=None)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--seq-len", type=int, default=512)
-    p.add_argument("--dion-rank", type=int, default=None)
     p.add_argument("--muon-scale-dtype", default="e8m0", choices=["e8m0", "fp32"])
     p.add_argument("--gradient-checkpointing", action="store_true")
     p.add_argument("--step-in-backward", action="store_true")
@@ -46,7 +45,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         host_ram_budget_gb=args.host_ram_budget_gb,
         batch_size=args.batch_size,
         seq_len=args.seq_len,
-        dion_rank=args.dion_rank,
         muon_scale_dtype=args.muon_scale_dtype,
         gradient_checkpointing=bool(args.gradient_checkpointing),
         step_in_backward=bool(args.step_in_backward),

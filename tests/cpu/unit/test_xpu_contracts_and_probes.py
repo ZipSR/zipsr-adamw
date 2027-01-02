@@ -1,8 +1,6 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """Consolidated CPU test suite (test_xpu_fourth_silicon_contracts, test_xpu_probe_latch_and_pvc_profile, test_xpu_ptr_to_i64, test_xpu_runtime_probe_and_failfast)."""
 from __future__ import annotations
-
-# --- consolidated from test_xpu_fourth_silicon_contracts.py ---
 import importlib.util
 import os
 import struct
@@ -12,30 +10,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
 import torch
 import torch.nn as nn
-
 from zipsr_adamw.cli.bench import _resolve_bench_device, _vram_metrics
 from zipsr_adamw.cli import doctor as doctor_mod
-from zipsr_adamw.cli.doctor import (
-    _classify_xpu_arch,
-    _collect_environment,
-    _detect_backend,
-    _env_disables_gpu,
-    _probe_devices,
-)
+from zipsr_adamw.cli.doctor import _classify_xpu_arch, _collect_environment, _detect_backend, _env_disables_gpu, _probe_devices
 from zipsr_adamw.core.primitives import is_triton_device
 from zipsr_adamw.distributed.hsdp_resync import _resolve_hash_gather_device
 from zipsr_adamw.integrations.auto_config import _resolve_backend, auto_zipsr
 from zipsr_adamw.integrations.split_mxfp8 import _no_cuda_mxfp8_error
 from zipsr_adamw.integrations.telemetry_callbacks import _is_graph_capturing, _sample_vram_counters
 from zipsr_adamw.kernels.backend import resolve_backend_profile, scan_kernel_spills
-from zipsr_adamw.sync.signed_delta_coalesce import get_last_fallback_reason, gpu_coalesce_signed_ulp_u16
-
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
 @contextmanager
 def _temp_env(**updates: str | None) -> Iterator[None]:
     prev = {k: os.environ.get(k) for k in updates}
@@ -52,45 +38,31 @@ def _temp_env(**updates: str | None) -> Iterator[None]:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-
-
 @dataclass(frozen=True)
 class _CompiledXpuArtifact:
     n_spills: int = 0
     asm: dict[str, Any] = field(default_factory=dict)
-
-
 @dataclass(frozen=True)
 class _XpuDeviceMeta:
     name: str
     total_memory: int
-
-
 @dataclass(frozen=True)
 class _XpuMemStats:
     alloc: int
     max_alloc: int
     reserved: int
     max_reserved: int
-
     def memory_allocated(self, _device: torch.device) -> int:
         return self.alloc
-
     def max_memory_allocated(self, _device: torch.device) -> int:
         return self.max_alloc
-
     def memory_reserved(self, _device: torch.device) -> int:
         return self.reserved
-
     def max_memory_reserved(self, _device: torch.device) -> int:
         return self.max_reserved
-
-
 @dataclass(frozen=True)
 class _TensorDeviceHolder:
     device: torch.device
-
-
 def _load_formal_script() -> Any:
     path = _REPO_ROOT / "scripts" / "verify_triton_formal.py"
     spec = importlib.util.spec_from_file_location("_verify_triton_formal_modb", path)
@@ -99,8 +71,6 @@ def _load_formal_script() -> Any:
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
-
-
 def test_xpu_backend_profile_conservative_defaults() -> None:
     prof = resolve_backend_profile("xpu:0")
     assert prof.family == "xpu"
@@ -111,8 +81,6 @@ def test_xpu_backend_profile_conservative_defaults() -> None:
     assert prof.tile_rows == 1 and prof.launch_pdl is False
     assert resolve_backend_profile(torch.device("xpu")) == prof
     assert is_triton_device("xpu:0") is False
-
-
 def test_scan_kernel_spills_skips_spv_bytes_and_parses_zebin() -> None:
     spv_bytes = struct.pack("<5I", 0x07230203, 0x00010500, 0, 8, 0)
     assert scan_kernel_spills(_CompiledXpuArtifact(asm={"spv": spv_bytes, "zebin": b"\x7fELFclean"})) == (0, [])
@@ -122,8 +90,6 @@ def test_scan_kernel_spills_skips_spv_bytes_and_parses_zebin() -> None:
     cnt_dict, issues_dict = scan_kernel_spills(_CompiledXpuArtifact(asm={"ze_info": {"spill_size": 16}}))
     assert cnt_dict == 16 and "zebin_spill_size=16" in issues_dict
     assert scan_kernel_spills(_CompiledXpuArtifact(asm={"ze_info": "spill_size: 0"})) == (0, [])
-
-
 def test_doctor_xpu_detection_dict_capability_and_env_selectors() -> None:
     kind, ver, findings = _detect_backend(hip_version=None, cuda_version=None, xpu_available=True)
     assert kind == "xpu" and ver is not None
@@ -156,8 +122,6 @@ def test_doctor_xpu_detection_dict_capability_and_env_selectors() -> None:
         assert env_cpu["backend_kind"] in ("cpu", "cuda", "rocm")
     finally:
         doctor_mod.is_xpu_available = orig_xpu_avail
-
-
 def test_auto_config_bench_telemetry_and_mxfp8_xpu_routes() -> None:
     torch.manual_seed(42)
     assert _resolve_backend("auto", cuda_available=False, xpu_available=True) == "xpu"
@@ -177,8 +141,6 @@ def test_auto_config_bench_telemetry_and_mxfp8_xpu_routes() -> None:
     assert tm["zipsr/vram_allocated_bytes"] == 128.0 and tm["zipsr/vram_max_reserved_bytes"] == 1024.0
     assert "Intel XPU" in str(_no_cuda_mxfp8_error(xpu_available=True))
     assert "no CUDA device" in str(_no_cuda_mxfp8_error(xpu_available=False))
-
-
 def test_hsdp_resync_xccl_and_signed_delta_fallback_contract() -> None:
     xpu_t = [_TensorDeviceHolder(torch.device("xpu", 0))]
     cuda_t = [_TensorDeviceHolder(torch.device("cuda", 1))]
@@ -186,12 +148,6 @@ def test_hsdp_resync_xccl_and_signed_delta_fallback_contract() -> None:
     assert _resolve_hash_gather_device(xpu_t, "ccl") == torch.device("xpu", 0)  # type: ignore[arg-type]
     assert _resolve_hash_gather_device(cuda_t, "rccl") == torch.device("cuda", 1)  # type: ignore[arg-type]
     assert _resolve_hash_gather_device([], "nccl") == torch.device("cpu")
-    idx = torch.tensor([0, 1, 0], dtype=torch.int32)
-    du = torch.tensor([1, 2, 3], dtype=torch.uint16)
-    out = gpu_coalesce_signed_ulp_u16(idx, du)
-    assert int(out[0].numel()) == 2 and get_last_fallback_reason() == "non_cuda_tensor"
-
-
 def test_verify_triton_formal_binary_spv_and_text_ir(tmp_path: Path) -> None:
     vf = _load_formal_script()
     # Khronos spec: DenormPreserve=4459 and RoundingModeRTE=4462 MUST pass (only 4460 is FTZ).
@@ -225,33 +181,20 @@ def test_verify_triton_formal_binary_spv_and_text_ir(tmp_path: Path) -> None:
     bad_ttgir.write_text("%1 = arith.addf %a, %b fastmath<fast> : f32\n", encoding="utf-8")
     res_ttg = vf._audit_ptx_and_numerics(tmp_path, True, None)
     assert res_ttg["verdict"] == "FAIL" and any("bad.ttgir" in v for v in res_ttg["violations"])
-
-# --- consolidated from test_xpu_probe_latch_and_pvc_profile.py ---
-import importlib.util
 import json
-import os
 import shutil
 import subprocess
-import sys
 import sysconfig
 import types
 import warnings
-from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
-
 import pytest
-import torch
-
 from zipsr_adamw.cli import doctor
 from zipsr_adamw.core import primitives
 from zipsr_adamw.kernels import backend, backend_profile
-
 SEED_BASE = 4201
 _PROBE_REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
 @contextmanager
 def _env_override(**updates: str | None) -> Iterator[None]:
     saved = {k: os.environ.get(k) for k in updates}
@@ -268,28 +211,19 @@ def _env_override(**updates: str | None) -> Iterator[None]:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-
-
 class _FakeTargetDriver:
     def __init__(self, exc: Exception) -> None:
         self._exc = exc
         self.calls = 0
-
     def get_current_target(self) -> Any:
         self.calls += 1
         raise self._exc
-
-
 class _FakeDriverMod(types.ModuleType):
     def __init__(self, active: _FakeTargetDriver) -> None:
         super().__init__("triton.runtime.driver")
         self.active = active
-
-
 class _FakeXPUOptions:
     grf_mode: str = "128"
-
-
 def _load_formal_module() -> Any:
     script = _PROBE_REPO_ROOT / "scripts" / "verify_triton_formal.py"
     spec = importlib.util.spec_from_file_location("_vtf_w2b2", script)
@@ -298,8 +232,6 @@ def _load_formal_module() -> Any:
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
-
-
 def test_xpu_probe_latch_one_shot_no_paths_and_strict_failfast() -> None:
     fake_drv = _FakeTargetDriver(RuntimeError("dlopen failed at /secret/host/path/libze.so"))
     fake_mod = _FakeDriverMod(fake_drv)
@@ -326,7 +258,6 @@ def test_xpu_probe_latch_one_shot_no_paths_and_strict_failfast() -> None:
         err = primitives.get_xpu_triton_probe_error()
         assert err is not None and "RuntimeError" in err
         assert "/secret/host/path" not in err
-
         info_stub = {"missing": ["Python.h"], "ready": False}
         with warnings.catch_warnings(record=True) as recs:
             warnings.simplefilter("always")
@@ -336,7 +267,6 @@ def test_xpu_probe_latch_one_shot_no_paths_and_strict_failfast() -> None:
         assert len(rt_warns) == 1
         msg = str(rt_warns[0].message)
         assert "ERR_XPU_TRITON_EAGER_FALLBACK" in msg and "197.9" in msg and "/secret/host/path" not in msg
-
         with _env_override(ZIPSR_TRITON_FAIL_FAST="1", ZIPSR_XPU_TRITON_STRICT=None):
             with pytest.raises(RuntimeError, match="ERR_XPU_TRITON_EAGER_FALLBACK"):
                 backend.handle_xpu_triton_fallback(RuntimeError("boom"), probe_fn=lambda: info_stub)
@@ -368,8 +298,6 @@ def test_xpu_probe_latch_one_shot_no_paths_and_strict_failfast() -> None:
                 sys.modules.pop(key, None)
             else:
                 sys.modules[key] = prev
-
-
 def test_doctor_structured_xpu_codes_and_native_codegen_fail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     prev = (sysconfig.get_path, shutil.which, subprocess.run, primitives._XPU_TRITON_PROBE_RESULT, primitives._XPU_TRITON_PROBE_ERROR)
     sysconfig.get_path = lambda name: str(tmp_path) if name == "include" else None  # type: ignore[assignment]
@@ -395,8 +323,6 @@ def test_doctor_structured_xpu_codes_and_native_codegen_fail(tmp_path: Path, cap
                 assert isinstance(rt[key], bool)
     finally:
         sysconfig.get_path, shutil.which, subprocess.run, primitives._XPU_TRITON_PROBE_RESULT, primitives._XPU_TRITON_PROBE_ERROR = prev
-
-
 def test_pvc_a0_a5_profiles_grf_mode_and_debug_false_guard() -> None:
     assert set(backend_profile.PVC_TUNING_ARMS.keys()) == {"A0", "A1", "A2", "A3", "A4", "A5"}
     for arm, cfg in backend_profile.PVC_TUNING_ARMS.items():
@@ -404,7 +330,6 @@ def test_pvc_a0_a5_profiles_grf_mode_and_debug_false_guard() -> None:
         assert cfg["tile_rows"] in (1, 4, 8)
         assert cfg["bpp"] in (4, 8, 16, 32)
         assert cfg["num_warps"] in (4, 8, 16)
-
     fake_intel = types.ModuleType("triton.backends.intel.compiler")
     fake_intel.XPUOptions = _FakeXPUOptions  # type: ignore[attr-defined]
     prev_mod = sys.modules.get("triton.backends.intel.compiler")
@@ -427,60 +352,39 @@ def test_pvc_a0_a5_profiles_grf_mode_and_debug_false_guard() -> None:
             sys.modules.pop("triton.backends.intel.compiler", None)
         else:
             sys.modules["triton.backends.intel.compiler"] = prev_mod
-
-
 def test_verify_triton_formal_registers_syrk_and_blocks_ttir_assert_and_debug(tmp_path: Path) -> None:
     torch.manual_seed(SEED_BASE + 3)
     vtf = _load_formal_module()
     target_names = {p.name for p in vtf._iter_triton_source_targets()}
     assert "muon_syrk_triton.py" in target_names
-
     bad_ttir = tmp_path / "bad.ttir"
     bad_ttir.write_text('tt.assert %c, "bad" : i1\n', encoding="utf-8")
     res_bad = vtf._audit_ttir_and_debug_flags(tmp_path, None)
     assert res_bad["verdict"] == "FAIL" and any("bad.ttir" in v for v in res_bad["violations"])
-
     script = _PROBE_REPO_ROOT / "scripts" / "verify_triton_formal.py"
     for fault in ("ttir_assert", "debug_true"):
         proc = subprocess.run([sys.executable, str(script), "--plant-fault", fault], capture_output=True, text=True, check=False)
         assert proc.returncode == 10, f"fault={fault} rc={proc.returncode} out={proc.stdout}"
-
-# --- consolidated from test_xpu_ptr_to_i64.py ---
 from collections import OrderedDict
-from typing import Any
-
-import torch
-
 from zipsr_adamw.kernels import dispatch_mt, epilogue_delta_ema
-
 _U64_MASK = (1 << 64) - 1
 _HIGH_USM_PTR = 0xFF00FFFFFFC00000
 _HIGH_USM_I64 = -71776119065411584
-
-
 class _PtrTensorProxy:
     """Minimal tensor proxy returning an arbitrary unsigned 64-bit data_ptr()."""
-
     def __init__(self, real: torch.Tensor, fake_ptr: int) -> None:
         self._real = real
         self._fake_ptr = int(fake_ptr)
-
     @property
     def device(self) -> torch.device:
         return self._real.device
-
     @property
     def dtype(self) -> torch.dtype:
         return self._real.dtype
-
     def data_ptr(self) -> int:
         return self._fake_ptr
-
-
 def _u64(val: int | torch.Tensor) -> int:
     return int(val.item() if isinstance(val, torch.Tensor) else val) & _U64_MASK
-
-
 def test_ptr_to_i64_folding_and_bounds() -> None:
     for fn in (dispatch_mt._ptr_to_i64, epilogue_delta_ema._ptr_to_i64):
         got = fn(_HIGH_USM_PTR)
@@ -494,8 +398,6 @@ def test_ptr_to_i64_folding_and_bounds() -> None:
         assert (fn(1 << 63) & _U64_MASK) == (1 << 63)
         assert fn(_U64_MASK) == -1
         assert (fn(_U64_MASK) & _U64_MASK) == _U64_MASK
-
-
 def test_build_or_get_mt_bucket_high_bit_ptrs() -> None:
     base = 0xFF00FFFFFFC00000
     f32 = torch.zeros(4, dtype=torch.float32)
@@ -503,7 +405,6 @@ def test_build_or_get_mt_bucket_high_bit_ptrs() -> None:
     u8 = torch.zeros(4, dtype=torch.uint8)
     i8 = torch.zeros(4, dtype=torch.int8)
     i64s = torch.zeros(1, dtype=torch.int64)
-
     def _mk_item(idx: int, *, g_ptr: int, with_kahan: bool, with_step: bool) -> dict[str, Any]:
         off = idx * 0x1000
         return {
@@ -520,7 +421,6 @@ def test_build_or_get_mt_bucket_high_bit_ptrs() -> None:
             "seed_i64": 42,
             "capturable": with_step,
         }
-
     # (a) Initial build with kahan non-None & None + capturable=True step_ptrs
     g0, g1 = base + 0x8000, base + 0x9000
     items = [
@@ -542,7 +442,6 @@ def test_build_or_get_mt_bucket_high_bit_ptrs() -> None:
     assert [_u64(x) for x in bucket["vs_ptrs"]] == [base + 0x500, base + 0x1500]
     assert [_u64(x) for x in bucket["kahan_ptrs"]] == [base + 0x600, 0]
     assert [_u64(x) for x in bucket["step_ptrs"]] == [base + 0x700, base + 0x1700]
-
     # (b) Cache hit with updated high-bit g_local.data_ptr() -> g_ptrs.copy_
     g0_new, g1_new = base + 0xA000, base + 0xB000
     items_hit = [
@@ -556,8 +455,6 @@ def test_build_or_get_mt_bucket_high_bit_ptrs() -> None:
     assert bucket2 is bucket
     assert bucket2["last_g_sig"] == (g0_new, g1_new)
     assert [_u64(x) for x in bucket2["g_ptrs"]] == [g0_new, g1_new]
-
-
 def test_pack_delta_descriptor_high_bit_ptrs() -> None:
     base = 0xFF00FFFFFFC00000
     i32 = torch.zeros(4, dtype=torch.int32)
@@ -579,22 +476,17 @@ def test_pack_delta_descriptor_high_bit_ptrs() -> None:
     assert _u64(desc[3]) == base + 0x400
     assert int(desc[4].item()) == 12345
     assert _u64(desc[5]) == base + 0x500
-
     desc_nobm = epilogue_delta_ema.pack_delta_descriptor(bufs, None)
     assert int(desc_nobm[4].item()) == 12345
     assert int(desc_nobm[5].item()) == 0
-
-
 def test_spv_fp_fast_math_mode_mask_refinement() -> None:
     import importlib.util
     from pathlib import Path
-
     vf_path = Path(__file__).resolve().parents[3] / "scripts" / "verify_triton_formal.py"
     spec = importlib.util.spec_from_file_location("vf_spv_mask_test", str(vf_path))
     assert spec is not None and spec.loader is not None
     vf = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vf)
-
     assert vf._SPV_FORBIDDEN_FP_FAST_MATH_MASK == 0x2001E
     for ok_mask in (0x1, 0x10000, 0x10001):
         assert vf._scan_spv_bytes(vf._build_synthetic_spv(fp_fast_math_mask=ok_mask), "ok.spv") == []
@@ -604,18 +496,14 @@ def test_spv_fp_fast_math_mode_mask_refinement() -> None:
         assert vf._scan_spv_bytes(vf._build_synthetic_spv(member_fast_math_mask=bad_mask), "badm.spv")
     ftz = vf._scan_spv_bytes(vf._build_synthetic_spv(denorm_ftz=True), "ftz.spv")
     assert any("4460" in h for h in ftz)
-
-
 def test_verify_triton_formal_targets_include_subpackages() -> None:
     import importlib.util
     from pathlib import Path
-
     vf_path = Path(__file__).resolve().parents[3] / "scripts" / "verify_triton_formal.py"
     spec = importlib.util.spec_from_file_location("vf_targets_test", str(vf_path))
     assert spec is not None and spec.loader is not None
     vf = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vf)
-
     names = {p.name for p in vf._iter_triton_source_targets()}
     for required in (
         "block_step.py",
@@ -623,23 +511,9 @@ def test_verify_triton_formal_targets_include_subpackages() -> None:
         "quant_helpers.py",
         "bridges_buckets.py",
         "dirty_requant_triton.py",
-        "signed_delta_coalesce.py",
     ):
         assert required in names, f"Missing {required} in verify_triton_formal targets"
-
-# --- consolidated from test_xpu_runtime_probe_and_failfast.py ---
-import json
-import shutil
-import subprocess
-import sysconfig
 from pathlib import Path
-
-import pytest
-
-from zipsr_adamw.cli import doctor
-from zipsr_adamw.kernels import backend
-
-
 def test_xpu_probe_ready_and_doctor_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "Python.h").write_text("/* header */\n", encoding="utf-8")
     monkeypatch.delenv("CC", raising=False)
@@ -655,14 +529,11 @@ def test_xpu_probe_ready_and_doctor_pass(tmp_path: Path, monkeypatch: pytest.Mon
         assert info["ocloc_ok"] is True
         assert info["missing"] == []
         assert "25.18" in str(info["ocloc_version"])
-
         report = doctor.run_doctor(cpu_only=True, check_xpu=True)
         assert report["xpu_triton_runtime"]["ready"] is True
         assert any(f["code"] == "XPU_TRITON_READY" and "PASS" in f["detail"] for f in report["findings"])
     finally:
         sysconfig.get_path, shutil.which, subprocess.run = prev
-
-
 def test_xpu_probe_missing_warns_and_strict_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.delenv("CC", raising=False)
     monkeypatch.delenv("ZIPSR_XPU_TRITON_STRICT", raising=False)
@@ -676,19 +547,15 @@ def test_xpu_probe_missing_warns_and_strict_raises(tmp_path: Path, monkeypatch: 
         assert "Python.h" in info["missing"]
         assert "c_compiler" in info["missing"]
         assert "ocloc_25.18" in info["missing"]
-
         with pytest.warns(RuntimeWarning, match=r"(?s)Python\.h.*197\.9|197\.9.*Python\.h") as rec:
             backend.handle_xpu_triton_fallback(RuntimeError("triton-xpu compile failed"))
         assert "eager" in str(rec[0].message)
-
         monkeypatch.setenv("ZIPSR_XPU_TRITON_STRICT", "1")
         with pytest.raises(RuntimeError, match=r"Python\.h"):
             backend.handle_xpu_triton_fallback(RuntimeError("triton-xpu compile failed"))
-
         monkeypatch.delenv("ZIPSR_XPU_TRITON_STRICT", raising=False)
         with pytest.raises(RuntimeError, match=r"197\.9"):
             backend.handle_xpu_triton_fallback(RuntimeError("triton-xpu compile failed"), strict_xpu_triton=True)
-
         rc = doctor.main(["--cpu-only", "--check-xpu", "--json"])
         assert rc == 0
         payload = json.loads(capsys.readouterr().out)

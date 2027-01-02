@@ -1,20 +1,6 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
 """AST anti-mock & non-vacuity contract gate (`AM-1..AM-6` + `A2O-E05`/`A2O-E09`)."""
-
 from __future__ import annotations
-
 import argparse
 import ast
 import importlib.util
@@ -22,21 +8,17 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-
 def _find_repo_root() -> Path:
     cur = Path(__file__).resolve().parent
     for cand in (cur, *cur.parents):
         if (cand / "pyproject.toml").is_file():
             return cand
     raise RuntimeError(f"Could not locate pyproject.toml above {cur}")
-
 REPO_ROOT = _find_repo_root()
 if str(REPO_ROOT) not in sys.path:
     sys.path[:0] = [str(REPO_ROOT)]
-
 _CHECKPATCH_PATH = REPO_ROOT / "scripts" / "a2o_checkpatch.py"
 _CONFIG_PATH = REPO_ROOT / ".a2o-checkpatch.toml"
-
 def _load_checkpatch_module() -> Any:
     spec = importlib.util.spec_from_file_location("a2o_checkpatch_mod", _CHECKPATCH_PATH)
     assert spec is not None and spec.loader is not None
@@ -44,9 +26,7 @@ def _load_checkpatch_module() -> Any:
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
-
 _CP = _load_checkpatch_module()
-
 _NEGATIVE_CONTROL_SAMPLES: dict[str, tuple[str, str, str]] = {
     "AM-1": (
         "tests/cpu/unit/sample_am1.py",
@@ -75,7 +55,6 @@ _NEGATIVE_CONTROL_SAMPLES: dict[str, tuple[str, str, str]] = {
         "tests/cpu/unit/test_v099_fake.py", "def test_ok() -> None:\n    assert 1 + 1 == 2\n", "A2O-E05",
     ),
 }
-
 def _evaluate_negative_controls() -> tuple[int, list[str]]:
     cfg = _CP.load_config(_CONFIG_PATH, REPO_ROOT)
     hits = 0
@@ -96,7 +75,6 @@ def _evaluate_negative_controls() -> tuple[int, list[str]]:
         else:
             failures.append(f"{label}: expected A2O-E09/{expected_marker}, got {found}")
     return hits, failures
-
 def test_no_tautological_mocks_repo_clean() -> None:
     cfg = _CP.load_config(_CONFIG_PATH, REPO_ROOT)
     violations: list[str] = []
@@ -114,12 +92,10 @@ def test_no_tautological_mocks_repo_clean() -> None:
             violations.append(f"{finding.rule} {finding.path}:{finding.line} [{finding.symbol}] {finding.message}")
     assert scanned >= 30, f"Expected >= 30 test files scanned, got {scanned}"
     assert not violations, "Anti-mock / fossil violations found:\n" + "\n".join(violations)
-
 def test_antimock_negative_controls_all_fail() -> None:
     hits, failures = _evaluate_negative_controls()
     assert not failures, "\n".join(failures)
     assert hits == len(_NEGATIVE_CONTROL_SAMPLES) == 6
-
     # Also verify mid/suffix fossil regex catches escape names.
     cfg = _CP.load_config(_CONFIG_PATH, REPO_ROOT)
     for bad_name in (
@@ -130,7 +106,6 @@ def test_antimock_negative_controls_all_fail() -> None:
         "test_qux_rc1.py",
     ):
         assert cfg.fossil_test_regex.search(bad_name), f"fossil_test_regex missed {bad_name}"
-
 def _cli_plant_fault() -> int:
     cfg = _CP.load_config(_CONFIG_PATH, REPO_ROOT)
     with tempfile.TemporaryDirectory() as td:
@@ -158,7 +133,6 @@ def _cli_plant_fault() -> int:
         )
         print(f"PLANT_FAULT_DETECTED={hits}/6 planted_findings={len(found)} fossil={fossil_hit}")
         return 1 if ok else 0
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Anti-mock AST gate self-check")
     parser.add_argument("--plant-fault", action="store_true")
@@ -169,6 +143,5 @@ def main(argv: list[str] | None = None) -> int:
     test_antimock_negative_controls_all_fail()
     print("ANTIMOCK_GATE_OK=true")
     return 0
-
 if __name__ == "__main__":
     raise SystemExit(main())
