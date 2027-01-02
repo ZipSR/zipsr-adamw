@@ -823,7 +823,7 @@ def test_offline_compile_fu_w1_nv_noftz_matrix() -> None:
             tgt = GPUTarget("hip", arch, ws)
             if tb.backends["amd"].compiler.supports_target(tgt):
                 hip_targets.append(tgt)
-    require_triton_cond(cuda_targets and not hip_targets, "No offline CUDA or HIP Triton backends available.")
+    require_triton_cond(bool(cuda_targets or hip_targets), "No offline CUDA or HIP Triton backends available.")
     def _check_asm(comp: object, is_hip: bool, label: str) -> None:
         _assert_zero_spills(comp, label)
         asm = getattr(comp, "asm", {}) or {}
