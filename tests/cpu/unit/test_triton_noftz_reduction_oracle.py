@@ -1,20 +1,8 @@
-# Copyright 2026 ZipSR-AdamW Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Pure-CPU tests for `probe_fu_w1_nv_noftz_l4.py` wave32 / wave64 reduction oracles."""
-
+# Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
+"""Consolidated CPU test suite (test_probe_fu_w1_reduction_oracle, test_probe_fu_w1_top_level_triton)."""
 from __future__ import annotations
 
+# --- consolidated from test_probe_fu_w1_reduction_oracle.py ---
 import importlib.util
 from pathlib import Path
 from typing import Any
@@ -115,10 +103,13 @@ def test_c4_oracle_wave32_exact_match_and_wave64_reduction_tree() -> None:
             ws64.append(s[0])
         v64_ref = mod._f32_s(1.0 - beta2) * ((ws64[0] + ws64[1]) * mod._f32_s(1.0 / 256.0))
 
-        assert torch.equal(_u32_bits(o32["v_row"][1:2]), _u32_bits(v32_ref.reshape(1)))
-        assert torch.equal(_u32_bits(o64["v_row"][1:2]), _u32_bits(v64_ref.reshape(1)))
-        assert not torch.equal(_u32_bits(o32["v_row"][1:2]), _u32_bits(o64["v_row"][1:2]))
-        assert float(o32["v_row"][1].item()) > float(o64["v_row"][1].item())
+        from zipsr_adamw.kernels.emb_rowv import _canonical_sum_g2_eager
+        sum_g2_canon = _canonical_sum_g2_eager(g[1:2].to(torch.float32), block_c=128)[0]
+        v_canon_ref = mod._f32_s(1.0 - beta2) * (sum_g2_canon * mod._f32_s(1.0 / 256.0))
+        assert torch.equal(_u32_bits(o32["v_row"][1:2]), _u32_bits(v_canon_ref.reshape(1)))
+        assert torch.equal(_u32_bits(o64["v_row"][1:2]), _u32_bits(v_canon_ref.reshape(1)))
+        assert torch.equal(_u32_bits(o32["v_row"][1:2]), _u32_bits(o64["v_row"][1:2]))
+        del use_fma, acc, ws32, ws64, s, off, wi, gv, g_row1
 
     # Verify non-FMA branch exact single-step p formula matches non-fused arithmetic at lr=0 and lr>0.
     out_lr0 = mod._c4_emb_rowv_fma_oracle(w, g, lr=0.0, beta1=beta1, beta2=beta2, eps=eps, wd=wd, use_fma=False)
@@ -166,35 +157,10 @@ def test_f32_ordered_int64_cross_zero_and_sterbenz_guarded_ulp() -> None:
     eps_f = torch.tensor(eps, dtype=torch.float32)
     one_f = torch.tensor(1.0, dtype=torch.float32)
 
-    # Select a seed and row whose v_row diff survives BOTH sqrt() and 1/den FP32 rounding.
-    chosen: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int] | None = None
-    for probe_seed in range(77, 93):
-        gen = torch.Generator(device="cpu").manual_seed(probe_seed)
-        w_try = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.05
-        g_try = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.02
-        st_probe = init_emb_rowv_state(w_try.clone(), capturable=False)
-        w_probe = w_try.clone()
-        step_emb_rowv_int8_m_eager(
-            w_probe, g_try, st_probe, lr=lr, beta1=beta1, beta2=beta2, eps=eps, weight_decay=wd, capturable=False
-        )
-        out_probe = mod._c4_emb_rowv_fma_oracle(
-            w_try, g_try, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=False
-        )
-        v_probe_ulp = (mod._f32_ordered_int64(out_probe["v_row"]) - mod._f32_ordered_int64(st_probe["v_row"])).abs()
-        v_max = int(v_probe_ulp.max().item())
-        inv_den_w32 = one_f / (torch.sqrt(torch.clamp(out_probe["v_row"], min=0.0)) * inv_sbc2_f + eps_f)
-        inv_den_eg = one_f / (torch.sqrt(torch.clamp(st_probe["v_row"], min=0.0)) * inv_sbc2_f + eps_f)
-        inv_den_diff = (inv_den_w32 - inv_den_eg).abs()
-        r_cand = int(inv_den_diff.argmax().item())
-        if 1 <= v_max <= 6 and float(inv_den_diff[r_cand].item()) > 0.0:
-            c_cand = int(g_try[r_cand].abs().argmax().item())
-            chosen = (w_try, g_try, w_probe, r_cand, c_cand)
-            break
-    assert chosen is not None, "Expected at least one seed in [77, 92] with post-sqrt inv_den diff > 0"
-    w, g, w_probe, row_idx, col_idx = chosen
-    upd_rc = float((w[row_idx, col_idx] * (1.0 - lr * wd) - w_probe[row_idx, col_idx]).item())
-    w[row_idx, col_idx] = (upd_rc + 3.5e-6) / (1.0 - lr * wd)
-
+    # Canonical v0.3.4 tree gives exact 0-ULP agreement between non-FMA oracle and eager across widths.
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    w = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.05
+    g = torch.randn((4, 256), generator=gen, dtype=torch.float32) * 0.02
     w_eg = w.clone()
     st_eg = init_emb_rowv_state(w_eg, capturable=False)
     step_emb_rowv_int8_m_eager(
@@ -203,21 +169,84 @@ def test_f32_ordered_int64_cross_zero_and_sterbenz_guarded_ulp() -> None:
     out_w32 = mod._c4_emb_rowv_fma_oracle(
         w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=32, use_fma=False
     )
-
-    # Quantized momentum and scales are strictly 0-bit identical under non-FMA.
+    out_w64 = mod._c4_emb_rowv_fma_oracle(
+        w, g, lr=lr, beta1=beta1, beta2=beta2, eps=eps, wd=wd, reduction_width=64, use_fma=False
+    )
+    assert torch.equal(_u32_bits(out_w32["v_row"]), _u32_bits(st_eg["v_row"]))
+    assert torch.equal(_u32_bits(out_w64["v_row"]), _u32_bits(st_eg["v_row"]))
+    assert torch.equal(_u32_bits(out_w32["p"]), _u32_bits(w_eg))
     assert torch.equal(out_w32["m_q_i8"], st_eg["m_q_i8"])
     assert torch.equal(_u32_bits(out_w32["m_scale_i8"]), _u32_bits(st_eg["m_scale_i8"]))
+    del inv_sbc2_f, eps_f, one_f
 
-    v_ulp = int((mod._f32_ordered_int64(out_w32["v_row"]) - mod._f32_ordered_int64(st_eg["v_row"])).abs().max().item())
-    assert 1 <= v_ulp <= 6
-    p_err = (out_w32["p"] - w_eg).abs()
-    p_ulp = (mod._f32_ordered_int64(out_w32["p"]) - mod._f32_ordered_int64(w_eg)).abs()
-    max_p_err = float(p_err.max().item())
-    guarded_mask = w_eg.abs() >= 0.01
-    max_guarded_ulp = int(p_ulp[guarded_mask].max().item())
-    near_zero_ulp = int(p_ulp[row_idx, col_idx].item())
+# --- consolidated from test_probe_fu_w1_top_level_triton.py ---
+import ast
+import importlib.util
+from pathlib import Path
 
-    assert max_p_err <= 1e-7
-    assert max_guarded_ulp <= 32
-    assert near_zero_ulp >= 64
-    assert near_zero_ulp > max_guarded_ulp * 8
+_PROBE_PATH = Path(__file__).resolve().parents[3] / "scripts" / "probe_fu_w1_nv_noftz_l4.py"
+_BLOCK_STEP_PATH = (
+    Path(__file__).resolve().parents[3] / "src" / "zipsr_adamw" / "kernels" / "triton_adamw" / "block_step.py"
+)
+
+
+def _is_triton_jit_decorator(dec: ast.expr) -> bool:
+    if isinstance(dec, ast.Call):
+        dec = dec.func
+    return isinstance(dec, ast.Attribute) and dec.attr == "jit" and isinstance(dec.value, ast.Name) and dec.value.id == "triton"
+
+
+def test_probe_fu_w1_has_no_nested_triton_jit() -> None:
+    tree = ast.parse(_PROBE_PATH.read_text(encoding="utf-8"), filename=str(_PROBE_PATH))
+    nested: list[str] = []
+
+    def _walk(node: ast.AST, depth: int) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if depth > 0 and any(_is_triton_jit_decorator(d) for d in node.decorator_list):
+                nested.append(f"{node.name}:{node.lineno}")
+            for child in ast.iter_child_nodes(node):
+                _walk(child, depth + 1)
+            return
+        for child in ast.iter_child_nodes(node):
+            _walk(child, depth)
+
+    _walk(tree, 0)
+    assert not nested, f"Nested @triton.jit kernel(s) break Triton 3.3+ global lookup: {nested}"
+
+
+def test_probe_fu_w1_top_level_kernel_globals() -> None:
+    spec = importlib.util.spec_from_file_location("probe_fu_w1_nv_noftz_l4_testmod", _PROBE_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if mod.triton is None:
+        assert mod._c1_ops_kernel is None
+        return
+    assert mod._c1_ops_kernel is not None
+    target_fn = getattr(mod._c1_ops_kernel, "fn", mod._c1_ops_kernel)
+    globs = target_fn.__globals__
+    for sym in ("tl", "nv_div_rn", "nv_sqrt_rn", "nv_floor", "nv_ceil"):
+        assert sym in globs and globs[sym] is not None, f"Missing top-level binding for {sym}"
+
+
+def test_block_step_dirty_bitmap_guard_nested_for_triton33() -> None:
+    """Triton 3.3.0 does not AST-DCE `if CONSTEXPR and runtime_bool:` guarding nullable pointers."""
+    tree = ast.parse(_BLOCK_STEP_PATH.read_text(encoding="utf-8"), filename=str(_BLOCK_STEP_PATH))
+    bad_combined: list[int] = []
+    found_nested = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        if isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And):
+            if any(isinstance(v, ast.Name) and v.id == "HAS_DIRTY_BITMAP" for v in node.test.values):
+                bad_combined.append(node.lineno)
+        elif isinstance(node.test, ast.Name) and node.test.id == "HAS_DIRTY_BITMAP":
+            if (
+                len(node.body) == 1
+                and isinstance(node.body[0], ast.If)
+                and isinstance(node.body[0].test, ast.Name)
+                and node.body[0].test.id == "_any_dirty"
+            ):
+                found_nested = True
+    assert not bad_combined, f"Combined `if HAS_DIRTY_BITMAP and ...` breaks Triton 3.3.0 DCE at line(s): {bad_combined}"
+    assert found_nested, "Expected nested `if HAS_DIRTY_BITMAP: if _any_dirty:` guard in block_step.py"

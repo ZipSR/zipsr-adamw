@@ -1,7 +1,8 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Pure-CPU tests for `zipsr-convert bridge-weights` formats, fidelity, and CVE-2026-65920."""
+"""Consolidated CPU test suite (test_tri_silicon_bridge)."""
 from __future__ import annotations
 
+# --- consolidated from test_tri_silicon_bridge.py ---
 import json
 import struct
 from pathlib import Path

@@ -1,7 +1,43 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Pure-CPU contracts for `TorchTitan` adapter, `examples/`, and 6 trainer guards."""
+"""Consolidated CPU test suite (test_axolotl_llamafactory_adapters, test_torchtitan_and_trainer_setup)."""
 from __future__ import annotations
 
+# --- consolidated from test_axolotl_llamafactory_adapters.py ---
+import ast
+import subprocess
+import sys
+
+from tests.conftest import REPO_ROOT
+
+def test_examples_rlvr_parse_cleanly() -> None:
+    examples_dir = REPO_ROOT / "examples"
+    assert examples_dir.is_dir()
+    py_examples = sorted(examples_dir.glob("*.py"))
+    assert py_examples, "Expected at least one example script under examples/"
+    for ex in py_examples:
+        ast.parse(ex.read_text(encoding="utf-8"), filename=ex.name)
+
+def test_integrations_trainers_lazy_import_without_optional_frameworks() -> None:
+    probe = (
+        "import sys\n"
+        "sys.path[:0] = [sys.argv[1]]\n"
+        "for mod in ('axolotl', 'llamafactory', 'trl', 'transformers'):\n"
+        "    sys.modules[mod] = None\n"
+        "import zipsr_adamw.integrations as integ\n"
+        "assert hasattr(integ, 'ZipSRTailSwitchCallback')\n"
+        "assert hasattr(integ, 'ZipSRWeightSync')\n"
+        "print('ADAPTER_LAZY_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe, str(REPO_ROOT / "src")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "ADAPTER_LAZY_OK" in proc.stdout
+
+# --- consolidated from test_torchtitan_and_trainer_setup.py ---
 from dataclasses import dataclass
 from typing import Any
 

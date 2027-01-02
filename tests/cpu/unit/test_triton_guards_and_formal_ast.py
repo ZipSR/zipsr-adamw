@@ -1,7 +1,8 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Semantic tests for Triton launch guards, int64 step, LRU cache, and formal AST (`KERNELS-02..05,07,INFRA-09,F-P2-01A`)."""
+"""Consolidated CPU test suite (test_triton_guards_and_formal_ast, test_r3_p2_safetensors_and_formal, test_single_step_tile_rows_clamp)."""
 from __future__ import annotations
 
+# --- consolidated from test_triton_guards_and_formal_ast.py ---
 import ast
 import struct
 import subprocess
@@ -326,3 +327,257 @@ def test_widevec_env_alignment_and_carry_stack_equivalence() -> None:
                 t8 = t8 + cs
         got_unrolled = ((((((((t0 + t1) + t2) + t3) + t4) + t5) + t6) + t7) + t8)
         assert torch.equal(got_eager, got_unrolled), f"mismatch at n_blk={n_blk}"
+
+# --- consolidated from test_r3_p2_safetensors_and_formal.py ---
+import json
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+from zipsr_adamw.cli.tri_silicon import _read_safetensors_stdlib
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_FORMAL_SCRIPT = _REPO_ROOT / "scripts" / "verify_triton_formal.py"
+
+
+def _write_raw_st(path: Path, header_obj: dict[str, object], payload: bytes) -> None:
+    hdr = json.dumps(header_obj).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(hdr)) + hdr + payload)
+
+
+def test_r3_p2_01_safetensors_header_bounds_and_zero_length(tmp_path: Path) -> None:
+    # 1. Oversized header length > 100 MiB (and > 64 MiB cap) must fail closed.
+    oversized = tmp_path / "oversized.safetensors"
+    oversized.write_bytes(struct.pack("<Q", 104_857_601) + b"{}")
+    with pytest.raises(ValueError, match="header length"):
+        _read_safetensors_stdlib(oversized)
+
+    # 2. Negative start or end < start must fail closed.
+    neg_start = tmp_path / "neg_start.safetensors"
+    _write_raw_st(neg_start, {"w": {"dtype": "BF16", "shape": [2], "data_offsets": [-2, 2]}}, b"\x00" * 4)
+    with pytest.raises(ValueError, match="data_offsets"):
+        _read_safetensors_stdlib(neg_start)
+
+    reversed_offs = tmp_path / "rev.safetensors"
+    _write_raw_st(reversed_offs, {"w": {"dtype": "BF16", "shape": [2], "data_offsets": [4, 0]}}, b"\x00" * 4)
+    with pytest.raises(ValueError, match="data_offsets"):
+        _read_safetensors_stdlib(reversed_offs)
+
+    # 3. Zero-byte empty tensor (end == start) returns valid empty tensor.
+    empty_st = tmp_path / "empty.safetensors"
+    _write_raw_st(empty_st, {"empty": {"dtype": "BF16", "shape": [0, 4], "data_offsets": [0, 0]}}, b"")
+    loaded = _read_safetensors_stdlib(empty_st)
+    assert "empty" in loaded and tuple(loaded["empty"].shape) == (0, 4) and loaded["empty"].dtype == torch.bfloat16
+
+
+def _run_formal_asm(tmp_path: Path, name: str, asm_text: str) -> subprocess.CompletedProcess[str]:
+    d = tmp_path / name
+    d.mkdir()
+    (d / f"{name}.amdgcn").write_text(asm_text, encoding="utf-8")
+    src_dir = str(_REPO_ROOT / "src")
+    prev_pp = os.environ.get("PYTHONPATH", "")
+    env = {**os.environ, "PYTHONPATH": f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir}
+    return subprocess.run(
+        [sys.executable, str(_FORMAL_SCRIPT), "--all", "--asm-dir", str(d), "--require-asm"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+
+
+def test_r3_p2_03_llvm_ieee_div_rn_macro_allow_and_bare_rcp_reject(tmp_path: Path) -> None:
+    ieee_div_rn_11 = "\n".join([
+        "v_div_scale_f32 v4, vcc, v1, v1, v0",
+        "v_div_scale_f32 v5, s[2:3], v0, v1, v0",
+        "v_rcp_f32_e32 v6, v4",
+        "v_fma_f32 v7, -v4, v6, 1.0",
+        "v_fma_f32 v6, v7, v6, v6",
+        "v_fma_f32 v7, -v4, v6, 1.0",
+        "v_fma_f32 v6, v7, v6, v6",
+        "v_mul_f32_e32 v8, v5, v6",
+        "v_fma_f32 v9, -v4, v8, v5",
+        "v_div_fmas_f32 v8, v9, v6, v8",
+        "v_div_fixup_f32 v10, v8, v1, v0",
+    ]) + "\n"
+    ok = _run_formal_asm(tmp_path, "ieee_ok", ieee_div_rn_11)
+    assert ok.returncode == 0, ok.stdout + "\n" + ok.stderr
+    assert json.loads(ok.stdout)["verdict"] == "PASS"
+
+    # Bare v_rcp_f32_e32 must still fail rc=10.
+    bare = _run_formal_asm(tmp_path, "bare_rcp", "v_rcp_f32_e32 v2, v0\n")
+    assert bare.returncode == 10 and json.loads(bare.stdout)["verdict"] == "FAIL"
+
+    # Missing v_div_fixup_f32 must still fail rc=10.
+    no_fixup = _run_formal_asm(tmp_path, "no_fixup", "v_div_scale_f32 v4, vcc, v1, v1, v0\nv_rcp_f32_e32 v6, v4\n")
+    assert no_fixup.returncode == 10 and json.loads(no_fixup.stdout)["verdict"] == "FAIL"
+
+    # Double v_rcp_f32 inside one macro block must fail rc=10.
+    double_rcp = ieee_div_rn_11.replace("v_mul_f32_e32 v8, v5, v6", "v_rcp_f32_e32 v8, v5")
+    dup = _run_formal_asm(tmp_path, "dup_rcp", double_rcp)
+    assert dup.returncode == 10 and json.loads(dup.stdout)["verdict"] == "FAIL"
+
+    # v_rsq_f32_e32 inside a scale..fixup block must still fail rc=10.
+    with_rsq = ieee_div_rn_11.replace("v_mul_f32_e32 v8, v5, v6", "v_rsq_f32_e32 v8, v5")
+    rsq = _run_formal_asm(tmp_path, "with_rsq", with_rsq)
+    assert rsq.returncode == 10 and json.loads(rsq.stdout)["verdict"] == "FAIL"
+
+# --- consolidated from test_single_step_tile_rows_clamp.py ---
+import ast
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+
+from zipsr_adamw.kernels import triton_v3
+from zipsr_adamw.kernels.backend_profile import BackendProfile, resolve_effective_tile_rows
+
+_SHELLS_PATH = Path(__file__).resolve().parents[3] / "src" / "zipsr_adamw" / "kernels" / "shells.py"
+_TRITON_V3_PATH = Path(__file__).resolve().parents[3] / "src" / "zipsr_adamw" / "kernels" / "triton_v3.py"
+
+
+def _make_tensors(n: int = 256) -> tuple[torch.Tensor, ...]:
+    p = torch.randn(n, dtype=torch.bfloat16)
+    g = torch.randn(n, dtype=torch.float32)
+    m_q = torch.zeros(n // 2, dtype=torch.uint8)
+    m_s = torch.zeros(n // 128, dtype=torch.float32)
+    v_q = torch.zeros(n // 2, dtype=torch.uint8)
+    v_s = torch.zeros(n // 128, dtype=torch.float32)
+    return p, g, m_q, m_s, v_q, v_s
+
+
+class _TritonCdivHelper:
+    @staticmethod
+    def cdiv(a: int, b: int) -> int:
+        return (a + b - 1) // b
+
+
+class _KernelLaunchRecorder:
+    def __init__(self, out: list[dict[str, Any]]) -> None:
+        self._out = out
+
+    def __getitem__(self, _grid: Any) -> Any:
+        def _call(*_args: Any, **kwargs: Any) -> None:
+            self._out.append(dict(kwargs))
+        return _call
+
+
+@contextmanager
+def _with_profile_env(family: str) -> Iterator[tuple[list[int | None], list[dict[str, Any]], list[int]]]:
+    prof = BackendProfile(
+        family=family, num_warps=4, num_stages=2, blocks_per_program=8,
+        blocks_per_program_mt=4, use_l1_lut=True, lut_cache_mod=".ca",
+        mt_max_numel=-1, waves_per_eu=None, allow_maxnreg=False, tile_rows=4, launch_pdl=False,
+    )
+    req_trs: list[int | None] = []
+    kern_kwargs: list[dict[str, Any]] = []
+    eager_trs: list[int] = []
+    dummy = torch.zeros(16, dtype=torch.int32)
+    dummy_u64 = torch.zeros(16, dtype=torch.int64)
+
+    def _spy_resolve(*args: Any, **kwargs: Any) -> tuple[int, int]:
+        req_trs.append(kwargs.get("requested_tile_rows"))
+        return resolve_effective_tile_rows(*args, **kwargs)
+
+    saved = {
+        "TRITON_ZIPSR_AVAILABLE": triton_v3.TRITON_ZIPSR_AVAILABLE,
+        "_TRITON_OP_MODE": triton_v3._TRITON_OP_MODE,
+        "triton": triton_v3.triton,
+        "prepare_triton_launch_env": triton_v3.prepare_triton_launch_env,
+        "resolve_effective_tile_rows": triton_v3.resolve_effective_tile_rows,
+        "zipsr_adamw_4bit_single_v3_kernel": triton_v3.zipsr_adamw_4bit_single_v3_kernel,
+        "iter_rocm_cta_chunks": triton_v3.iter_rocm_cta_chunks,
+        "_step_single_impl": triton_v3._step_single_impl,
+    }
+    triton_v3.TRITON_ZIPSR_AVAILABLE = True
+    triton_v3._TRITON_OP_MODE = "eager"
+    triton_v3.triton = _TritonCdivHelper()
+    triton_v3.prepare_triton_launch_env = lambda *_a, **_kw: (
+        prof, 8, True, ".ca", dummy, dummy_u64, {"num_warps": 4, "num_stages": 2}, 0
+    )
+    triton_v3.resolve_effective_tile_rows = _spy_resolve
+    triton_v3.zipsr_adamw_4bit_single_v3_kernel = _KernelLaunchRecorder(kern_kwargs)
+    triton_v3.iter_rocm_cta_chunks = lambda _dev, n, _nw: [(0, n)]
+    triton_v3._step_single_impl = lambda *args: eager_trs.append(int(args[-1]))
+    try:
+        yield req_trs, kern_kwargs, eager_trs
+    finally:
+        for k, v in saved.items():
+            setattr(triton_v3, k, v)
+
+
+@pytest.mark.parametrize("family", ["sm_75", "sm_90"])
+@pytest.mark.parametrize(
+    "case_kwargs",
+    [
+        {"global_elem_offset": 128},
+        {"dirty_bitmap": torch.zeros(1, dtype=torch.uint32)},
+        {"skip_zero_dirty_store": True},
+        {"in_place_donated": False},
+    ],
+    ids=["global_elem_offset", "dirty_bitmap", "skip_zero_dirty_store", "not_in_place_donated"],
+)
+def test_single_step_clamps_tile_rows_to_1_for_non_tile2d_flags(
+    family: str, case_kwargs: dict[str, Any],
+) -> None:
+    p, g, m_q, m_s, v_q, v_s = _make_tensors()
+    base_kw: dict[str, Any] = {
+        "lr": 1e-3, "beta1": 0.9, "beta2": 0.999, "inv_bc1": 10.0, "bc1": 0.1,
+        "inv_sqrt_bc2": 31.6, "eps": 1e-8, "weight_decay": 0.01,
+        "eco_ef_gain": 0.0, "eco_ef_cap": 0.0, "base_seed": 7, "step_counter": 1,
+    }
+    with _with_profile_env(family) as (req_trs, kern_kwargs, eager_trs):
+        triton_v3.launch_zipsr_single_step(p, g, m_q, m_s, v_q, v_s, None, **base_kw, **case_kwargs)
+        assert req_trs == [1] and len(kern_kwargs) == 1 and kern_kwargs[0]["TILE_ROWS"] == 1
+        assert not eager_trs
+
+        # Baseline with no non-tile2d flags must preserve profile default tile_rows=4.
+        triton_v3.launch_zipsr_single_step(p, g, m_q, m_s, v_q, v_s, None, **base_kw)
+        assert req_trs == [1, None] and eager_trs == [4]
+
+
+@pytest.mark.parametrize(
+    "case_kwargs",
+    [
+        {"global_elem_offset": 128},
+        {"dirty_bitmap": torch.zeros(1, dtype=torch.uint32)},
+        {"skip_zero_dirty_store": True},
+        {"in_place_donated": False},
+    ],
+    ids=["global_elem_offset", "dirty_bitmap", "skip_zero_dirty_store", "not_in_place_donated"],
+)
+def test_single_step_captured_rejects_non_tile2d_flags(case_kwargs: dict[str, Any]) -> None:
+    p, g, m_q, m_s, v_q, v_s = _make_tensors()
+    with _with_profile_env("sm_90"), pytest.raises(ValueError, match="Capturable single-step launch"):
+        triton_v3.launch_zipsr_single_step(
+            p, g, m_q, m_s, v_q, v_s, None,
+            lr=torch.tensor(1e-3), step_t=torch.tensor(1.0),
+            beta1=0.9, beta2=0.999, inv_bc1=10.0, bc1=0.1, inv_sqrt_bc2=31.6,
+            eps=1e-8, weight_decay=0.01, eco_ef_gain=0.0, eco_ef_cap=0.0,
+            base_seed=7, **case_kwargs,
+        )
+
+
+def test_shells_tile2d_branch_has_static_assert_and_mt_clamps_elem_offsets() -> None:
+    tree = ast.parse(_SHELLS_PATH.read_text(encoding="utf-8"), filename=str(_SHELLS_PATH))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "zipsr_single_shell_kernel")
+    tile_ifs = [
+        n for n in ast.walk(fn)
+        if isinstance(n, ast.If) and ast.unparse(n.test) == "TILE_ROWS is not None and TILE_ROWS > 1"
+    ]
+    assert len(tile_ifs) == 1
+    head_stmts = [ast.unparse(s) for s in tile_ifs[0].body[:4]]
+    assert head_stmts == [
+        "tl.static_assert(not HAS_GLOBAL_BLOCK_OFFSET, 'TILE_ROWS > 1 unsupported with HAS_GLOBAL_BLOCK_OFFSET')",
+        "tl.static_assert(not HAS_DIRTY_BITMAP, 'TILE_ROWS > 1 unsupported with HAS_DIRTY_BITMAP')",
+        "tl.static_assert(not SKIP_ZERO_DIRTY_STORE, 'TILE_ROWS > 1 unsupported with SKIP_ZERO_DIRTY_STORE')",
+        "tl.static_assert(IN_PLACE_DONATED, 'TILE_ROWS > 1 requires IN_PLACE_DONATED')",
+    ], f"Got: {head_stmts}"
+
+    v3_src = _TRITON_V3_PATH.read_text(encoding="utf-8")
+    assert "req_tr = 1 if has_elem_offsets else tile_rows" in v3_src

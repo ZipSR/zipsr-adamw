@@ -2,6 +2,7 @@
 """Streaming 0 B/p periodic rollout weight hash/CRC verifier (Layer 2, non-anchor guard)."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import zlib
 from collections.abc import Callable, Iterable
@@ -128,14 +129,18 @@ class StreamingRolloutHasher:
         if nbytes == 0:
             return
         if flat_u8.device.type == "cpu":
+            base_ptr = flat_u8.data_ptr()
             for off in range(0, nbytes, self.chunk_bytes):
-                self._feed_bytes(memoryview(flat_u8[off : off + self.chunk_bytes].numpy()))
+                span = min(self.chunk_bytes, nbytes - off)
+                self._feed_bytes(ctypes.string_at(base_ptr + off, span))
             return
         stage = torch.empty((min(nbytes, self.chunk_bytes),), dtype=torch.uint8, device="cpu")
+        stage_ptr = stage.data_ptr()
         for off in range(0, nbytes, self.chunk_bytes):
             src = flat_u8[off : min(off + self.chunk_bytes, nbytes)]
-            stage[: src.numel()].copy_(src, non_blocking=False)
-            self._feed_bytes(memoryview(stage[: src.numel()].numpy()))
+            span = int(src.numel())
+            stage[:span].copy_(src, non_blocking=False)
+            self._feed_bytes(ctypes.string_at(stage_ptr, span))
 
     def hexdigest(self) -> str:
         if self.algorithm == "crc32":

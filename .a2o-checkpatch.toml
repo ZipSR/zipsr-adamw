@@ -46,14 +46,14 @@ fn_hard_locals = 15
 triton_fn_soft_loc = 150
 triton_fn_hard_loc = 240
 max_elif_chain = 4
-fossil_test_regex = '(?i)(?:^test_(?:v\d+|m\d[\dx]|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|path[a-z]|redteam)|_(?:redteam|wave\d+|patch\d+|rc\d+)(?:_|\.py$))'
+fossil_test_regex = '(?i)(?:^test_(?:v\d+|m\d[\dx]|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|path[a-z]|redteam|modA|exp\d+|probe_fu|b8_b9|r3_p2|track_d|rc_phaseb|d2_bf16|fourth_silicon|v2_engine)|_(?:redteam|wave\d+|patch\d+|rc\d+|modA|exp\d+|probe_fu|b8_b9|r3_p2|track_d|rc_phaseb|d2_bf16|fourth_silicon|v2_engine)(?:_|\.py$))'
 
 [antimock]
 max_stubs_per_optional_dep_file = 3
 optional_dep_allowlist = [
   "tests/cpu/integration/test_rlvr_sync_bridges_and_verl.py",
   "tests/cpu/integration/test_hf_trl_trainer_integration.py",
-  "tests/cpu/integration/test_axolotl_llamafactory_adapters.py",
+  "tests/cpu/integration/test_ecosystem_trainer_adapters.py",
   "tests/cpu/unit/test_kernel_plugins_and_profiles.py",
   "tests/cpu/unit/test_triton_offline_compile.py",
   "tests/cpu/unit/test_moe3d_and_monitor.py",

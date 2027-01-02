@@ -140,7 +140,7 @@ jobs:
               "${VENV}/bin/pytest" -o pythonpath= -c "${GITHUB_WORKSPACE}/pyproject.toml" \
                 "${GITHUB_WORKSPACE}/tests/cpu/unit/test_zero_numpy_byte_views.py" \
                 "${GITHUB_WORKSPACE}/tests/cpu/unit/test_runtime_presets_dma_and_planner.py" \
-                "${GITHUB_WORKSPACE}/tests/cpu/unit/test_muon_headroom_bucket_and_planner.py" -v
+                "${GITHUB_WORKSPACE}/tests/cpu/unit/test_muon_memory_bounds.py" -v
             )
           done
 

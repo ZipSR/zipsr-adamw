@@ -325,7 +325,9 @@ def zipsr_multitensor_shell_kernel(
                     d_idx_ptr, d_val_ptr, d_cur_ptr, d_ovf_ptr, d_max_e = p_ptr, p_ptr, p_ptr, p_ptr, 0
                 bm_ptr = tl.load(dirty_bitmap_ptrs_ptr + t_idx).to(tl.pointer_type(tl.uint32)) if HAS_DIRTY_BITMAP else m_scale_ptr.to(tl.pointer_type(tl.uint32))
                 elem_base, byte_base = blk_id_64 * 128, blk_id_64 * 64
-                rng_byte_base = (blk_id_64 + (tl.load(elem_offsets_ptr + t_idx).to(tl.int64) // 128)) * 64 if HAS_ELEM_OFFSETS else byte_base
+                rng_byte_base = byte_base
+                if HAS_ELEM_OFFSETS:
+                    rng_byte_base = (blk_id_64 + (tl.load(elem_offsets_ptr + t_idx).to(tl.int64) // 128)) * 64
                 _amax, m_sub, m_caut, m_flip, m_val, m_rho = _zipsr_adamw_block_step_device(
                     p_ptr + elem_base, g_ptr + elem_base, m_q_ptr + byte_base, v_q_ptr + byte_base,
                     m_scale_ptr + blk_id_64, v_scale_ptr + blk_id_64, kahan_ptr + elem_base,
