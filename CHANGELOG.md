@@ -3,6 +3,24 @@
 All notable changes to `zipsr-adamw` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.4] - 2027-01-02
+
+### Changed & Hardened
+- **Wave A debloat & governance ratchet (`A2O-E10`):** reduced `src/zipsr_adamw/` to `150` Python files (`core_non_kernels_loc=7,188 < 8,000`, `core_total_loc=15,320 <= 16,000`), relocated the Miles RL bridge to `sync/rlvr.py` + `examples/miles_zipsr_recipe.py`, restored `integrations/lerobot.py` and `docs/PUBLIC_ABI.json` to **`0-diff`**, and held `a2o-checkpatch --strict` at `total=3` (`A2O-W03=3` frozen `integrations/lerobot.py`, `A2O-E01..E10=0`).
+- **Multi-silicon parity & compiler fixes (`Ruling #102` Option B + W2):** clamped non-HIP CUDA `widevec_step.py` width `4096 -> 2048` (keeping `0` spills), fixed three ROCm Triton `3.5.1` compiler issues (`emb_rowv` `enable_fp_fusion=False`, `widevec_step.py` inline `tl.static_assert`, `block_step.py:70` epilogue `if _bc > 0:`), isolated `doctor.py` CPU smoke RNG via a local `torch.Generator`, added Level-Zero high-bit USM pointer folding (`_ptr_to_i64`) and backend-aware `_sync_device` to the multitensor parity collector, and added the 6th parity suite `emb_rowv.pt` (`CROSS_VENDOR_EXACT_SUITES = ("triton_fp8_epilogue", "emb_rowv")` for `CUDA` vs `ROCm`).
+- **Related work (`docs/related_work.md`):** added a concise `TetraBack` (`arXiv:2612.45839v1`, `2026-12-29`, `ORTHOGONAL`) differentiation note alongside existing `TetraJet-v2` and `HOLON` entries.
+
+### Verified Silicon & Cross-Vendor Evidence (`r14` & `r15`, Intel `2× Max 1100 PVC`)
+- **`r14` (`62dbf729df237e68`, `Python 3.12.16 final`, `torch 2.16.0+xpu`, `triton-xpu 3.9.1`, `ocloc 25.18.33578.95`):**
+  - `Qwen2.5-14B` without L4 `torch.xpu.empty_cache()` (`15` steps, `l4_empty_cache_calls=0`): **`38.6661 GiB`** steady-state driver memory (`0.0024 GiB` drift, `661.39 tok/s`, `USD 1.0458/1M tok`).
+  - `STREAM Triad` roof: **`854.9989 GB/s`** (`69.58%` of paper peak); `SYRK` auto-routes to oneMKL `bmm` (`PASS`).
+  - **Honest bandwidth disclosure:** best zero-spill optimizer kernel arm `A1_foreach_mt_tile1` reached **`126.6752 GB/s`** (`1.0121×` vs `r12`; `grf=128` spills, `grf=256` `0 B` spill at `75.8502 GB/s`). Single-kernel PVC bandwidth optimization is deferred to `v0.3.5`.
+- **`r15` (`b6fd8f93dc69612f`):** merged **`6/6 xpu/*.pt`** golden fixtures (all same-card `0-ULP` self-consistent) with additive contract test `test_xpu_fixture_bijection_and_cross_vendor_contract()`:
+  - **`triton_fp8_epilogue`:** strict triple-vendor **`CUDA == ROCm == XPU` `0-ULP`** across **`53,954/53,954`** elements.
+  - **`verify_triton_formal.py --all --asm-dir ... --require-asm`:** **`14/14 PASS`** (`296` XPU ASM/IR files scanned, `0` SPIR-V FTZ `4460`).
+  - **Honest `emb_rowv` XPU IGC disclosure:** `m_q_i8` (`12/12`) and BF16-SR `p` (`6/6`) match `CUDA`/`ROCm` at strict `0-ULP`, and `cold_row_int8_wd0_c300/m_scale_i8` matches exact zero masks (`6` zeros); FP32 items show minor Intel IGC `mad`/`fma` contraction diffs (`v_row max_ulp=2 / max_abs=9.313e-10`, `m_scale_i8 max_ulp=5 / max_abs=3.725e-09`, `fp32 p max_abs=1.490e-08` with `3072 ULP` near `-4.419e-07`, and `num_warps=1 vs 4` `max_ulp=2/256` pending XPU follow-up).
+- **Governance & CPU regression:** `pytest tests/cpu/` **`747 passed, 3 skipped`**, `docs/PUBLIC_ABI.json`, `src/zipsr_adamw/integrations/lerobot.py`, and `tests/fixtures/kernel_parity/rocm/*.pt` remain **`0-diff`**, `docs/llms.txt == llms.txt`.
+
 ## [0.3.3] - 2027-01-02
 
 ### Acknowledgments

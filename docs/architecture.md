@@ -1,6 +1,6 @@
-# ZipSR-AdamW v0.3.3 Architecture & Layer Specification
+# ZipSR-AdamW v0.3.4 Architecture & Layer Specification
 
-This document describes the modular 6-layer architecture, numerical formats, distributed protocols, and governance invariants of `zipsr-adamw` `v0.3.3` (built on the frozen `v0.3.0` baseline commit `12f13fb0df66`).
+This document describes the modular 6-layer architecture, numerical formats, distributed protocols, and governance invariants of `zipsr-adamw` `v0.3.4` (built on the frozen `v0.3.0` baseline commit `12f13fb0df66`).
 
 ## 6-Layer Unidirectional AST DAG
 
@@ -17,12 +17,12 @@ Enforced automatically by `tests/cpu/contracts/test_ast_layer_boundaries.py` wit
 
 *Table above reflects the `v0.2.8.7` modular refactor baseline (`116` files); `v0.3.0` totaled `164` Python files, and `v0.3.1` totals **`173` Python files** under `src/zipsr_adamw/` (adding `cli/skill.py`, `runtime/memory_bounds.py`, `integrations/openrlhf_guard.py`, `integrations/verl_guard.py`, `integrations/mxfp4_tetraback.py`, `integrations/fsdp2_split_mxfp8.py`, `integrations/masterless_2p5bp.py`, and `integrations/deepspeed_zero3/split_mxfp8_{gather,reclaim}.py` with `0-diff` on `core/`, `kernels/`, and `docs/PUBLIC_ABI.json`).*
 
-### Governance & Static-Budget Metrics (`v0.3.3` pre-tag / `v0.3.4` Wave A)
+### Governance & Static-Budget Metrics (`v0.3.4`)
 
 - **`core_non_kernels_loc`:** `7,188` (hard ceiling `< 8,000`) — `core/` + `grouping.py` + `quant.py` + `optim.py`, excluding `kernels/`.
 - **`core_total_loc`:** `15,320` (hard ceiling `<= 16,000`) — Layer 0 + Layer 1 total (`src_py_files=150`).
 - **`a2o-checkpatch` ratchet:** `3` total findings (`A2O-W03=3`, all in PR `#5829` `0-diff` locked `integrations/lerobot.py`; `A2O-W01=0`, `A2O-W02=0`, **`A2O-E01..E10 = 0`**; permanent `A2O-E10` verified-adapter gate active via `docs/SILICON_VERIFIED_ADAPTERS.json`).
-- **CI/Formal gates:** `pytest tests/cpu/` `745 passed, 3 skipped`, `mypy` `0/150` source files, `ruff check` `0` errors, `verify_triton_formal.py` `14/14 PASS`, `PUBLIC_ABI_DIFF=0`, `lerobot_DIFF=0`.
+- **CI/Formal gates:** `pytest tests/cpu/` `747 passed, 3 skipped`, `mypy` `0/150` source files, `ruff check` `0` errors, `verify_triton_formal.py` `14/14 PASS`, `PUBLIC_ABI_DIFF=0`, `lerobot_DIFF=0`.
 - **Default pretraining & formal tooling guardrails:** from-scratch pretraining defaults to the `3.06 B/p` (`3.0625 B/p`) `bf16_sr_noeco` main path; explicit opt-in submodule entrypoints `enable_masterless_2p5bp_*` (`2.56 B/2D-p`, `QUALIFICATION_STATUS="PRETRAIN_QUALIFIED_WITH_WREC_EXPORT"`, `auto_zipsr(preset="pretrain_2p5bp")`) pass `workload="pretrain"` directly under `forward_materialize="w_rec"` while `e4m3` pretraining stays fail-closed citing `+0.003247 nats` (`S1-s2-wrap4` remains `EXPERIMENTAL_SUB2BP_SFT_RLVR`; `runtime/presets.py` & `docs/PUBLIC_ABI.json` `0-diff`). `R4 knee_c1(k=3.5)` is default inline (`+5.04%..+5.64%` eager fallback, `tanh` `ABLATION_ONLY`); `R1-Pre bi_pre` is recommended opt-in (`aurora_diag` mutex, `0.50B` `not_checked`, `bi_post` `ABLATION_ONLY`); `4-bit` Muon EMA is fail-closed (`0/256` audit). Upstream `soasme/manyan` has released `v0.38.4` closing symlink security defects `#1653`/`#1699`/`#1698`, but performance regression `#1621` relative to `v0.37.7` remains `open`, so `MANYAN_AUTO_ENABLED=False` remains on `HOLD`.
 - **Public ABI (`docs/PUBLIC_ABI.json`):** `18` curated top-level `__all__` exports, `0-Diff` compatibility lock (`[project.dependencies] == ["torch>=2.4"]`).
 - **`v0.3.0-miles` RL bridge (`sync/rlvr.py` + `examples/miles_zipsr_recipe.py`, `54afad4bc686`, `Δcore = 0`; relocated from `integrations/miles/` in Wave A under `A2O-E10`):** `EPILOGUE=4` `DeltaBuffers` overflow fail-closed (`AnchorFullSyncRequired`), `Split-MXFP8` RDMA bridge, and `TOP_INCOMPATIBLE` guard; projected `+35.7–40.8 GiB/GPU` KV-cache savings remains **`ESTIMATE_PENDING_SILICON`**.
