@@ -1,5 +1,5 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Offline tests for ZeRO-3 `GINV-13`/DS>=0.21/MT guards, RL idempotency/guards, warm-tail, Engram."""
+"""Offline tests for ZeRO-3 `GINV-13`/DS>=0.21/MT guards, RL idempotency/guards, and warm-tail."""
 from __future__ import annotations
 
 import ast
@@ -25,14 +25,6 @@ from zipsr_adamw.integrations.deepspeed_zero3.mt_bucket import (
 )
 from zipsr_adamw.integrations.deepspeed_zero3.version_guards import (
     probe_unverified_deepspeed_alias,
-)
-from zipsr_adamw.integrations.engram.dual_hooks import (
-    EngramStepState,
-    engram_step_context,
-)
-from zipsr_adamw.integrations.engram.hash_slots import (
-    build_nfkc_vocab_map,
-    compute_engram_slots,
 )
 from zipsr_adamw.integrations.miles.config_and_guards import (
     probe_miles_optimizer_hooks,
@@ -209,7 +201,7 @@ def test_ast_no_external_xor_u16_default_and_rl_idempotency_guards() -> None:
     assert d.data_indices.numel() == 0
 
 
-def test_warm_tail_reset_calm_step_filter_and_engram_hook_guards() -> None:
+def test_warm_tail_reset_and_calm_step_filter_guards() -> None:
     latch = WarmTailEscalationLatch(
         WarmTailConfig(min_consecutive_steps=16, ulp_snr_threshold=0.5, min_effective_grad_norm=1e-4, lazy_alloc=True, capturable=True)
     )
@@ -222,22 +214,6 @@ def test_warm_tail_reset_calm_step_filter_and_engram_hook_guards() -> None:
     assert esc.escalated and esc.allocate_residual_now is True and esc.use_prealloc_slot is False
     latch.reset_latch()
     assert latch.state == "base" and latch.consecutive_below == 0 and latch.circuit_broken is False
-
-    # Engram decode step reset & suppress_mask valid_mask=0 guard.
-    st = EngramStepState(engram_table=None, _resolved_vec=torch.ones(2, 4), step_token_seq=2)
-    with engram_step_context(st):
-        assert st._resolved_vec is None
-    st._resolved_vec = torch.ones(1, 4)
-    st.reset_decode_step(seq_len=1)
-    assert st._resolved_vec is None and st.step_token_seq == 1
-
-    toks = torch.tensor([1, 2, 3, 4, 5], dtype=torch.long)
-    nfkc = build_nfkc_vocab_map([f"t{i}" for i in range(16)], pad_to=32)
-    seeds = torch.arange(1, 33, dtype=torch.int64).view(8, 4)
-    suppress = torch.tensor([False, False, True, False, False], dtype=torch.bool)
-    slots, valid = compute_engram_slots(toks, nfkc_map=nfkc, head_seeds=seeds, cu_seqlens=torch.tensor([0, 3, 5]), suppress_mask=suppress)
-    assert not bool(valid[2].any().item()) and int(slots[2].abs().sum().item()) == 0
-    assert not bool(valid[3].any().item())  # doc boundary pos=0 stays masked
 
 
 def test_weight_version_zero_and_inspect_signature_typeerror_propagation() -> None:

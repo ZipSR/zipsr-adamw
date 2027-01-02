@@ -1,5 +1,5 @@
 # Copyright 2026 ZipSR-AdamW Authors. Licensed under the Apache License, Version 2.0.
-"""Anti-stub real-object integration contracts for ZeRO-3, Engram, TorchTitan, and TRL (`OPT-4`)."""
+"""Anti-stub real-object integration contracts for ZeRO-3, TorchTitan, TRL, and Miles (`OPT-4`)."""
 from __future__ import annotations
 
 import ast
@@ -9,23 +9,10 @@ from typing import Any
 import pytest
 import torch
 import torch.nn as nn
-import torch.utils.checkpoint as ckpt
 
 from zipsr_adamw.integrations.deepspeed_zero3 import (
     ZipSRDeepSpeedOptimizer,
     ZipSRDeepSpeedZero3Bridge,
-)
-from zipsr_adamw.integrations.engram.dual_engram import DualEngramTable
-from zipsr_adamw.integrations.engram.dual_hooks import (
-    DualEndEngramGate,
-    EngramStepState,
-    attach_dual_engram_hooks,
-    engram_step_context,
-)
-from zipsr_adamw.integrations.engram.hash_slots import (
-    build_nfkc_vocab_map,
-    compute_engram_slots,
-    dedup_engram_slots,
 )
 from zipsr_adamw.integrations.torchtitan_adapter import (
     ZipSRTorchTitanConfig,
@@ -53,7 +40,7 @@ def test_ast_no_stub_imports_in_this_contract() -> None:
 def test_ast_four_integrations_have_real_contract_coverage() -> None:
     tests_root = _THIS_FILE.parents[1]
     py_files = list((tests_root / "unit").glob("*.py")) + list((tests_root / "contracts").glob("*.py"))
-    targets = ("deepspeed_zero3", "engram", "torchtitan_adapter", "make_trl_zipsr_optimizer", "miles")
+    targets = ("deepspeed_zero3", "torchtitan_adapter", "make_trl_zipsr_optimizer", "miles")
     covered: dict[str, int] = {t: 0 for t in targets}
     for pf in py_files:
         txt = pf.read_text(encoding="utf-8")
@@ -102,55 +89,6 @@ def test_real_zero3_integration_contract_and_negative_controls() -> None:
     br._active_sg = 0
     opt.step()
     assert not torch.equal(shard, before) and bool(torch.isfinite(shard.float()).all().item())
-
-
-def test_real_engram_integration_contract_and_negative_controls() -> None:
-    class _Layer(nn.Module):
-        def __init__(self, hidden: int, as_tuple: bool) -> None:
-            super().__init__()
-            self.lin = nn.Linear(hidden, hidden, bias=False)
-            self.as_tuple = as_tuple
-
-        def forward(self, x: torch.Tensor) -> Any:
-            y = self.lin(x)
-            return (y, 0) if self.as_tuple else y
-
-    class _LoopModel(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.layers = nn.ModuleList([_Layer(16, True), _Layer(16, False)])
-
-    with pytest.raises(ValueError, match="beta1 == 0.0"):
-        DualEngramTable(16, 8, optim_mode="lazy_row_v_nomom", beta1=0.9)
-
-    torch.manual_seed(17)
-    nfkc = build_nfkc_vocab_map(["a", "b", "c", "d"], pad_to=16)
-    seeds = torch.randint(-(1 << 60), (1 << 60), (8, 4), dtype=torch.int64)
-    slots, valid = compute_engram_slots(torch.tensor([0, 1, 2, 3]), nfkc_map=nfkc, head_seeds=seeds)
-    uniq, inv = dedup_engram_slots(slots, valid)
-    tbl = DualEngramTable(int(uniq.max().item()) + 16, 8, slab_bytes=4096)
-    tbl.table.copy_(torch.randn_like(tbl.table) * 0.2)
-    model = _LoopModel()
-    g_in, g_out = DualEndEngramGate(16, 64, dtype=torch.float32), DualEndEngramGate(16, 64, dtype=torch.float32)
-    with torch.no_grad():
-        g_in.gate_w.fill_(0.5)
-        g_out.gate_w.fill_(0.5)
-    handles = attach_dual_engram_hooks(model, g_in, g_out, in_layer_idx=0, out_layer_idx=1)
-    try:
-        pref = tbl.issue_prefetch(uniq)
-        pref.requires_grad_(True)
-        tbl._pending_gpu = pref
-        x = torch.randn(4, 16, requires_grad=True)
-        with engram_step_context(EngramStepState(engram_table=tbl, inverse_map=inv)):
-            y = ckpt.checkpoint(lambda inp: model.layers[1](model.layers[0](inp)[0]), x, use_reentrant=False)
-            y.sum().backward()
-        assert pref.grad is not None and float(pref.grad.abs().sum().item()) > 0.0
-        before = tbl.table[uniq].clone()
-        tbl.step_sparse_rows(uniq, pref.grad.float(), lr=0.05, wd=0.01, global_seed=7)
-        assert not torch.equal(tbl.table[uniq], before)
-    finally:
-        for h in handles:
-            h.remove()
 
 
 def test_real_torchtitan_and_trl_integration_contracts() -> None:
