@@ -217,6 +217,28 @@ def _z3_proofs(z3_bin: str | None) -> tuple[list[dict[str, Any]], bool]:
 (check-sat)""",
             "sat",
         ),
+        (
+            "z3_carry_stack_tree_coverage",
+            """(set-logic QF_BV)
+; Prove for any b in [0, 255] that the 8-slot binary carry-stack absorbs block b exactly once
+; and preserves slot-occupancy invariant popcount(slots_after) == popcount(b + 1).
+(declare-const b (_ BitVec 8))
+(declare-const s_before (_ BitVec 8))
+(assert (= s_before b))
+(define-fun carry_k ((x (_ BitVec 8)) (k (_ BitVec 8))) (_ BitVec 8)
+  (ite (= (bvand x (bvsub (bvshl #x01 k) #x01)) (bvsub (bvshl #x01 k) #x01)) #x01 #x00))
+(define-fun s_after () (_ BitVec 8) (bvadd s_before #x01))
+; At bit k, bit flips 1->0 iff carried through k, and 0->1 iff absorbed at k; exactly one bit flips 0->1 for b < 255, or all 8 flush to t8 when b == 255.
+(define-fun mask_inc () (_ BitVec 8) (bvand (bvxor s_before s_after) s_after))
+(assert (or
+  (and (= b #xff) (not (= s_after #x00)))
+  (and (bvult b #xff) (= mask_inc #x00))
+  (and (bvult b #xff) (not (= (bvand mask_inc (bvsub mask_inc #x01)) #x00)))
+  (and (bvult b #xff) (not (= (bvand s_before mask_inc) #x00)))
+))
+(check-sat)""",
+            "unsat",
+        ),
     ]
     results: list[dict[str, Any]] = []
     saw_inconclusive = False
@@ -383,6 +405,7 @@ def _audit_ptx_and_numerics(
         ("tl.rsqrt", re.compile(r"\btl\.rsqrt\b")),
         ("tl.exp(", re.compile(r"\btl\.exp\(")),
         ("tl.log(", re.compile(r"\btl\.log\(")),
+        ("tl.fma(", re.compile(r"\btl\.fma\(")),
         ("ieee_rounding=False", re.compile(r"ieee_rounding\s*=\s*False")),
     )
     for path in targets:

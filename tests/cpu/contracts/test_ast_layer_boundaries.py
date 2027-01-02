@@ -188,6 +188,8 @@ def test_ast_single_triton_adamw_core() -> None:
     allowed_4bit_core = {
         ("kernels/triton_adamw/block_step.py", "_zipsr_adamw_block_step_device"),
         ("kernels/triton_adamw/tile2d_step.py", "_zipsr_adamw_tile2d_step_device"),
+        ("kernels/triton_adamw/widevec_step.py", "_wv_quant_store_and_mon"),
+        ("kernels/triton_adamw/widevec_step.py", "_zipsr_adamw_widevec_step_device"),
     }
     allowed_moment_non4bit = {("kernels/emb_rowv.py", "_emb_row_v_fp32_m_int8_kernel")}
 

@@ -28,7 +28,7 @@ SYRK_CROSSOVER_MIN_S_BY_FAMILY: dict[str, int] = {
     "rocm": 2048,
     "rocm_cdna3": 4096,
     "rocm_cdna4": 4096,
-    "xpu": 512,
+    "xpu": 1 << 30,
     "cpu": 1 << 30,
 }
 _SYRK_DEFAULT_BM: int = 64

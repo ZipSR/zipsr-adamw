@@ -203,3 +203,126 @@ def test_verify_triton_formal_ast_and_spirv_planted_faults() -> None:
     assert vtf._scan_spv_bytes(spv_331, "t331")
     spv_40000 = struct.pack("<9I", vtf.SPIRV_MAGIC_LE, 0x00010500, 0, 16, 0, (4 << 16) | 71, 2, 40, 0x40000)
     assert vtf._scan_spv_bytes(spv_40000, "t40000")
+
+
+def test_enable_fp_fusion_shell_propagation_and_non_cuda_guard() -> None:
+    """SPEC B Module 2: shells propagate enable_fp_fusion=False on CUDA, never on HIP/XPU."""
+    import torch
+    from zipsr_adamw.kernels import backend, shell_helpers, shells
+
+    captured: list[dict[str, object]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, _grid: object) -> object:
+            def _launch(*_a: object, **kw: object) -> None:
+                captured.append(dict(kw))
+
+            return _launch
+
+    prev_s = (shells._wrap_launch, shells.should_disable_fp_fusion, shells.should_disable_reflect_ftz, shells.needs_nv_noftz_ptx)
+    prev_b = (backend.should_disable_fp_fusion, backend.should_disable_reflect_ftz)
+    try:
+        shells._wrap_launch = lambda _fn: _FakeKernel()  # type: ignore[assignment]
+        shells.should_disable_fp_fusion = lambda _dev: True  # type: ignore[assignment]
+        shells.should_disable_reflect_ftz = lambda _dev: True  # type: ignore[assignment]
+        shells.needs_nv_noftz_ptx = lambda _dev: False  # type: ignore[assignment]
+        z = torch.zeros(128, dtype=torch.bfloat16)
+        mq = torch.zeros(64, dtype=torch.uint8)
+        sc = torch.ones(1, dtype=torch.float32)
+        kh = torch.zeros(128, dtype=torch.int8)
+        tbl = torch.zeros(32, dtype=torch.float32)
+        sq = torch.zeros(16, dtype=torch.uint64)
+        st = torch.ones((), dtype=torch.int64)
+        lr_t = torch.ones((), dtype=torch.float32)
+        shells._step_single_impl(z, z, mq, sc, mq, sc, kh, sc, tbl, sq, 1e-3, 1, 0.9, 0.999, 1.0, 1.0, 1.0, 1e-8, 0.0, 0.0, 0.0, 42, 1, True, 1, True, False, False, 7, False, 1, 1, -1)
+        shells._step_single_captured_impl(z, z, mq, sc, mq, sc, kh, sc, tbl, sq, lr_t, st, 0.9, 0.999, 1e-8, 0.0, 0.0, 0.0, 42, 1, 1, True, False, False, 7, False, 1, 1, -1)
+        shells._step_moe3d_captured_impl(z.view(1, 128), z.view(1, 128), mq.view(1, 64), sc.view(1, 1), mq.view(1, 64), sc.view(1, 1), kh.view(1, 128), torch.ones(1, dtype=torch.uint8), st.view(1), torch.zeros(1, dtype=torch.int64), sc, lr_t, tbl, sq, sc.repeat(12), sc.repeat(12), 128, 1, 0.9, 0.999, 1e-8, 0.0, 0.0, 0.0, 42, 1, 1, True, False, False, False, False, False, 7, ".ca", 1, 1)
+        assert len(captured) == 3
+        for kw in captured:
+            assert kw.get("enable_fp_fusion") is False
+            assert kw.get("enable_reflect_ftz") is False
+        assert "enable_fp_fusion" not in shell_helpers._build_extra_launch_kw(4, 1, -1, -1)
+        assert "enable_fp_fusion" not in backend.cuda_noftz_launch_kw("cpu", available=True)
+        assert "enable_fp_fusion" not in backend.cuda_noftz_launch_kw("xpu:0", available=True)
+        backend.should_disable_fp_fusion = lambda _d, available=None: True  # type: ignore[assignment]
+        backend.should_disable_reflect_ftz = lambda _d, available=None: True  # type: ignore[assignment]
+        assert backend.cuda_noftz_launch_kw("cuda:0", available=True) == {"enable_reflect_ftz": False, "enable_fp_fusion": False}
+    finally:
+        shells._wrap_launch, shells.should_disable_fp_fusion, shells.should_disable_reflect_ftz, shells.needs_nv_noftz_ptx = prev_s
+        backend.should_disable_fp_fusion, backend.should_disable_reflect_ftz = prev_b
+
+
+def test_widevec_env_alignment_and_carry_stack_equivalence() -> None:
+    """SPEC A widevec guards + SPEC B unrolled 9-slot carry-stack matches eager loop."""
+    import os
+    import torch
+    from zipsr_adamw.kernels import backend, emb_rowv, shell_helpers
+
+    backend._BACKEND_PROFILE_CACHE.clear()
+    prev_env = {k: os.environ.get(k) for k in ("ZIPSR_TRITON_WIDEVEC_ELEMS", "ZIPSR_TRITON_USE_L1_LUT")}
+    try:
+        os.environ["ZIPSR_TRITON_WIDEVEC_ELEMS"] = "2048"
+        os.environ["ZIPSR_TRITON_USE_L1_LUT"] = "0"
+        prof = backend.resolve_backend_profile("xpu:0")
+        assert prof.widevec_block_elems == 2048 and prof.use_l1_lut is False
+        os.environ["ZIPSR_TRITON_WIDEVEC_ELEMS"] = "512"
+        with pytest.raises(ValueError, match="ZIPSR_TRITON_WIDEVEC_ELEMS"):
+            backend.resolve_backend_profile("xpu:0")
+    finally:
+        for k, v in prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        backend._BACKEND_PROFILE_CACHE.clear()
+
+    # Alignment guard positive & negative controls.
+    t_ok = torch.zeros(2048, dtype=torch.bfloat16)
+    sc_ok = torch.zeros(16, dtype=torch.float32)
+    if (t_ok.data_ptr() % 256) == 0 and (sc_ok.data_ptr() % 32) == 0:
+        assert shell_helpers.can_use_widevec_step(1024, 16, 8, 0, (t_ok,), (sc_ok,)) is True
+        assert shell_helpers.can_use_widevec_step(1024, 16, 8, 1, (t_ok,), (sc_ok,)) is False
+        assert shell_helpers.can_use_widevec_step(1024, 4, 8, 0, (t_ok,), (sc_ok,)) is False
+        assert shell_helpers.can_use_widevec_step(1024, 16, 8, 0, (t_ok[1:],), (sc_ok,)) is False
+
+    # Verify exact match between unrolled bit-mask carry stack (as in Triton) and loop eager dual.
+    torch.manual_seed(42)
+    for n_blk in (1, 2, 3, 15, 16, 32, 63, 64, 127, 128, 255, 256, 257, 300):
+        vals = torch.rand(1, n_blk * 128, dtype=torch.float32) * 0.5
+        got_eager = emb_rowv._canonical_sum_g2_eager(vals, 128)[0]
+        s = (vals * vals).view(1, n_blk, 128)
+        while s.shape[-1] > 1:
+            sp = s.view(1, n_blk, -1, 2)
+            s = sp[..., 0] + sp[..., 1]
+        sb = s.squeeze(-1)[0]
+        t0 = t1 = t2 = t3 = t4 = t5 = t6 = t7 = t8 = torch.zeros((), dtype=torch.float32)
+        for b in range(n_blk):
+            cs = sb[b]
+            bi = b & 255
+            b0 = (bi & 1) == 0
+            t0, cs = (cs, torch.zeros_like(cs)) if b0 else (torch.zeros_like(cs), t0 + cs)
+            for idx, (msk, bit) in enumerate(((1, 2), (3, 4), (7, 8), (15, 16), (31, 32), (63, 64), (127, 128)), start=1):
+                ai = (bi & msk) == msk
+                bi_ok = ai and ((bi & bit) == 0)
+                cur = (t1, t2, t3, t4, t5, t6, t7)[idx - 1]
+                nxt_t = cs if bi_ok else (torch.zeros_like(cs) if ai else cur)
+                nxt_c = torch.zeros_like(cs) if bi_ok else ((cur + cs) if ai else cs)
+                if idx == 1:
+                    t1 = nxt_t
+                elif idx == 2:
+                    t2 = nxt_t
+                elif idx == 3:
+                    t3 = nxt_t
+                elif idx == 4:
+                    t4 = nxt_t
+                elif idx == 5:
+                    t5 = nxt_t
+                elif idx == 6:
+                    t6 = nxt_t
+                else:
+                    t7 = nxt_t
+                cs = nxt_c
+            if bi == 255:
+                t8 = t8 + cs
+        got_unrolled = ((((((((t0 + t1) + t2) + t3) + t4) + t5) + t6) + t7) + t8)
+        assert torch.equal(got_eager, got_unrolled), f"mismatch at n_blk={n_blk}"

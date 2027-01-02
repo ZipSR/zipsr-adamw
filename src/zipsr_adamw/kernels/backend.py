@@ -30,8 +30,8 @@ from ..quant import validate_m_codebook_meta as validate_m_codebook_meta
 from .backend_profile import (
     BackendProfile, PVC_TUNING_ARMS as PVC_TUNING_ARMS, _ALLOWED_GRAD_DTYPES as _ALLOWED_GRAD_DTYPES, _ALLOWED_PARAM_DTYPES as _ALLOWED_PARAM_DTYPES,
     _L1_TABLE_CACHE as _L1_TABLE_CACHE, _detect_hip_family, _is_compiling as _is_compiling,
-    _parse_positive_int_env as _parse_positive_int_env, _read_triton_env, _validate_tile_rows as _validate_tile_rows,
-    _validate_xpu_grf_mode, build_zipsr_v3_l1_tables, extract_and_validate_4bit_state as extract_and_validate_4bit_state,
+    _parse_positive_int_env as _parse_positive_int_env, _read_triton_env, _read_widevec_env, _validate_tile_rows as _validate_tile_rows,
+    _validate_widevec_elems as _validate_widevec_elems, _validate_xpu_grf_mode, build_zipsr_v3_l1_tables, extract_and_validate_4bit_state as extract_and_validate_4bit_state,
     is_triton_pdl_safe, normalize_cautious_max_scale as normalize_cautious_max_scale,
     resolve_effective_tile_rows as resolve_effective_tile_rows, scan_zebin_spills, supports_cvt_rs_bf16x2 as supports_cvt_rs_bf16x2,
     validate_triton_kernel_dtypes as validate_triton_kernel_dtypes, warn_triton_dtype_fallback_once as warn_triton_dtype_fallback_once,
@@ -60,7 +60,7 @@ except ImportError:
 DEFAULT_BLOCKS_PER_PROGRAM: int = 8
 _WARNED_MAXNREG_DEVICES: set[str] = set()
 _BACKEND_PROFILE_CACHE: dict[
-    tuple[str, int | None, str | None, int | None, int | None, int | None, int | None, str | None, str | None],
+    tuple[Any, ...],
     BackendProfile,
 ] = {}
 def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
@@ -85,10 +85,9 @@ def _resolve_cuda_profile(dev: torch.device) -> BackendProfile:
 def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
     """Resolve and cache hardware-tuned Triton v3 defaults (`ZIPSR_TRITON_{NUM_WARPS,NUM_STAGES,BPP,TILE_ROWS}`)."""
     dev, hip_ver = torch.device(device), getattr(torch.version, "hip", None)
-    eff_idx = torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else (torch.xpu.current_device() if (dev.type == "xpu" and dev.index is None and is_xpu_available()) else dev.index)  # fmt: skip
-    env = _read_triton_env(dev, hip_ver)
+    env, wenv = _read_triton_env(dev, hip_ver), _read_widevec_env()
     grf_env = _validate_xpu_grf_mode(os.environ.get("ZIPSR_XPU_GRF_MODE"))
-    key = (dev.type, eff_idx, str(hip_ver) if hip_ver is not None else None, env[0], env[1], env[2], env[3], os.environ.get("ZIPSR_DISABLE_TRITON_PDL"), grf_env)  # fmt: skip
+    key = (dev.type, torch.cuda.current_device() if (dev.type == "cuda" and dev.index is None and torch.cuda.is_available()) else (torch.xpu.current_device() if (dev.type == "xpu" and dev.index is None and is_xpu_available()) else dev.index), str(hip_ver) if hip_ver is not None else None, *env, os.environ.get("ZIPSR_DISABLE_TRITON_PDL"), grf_env, *wenv)  # fmt: skip
     if (cached := _BACKEND_PROFILE_CACHE.get(key)) is not None:
         return cached
     if dev.type == "xpu":
@@ -100,8 +99,8 @@ def resolve_backend_profile(device: torch.device | str) -> BackendProfile:
         prof = _resolve_cuda_profile(dev)
     else:
         prof = BackendProfile("cpu", 1, 1, 4, 4, False, "", -1, None, False)
-    if any(x is not None for x in env) or (dev.type == "xpu" and grf_env is not None):
-        prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3], grf_mode=grf_env if dev.type == "xpu" else prof.grf_mode)  # fmt: skip
+    if any(x is not None for x in env) or (dev.type == "xpu" and grf_env is not None) or wenv[0] or wenv[1] is not None:
+        prof = replace(prof, num_warps=prof.num_warps if env[0] is None else env[0], num_stages=prof.num_stages if env[1] is None else env[1], blocks_per_program=prof.blocks_per_program if env[2] is None else env[2], blocks_per_program_mt=prof.blocks_per_program_mt if env[2] is None else env[2], tile_rows=prof.tile_rows if env[3] is None else env[3], grf_mode=grf_env if dev.type == "xpu" else prof.grf_mode, widevec_block_elems=wenv[0], use_l1_lut=prof.use_l1_lut if wenv[1] is None else wenv[1])  # fmt: skip
     _BACKEND_PROFILE_CACHE[key] = prof
     return prof
 def validate_dirty_bitmap(
@@ -301,9 +300,17 @@ def supports_cuda_reflect_ftz(*, available: bool | None = None) -> bool:
 def should_disable_reflect_ftz(device: torch.device | str, *, available: bool | None = None) -> bool:
     """Tier-1 gate: `enable_reflect_ftz=False` strictly on non-HIP CUDA with Triton >= 3.8."""
     return torch.device(device).type == "cuda" and getattr(torch.version, "hip", None) is None and supports_cuda_reflect_ftz(available=available)  # fmt: skip
+def should_disable_fp_fusion(device: torch.device | str, *, available: bool | None = None) -> bool:
+    """True iff non-HIP CUDA exposes `CUDAOptions.enable_fp_fusion`."""
+    return torch.device(device).type == "cuda" and getattr(torch.version, "hip", None) is None and supports_cuda_fp_fusion(available=available)  # fmt: skip
 def cuda_noftz_launch_kw(device: torch.device | str, *, available: bool | None = None) -> dict[str, Any]:
     """Minimal compiler-option dict for bare launchers."""
-    return {"enable_reflect_ftz": False} if should_disable_reflect_ftz(device, available=available) else {}
+    kw: dict[str, Any] = {}
+    if should_disable_reflect_ftz(device, available=available):
+        kw["enable_reflect_ftz"] = False
+    if should_disable_fp_fusion(device, available=available):
+        kw["enable_fp_fusion"] = False
+    return kw
 def needs_nv_noftz_ptx(device: torch.device | str, *, available: bool | None = None) -> bool:
     """Tier-2 gate: non-HIP CUDA without `enable_reflect_ftz`; HIP/non-CUDA hard-locked False."""
     eff = TRITON_ZIPSR_AVAILABLE if available is None else bool(available)

@@ -643,6 +643,9 @@ _ALLOWED_NV_NOFTZ_PTX: dict[str, str] = {
     "sqrt.rn.f32 $0, $1;": "=f,f",
     "cvt.rmi.f32.f32 $0, $1;": "=f,f",
     "cvt.rpi.f32.f32 $0, $1;": "=f,f",
+    "mul.rn.f32 $0, $1, $2;": "=f,f,f",
+    "add.rn.f32 $0, $1, $2;": "=f,f,f",
+    "sub.rn.f32 $0, $1, $2;": "=f,f,f",
 }
 
 
@@ -679,7 +682,7 @@ def _audit_nv_noftz_math_ast(source: str) -> None:
             )
             if fn_name == "inline_asm_elementwise":
                 asm_calls.append(node)
-    assert len(asm_calls) == 4, f"Expected exactly 4 inline_asm_elementwise calls, got {len(asm_calls)}"
+    assert len(asm_calls) == 7, f"Expected exactly 7 inline_asm_elementwise calls, got {len(asm_calls)}"
     for call in asm_calls:
         kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
         asm_node = call.args[0] if len(call.args) >= 1 else kw.get("asm")

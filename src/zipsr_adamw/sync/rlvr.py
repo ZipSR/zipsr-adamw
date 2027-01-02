@@ -53,82 +53,40 @@ def _tensor_view_key(t: torch.Tensor) -> tuple[int, int, tuple[int, ...], tuple[
 
 def _resolve_pager_expected_versions(ep: Any) -> dict[str, int] | None:
     for attr in ("expected_slot_versions", "slot_versions"):
-        val = getattr(ep, attr, None)
-        if isinstance(val, dict):
+        if isinstance(val := getattr(ep, attr, None), dict):
             return {str(k): int(v) for k, v in val.items()}
-    fn = getattr(ep, "get_slot_versions", None)
-    if callable(fn):
-        res = fn()
-        if isinstance(res, dict):
-            return {str(k): int(v) for k, v in res.items()}
-    return None
-
-
+    return {str(k): int(v) for k, v in res.items()} if callable(fn := getattr(ep, "get_slot_versions", None)) and isinstance(res := fn(), dict) else None
 class ZipSRWeightSync:
     """Push live ZipSR weights to vLLM V1 or SGLang rollout engines (zero-copy BF16 + SR FP32)."""
     def __init__(
-        self,
-        model: nn.Module,
-        engine: Any,
-        *,
+        self, model: nn.Module, engine: Any, *,
         backend: Literal["vllm_v1", "sglang"] = "vllm_v1",
         transport: Literal["auto", "colocate_ipc", "nccl_bucketed"] = "auto",
-        bucket_mb: int = 256,
-        target_dtype: torch.dtype = torch.bfloat16,
-        fsdp2_layerwise_unshard: bool = True,
-        fp32_cast_mode: Literal["sr", "rtn"] = "sr",
-        moe_name_mapper: Callable[[str, torch.Tensor], Iterable[tuple[str, torch.Tensor]]]
-        | None = None,
-        verify_finite: bool = False,
-        seed: int = 0,
-        shard_index: int = 0,
-        use_fused_triton: bool = True,
-        strict_engine: bool = False,
-        use_flattened_bucket: bool = True,
-        moe_backend: str | None = None,
-        w13_layout_tag: str = "canonical_gate_up",
-        process_weights_applied: bool = False,
+        bucket_mb: int = 256, target_dtype: torch.dtype = torch.bfloat16,
+        fsdp2_layerwise_unshard: bool = True, fp32_cast_mode: Literal["sr", "rtn"] = "sr",
+        moe_name_mapper: Callable[[str, torch.Tensor], Iterable[tuple[str, torch.Tensor]]] | None = None,
+        verify_finite: bool = False, seed: int = 0, shard_index: int = 0,
+        use_fused_triton: bool = True, strict_engine: bool = False,
+        use_flattened_bucket: bool = True, moe_backend: str | None = None,
+        w13_layout_tag: str = "canonical_gate_up", process_weights_applied: bool = False,
+        rollout_hash_hook: Any | None = None, branch_tag: str = "main", head_ver: int = 0,
     ) -> None:
-        if backend not in _VALID_BACKENDS:
-            raise ValueError(f"Unsupported backend={backend!r}; expected one of {_VALID_BACKENDS}")
-        if transport not in _VALID_TRANSPORTS:
-            raise ValueError(
-                f"Unsupported transport={transport!r}; expected one of {_VALID_TRANSPORTS}"
-            )
-        if fp32_cast_mode not in _VALID_CAST_MODES:
-            raise ValueError(
-                f"Unsupported fp32_cast_mode={fp32_cast_mode!r}; expected one of {_VALID_CAST_MODES}"
-            )
-        if int(bucket_mb) <= 0:
-            raise ValueError(f"bucket_mb must be positive, got {bucket_mb}")
-        self.model = model
-        self.engine = engine
+        if backend not in _VALID_BACKENDS or transport not in _VALID_TRANSPORTS or fp32_cast_mode not in _VALID_CAST_MODES or int(bucket_mb) <= 0:
+            raise ValueError(f"Invalid ZipSRWeightSync arg: backend={backend!r}, transport={transport!r}, cast={fp32_cast_mode!r}, bucket_mb={bucket_mb}")
+        self.model, self.engine = model, engine
         self.backend: Literal["vllm_v1", "sglang"] = backend
-        self.bucket_mb = int(bucket_mb)
-        self.bucket_bytes = self.bucket_mb * 1024 * 1024
-        self.target_dtype = target_dtype
-        self.fsdp2_layerwise_unshard = bool(fsdp2_layerwise_unshard)
+        self.bucket_mb, self.bucket_bytes = int(bucket_mb), int(bucket_mb) * 1024 * 1024
+        self.target_dtype, self.fsdp2_layerwise_unshard = target_dtype, bool(fsdp2_layerwise_unshard)
         self.fp32_cast_mode: Literal["sr", "rtn"] = fp32_cast_mode
-        self.moe_name_mapper = moe_name_mapper
-        self.verify_finite = bool(verify_finite)
-        self.seed = int(seed)
-        self.shard_index = int(shard_index)
-        self.use_fused_triton = bool(use_fused_triton)
-        self.strict_engine = bool(strict_engine)
+        self.moe_name_mapper, self.verify_finite = moe_name_mapper, bool(verify_finite)
+        self.seed, self.shard_index = int(seed), int(shard_index)
+        self.use_fused_triton, self.strict_engine = bool(use_fused_triton), bool(strict_engine)
         self.use_flattened_bucket = bool(use_flattened_bucket)
-        self.moe_backend: str | None = (
-            None if moe_backend is None else (str(moe_backend).strip().upper() or None)
-        )
-        self.w13_layout_tag: str = str(w13_layout_tag).strip() or "canonical_gate_up"
-        self.process_weights_applied: bool = bool(process_weights_applied)
-        self._sync_step: int = 0
-        self._group: Any | None = None
-        self._group_name: str = "zipsr_sync"
-        self._weight_transfer_engine: Any | None = None
-        if transport == "auto":
-            self.transport: Literal["colocate_ipc", "nccl_bucketed"] = self._infer_transport()
-        else:
-            self.transport = transport
+        self.moe_backend: str | None = None if moe_backend is None else (str(moe_backend).strip().upper() or None)
+        self.w13_layout_tag, self.process_weights_applied = (str(w13_layout_tag).strip() or "canonical_gate_up"), bool(process_weights_applied)
+        self.rollout_hash_hook, self.branch_tag, self.head_ver = rollout_hash_hook, str(branch_tag), int(head_ver)
+        self._sync_step, self._group, self._group_name, self._weight_transfer_engine = 0, None, "zipsr_sync", None
+        self.transport: Literal["colocate_ipc", "nccl_bucketed"] = self._infer_transport() if transport == "auto" else transport
         if self.backend == "vllm_v1":
             assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync.__init__")
     def _infer_transport(self) -> Literal["colocate_ipc", "nccl_bucketed"]:
@@ -458,6 +416,8 @@ class ZipSRWeightSync:
         if t_local.numel() == 0 and log_sh:
             raise RuntimeError(f"ZipSRWeightSync refused to push 0-element sentinel tensor for {name!r} (logical_shape={tuple(int(d) for d in log_sh)}); ensure pager is attached and exposes host_weights.")
         out_t, was_zc = self._prepare_tensor(name, tensor, step_num)
+        if self.rollout_hash_hook is not None:
+            self.rollout_hash_hook.observe_tensor(name, out_t)
         if self.verify_finite and not bool(torch.isfinite(out_t).all().item()):
             st["nonfinite"] += 1
         nb = int(out_t.numel() * out_t.element_size())
@@ -527,27 +487,25 @@ class ZipSRWeightSync:
         if callable(export_fn):
             return validate_expert_slot_sync_header(export_fn(), expected_versions=_resolve_pager_expected_versions(ep), require_flushed=True)
         return None
+    def _init_push_state(self) -> dict[str, Any]:
+        es = torch.empty((), dtype=self.target_dtype).element_size()
+        return {"zc": 0, "cast": 0, "bytes": 0, "nonfinite": 0, "n_buckets": 0, "n_flat": 0, "used_sg": False, "c_batch": [], "c_bytes": 0, "c_zc": 0, "b_cap": max(1, self.bucket_bytes // es), "b_buf": None, "b_meta": [], "b_used": 0, "b_dev": None}
     def push_weights(self, *, wake_tags: list[str] | None = None) -> dict[str, Any]:
         """Push live weights to rollout engine and return transfer telemetry."""
         if self.backend == "vllm_v1":
             assert_vllm_static_buffer_pool_safe(self.engine, self.model, context="ZipSRWeightSync.push_weights")
-        expert_slot_sync = self._validate_expert_pager_sync()
-        t0 = time.perf_counter()
+        expert_slot_sync, t0 = self._validate_expert_pager_sync(), time.perf_counter()
         self._sync_step += 1
         if wake_tags is not None:
             self.wake_rollout(tags=wake_tags)
-        es = torch.empty((), dtype=self.target_dtype).element_size()
-        st: dict[str, Any] = {
-            "zc": 0, "cast": 0, "bytes": 0, "nonfinite": 0, "n_buckets": 0, "n_flat": 0,
-            "used_sg": False, "c_batch": [], "c_bytes": 0, "c_zc": 0, "b_cap": max(1, self.bucket_bytes // es),
-            "b_buf": None, "b_meta": [], "b_used": 0, "b_dev": None,
-        }
-        seen_names, seen_ids, seen_ptrs = set(), set(), set()
+        st, seen_names, seen_ids, seen_ptrs = self._init_push_state(), set(), set(), set()
         pager_hw = self._collect_pager_host_weights()
         flush_fn = self._flush_colocate_state if self.transport == "colocate_ipc" else self._flush_bucket_state
         begin_fn, end_fn = self._resolve_sync_lifecycle_hooks()
         if begin_fn is not None:
             begin_fn()
+        self._begin_rollout_hash()
+        rollout_verify: dict[str, Any] = {"verified": False, "skipped_reason": "disabled"}
         try:
             with torch.no_grad():
                 for in_fsdp, scope_items in _iter_fsdp_scopes(self.model, fsdp2_layerwise_unshard=self.fsdp2_layerwise_unshard):
@@ -569,6 +527,8 @@ class ZipSRWeightSync:
                     if in_fsdp:
                         flush_fn(st)
                 flush_fn(st)
+                if self.rollout_hash_hook is not None:
+                    rollout_verify = self.rollout_hash_hook.verify_and_finish(self._sync_step)
         except BaseException:
             self._finish_sync_lifecycle(end_fn, ok=False)
             raise
@@ -585,8 +545,14 @@ class ZipSRWeightSync:
             "n_buckets": int(st["n_buckets"]), "nonfinite_count": int(st["nonfinite"]),
             "fp32_cast_mode": self.fp32_cast_mode, "use_flattened_bucket": bool(self.use_flattened_bucket),
             "n_flattened_buckets": int(st["n_flat"]), "used_sglang_flattened_bucket": bool(st["used_sg"]),
-            "layout_signature": layout_sig,
+            "layout_signature": layout_sig, "rollout_hash_verify": rollout_verify,
         }
+    def _begin_rollout_hash(self) -> None:
+        if self.rollout_hash_hook is None:
+            return
+        from .rollout_verify import RolloutStamp
+        sig = compute_layout_signature(set(), moe_backend=self.moe_backend, w13_layout_tag=self.w13_layout_tag, process_weights_applied=self.process_weights_applied)
+        self.rollout_hash_hook.begin_step(self._sync_step, RolloutStamp(self.branch_tag, self.head_ver, int(str(sig["layer_set_hash"])[:16], 16)))
 __all__ = [
     "FlattenedTensorMetadata",
     "ZipSRFlattenedTensorBucket",

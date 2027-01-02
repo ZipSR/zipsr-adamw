@@ -69,11 +69,10 @@ def test_emb_rowv_triton_vs_eager_parity_and_zero_spills_gpu(
         assert bk == "triton_emb_rowv_int8_m"
         step_emb_rowv_int8_m_eager(w_r, g, st_r, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01)
     torch.cuda.synchronize()
-    w_tol = 1e-6 if p_dtype == torch.float32 else 1e-2
-    assert float((w_t.float() - w_r.float()).abs().max().item()) < w_tol
-    vr_rel = (st_t["v_row"] - st_r["v_row"]).abs() / torch.clamp(st_r["v_row"].abs(), min=1e-30)
-    assert float(vr_rel.max().item()) < 1e-6
-    assert int((st_t["m_q_i8"] != st_r["m_q_i8"]).sum().item()) == 0
+    assert torch.equal(w_t.view(torch.uint16 if p_dtype == torch.bfloat16 else torch.int32), w_r.view(torch.uint16 if p_dtype == torch.bfloat16 else torch.int32))
+    assert torch.equal(st_t["v_row"].view(torch.int32), st_r["v_row"].view(torch.int32))
+    assert torch.equal(st_t["m_q_i8"], st_r["m_q_i8"])
+    assert torch.equal(st_t["m_scale_i8"].view(torch.int32), st_r["m_scale_i8"].view(torch.int32))
     assert_kernel_spills((_emb_row_v_fp32_m_int8_kernel,), f"emb_rowv_{shape}_{p_dtype}")
 
 @pytest.mark.parametrize("shape", [(17, 128), (19, 300)])
@@ -121,12 +120,10 @@ def test_emb_rowv_bf16_sr_bit_exact_and_zero_spills_gpu(
             assert torch.equal(st_t["m_q_i8"], st_r["m_q_i8"])
             assert torch.equal(st_t["m_scale_i8"], st_r["m_scale_i8"])
     torch.cuda.synchronize()
-    w_diff = (w_t.view(torch.int32) - w_r.view(torch.int32)).abs()
-    assert int(w_diff.max().item()) <= 1
-    assert int((w_diff > 0).sum().item()) <= max(1, w_t.numel() // 1000)
+    assert torch.equal(w_t.view(torch.uint16), w_r.view(torch.uint16))
+    assert torch.equal(st_t["v_row"].view(torch.int32), st_r["v_row"].view(torch.int32))
     assert torch.equal(st_t["m_q_i8"], st_r["m_q_i8"])
-    ms_rel = (st_t["m_scale_i8"] - st_r["m_scale_i8"]).abs() / torch.clamp(st_r["m_scale_i8"].abs(), min=1e-30)
-    assert float(ms_rel.max().item()) < 1e-6
+    assert torch.equal(st_t["m_scale_i8"].view(torch.int32), st_r["m_scale_i8"].view(torch.int32))
     assert_kernel_spills((_emb_row_v_fp32_m_int8_kernel,), f"emb_rowv_bf16sr_{shape}")
 
 def test_emb_rowv_cold_exit_classes_a_to_d_gpu_parity(gpu_device: torch.device) -> None:
