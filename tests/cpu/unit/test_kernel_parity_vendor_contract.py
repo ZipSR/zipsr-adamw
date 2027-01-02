@@ -137,3 +137,23 @@ def test_vendor_routing_and_missing_backend_skip(tmp_path: Path) -> None:
         resolve("triton_v3_single", vendor="xpu", fixture_dir=tmp_path)
     with pytest.raises(AssertionError, match="Missing frozen golden fixture"):
         resolve("triton_v3_single", vendor="cuda", fixture_dir=tmp_path)
+def test_mt_collector_folds_high_bit_usm_pointers_without_overflow() -> None:
+    """Fold >= 2^63 Level-Zero USM device pointers to signed int64 without overflow."""
+    mod = _load_parity_helpers()
+    pack_ptrs = mod._pack_ptr_tensor  # type: ignore[attr-defined]
+    sync_device = mod._sync_device  # type: ignore[attr-defined]
+    class _PtrStub:
+        def __init__(self, addr: int) -> None:
+            self._addr = addr
+        def data_ptr(self) -> int:
+            return self._addr
+    raw_addrs = ((1 << 63) + 0x1000, 0xFFFF_FFFF_FFFF_F000, None)
+    stubs = [_PtrStub(a) if a is not None else None for a in raw_addrs]
+    packed = pack_ptrs(stubs, torch.device("cpu"))
+    assert packed.dtype == torch.int64 and packed.shape == (3,)
+    vals = [int(v) for v in packed.tolist()]
+    assert vals[2] == 0
+    for idx, raw in enumerate(raw_addrs):
+        if raw is not None:
+            assert (vals[idx] & ((1 << 64) - 1)) == raw
+    sync_device(torch.device("cpu"))
