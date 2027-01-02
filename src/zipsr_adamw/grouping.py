@@ -129,6 +129,17 @@ def match_exempt_cautious_param_ids(
         for n, p in model.named_parameters(remove_duplicate=False)
         if _name_matches_exempt_cautious(n, pats)
     }
+def _promote_adaln_module(module: nn.Module, norm_ids: set[int], seen: set[int], *, promote_embeddings: bool, promote_dtypes: bool, adaln_fp32_max_numel: int | None) -> None:
+    emb_desc = {id(ep) for sub in module.modules() if isinstance(sub, nn.Embedding) for ep in sub.parameters(recurse=False)} if promote_embeddings else set()  # fmt: skip
+    for p in module.parameters(recurse=True):
+        pid = id(p)
+        if not p.requires_grad or pid in seen or pid in emb_desc:
+            continue
+        if adaln_fp32_max_numel is not None and p.ndim >= 2 and int(p.numel()) >= int(adaln_fp32_max_numel):  # fmt: skip
+            continue
+        seen.add(pid)
+        _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
+        norm_ids.add(pid)
 def promote_embeddings_and_norms_to_fp32(
     model: nn.Module,
     *,
@@ -148,16 +159,7 @@ def promote_embeddings_and_norms_to_fp32(
         if promote_embeddings and isinstance(module, nn.Embedding):
             target, params_iter = emb_ids, module.parameters(recurse=False)
         elif promote_norms and is_adaln_module(module, prof):
-            emb_desc = {id(ep) for sub in module.modules() if isinstance(sub, nn.Embedding) for ep in sub.parameters(recurse=False)} if promote_embeddings else set()  # fmt: skip
-            for p in module.parameters(recurse=True):
-                pid = id(p)
-                if not p.requires_grad or pid in seen or pid in emb_desc:
-                    continue
-                if adaln_fp32_max_numel is not None and p.ndim >= 2 and int(p.numel()) >= int(adaln_fp32_max_numel):  # fmt: skip
-                    continue
-                seen.add(pid)
-                _maybe_promote_fp32(p, promote_dtypes=promote_dtypes)
-                norm_ids.add(pid)
+            _promote_adaln_module(module, norm_ids, seen, promote_embeddings=promote_embeddings, promote_dtypes=promote_dtypes, adaln_fp32_max_numel=adaln_fp32_max_numel)
             continue
         elif promote_norms and is_1d_norm_module(module, prof):
             target, params_iter = norm_ids, module.parameters(recurse=False)

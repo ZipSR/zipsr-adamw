@@ -443,6 +443,27 @@ def maybe_step_emb_rowv(
         group=group,
     )  # fmt: skip
     return True
+_MOE3D_DTENSOR_KEYS = ("m_q", "m_scale", "v_q", "v_scale", "expert_steps", "expert_log_decay_acc", "kahan_i8")
+def _wrap_moe3d_dtensor(moe_st: dict[str, Any], p: torch.Tensor) -> None:
+    if has_non_dim0_shard(getattr(p, "placements", ())):
+        raise ValueError(f"FSDP2 MoE3D state requires Shard(0) along expert dim 0, got {p.placements!r}")  # type: ignore[attr-defined]  # fmt: skip
+    ge = int(p.shape[0])
+    for mk in _MOE3D_DTENSOR_KEYS:
+        mt = moe_st.get(mk)
+        if isinstance(mt, torch.Tensor):
+            moe_st[mk] = wrap_like_dtensor(mt, p, shape=(ge,) + tuple(mt.shape[1:]))
+def _init_packed_or_subclass_state(p: torch.Tensor, p_local: torch.Tensor, step_val: Any, *, eff_mode: int, block_size: int, state_format: str) -> dict[str, Any]:
+    dev, numel = p_local.device, p_local.numel()
+    st: dict[str, Any] = {"step": step_val}
+    if state_format == "subclass":
+        st["exp_avg"] = wrap_local_state_for_dtensor(ZipSRState4Bit.zeros(p_local.shape, kind="nf4", device=dev, dtype=torch.float32, block_size=block_size), p)  # fmt: skip
+        st["exp_avg_sq"] = wrap_local_state_for_dtensor(ZipSRState4Bit.zeros(p_local.shape, kind="dyn4", device=dev, dtype=torch.float32, block_size=block_size), p)  # fmt: skip
+    else:
+        n_blk = numel // block_size
+        st.update({"m_q": torch.full((numel // 2,), 0x77, dtype=torch.uint8, device=dev), "m_scale": torch.full((n_blk,), GUARDED_ABSMAX_EPS, dtype=torch.float32, device=dev), "v_q": torch.zeros(numel // 2, dtype=torch.uint8, device=dev), "v_scale": torch.full((n_blk,), GUARDED_ABSMAX_EPS, dtype=torch.float32, device=dev)})
+    if eff_mode == WEIGHT_MODE_BF16_INT8_KAHAN:
+        st["kahan_i8"] = wrap_like_dtensor(torch.zeros(p_local.shape, dtype=torch.int8, device=dev), p) if is_dtensor(p) else torch.zeros(numel, dtype=torch.int8, device=dev)  # fmt: skip
+    return st
 def init_param_state(
     p: torch.Tensor, group: dict[str, Any], *, use_fp32_state: bool, capturable: bool,
     eff_mode: int, block_size: int, state_format: str, use_moe3d: bool, use_emb_rowv: bool = False,
@@ -455,53 +476,21 @@ def init_param_state(
         init_emb_rowv_state, _ = get_emb_rowv_ops()
         est = init_emb_rowv_state(p_local, capturable=capturable, block_c=block_size)
         if is_dtensor(p):
-            gv = int(p.shape[0])
             for ek in ("v_row", "m_q_i8", "m_scale_i8"):
-                est[ek] = wrap_like_dtensor(est[ek], p, shape=(gv,) + tuple(est[ek].shape[1:]))
+                est[ek] = wrap_like_dtensor(est[ek], p, shape=(int(p.shape[0]),) + tuple(est[ek].shape[1:]))
         return est
     if use_fp32_state:
-        st_fp32: dict[str, Any] = {
-            "step": step_val,
-            "exp_avg": wrap_like_dtensor(torch.zeros_like(p_local, dtype=torch.float32), p),
-            "exp_avg_sq": wrap_like_dtensor(torch.zeros_like(p_local, dtype=torch.float32), p),
-        }
+        st_fp32: dict[str, Any] = {"step": step_val, "exp_avg": wrap_like_dtensor(torch.zeros_like(p_local, dtype=torch.float32), p), "exp_avg_sq": wrap_like_dtensor(torch.zeros_like(p_local, dtype=torch.float32), p)}
         if eff_mode == WEIGHT_MODE_BF16_INT8_KAHAN and p_local.dtype == torch.bfloat16:
-            sh = p_local.shape if is_dtensor(p) else (p_local.numel(),)
-            st_fp32["kahan_i8"] = wrap_like_dtensor(torch.zeros(sh, dtype=torch.int8, device=dev), p) if is_dtensor(p) else torch.zeros(sh, dtype=torch.int8, device=dev)  # fmt: skip
+            st_fp32["kahan_i8"] = wrap_like_dtensor(torch.zeros(p_local.shape, dtype=torch.int8, device=dev), p) if is_dtensor(p) else torch.zeros((p_local.numel(),), dtype=torch.int8, device=dev)  # fmt: skip
         return st_fp32
     if use_moe3d:
         moe_st = init_moe3d_expert_state(p_local, weight_mode=eff_mode, device=dev)
         if is_dtensor(p):
-            if has_non_dim0_shard(getattr(p, "placements", ())):
-                raise ValueError(f"FSDP2 MoE3D state requires Shard(0) along expert dim 0, got {p.placements!r}")  # type: ignore[attr-defined]  # fmt: skip
-            ge = int(p.shape[0])
-            for mk in (
-                "m_q",
-                "m_scale",
-                "v_q",
-                "v_scale",
-                "expert_steps",
-                "expert_log_decay_acc",
-                "kahan_i8",
-            ):
-                mt = moe_st.get(mk)
-                if isinstance(mt, torch.Tensor):
-                    moe_st[mk] = wrap_like_dtensor(mt, p, shape=(ge,) + tuple(mt.shape[1:]))
+            _wrap_moe3d_dtensor(moe_st, p)
         moe_st["step"] = step_val
         return moe_st
-    numel, n_blk = p_local.numel(), p_local.numel() // block_size
-    st: dict[str, Any] = {"step": step_val}
-    if state_format == "subclass":
-        st["exp_avg"] = wrap_local_state_for_dtensor(ZipSRState4Bit.zeros(p_local.shape, kind="nf4", device=dev, dtype=torch.float32, block_size=block_size), p)  # fmt: skip
-        st["exp_avg_sq"] = wrap_local_state_for_dtensor(ZipSRState4Bit.zeros(p_local.shape, kind="dyn4", device=dev, dtype=torch.float32, block_size=block_size), p)  # fmt: skip
-    else:
-        st["m_q"] = torch.full((numel // 2,), 0x77, dtype=torch.uint8, device=dev)
-        st["m_scale"] = torch.full((n_blk,), GUARDED_ABSMAX_EPS, dtype=torch.float32, device=dev)
-        st["v_q"] = torch.zeros(numel // 2, dtype=torch.uint8, device=dev)
-        st["v_scale"] = torch.full((n_blk,), GUARDED_ABSMAX_EPS, dtype=torch.float32, device=dev)
-    if eff_mode == WEIGHT_MODE_BF16_INT8_KAHAN:
-        st["kahan_i8"] = wrap_like_dtensor(torch.zeros(p_local.shape, dtype=torch.int8, device=dev), p) if is_dtensor(p) else torch.zeros(numel, dtype=torch.int8, device=dev)  # fmt: skip
-    return st
+    return _init_packed_or_subclass_state(p, p_local, step_val, eff_mode=eff_mode, block_size=block_size, state_format=state_format)
 def _should_use_moe3d_triton(optimizer: Any, p_local: torch.Tensor, g_local: torch.Tensor) -> bool:
     if not (optimizer.use_triton and getattr(optimizer, "_plugin_mode", None) != "none"):
         return False

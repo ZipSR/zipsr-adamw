@@ -454,17 +454,17 @@ def _seed_param_info(g: dict[str, Any], g_idx: int, name: str) -> dict[str, Any]
         "zipsr_emb": bool(g.get("zipsr_emb", False)),
         "zipsr_norm": bool(g.get("zipsr_norm", False)), "beta2": betas[1],
     }
+def _stamp_pids(info: dict[Any, dict[str, Any]], pids: list[Any], grp: dict[str, Any], keys: tuple[str, ...]) -> None:
+    for pid in pids:
+        for k in keys:
+            info[pid][k] = bool(grp[k])
 def _apply_split_group_flags(
-    info: dict[Any, dict[str, Any]],
-    pid_by_name: dict[str, list[Any]],
-    groups: list[dict[str, Any]],
+    info: dict[Any, dict[str, Any]], pid_by_name: dict[str, list[Any]], groups: list[dict[str, Any]],
 ) -> None:
     keys = ("fp32_state", "is_moe_grouped", "cautious_exempt", "zipsr_emb", "zipsr_norm")
     for grp in groups:
         for nm in grp["param_names"]:
-            for pid in pid_by_name.get(nm, ()):
-                for k in keys:
-                    info[pid][k] = bool(grp[k])
+            _stamp_pids(info, pid_by_name.get(nm, ()), grp, keys)
 def _split_state_dict_named_params(
     named_items: list[tuple[str, torch.Tensor]], *, lr: float, weight_decay: float = 0.1,
     betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,

@@ -278,6 +278,10 @@ def resolve_optimizer_configs(
         else float(ps.get("default_weight_decay", 0.01))
     )
     return p_cfg, k_cfg, m_cfg, prof_key or preset, eff_wd, is_emb_fp32
+def _record_fp32_2d_pat(pats: dict[str, int], nm: Any, ne: int) -> int:
+    pat = ".".join("N" if s.isdigit() else s for s in str(nm or "<unnamed>").split("."))
+    pats[pat] = pats.get(pat, 0) + ne
+    return ne
 def format_startup_summary(
     optimizer: Any, *, profile_name: str | None, max_ratio: float = 0.05
 ) -> tuple[str, str, str]:
@@ -299,12 +303,7 @@ def format_startup_summary(
             ne2_tot += ne if is_2d_ne else 0
             if _is_fp32_state_readonly(optimizer, p, g):
                 f32_n, s_bytes = f32_n + ne, s_bytes + ne * 8
-                if is_2d_ne:
-                    ne2_f32 += ne
-                    pat = ".".join(
-                        "N" if s.isdigit() else s for s in str(nm or "<unnamed>").split(".")
-                    )
-                    pats[pat] = pats.get(pat, 0) + ne
+                ne2_f32 += _record_fp32_2d_pat(pats, nm, ne) if is_2d_ne else 0
             elif bool(g.get("emb_row_v_int8_m", False)):
                 rv_n, s_bytes = rv_n + ne, s_bytes + ne + int(pl.shape[0]) * 4
             else:

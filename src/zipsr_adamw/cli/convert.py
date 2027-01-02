@@ -169,17 +169,18 @@ def _stamp_one_group_flags(g: dict[str, Any], pinfo: dict[Any, dict[str, Any]], 
     return gc_out
 def _stamp_fallback_groups(src_groups: list[dict[str, Any]], pinfo: dict[Any, dict[str, Any]], has_model: bool) -> list[dict[str, Any]]:
     return [_stamp_one_group_flags(g, pinfo, has_model) for g in src_groups]
+def _check_ckpt_state_finite(pid: Any, st: dict[str, Any]) -> None:
+    for k, t in st.items():
+        if isinstance(t, ZipSRState4Bit) and not torch.isfinite(t.scale).all():
+            raise RuntimeError(f"Non-finite scale in state[{pid}][{k}]")
+        if isinstance(t, torch.Tensor) and t.is_floating_point() and not torch.isfinite(t).all():
+            raise RuntimeError(f"Non-finite tensor in state[{pid}][{k}]")
 def _verify_zipsr_ckpt(out_path: str, fmt: str) -> None:
     chk = _load_obj(out_path, fmt=fmt)
     if chk.get("zipsr_meta", {}).get("schema_version") != ZIPSR_STATE_SCHEMA_VERSION:
         raise RuntimeError("Verification failed: missing or invalid zipsr_meta.schema_version")
     for pid, st in chk["state"].items():
-        for k, t in st.items():
-            if isinstance(t, ZipSRState4Bit):
-                if not torch.isfinite(t.scale).all():
-                    raise RuntimeError(f"Non-finite scale in state[{pid}][{k}]")
-            elif isinstance(t, torch.Tensor) and t.is_floating_point() and not torch.isfinite(t).all():
-                raise RuntimeError(f"Non-finite tensor in state[{pid}][{k}]")
+        _check_ckpt_state_finite(pid, st)
 def _convert_all_adamw_states(src_state: dict[Any, Any], pinfo: dict[Any, dict[str, Any]], args: argparse.Namespace, source: str) -> tuple[dict[Any, dict[str, Any]], int, int, float, float]:
     out_state, in_b, out_b, max_m, max_v = {}, 0, 0, 0.0, 0.0
     for pid in list(src_state.keys()):

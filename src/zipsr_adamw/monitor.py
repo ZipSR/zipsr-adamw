@@ -407,15 +407,25 @@ class ZipSRMonitor:
             return None
         val = self.last_flushed_row.get("zipsr/update_ulp_snr_rho")
         return None if val is None or val != val else float(val)
+    def _emit_row_to_sinks(self, row: dict[str, float], sid: int) -> None:
+        for sink in self.sinks:
+            try:
+                sink.emit(row, step=sid)
+            except Exception as exc:
+                if getattr(sink, "strict", False):
+                    raise
+                if hasattr(sink, "dropped_rows"):
+                    sink.dropped_rows = int(sink.dropped_rows) + 1
+                warnings.warn(
+                    f"ZipSRMonitor sink {type(sink).__name__}.emit() failed at step={sid} "
+                    f"(strict=False, row dropped): {exc}",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
     def _emit_from_host_mirror(self) -> list[dict[str, float]]:
         step_ids_list = self._host_step_ids.tolist()
-        ring_cpu = self._host_ring
-        cnt_cpu = self._host_counts
-        candidates: list[tuple[int, int]] = []
-        for slot_i, sid in enumerate(step_ids_list):
-            if sid >= 0 and sid > self._last_flushed_step:
-                candidates.append((int(sid), slot_i))
-        candidates.sort(key=lambda pair: pair[0])
+        ring_cpu, cnt_cpu = self._host_ring, self._host_counts
+        candidates = sorted((int(sid), i) for i, sid in enumerate(step_ids_list) if sid >= 0 and sid > self._last_flushed_step)
         rows: list[dict[str, float]] = []
         for sid, slot_i in candidates:
             vals = (ring_cpu[slot_i] / torch.clamp(cnt_cpu[slot_i], min=1.0)).tolist()
@@ -426,20 +436,7 @@ class ZipSRMonitor:
             rows.append(row)
             self.last_flushed_row = row
             self._last_flushed_step = sid
-            for sink in self.sinks:
-                try:
-                    sink.emit(row, step=sid)
-                except Exception as exc:
-                    if getattr(sink, "strict", False):
-                        raise
-                    if hasattr(sink, "dropped_rows"):
-                        sink.dropped_rows = int(sink.dropped_rows) + 1
-                    warnings.warn(
-                        f"ZipSRMonitor sink {type(sink).__name__}.emit() failed at step={sid} "
-                        f"(strict=False, row dropped): {exc}",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
+            self._emit_row_to_sinks(row, sid)
         return rows
     def _copy_to_host(self, *, non_blocking: bool) -> list[dict[str, float]]:
         emitted: list[dict[str, float]] = []

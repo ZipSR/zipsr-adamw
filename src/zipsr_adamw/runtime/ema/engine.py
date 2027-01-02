@@ -343,6 +343,10 @@ class HostPolyakEMA(DualRegimeTailMixin):
                 for dev, items in by_dev.items():
                     self._stage_device_items(dev, items, u_idx=self.num_updates, step_snap=self.call_count, w_f=w_f)
         return True
+    def _drop_pending_future(self, fut: Future[None]) -> None:
+        with self._lock:
+            while fut in self._pending_futures:
+                self._pending_futures.remove(fut)
     def _await_future_batch(self, futs: list[Future[None]]) -> BaseException | None:
         first_err: BaseException | None = None
         for fut in futs:
@@ -351,9 +355,7 @@ class HostPolyakEMA(DualRegimeTailMixin):
             except BaseException as exc:
                 first_err = exc if first_err is None else first_err
             finally:
-                with self._lock:
-                    while fut in self._pending_futures:
-                        self._pending_futures.remove(fut)
+                self._drop_pending_future(fut)
         return first_err
     def wait(self) -> None:
         """Join all pending async D2H and background CPU accumulation tasks (idempotent)."""
@@ -365,6 +367,15 @@ class HostPolyakEMA(DualRegimeTailMixin):
             err = self._await_future_batch(futs)
             if err is not None:
                 raise err
+    def _apply_eval_swaps(self, backups: dict[str, torch.Tensor], copied_names: list[str]) -> None:
+        with torch.no_grad():
+            for name, p in self._params_by_name.items():
+                p_loc = _unwrap_local(p)
+                if p_loc.numel() == 0:
+                    continue
+                backups[name] = p_loc.detach().to(device="cpu").clone()
+                copied_names.append(name)
+                p_loc.copy_(self._eval_shadow_tensor(name, p_loc))
     @contextlib.contextmanager
     def swap_for_eval(self) -> Iterator[None]:
         """Temporarily swap host FP32 shadow weights into `model` with full partial-copy rollback."""
@@ -373,14 +384,7 @@ class HostPolyakEMA(DualRegimeTailMixin):
         copied_names: list[str] = []
         entered_yield, prev_backups = False, self._active_swap_backups
         try:
-            with torch.no_grad():
-                for name, p in self._params_by_name.items():
-                    p_loc = _unwrap_local(p)
-                    if p_loc.numel() == 0:
-                        continue
-                    backups[name] = p_loc.detach().to(device="cpu").clone()
-                    copied_names.append(name)
-                    p_loc.copy_(self._eval_shadow_tensor(name, p_loc))
+            self._apply_eval_swaps(backups, copied_names)
             self._active_swap_backups = backups if prev_backups is None else prev_backups
             self._swapped_depth += 1
             entered_yield = True

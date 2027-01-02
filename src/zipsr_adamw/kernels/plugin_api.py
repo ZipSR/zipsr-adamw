@@ -196,28 +196,30 @@ def reset_kernel_backend_discovery() -> None:
             _BACKEND_DISTS.pop(nm, None)
     _DISCOVERED_EP_BACKENDS.clear()
     _ENTRY_POINTS_SCANNED = False
+def _scan_entry_point_backends() -> None:
+    _DISCOVERED_EP_BACKENDS.clear()
+    try:
+        eps: Any = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
+    except Exception as exc:
+        warnings.warn(f"Failed to query entry_points(group={ENTRY_POINT_GROUP!r}): {exc}", UserWarning, stacklevel=3)  # fmt: skip
+        return
+    for ep in eps:
+        try:
+            loaded = ep.load()
+            cand = loaded() if isinstance(loaded, type) else (loaded if isinstance(loaded, ZipSRKernelBackend) else (loaded() if callable(loaded) else loaded))  # fmt: skip
+            if not isinstance(cand, ZipSRKernelBackend):
+                raise TypeError(f"Entry point {ep.name!r} did not yield a ZipSRKernelBackend.")  # fmt: skip
+            _DISCOVERED_EP_BACKENDS[str(cand.name)] = cand
+            ep_dist = getattr(ep, "dist", None)
+            _BACKEND_DISTS[str(cand.name)] = str(getattr(ep_dist, "name", None) or getattr(ep, "name", "entry_point"))  # fmt: skip
+        except Exception as exc:
+            warnings.warn(f"Ignoring broken ZipSR kernel backend entry point {getattr(ep, 'name', '?')!r}: {exc}", UserWarning, stacklevel=3)  # fmt: skip
 def discover_kernel_backends(*, force_rescan: bool = False) -> list[ZipSRKernelBackend]:
     global _ENTRY_POINTS_SCANNED
     with _DISCOVERY_LOCK:
         if force_rescan or not _ENTRY_POINTS_SCANNED:
             _ENTRY_POINTS_SCANNED = True
-            _DISCOVERED_EP_BACKENDS.clear()
-            try:
-                eps: Any = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
-            except Exception as exc:
-                warnings.warn(f"Failed to query entry_points(group={ENTRY_POINT_GROUP!r}): {exc}", UserWarning, stacklevel=2)  # fmt: skip
-                eps = ()
-            for ep in eps:
-                try:
-                    loaded = ep.load()
-                    cand = loaded() if isinstance(loaded, type) else (loaded if isinstance(loaded, ZipSRKernelBackend) else (loaded() if callable(loaded) else loaded))  # fmt: skip
-                    if not isinstance(cand, ZipSRKernelBackend):
-                        raise TypeError(f"Entry point {ep.name!r} did not yield a ZipSRKernelBackend.")  # fmt: skip
-                    _DISCOVERED_EP_BACKENDS[str(cand.name)] = cand
-                    ep_dist = getattr(ep, "dist", None)
-                    _BACKEND_DISTS[str(cand.name)] = str(getattr(ep_dist, "name", None) or getattr(ep, "name", "entry_point"))  # fmt: skip
-                except Exception as exc:
-                    warnings.warn(f"Ignoring broken ZipSR kernel backend entry point {getattr(ep, 'name', '?')!r}: {exc}", UserWarning, stacklevel=2)  # fmt: skip
+            _scan_entry_point_backends()
         merged = {_BUILTIN_TRITON.name: _BUILTIN_TRITON, **_DISCOVERED_EP_BACKENDS, **_REGISTERED_BACKENDS}  # fmt: skip
     return sorted(merged.values(), key=lambda b: (-int(b.priority), str(b.name)))
 def has_external_kernel_backends() -> bool:
@@ -441,6 +443,24 @@ def _supports_allows(bk: ZipSRKernelBackend, kw: dict[str, Any]) -> bool:
     if ("use_cautious" in drop and not kw["use_cautious"]) or ("m_nf4_sr" in drop and kw["m_nf4_sr"]):  # fmt: skip
         return False
     return True
+def _resolve_named_backend(candidates: list[ZipSRKernelBackend], sel: str, kw: dict[str, Any], strict: bool) -> ZipSRKernelBackend | None:
+    bk = next((cand for cand in candidates if cand.name == sel), None)
+    if bk is None:
+        if strict:
+            raise LookupError(f"Kernel backend {sel!r} not found.")
+        return None
+    try:
+        ok_sup = _call_supports(bk, kw)
+    except Exception as exc:
+        if strict:
+            raise LookupError(f"Backend {sel!r}.supports() raised {type(exc).__name__}: {exc}") from exc  # fmt: skip
+        warnings.warn(f"Backend {sel!r}.supports() raised {type(exc).__name__}: {exc}; returning None.", UserWarning, stacklevel=3)  # fmt: skip
+        return None
+    if ok_sup:
+        return bk
+    if strict:
+        raise LookupError(f"Backend {sel!r} does not support configuration.")
+    return None
 def resolve_kernel_backend(
     *, device: torch.device | str, weight_mode: int = WEIGHT_MODE_BF16_SR_NOECO,
     epilogue: int = EPILOGUE_NONE, param_dtype: torch.dtype = torch.bfloat16,
@@ -463,23 +483,7 @@ def resolve_kernel_backend(
         return None
     candidates = discover_kernel_backends()
     if sel.lower() != "auto":
-        for bk in candidates:
-            if bk.name == sel:
-                try:
-                    ok_sup = _call_supports(bk, kw)
-                except Exception as exc:
-                    if strict:
-                        raise LookupError(f"Backend {sel!r}.supports() raised {type(exc).__name__}: {exc}") from exc  # fmt: skip
-                    warnings.warn(f"Backend {sel!r}.supports() raised {type(exc).__name__}: {exc}; returning None.", UserWarning, stacklevel=2)  # fmt: skip
-                    return None
-                if ok_sup:
-                    return bk
-                if strict:
-                    raise LookupError(f"Backend {sel!r} does not support configuration.")
-                return None
-        if strict:
-            raise LookupError(f"Kernel backend {sel!r} not found.")
-        return None
+        return _resolve_named_backend(candidates, sel, kw, strict)
     for bk in candidates:
         try:
             if _call_supports(bk, kw):

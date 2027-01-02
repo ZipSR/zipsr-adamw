@@ -269,6 +269,10 @@ class DDPTransientFP32GradController:
             elif not isinstance(item, tuple) and hasattr(torch, "xpu") and torch.xpu.is_available():
                 torch.xpu.current_stream().wait_event(item)
         self._pending_events.clear()
+    def _zero_native_grads(self) -> None:
+        for p in self._params_by_id.values():
+            if p.grad is not None:
+                p.grad.zero_()
     def step_and_release(self, optimizer: torch.optim.Optimizer | None = None, *, max_grad_norm: float | None = None, set_to_none: bool = True) -> dict[str, Any]:
         """Wait for async bucket events, verify sync coverage, apply FP32 grads, and step."""
         opt = self.optimizer if optimizer is None else optimizer
@@ -293,9 +297,7 @@ class DDPTransientFP32GradController:
         finally:
             self.release_transient_grads(clear_native_grads=set_to_none)
             if not set_to_none:
-                for p in self._params_by_id.values():
-                    if p.grad is not None:
-                        p.grad.zero_()
+                self._zero_native_grads()
         return {
             "touched_params": touched_count,
             "buckets_seen": self._bucket_count,
