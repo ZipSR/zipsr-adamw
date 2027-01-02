@@ -334,21 +334,19 @@ class LayerPagedZipSR(torch.optim.Optimizer):
         s_idx, h_slot, d_slot = self._slab_pool.acquire_slot(target_dev, self._slab_pool.estimate_packed_bytes([(hw.dtype, hw.shape)]), slot_idx=slot_hint, need_device=True, use_pin_memory=self.use_pin_memory)
         assert d_slot is not None
         h_used, d_used, d_v = _stage_hw_to_slab_pair(h_slot, d_slot, hw)
-        mod, streams = get_device_module(target_dev), self._get_copy_streams(target_dev)
-        st_s, cur_s = streams[s_idx % len(streams)], mod.current_stream(target_dev)
+        mod, st_s = get_device_module(target_dev), self._get_copy_streams(target_dev)[s_idx % len(self._get_copy_streams(target_dev))]
+        cur_s = mod.current_stream(target_dev)
         ev_alloc = create_device_event(target_dev, device_mod=mod)
         ev_alloc.record(cur_s)
         with mod.stream(st_s):
             st_s.wait_event(ev_alloc)
             d_used.copy_(h_used, non_blocking=h_slot.is_pinned)
-            ev = create_device_event(target_dev, device_mod=mod)
-            ev.record(st_s)
-        h_slot.event = ev
-        cur_s.wait_event(ev)
+            h_slot.event = create_device_event(target_dev, device_mod=mod)
+            h_slot.event.record(st_s)
+        cur_s.wait_event(h_slot.event)
         w_out = d_v.to(dtype=compute_dtype).clone() if compute_dtype != hw.dtype else d_v.clone()
-        ev_use = create_device_event(target_dev, device_mod=mod)
-        ev_use.record(cur_s)
-        d_slot.event = ev_use
+        d_slot.event = create_device_event(target_dev, device_mod=mod)
+        d_slot.event.record(cur_s)
         return w_out
     def _materialize_param_for_forward(self, layer_id: int, param: nn.Parameter, *, compute_dtype: torch.dtype, grad_enabled_outer: bool, slot_hint: int, is_recompute: bool = False) -> torch.Tensor:
         if is_recompute and (pm := self._bwd_weight_pin.get(layer_id)) is not None and param in pm and pm[param].dtype == compute_dtype:
@@ -495,6 +493,16 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 self._step_paged_param(p, g_host, group, local_idx, global_idx, lr_scale=lr_sc_t, scale_val=scale_val)
         elif p.grad is not None and active:
             self._step_resident_param(p, group, local_idx, global_idx, lr_scale=lr_sc_t)
+    def _run_paged_step_groups(self, lr_sc_t: torch.Tensor | None, scale_val: float) -> None:
+        with torch.no_grad():
+            g_idx = 0
+            for group in self.base_optimizer.param_groups:
+                lr_raw = group["lr"]
+                lr_f = float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
+                active = scale_val != 0.0 and not (lr_f == 0.0 and float(group["weight_decay"]) == 0.0)
+                for l_idx, p in enumerate(group["params"]):
+                    self._step_one_group_param(p, group, l_idx, g_idx, active, lr_sc_t, scale_val)
+                    g_idx += 1
     def step(self, closure: Callable[[], Any] | None = None, *, lr_scale: torch.Tensor | float | None = None) -> Any:
         """Apply deferred ZipSR updates on paged host slabs and resident parameters."""
         if self._detached:
@@ -505,15 +513,7 @@ class LayerPagedZipSR(torch.optim.Optimizer):
                 loss = closure()
         scale_val = 1.0 if lr_scale is None else float(lr_scale.item() if isinstance(lr_scale, torch.Tensor) else lr_scale)
         lr_sc_t = None if lr_scale is None else (lr_scale if isinstance(lr_scale, torch.Tensor) else torch.tensor(scale_val, dtype=torch.float32))
-        with torch.no_grad():
-            g_idx = 0
-            for group in self.base_optimizer.param_groups:
-                lr_raw = group["lr"]
-                lr_f = float(lr_raw.item() if isinstance(lr_raw, torch.Tensor) else lr_raw) * scale_val
-                active = scale_val != 0.0 and not (lr_f == 0.0 and float(group["weight_decay"]) == 0.0)
-                for l_idx, p in enumerate(group["params"]):
-                    self._step_one_group_param(p, group, l_idx, g_idx, active, lr_sc_t, scale_val)
-                    g_idx += 1
+        self._run_paged_step_groups(lr_sc_t, scale_val)
         self._clear_transient_state(clear_pending=True)
         if (plugins := getattr(self.base_optimizer, "_plugins", None)):
             self.base_optimizer._global_step = int(getattr(self.base_optimizer, "_global_step", 0)) + 1
@@ -592,23 +592,26 @@ class LayerPagedZipSR(torch.optim.Optimizer):
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         del exc_type, exc, tb
         self.close()
+    def _resident_param_bytes(self) -> tuple[int, int]:
+        uniq_ps = list({id(p): p for _n, p in self.model.named_parameters(remove_duplicate=False)}.values())
+        return (
+            sum(int(p.numel() * p.element_size()) for p in uniq_ps if p.device.type == "cpu"),
+            int(self._slab_pool.device_bytes()) + sum(int(p.numel() * p.element_size()) for p in uniq_ps if p.device.type != "cpu"),
+        )
     def report_host_vs_device_bytes(self) -> dict[str, Any]:
         """Return honest host vs device memory accounting across all paged and resident parameters."""
         host_w_b = sum(int(hw.numel() * hw.element_size()) for hw in self.host_weights.values())
         num_paged = sum(int(hw.numel()) for hw in self.host_weights.values())
         host_st_b, paged_st_b = _compute_host_state_bytes(self.host_state, self.host_weights)
+        cpu_res_b, dev_res_b = self._resident_param_bytes()
         slab_h_b = int(self._slab_pool.host_bytes())
-        uniq_ps = list({id(p): p for _n, p in self.model.named_parameters(remove_duplicate=False)}.values())
-        cpu_res_b = sum(int(p.numel() * p.element_size()) for p in uniq_ps if p.device.type == "cpu")
-        dev_res_b = int(self._slab_pool.device_bytes()) + sum(int(p.numel() * p.element_size()) for p in uniq_ps if p.device.type != "cpu")
-        paged_tot_b = host_w_b + paged_st_b
         return {
             "host_weight_bytes": int(host_w_b), "host_state_bytes": int(host_st_b),
             "slab_host_bytes": slab_h_b, "host_total_bytes": int(host_w_b + host_st_b + slab_h_b),
             "cpu_resident_param_bytes": cpu_res_b, "device_resident_bytes": dev_res_b,
-            "total_host_bpp": float(paged_tot_b) / float(max(num_paged, 1)),
+            "total_host_bpp": float(host_w_b + paged_st_b) / float(max(num_paged, 1)),
             "megatrain_fp32_equiv_bytes": int(num_paged * 12),
-            "host_compression_ratio": float(num_paged * 12) / float(max(paged_tot_b, 1)),
+            "host_compression_ratio": float(num_paged * 12) / float(max(host_w_b + paged_st_b, 1)),
             "num_paged_layers": len(self._layer_records), "num_paged_params": int(num_paged),
             "states_initialized": bool(len(self.host_state) > 0),
         }

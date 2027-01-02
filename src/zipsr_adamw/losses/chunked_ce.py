@@ -161,12 +161,21 @@ def chunked_per_token_logps_and_entropy(
         return empty, (empty.clone() if compute_entropy else None)
     if not isinstance(lm_head_weight, nn.Module) and fsdp2_unshard:
         raise ValueError("fsdp2_unshard=True requires passing the FSDP2-wrapped lm_head nn.Module, not a raw Tensor.")
-    h_2d = sliced[0].contiguous().reshape(-1, hidden_states.shape[2])
-    y_1d = sliced[1].contiguous().reshape(-1).to(dtype=torch.long)
-    eff_chunk = max(1, min(int(chunk_size), max(1, h_2d.shape[0])))
     unsharded = _fsdp2_unshard_submodules(lm_head_weight) if (fsdp2_unshard and isinstance(lm_head_weight, nn.Module)) else []
     try:
-        lp_1d, ent_1d = _eval_logps_target(h_2d, lm_head_weight, lm_head_bias, y_1d, eff_chunk, float(temperature), bool(compute_entropy), int(ignore_index), None if logit_softcapping is None else float(logit_softcapping), _precomputed_zero_anchor, _skip_zero_anchor)
+        lp_1d, ent_1d = _eval_logps_target(
+            sliced[0].contiguous().reshape(-1, hidden_states.shape[2]),
+            lm_head_weight,
+            lm_head_bias,
+            sliced[1].contiguous().reshape(-1).to(dtype=torch.long),
+            max(1, min(int(chunk_size), max(1, sliced[0].numel() // max(1, hidden_states.shape[2])))),
+            float(temperature),
+            bool(compute_entropy),
+            int(ignore_index),
+            None if logit_softcapping is None else float(logit_softcapping),
+            _precomputed_zero_anchor,
+            _skip_zero_anchor,
+        )
     except BaseException:
         if unsharded:
             _fsdp2_reshard_submodules(unsharded)
@@ -364,67 +373,39 @@ class ZipSRFSDP2LMHead(nn.Module):
                 self._ctx_zero_anchor_dev = None
             if acquired:
                 self._release_fsdp2()
+    def _fsdp2_call_state(self) -> tuple[bool, bool, bool]:
+        need = self.auto_manage_reshard and self._in_context == 0 and (self._has_fsdp2_submodules or hasattr(self.lm_head, "unshard"))
+        in_ctx = self._in_context > 0 and self.auto_manage_reshard and bool(self._held_entries)
+        return need, in_ctx, (self._acquire_fsdp2() if need else False)
     def chunked_loss(
-        self,
-        hidden: torch.Tensor,
-        labels: torch.Tensor,
-        *,
-        ignore_index: int = -100,
-        shift_labels: bool = False,
+        self, hidden: torch.Tensor, labels: torch.Tensor, *,
+        ignore_index: int = -100, shift_labels: bool = False,
         n_items: torch.Tensor | float | int | None = None,
-        label_smoothing: float = 0.0,
-        logit_softcapping: float | None = None,
-        logit_scale_multiply: float | None = None,
-        logit_scale_divide: float | None = None,
-        z_loss: float = 0.0,
-        z_loss_weight: float | None = None,
-        chunk_size: int | None = None,
-        chunk_tokens: int | None = None,
-        target_mb: float | None = None,
-        reduction: str = "mean",
+        label_smoothing: float = 0.0, logit_softcapping: float | None = None,
+        logit_scale_multiply: float | None = None, logit_scale_divide: float | None = None,
+        z_loss: float = 0.0, z_loss_weight: float | None = None,
+        chunk_size: int | None = None, chunk_tokens: int | None = None,
+        target_mb: float | None = None, reduction: str = "mean",
     ) -> torch.Tensor:
         """Compute chunked linear cross-entropy while managing FSDP2 resharding cleanly."""
-        eff_chunk = self.default_chunk_size if chunk_size is None else chunk_size
-        eff_mb = self.default_target_mb if target_mb is None else target_mb
-        need_fsdp2 = (
-            self.auto_manage_reshard
-            and self._in_context == 0
-            and (self._has_fsdp2_submodules or hasattr(self.lm_head, "unshard"))
-        )
-        in_ctx_fsdp2 = (
-            self._in_context > 0 and self.auto_manage_reshard and bool(self._held_entries)
-        )
-        acquired = self._acquire_fsdp2() if need_fsdp2 else False
+        _need, in_ctx_fsdp2, acquired = self._fsdp2_call_state()
         try:
             loss = chunked_linear_cross_entropy(
-                hidden,
-                self.lm_head,
-                labels,
-                ignore_index=ignore_index,
-                shift_labels=shift_labels,
-                n_items=n_items,
-                label_smoothing=label_smoothing,
-                logit_softcapping=logit_softcapping,
-                logit_scale_multiply=logit_scale_multiply,
-                logit_scale_divide=logit_scale_divide,
-                z_loss=z_loss,
-                z_loss_weight=z_loss_weight,
-                chunk_size=eff_chunk,
+                hidden, self.lm_head, labels, ignore_index=ignore_index,
+                shift_labels=shift_labels, n_items=n_items, label_smoothing=label_smoothing,
+                logit_softcapping=logit_softcapping, logit_scale_multiply=logit_scale_multiply,
+                logit_scale_divide=logit_scale_divide, z_loss=z_loss, z_loss_weight=z_loss_weight,
+                chunk_size=self.default_chunk_size if chunk_size is None else chunk_size,
                 chunk_tokens=chunk_tokens,
-                target_mb=eff_mb,
-                reduction=reduction,
-                fsdp2_unshard=False,
-                _skip_zero_anchor=in_ctx_fsdp2,
+                target_mb=self.default_target_mb if target_mb is None else target_mb,
+                reduction=reduction, fsdp2_unshard=False, _skip_zero_anchor=in_ctx_fsdp2,
             )
         except BaseException:
             if acquired:
                 self._release_fsdp2()
             raise
         if acquired:
-            if torch.is_grad_enabled() and loss.requires_grad:
-                self._bind_post_backward_release((loss,))
-            else:
-                self._release_fsdp2()
+            self._bind_post_backward_release((loss,)) if (torch.is_grad_enabled() and loss.requires_grad) else self._release_fsdp2()
         elif in_ctx_fsdp2 and torch.is_grad_enabled() and loss.requires_grad:
             self._bind_ctx_output_release((loss,))
         return loss

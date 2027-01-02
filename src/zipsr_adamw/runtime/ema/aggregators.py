@@ -69,25 +69,15 @@ class ExponentialMovingAggregator(_BaseShadowAggregator):
     ) -> None:
         del is_final_chunk, full_shape, full_numel, sample_weight
         shadow_flat = self.shadows[name].view(-1)
-        total_n = int(sample_1d.numel())
-        step_elems = _MAX_SCRATCH_F32_ELEMS
         d = self.effective_decay(update_idx, int(update_idx if step_count is None else step_count))
-        one_m_d = 1.0 - d
-        for start in range(0, total_n, step_elems):
-            end = min(start + step_elems, total_n)
+        for start in range(0, int(sample_1d.numel()), _MAX_SCRATCH_F32_ELEMS):
+            end = min(start + _MAX_SCRATCH_F32_ELEMS, int(sample_1d.numel()))
             x_sl = self.to_f32_chunk(sample_1d[start:end])
             if not bool(torch.isfinite(x_sl).all().item()):
-                warnings.warn(
-                    f"ExponentialMovingAggregator skipped non-finite chunk for {name!r} at update={update_idx}.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+                warnings.warn(f"ExponentialMovingAggregator skipped non-finite chunk for {name!r} at update={update_idx}.", RuntimeWarning, stacklevel=2)
                 continue
             s_sl = shadow_flat[elem_offset + start : elem_offset + end]
-            if d == 0.0:
-                s_sl.copy_(x_sl)
-            else:
-                s_sl.mul_(d).add_(x_sl, alpha=one_m_d)
+            s_sl.copy_(x_sl) if d == 0.0 else s_sl.mul_(d).add_(x_sl, alpha=1.0 - d)
 class PolyakWindowAggregator(_BaseShadowAggregator):
     """Stateful `O(N)` incremental rolling-window Polyak aggregator (`mode='polyak_window'`)."""
     def __init__(

@@ -203,6 +203,25 @@ def _resolve_shard_path(root: Path, shard_name: str) -> Path:
     if not resolved.is_relative_to(root):
         raise ValueError(f"Shard path escapes checkpoint directory: {shard_name!r}")
     return resolved
+def _load_dir_state_dict(p: Path, allow_unsafe_pickle: bool) -> dict[str, torch.Tensor]:
+    root = p.resolve(strict=True)
+    idx_path = root / "model.safetensors.index.json"
+    if idx_path.is_file():
+        _reject_symlink(idx_path, "index")
+        weight_map = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+        if not isinstance(weight_map, Mapping):
+            raise ValueError(f"Invalid weight_map in {idx_path}")
+        out: dict[str, torch.Tensor] = {}
+        for shard_name in sorted({str(v) for v in weight_map.values()}):
+            out.update(_load_safetensors_file(_resolve_shard_path(root, shard_name)))
+        return out
+    if (root / "model.safetensors").is_file():
+        return _load_safetensors_file(root / "model.safetensors")
+    if (root / "model.pt").is_file():
+        obj = _load_pt_safe(root / "model.pt", allow_unsafe_pickle=allow_unsafe_pickle)
+        if isinstance(obj, Mapping):
+            return {str(k): v for k, v in obj.items() if isinstance(v, torch.Tensor)}
+    raise FileNotFoundError(f"No model.safetensors / index.json / model.pt found in {p}")
 def load_state_dict_source(
     source: Mapping[str, torch.Tensor] | str | Path,
     *,
@@ -216,28 +235,7 @@ def load_state_dict_source(
     if not p.exists():
         raise FileNotFoundError(f"Checkpoint path does not exist: {p}")
     if p.is_dir():
-        root = p.resolve(strict=True)
-        idx_path = root / "model.safetensors.index.json"
-        if idx_path.is_file():
-            _reject_symlink(idx_path, "index")
-            idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            weight_map = idx.get("weight_map", {})
-            if not isinstance(weight_map, Mapping):
-                raise ValueError(f"Invalid weight_map in {idx_path}")
-            out: dict[str, torch.Tensor] = {}
-            for shard_name in sorted(set(str(v) for v in weight_map.values())):
-                shard_p = _resolve_shard_path(root, shard_name)
-                out.update(_load_safetensors_file(shard_p))
-            return out
-        st_path = root / "model.safetensors"
-        if st_path.is_file():
-            return _load_safetensors_file(st_path)
-        pt_path = root / "model.pt"
-        if pt_path.is_file():
-            obj = _load_pt_safe(pt_path, allow_unsafe_pickle=allow_unsafe_pickle)
-            if isinstance(obj, Mapping):
-                return {str(k): v for k, v in obj.items() if isinstance(v, torch.Tensor)}
-        raise FileNotFoundError(f"No model.safetensors / index.json / model.pt found in {p}")
+        return _load_dir_state_dict(p, allow_unsafe_pickle)
     if p.suffix == ".safetensors":
         return _load_safetensors_file(p)
     obj = _load_pt_safe(p, allow_unsafe_pickle=allow_unsafe_pickle)
@@ -295,6 +293,34 @@ def _load_tensor_bundle(
         md = dict(f.metadata() or {})
         tensors = {k: f.get_tensor(k) for k in f.keys()}
     return tensors, md
+def _weighted_energy_avg(weights: list[float], entries: Sequence[tuple[str, float, float, float, float]]) -> float:
+    w_sum = sum(weights)
+    if w_sum <= 0.0:
+        return 1.0
+    return min(1.0, max(0.0, sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)) / w_sum))
+def _compute_global_energy(entries: Sequence[tuple[str, float, float, float, float]]) -> float:
+    sum_te = sum(te for _, _, _, te, _ in entries)
+    if all(math.isfinite(ke) and math.isfinite(te) for _, _, ke, te, _ in entries) and sum_te > 0.0 and math.isfinite(sum_te):
+        return min(1.0, max(0.0, sum(ke for _, _, ke, _, _ in entries) / sum_te))
+    if any(not math.isfinite(fn) for _, _, _, _, fn in entries):
+        return _weighted_energy_avg([1.0 if not math.isfinite(fn) else 0.0 for _, _, _, _, fn in entries], entries)
+    max_fro = max(fn for _, _, _, _, fn in entries)
+    return 1.0 if max_fro == 0.0 else _weighted_energy_avg([(fn / max_fro) ** 2 for _, _, _, _, fn in entries], entries)
+def _build_worst_5(
+    entries: Sequence[tuple[str, float, float, float, float]],
+    layer_stats: Mapping[str, Mapping[str, Any]] | None,
+    warn_energy_threshold: float,
+) -> list[dict[str, Any]]:
+    out = []
+    for k, ec, _, _, _ in sorted(entries, key=lambda it: (it[1], it[0]))[:5]:
+        ls = (layer_stats or {}).get(k, {})
+        out.append({
+            "key": str(k), "rho_r": float(ec),
+            "eps_r": float(ls.get("eps_r", math.sqrt(max(0.0, 1.0 - float(ec))))),
+            "stable_rank": float(ls.get("stable_rank", 0.0)),
+            "severity": str(ls.get("severity", classify_energy_severity(ec, warn_threshold=warn_energy_threshold))),
+        })
+    return out
 def _aggregate_energy_metrics(
     entries: Sequence[tuple[str, float, float, float, float]],
     *,
@@ -304,83 +330,23 @@ def _aggregate_energy_metrics(
     """Compute Frobenius-squared weighted global energy and worst-layer spectrum diagnostics."""
     if not entries:
         return {
-            "global_energy_captured": 1.0,
-            "rho_r_global": 1.0,
-            "eps_r_global": 0.0,
-            "rho_r_min": 1.0,
-            "rho_r_p10": 1.0,
-            "rho_r_median": 1.0,
-            "min_layer_energy_captured": 1.0,
-            "min_layer_energy_key": "",
-            "worst_layers_top5": [],
-            "energy_severity": "PASS",
+            "global_energy_captured": 1.0, "rho_r_global": 1.0, "eps_r_global": 0.0,
+            "rho_r_min": 1.0, "rho_r_p10": 1.0, "rho_r_median": 1.0,
+            "min_layer_energy_captured": 1.0, "min_layer_energy_key": "",
+            "worst_layers_top5": [], "energy_severity": "PASS",
         }
-    min_key, min_cap, _, _, _ = min(entries, key=lambda item: (item[1], item[0]))
-    all_finite_sq = all(math.isfinite(ke) and math.isfinite(te) for _, _, ke, te, _ in entries)
-    sum_te = sum(te for _, _, _, te, _ in entries)
-    if all_finite_sq and sum_te > 0.0 and math.isfinite(sum_te):
-        global_e = min(1.0, max(0.0, sum(ke for _, _, ke, _, _ in entries) / sum_te))
-    else:
-        if any(not math.isfinite(fn) for _, _, _, _, fn in entries):
-            weights = [1.0 if not math.isfinite(fn) else 0.0 for _, _, _, _, fn in entries]
-            w_sum = sum(weights)
-            global_e = (
-                min(
-                    1.0,
-                    max(
-                        0.0,
-                        sum(w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True))
-                        / w_sum,
-                    ),
-                )
-                if w_sum > 0.0
-                else 1.0
-            )
-        else:
-            max_fro = max(fn for _, _, _, _, fn in entries)
-            if max_fro == 0.0:
-                global_e = 1.0
-            else:
-                weights = [(fn / max_fro) ** 2 for _, _, _, _, fn in entries]
-                w_sum = sum(weights)
-                global_e = (
-                    min(
-                        1.0,
-                        max(
-                            0.0,
-                            sum(
-                                w * ec for w, (_, ec, _, _, _) in zip(weights, entries, strict=True)
-                            )
-                            / w_sum,
-                        ),
-                    )
-                    if w_sum > 0.0
-                    else 1.0
-                )
+    min_key, min_cap = min(entries, key=lambda item: (item[1], item[0]))[:2]
+    global_e = _compute_global_energy(entries)
     sorted_rhos = sorted(float(ec) for _, ec, _, _, _ in entries)
     n_e = len(sorted_rhos)
     p10 = sorted_rhos[min(n_e - 1, max(0, int(math.floor(0.10 * (n_e - 1)))))]
-    med = sorted_rhos[n_e // 2] if (n_e % 2 == 1) else 0.5 * (sorted_rhos[n_e // 2 - 1] + sorted_rhos[n_e // 2])  # fmt: skip
-    worst_5 = []
-    for k, ec, _, _, _ in sorted(entries, key=lambda it: (it[1], it[0]))[:5]:
-        ls = (layer_stats or {}).get(k, {})
-        worst_5.append({
-            "key": str(k),
-            "rho_r": float(ec),
-            "eps_r": float(ls.get("eps_r", math.sqrt(max(0.0, 1.0 - float(ec))))),
-            "stable_rank": float(ls.get("stable_rank", 0.0)),
-            "severity": str(ls.get("severity", classify_energy_severity(ec, warn_threshold=warn_energy_threshold))),
-        })  # fmt: skip
+    med = sorted_rhos[n_e // 2] if (n_e % 2 == 1) else 0.5 * (sorted_rhos[n_e // 2 - 1] + sorted_rhos[n_e // 2])
     return {
-        "global_energy_captured": float(global_e),
-        "rho_r_global": float(global_e),
+        "global_energy_captured": float(global_e), "rho_r_global": float(global_e),
         "eps_r_global": math.sqrt(max(0.0, 1.0 - float(global_e))),
-        "rho_r_min": float(min_cap),
-        "rho_r_p10": float(p10),
-        "rho_r_median": float(med),
-        "min_layer_energy_captured": float(min_cap),
-        "min_layer_energy_key": str(min_key),
-        "worst_layers_top5": worst_5,
+        "rho_r_min": float(min_cap), "rho_r_p10": float(p10), "rho_r_median": float(med),
+        "min_layer_energy_captured": float(min_cap), "min_layer_energy_key": str(min_key),
+        "worst_layers_top5": _build_worst_5(entries, layer_stats, warn_energy_threshold),
         "energy_severity": classify_energy_severity(global_e, warn_threshold=warn_energy_threshold),
     }
 class _TensorSourceView:
@@ -400,6 +366,18 @@ class _TensorSourceView:
         if self._handles is None:
             return self._map[key]
         return self._handles[self._map[key]].get_tensor(key)
+def _collect_streaming_st_files(p: Path) -> list[Path]:
+    if p.is_dir():
+        root = p.resolve(strict=True)
+        idx_path = root / "model.safetensors.index.json"
+        if idx_path.is_file():
+            _reject_symlink(idx_path, "index")
+            wmap = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+            if not isinstance(wmap, Mapping):
+                raise ValueError(f"Invalid weight_map in {idx_path}")
+            return [_resolve_shard_path(root, s) for s in sorted(set(map(str, wmap.values())))]
+        return [root / "model.safetensors"] if (root / "model.safetensors").is_file() else []
+    return [p] if p.suffix == ".safetensors" else []
 @contextlib.contextmanager
 def _open_streaming_source(
     source: Mapping[str, torch.Tensor] | str | Path,
@@ -408,35 +386,15 @@ def _open_streaming_source(
 ) -> Any:
     """Open safetensors lazily via `safe_open` (1 tensor at a time) to prevent Colab OOM."""
     if isinstance(source, Mapping):
-        yield _TensorSourceView(
-            {str(k): v for k, v in source.items() if isinstance(v, torch.Tensor)}, None
-        )
+        yield _TensorSourceView({str(k): v for k, v in source.items() if isinstance(v, torch.Tensor)}, None)
         return
     p = Path(source)
     _reject_symlink(p, "input")
     if not p.exists():
         raise FileNotFoundError(f"Checkpoint path does not exist: {p}")
-    st_files: list[Path] = []
-    if p.is_dir():
-        root = p.resolve(strict=True)
-        idx_path = root / "model.safetensors.index.json"
-        if idx_path.is_file():
-            _reject_symlink(idx_path, "index")
-            idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            weight_map = idx.get("weight_map", {})
-            if not isinstance(weight_map, Mapping):
-                raise ValueError(f"Invalid weight_map in {idx_path}")
-            st_files = [
-                _resolve_shard_path(root, s) for s in sorted(set(map(str, weight_map.values())))
-            ]
-        elif (root / "model.safetensors").is_file():
-            st_files = [root / "model.safetensors"]
-    elif p.suffix == ".safetensors":
-        st_files = [p]
+    st_files = _collect_streaming_st_files(p)
     if not st_files:
-        yield _TensorSourceView(
-            load_state_dict_source(source, allow_unsafe_pickle=allow_unsafe_pickle), None
-        )
+        yield _TensorSourceView(load_state_dict_source(source, allow_unsafe_pickle=allow_unsafe_pickle), None)
         return
     from safetensors import safe_open
     with contextlib.ExitStack() as stack:
@@ -445,10 +403,8 @@ def _open_streaming_source(
         for sf in st_files:
             _reject_symlink(sf, "safetensors shard")
             h = stack.enter_context(safe_open(str(sf), framework="pt", device="cpu"))
-            tag = str(sf)
-            handles[tag] = h
-            for k in h.keys():
-                key_map[str(k)] = tag
+            handles[str(sf)] = h
+            key_map.update({str(k): str(sf) for k in h.keys()})
         yield _TensorSourceView(key_map, handles)
 _ST_DTYPE_NAMES: dict[torch.dtype, str] = {
     torch.bfloat16: "BF16",

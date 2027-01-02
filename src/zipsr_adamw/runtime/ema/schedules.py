@@ -46,45 +46,33 @@ def edm2_exp_to_std(gamma: float) -> float:
     if not math.isfinite(g) or g < 0.0:
         raise ValueError(f"EDM2 gamma must be finite and >= 0.0, got {gamma!r}")
     return math.sqrt((g + 1.0) / (((g + 2.0) ** 2) * (g + 3.0)))
+def _solve_edm2_cubic(c: float, sigma_rel: float) -> float:
+    lo, hi = 0.0, max(1.0, math.sqrt(c))
+    while (((hi + 7.0) * hi + (16.0 - c)) * hi + (12.0 - c)) < 0.0:
+        if not math.isfinite(hi * 2.0):
+            raise ValueError(f"EDM2 bracket overflowed for sigma_rel={sigma_rel!r}")
+        hi *= 2.0
+    x = 0.5 * (lo + hi)
+    for _ in range(80):
+        fx = ((x + 7.0) * x + (16.0 - c)) * x + (12.0 - c)
+        lo, hi = (x, hi) if fx < 0.0 else (lo, x)
+        if abs(fx) <= 1e-15 * max(1.0, c) and (hi - lo) <= 1e-15 * max(1.0, x):
+            break
+        dfx = (3.0 * x + 14.0) * x + (16.0 - c)
+        cand = x - fx / dfx if dfx > 0.0 else 0.5 * (lo + hi)
+        x = cand if (lo < cand < hi) else 0.5 * (lo + hi)
+    return x
 def edm2_std_to_exp(sigma_rel: float) -> float:
     """Clean-room Apache-2.0 utility: solve EDM2 cubic for exponent `gamma >= 0` from `si..."""
     s = float(sigma_rel)
     if not math.isfinite(s) or s <= 0.0 or s > EDM2_MAX_SIGMA_REL * (1.0 + 1e-12):
-        raise ValueError(
-            f"EDM2 sigma_rel must be in (0.0, {EDM2_MAX_SIGMA_REL:.12f}] (12**-0.5), got {sigma_rel!r}"
-        )
-    s2 = s * s
-    if s2 == 0.0:
+        raise ValueError(f"EDM2 sigma_rel must be in (0.0, {EDM2_MAX_SIGMA_REL:.12f}] (12**-0.5), got {sigma_rel!r}")
+    if s * s == 0.0:
         raise ValueError(f"EDM2 sigma_rel={sigma_rel!r} is too small (sigma_rel^2 underflowed).")
-    c = 1.0 / s2
+    c = 1.0 / (s * s)
     if not math.isfinite(c):
         raise ValueError(f"EDM2 sigma_rel={sigma_rel!r} is too small (1/sigma_rel^2 overflowed).")
-    if c <= 12.0:
-        return 0.0
-    def _f(x: float) -> float:
-        return ((x + 7.0) * x + (16.0 - c)) * x + (12.0 - c)
-    def _df(x: float) -> float:
-        return (3.0 * x + 14.0) * x + (16.0 - c)
-    lo = 0.0
-    hi = max(1.0, math.sqrt(c))
-    while _f(hi) < 0.0:
-        next_hi = hi * 2.0
-        if not math.isfinite(next_hi):
-            raise ValueError(f"EDM2 bracket overflowed for sigma_rel={sigma_rel!r}")
-        hi = next_hi
-    x = 0.5 * (lo + hi)
-    for _ in range(80):
-        fx = _f(x)
-        if fx < 0.0:
-            lo = x
-        else:
-            hi = x
-        if abs(fx) <= 1e-15 * max(1.0, c) and (hi - lo) <= 1e-15 * max(1.0, x):
-            break
-        dfx = _df(x)
-        cand = x - fx / dfx if dfx > 0.0 else 0.5 * (lo + hi)
-        x = cand if (lo < cand < hi) else 0.5 * (lo + hi)
-    return x
+    return 0.0 if c <= 12.0 else _solve_edm2_cubic(c, sigma_rel)
 def _validate_edm2_pair(
     *,
     sigma_rel: float | None,
@@ -114,101 +102,46 @@ def _validate_edm2_pair(
         s_def = 0.10
         return s_def, edm2_std_to_exp(s_def)
     return None, None
+def _chk_int_min(val: Any, min_v: int, name: str) -> int:
+    iv = int(val)
+    if iv < min_v:
+        raise ValueError(f"{name} must be >= {min_v}, got {val}")
+    return iv
+def _chk_pos_float(val: Any, name: str) -> float:
+    fv = float(val)
+    if not math.isfinite(fv) or fv <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0.0, got {val!r}")
+    return fv
 def _validate_hparams(
-    *,
-    mode: Any,
-    decay: Any,
-    update_every: Any,
-    warmup_steps: Any,
-    window_size: Any,
-    staging_chunk_mb: int | None = None,
-    sigma_rel: float | None = None,
-    gamma: float | None = None,
-    decay_schedule: Any = None,
-    inv_gamma: float = 1.0,
-    power: float = 0.75,
-    min_decay: float = 0.0,
-    update_after_step: int = 0,
-    swa_weight_mode: Any = "uniform",
-) -> tuple[
-    EMAMode,
-    float,
-    int,
-    int,
-    int,
-    DecaySchedule,
-    float | None,
-    float | None,
-    float,
-    float,
-    float,
-    int,
-    SWAWeightMode,
-]:
+    *, mode: Any, decay: Any, update_every: Any, warmup_steps: Any, window_size: Any,
+    staging_chunk_mb: int | None = None, sigma_rel: float | None = None, gamma: float | None = None,
+    decay_schedule: Any = None, inv_gamma: float = 1.0, power: float = 0.75,
+    min_decay: float = 0.0, update_after_step: int = 0, swa_weight_mode: Any = "uniform",
+) -> tuple[EMAMode, float, int, int, int, DecaySchedule, float | None, float | None, float, float, float, int, SWAWeightMode]:
     if mode not in _VALID_EMA_MODES:
-        raise ValueError(
-            f"Unsupported HostPolyakEMA mode={mode!r}; expected one of {_VALID_EMA_MODES}."
-        )
+        raise ValueError(f"Unsupported HostPolyakEMA mode={mode!r}; expected one of {_VALID_EMA_MODES}.")
     dec_f = float(decay)
     if not (0.0 <= dec_f < 1.0):
         raise ValueError(f"decay must be in [0.0, 1.0), got {decay}")
-    ue_i = int(update_every)
-    if ue_i < 1:
-        raise ValueError(f"update_every must be >= 1, got {update_every}")
-    ws_i = int(warmup_steps)
-    if ws_i < 0:
-        raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps}")
-    win_i = int(window_size)
-    if win_i < 1:
-        raise ValueError(f"window_size must be >= 1, got {window_size}")
-    if staging_chunk_mb is not None and int(staging_chunk_mb) < 1:
-        raise ValueError(f"staging_chunk_mb must be >= 1, got {staging_chunk_mb}")
-    eff_sched = (
-        ("edm2_power" if mode == "edm2_power" else "linear_warmup")
-        if decay_schedule is None
-        else str(decay_schedule)
-    )
+    if staging_chunk_mb is not None:
+        _chk_int_min(staging_chunk_mb, 1, "staging_chunk_mb")
+    eff_sched = ("edm2_power" if mode == "edm2_power" else "linear_warmup") if decay_schedule is None else str(decay_schedule)
     if eff_sched not in _VALID_DECAY_SCHEDULES:
-        raise ValueError(
-            f"Unsupported decay_schedule={decay_schedule!r}; expected one of {_VALID_DECAY_SCHEDULES}."
-        )
-    inv_g_f = float(inv_gamma)
-    if not math.isfinite(inv_g_f) or inv_g_f <= 0.0:
-        raise ValueError(f"inv_gamma must be finite and > 0.0, got {inv_gamma!r}")
-    pow_f = float(power)
-    if not math.isfinite(pow_f) or pow_f <= 0.0:
-        raise ValueError(f"power must be finite and > 0.0, got {power!r}")
+        raise ValueError(f"Unsupported decay_schedule={decay_schedule!r}; expected one of {_VALID_DECAY_SCHEDULES}.")
     min_dec_f = float(min_decay)
     if not math.isfinite(min_dec_f) or not (0.0 <= min_dec_f < 1.0):
         raise ValueError(f"min_decay must be in [0.0, 1.0), got {min_decay!r}")
     if min_dec_f > dec_f:
         raise ValueError(f"min_decay ({min_dec_f}) must be <= decay ({dec_f}).")
-    ua_i = int(update_after_step)
-    if ua_i < 0:
-        raise ValueError(f"update_after_step must be >= 0, got {update_after_step!r}")
-    swa_wm_s = str(swa_weight_mode)
-    if swa_wm_s not in _VALID_SWA_WEIGHT_MODES:
-        raise ValueError(
-            f"Unsupported swa_weight_mode={swa_weight_mode!r}; expected one of {_VALID_SWA_WEIGHT_MODES}."
-        )
-    need_edm2 = mode == "edm2_power" or eff_sched == "edm2_power"
-    s_rel_v, gamma_v = _validate_edm2_pair(
-        sigma_rel=sigma_rel, gamma=gamma, require_for_edm2=need_edm2
-    )
+    if str(swa_weight_mode) not in _VALID_SWA_WEIGHT_MODES:
+        raise ValueError(f"Unsupported swa_weight_mode={swa_weight_mode!r}; expected one of {_VALID_SWA_WEIGHT_MODES}.")
+    s_rel_v, gamma_v = _validate_edm2_pair(sigma_rel=sigma_rel, gamma=gamma, require_for_edm2=(mode == "edm2_power" or eff_sched == "edm2_power"))
     return (
-        mode,
-        dec_f,
-        ue_i,
-        ws_i,
-        win_i,
-        eff_sched,  # type: ignore[return-value]
-        s_rel_v,
-        gamma_v,
-        inv_g_f,
-        pow_f,
-        min_dec_f,
-        ua_i,
-        swa_wm_s,
+        mode, dec_f, _chk_int_min(update_every, 1, "update_every"),
+        _chk_int_min(warmup_steps, 0, "warmup_steps"), _chk_int_min(window_size, 1, "window_size"),
+        eff_sched, s_rel_v, gamma_v, _chk_pos_float(inv_gamma, "inv_gamma"),  # type: ignore[return-value]
+        _chk_pos_float(power, "power"), min_dec_f,
+        _chk_int_min(update_after_step, 0, "update_after_step"), str(swa_weight_mode),
     )
 def effective_ema_decay(
     *,
@@ -350,41 +283,49 @@ def resolve_update_weight(
     return None
 class HostEDM2MultiEMA:
     """Clean-room `0 B` GPU VRAM multi-profile EDM2 Power-Function EMA wrapper."""
+    def _attach_fanout_process_slab(self) -> None:
+        def _fanout_process_slab(
+            entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]],
+            *, update_idx: int, step_count: int | None = None, ev_read: Any | None = None,
+            slot_idx: int | None = None, sample_weight: float | None = None,
+        ) -> None:
+            try:
+                if ev_read is not None:
+                    ev_read.synchronize()
+                for name, elem_offset, sample_1d, is_final, full_shape, full_numel in entries:
+                    for ema_i in self._ema_list:
+                        ema_i._apply_chunk_to_shadow(
+                            name, elem_offset, sample_1d, update_idx=update_idx,
+                            step_count=step_count, is_final_chunk=is_final,
+                            full_shape=full_shape, full_numel=full_numel, sample_weight=sample_weight,
+                        )
+            finally:
+                if slot_idx is not None:
+                    self._primary._slot_free[slot_idx].set()
+        self._primary._process_packed_slab_cpu = _fanout_process_slab  # type: ignore[method-assign]
     def __init__(
-        self,
-        model: nn.Module,
-        *,
-        stds: Iterable[float] = (0.05, 0.10),
-        update_every: int = _DEFAULT_UPDATE_EVERY,
-        update_after_step: int = 0,
-        pin_shadow: bool = False,
-        staging_chunk_mb: int = 64,
-        async_cpu_thread: bool = True,
-        include_buffers: bool = False,
-        trainable_only: bool = True,
-        restore_row_rms: bool = False,
+        self, model: nn.Module, *, stds: Iterable[float] = (0.05, 0.10),
+        update_every: int = _DEFAULT_UPDATE_EVERY, update_after_step: int = 0,
+        pin_shadow: bool = False, staging_chunk_mb: int = 64,
+        async_cpu_thread: bool = True, include_buffers: bool = False,
+        trainable_only: bool = True, restore_row_rms: bool = False,
     ) -> None:
-        parsed: list[float] = [float(s) for s in stds]
+        parsed = [float(s) for s in stds]
         if not parsed:
             raise ValueError("HostEDM2MultiEMA requires at least one sigma_rel in `stds`.")
         if len(set(parsed)) != len(parsed):
             raise ValueError(f"HostEDM2MultiEMA `stds` must be unique, got {parsed!r}.")
-        self.profiles: tuple[float, ...] = tuple(parsed)
+        self.profiles = tuple(parsed)
         from .engine import HostPolyakEMA
         self.emas: dict[float, HostPolyakEMA] = {}
         self._ema_list: list[HostPolyakEMA] = []
         for idx, s_rel in enumerate(self.profiles):
             ema = HostPolyakEMA(
-                model,
-                mode="edm2_power",
-                sigma_rel=s_rel,
-                update_every=update_every,
-                update_after_step=update_after_step,
-                pin_shadow=pin_shadow,
+                model, mode="edm2_power", sigma_rel=s_rel, update_every=update_every,
+                update_after_step=update_after_step, pin_shadow=pin_shadow,
                 staging_chunk_mb=staging_chunk_mb,
                 async_cpu_thread=async_cpu_thread if idx == 0 else False,
-                include_buffers=include_buffers,
-                trainable_only=trainable_only,
+                include_buffers=include_buffers, trainable_only=trainable_only,
                 restore_row_rms=restore_row_rms,
             )
             if idx > 0:
@@ -392,39 +333,11 @@ class HostEDM2MultiEMA:
                 ema._staging_slab_bytes = 0
             self.emas[s_rel] = ema
             self._ema_list.append(ema)
-        self._primary: HostPolyakEMA = self._ema_list[0]
-        self._secondaries: list[HostPolyakEMA] = self._ema_list[1:]
+        self._primary = self._ema_list[0]
+        self._secondaries = self._ema_list[1:]
         self._orig_process_slab = self._primary._process_packed_slab_cpu
         if self._secondaries:
-            def _fanout_process_slab(
-                entries: list[tuple[str, int, torch.Tensor, bool, tuple[int, ...], int]],
-                *,
-                update_idx: int,
-                step_count: int | None = None,
-                ev_read: Any | None = None,
-                slot_idx: int | None = None,
-                sample_weight: float | None = None,
-            ) -> None:
-                try:
-                    if ev_read is not None:
-                        ev_read.synchronize()
-                    for name, elem_offset, sample_1d, is_final, full_shape, full_numel in entries:
-                        for ema_i in self._ema_list:
-                            ema_i._apply_chunk_to_shadow(
-                                name,
-                                elem_offset,
-                                sample_1d,
-                                update_idx=update_idx,
-                                step_count=step_count,
-                                is_final_chunk=is_final,
-                                full_shape=full_shape,
-                                full_numel=full_numel,
-                                sample_weight=sample_weight,
-                            )
-                finally:
-                    if slot_idx is not None:
-                        self._primary._slot_free[slot_idx].set()
-            self._primary._process_packed_slab_cpu = _fanout_process_slab  # type: ignore[method-assign]
+            self._attach_fanout_process_slab()
     def get_ema(self, sigma_rel: float) -> HostPolyakEMA:
         return self.emas[float(sigma_rel)]
     def update(self, step: int | None = None) -> bool:

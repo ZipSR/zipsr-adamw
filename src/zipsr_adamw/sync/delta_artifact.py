@@ -164,16 +164,22 @@ def _encode_one_delta_entry(key: str, w0_raw: torch.Tensor, wft_raw: torch.Tenso
     else:
         pb, enc = _tensor_to_bytes(w0.view(-1).view(torch.uint8) ^ w_ft.view(-1).view(torch.uint8)), "raw_xor"
     return pb, {"key": key, "dtype": dt_str, "shape": [int(d) for d in w_ft.shape], "encoding": enc, "offset": offset, "length": len(pb), "sha256": hashlib.sha256(ft_raw).hexdigest()}, len(ft_raw)
+def _encode_all_delta_entries(common_keys: list[str], base_sd: Mapping[str, torch.Tensor], ft_sd: Mapping[str, torch.Tensor]) -> tuple[list[dict[str, Any]], bytes, int, int]:
+    entries, chunks, offset, raw_total = [], [], 0, 0
+    for key in common_keys:
+        pb, meta, nb = _encode_one_delta_entry(key, base_sd[key], ft_sd[key], offset)
+        chunks.append(pb)
+        entries.append(meta)
+        offset += len(pb)
+        raw_total += nb
+    return entries, b"".join(chunks), offset, raw_total
 def pack_ulp_diff_bytes(base_sd: Mapping[str, torch.Tensor], ft_sd: Mapping[str, torch.Tensor], *, compression: str = "auto") -> tuple[bytes, dict[str, Any]]:
     """Serialize lossless 0-ULP diff container (`.zdelta`) covering all matched tensor keys."""
     common_keys = sorted(k for k in ft_sd if k in base_sd)
     if not common_keys:
         raise ValueError("pack_ulp_diff_bytes found 0 matching keys between base and ft state.")
-    entries, chunks, offset, raw_total = [], [], 0, 0
-    for key in common_keys:
-        pb, meta, nb = _encode_one_delta_entry(key, base_sd[key], ft_sd[key], offset)
-        chunks.append(pb); entries.append(meta); offset += len(pb); raw_total += nb
-    compressed, codec = _compress(b"".join(chunks), compression=compression)
+    entries, raw_planes, offset, raw_total = _encode_all_delta_entries(common_keys, base_sd, ft_sd)
+    compressed, codec = _compress(raw_planes, compression=compression)
     header = {"format": "ulp-diff", "version": 1, "codec": codec, "raw_total_bytes": raw_total, "uncompressed_plane_bytes": offset, "compressed_bytes": len(compressed), "entries": entries}
     h_bytes = json.dumps(header, sort_keys=True).encode("utf-8")
     blob = ZDELTA_MAGIC + struct.pack("<Q", len(h_bytes)) + h_bytes + compressed
@@ -193,44 +199,58 @@ def _parse_zdelta_header(blob: bytes) -> tuple[dict[str, Any], bytes]:
     if not isinstance(header.get("entries"), list) or isinstance(header.get("compressed_bytes"), bool) or header.get("compressed_bytes") != len(comp):
         raise ValueError(".zdelta compressed_bytes or entries mismatch.")
     return header, comp
-def _validate_zdelta_entries(entries: list[dict[str, Any]], base_sd: Mapping[str, torch.Tensor]) -> tuple[list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]], int]:
-    validated: list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]] = []
-    seen: set[str] = set()
-    cursor = 0
+def _validate_one_zdelta_entry(
+    entry: Any,
+    base_sd: Mapping[str, torch.Tensor],
+    seen: set[str],
+    cursor: int,
+) -> tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]:
     req = ("key", "dtype", "shape", "offset", "length", "encoding", "sha256")
+    if not isinstance(entry, Mapping) or any(rk not in entry for rk in req):
+        raise ValueError("Malformed .zdelta manifest entry: missing required field(s).")
+    key = str(entry["key"])
+    sha = entry["sha256"]
+    if key in seen or key not in base_sd or not isinstance(sha, str) or not sha:
+        raise ValueError(f"Duplicate, missing base key, or invalid sha256 for {key!r} in .zdelta.")
+    seen.add(key)
+    raw_sh = entry["shape"]
+    if not isinstance(raw_sh, list) or any(
+        not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in raw_sh
+    ):
+        raise ValueError(f"Invalid shape for .zdelta key {key!r}.")
+    off_r, ln_r = entry["offset"], entry["length"]
+    if (
+        not isinstance(off_r, int)
+        or isinstance(off_r, bool)
+        or not isinstance(ln_r, int)
+        or isinstance(ln_r, bool)
+    ):
+        raise ValueError(f"Invalid offset/length type for .zdelta key {key!r}.")
+    dt = _STR_TO_DTYPE.get(str(entry["dtype"]))
+    sh = tuple(int(d) for d in raw_sh)
+    w0 = base_sd[key].detach().cpu().contiguous()
+    if dt is None or off_r != cursor or ln_r < 0 or w0.shape != sh or w0.dtype != dt:
+        raise ValueError(f"Bounds or base mismatch for .zdelta key {key!r}.")
+    return (key, dt, sh, str(entry["encoding"]), int(off_r), int(ln_r), sha, w0)
+def _validate_zdelta_entries(entries: list[dict[str, Any]], base_sd: Mapping[str, torch.Tensor]) -> tuple[list[tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor]], int]:
+    validated, seen, cursor = [], set(), 0
     for entry in entries:
-        if not isinstance(entry, Mapping) or any(rk not in entry for rk in req):
-            raise ValueError("Malformed .zdelta manifest entry: missing required field(s).")
-        key, sha = str(entry["key"]), entry["sha256"]
-        if key in seen or key not in base_sd or not isinstance(sha, str) or not sha:
-            raise ValueError(f"Duplicate, missing base key, or invalid sha256 for {key!r} in .zdelta.")
-        seen.add(key)
-        raw_sh, off_r, ln_r = entry["shape"], entry["offset"], entry["length"]
-        if not isinstance(raw_sh, list) or any(not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in raw_sh):
-            raise ValueError(f"Invalid shape for .zdelta key {key!r}.")
-        if not isinstance(off_r, int) or isinstance(off_r, bool) or not isinstance(ln_r, int) or isinstance(ln_r, bool):
-            raise ValueError(f"Invalid offset/length type for .zdelta key {key!r}.")
-        dt, sh = _STR_TO_DTYPE.get(str(entry["dtype"])), tuple(int(d) for d in raw_sh)
-        w0 = base_sd[key].detach().cpu().contiguous()
-        if dt is None or off_r != cursor or ln_r < 0 or w0.shape != sh or w0.dtype != dt:
-            raise ValueError(f"Bounds or base mismatch for .zdelta key {key!r}.")
-        validated.append((key, dt, sh, str(entry["encoding"]), int(off_r), int(ln_r), sha, w0))
-        cursor += int(ln_r)
+        tup = _validate_one_zdelta_entry(entry, base_sd, seen, cursor)
+        validated.append(tup)
+        cursor += tup[5]
     return validated, cursor
 def _decode_one_zdelta_entry(item: tuple[str, torch.dtype, tuple[int, ...], str, int, int, str, torch.Tensor], raw_planes: bytes, verify: bool) -> torch.Tensor:
-    key, dt, sh, enc, off, ln, sha, w0 = item
-    seg = raw_planes[off : off + ln]
-    if w0.numel() == 0:
-        recon = torch.empty(sh, dtype=dt, device="cpu")
-    elif enc in ("ordered_u16_plane", "ordered_u32_plane"):
-        recon = _decode_ordered_plane(w0, seg, dt, sh, bits=16 if enc == "ordered_u16_plane" else 32)
-    elif enc == "raw_xor":
-        xb = torch.frombuffer(bytearray(seg), dtype=torch.uint8).clone()
-        recon = (w0.view(-1).view(torch.uint8) ^ xb).view(dt).reshape(sh).contiguous()
+    seg = raw_planes[item[4] : item[4] + item[5]]
+    if item[7].numel() == 0:
+        recon = torch.empty(item[2], dtype=item[1], device="cpu")
+    elif item[3] in ("ordered_u16_plane", "ordered_u32_plane"):
+        recon = _decode_ordered_plane(item[7], seg, item[1], item[2], bits=16 if item[3] == "ordered_u16_plane" else 32)
+    elif item[3] == "raw_xor":
+        recon = (item[7].view(-1).view(torch.uint8) ^ torch.frombuffer(bytearray(seg), dtype=torch.uint8).clone()).view(item[1]).reshape(item[2]).contiguous()
     else:
-        raise ValueError(f"Unsupported .zdelta encoding={enc!r}")
-    if verify and hashlib.sha256(_tensor_to_bytes(recon)).hexdigest() != sha:
-        raise ValueError(f".zdelta SHA-256 verification failed for key {key!r}.")
+        raise ValueError(f"Unsupported .zdelta encoding={item[3]!r}")
+    if verify and hashlib.sha256(_tensor_to_bytes(recon)).hexdigest() != item[6]:
+        raise ValueError(f".zdelta SHA-256 verification failed for key {item[0]!r}.")
     return recon
 def unpack_ulp_diff_bytes(base_sd: Mapping[str, torch.Tensor], blob: bytes, *, verify: bool = True) -> dict[str, torch.Tensor]:
     """Reconstruct exact 0-ULP tensors from `.zdelta` container bytes (bomb-guarded)."""
