@@ -65,13 +65,13 @@ zipsr-plan-memory = "zipsr_adamw.cli.plan_memory:main"
 zipsr_adamw = "zipsr_adamw.integrations.trainers:ZipSRAxolotlPlugin"
 
 [project.urls]
-Homepage = "https://github.com/a2o-labs/zipsr-adamw"
+Homepage = "https://github.com/ZipSR/zipsr-adamw"
 Paper = "https://arxiv.org/abs/2612.32866"
-Documentation = "https://a2o-labs.github.io/zipsr-adamw/"
-Repository = "https://github.com/a2o-labs/zipsr-adamw"
+Documentation = "https://zipsr.github.io/zipsr-adamw/"
+Repository = "https://github.com/ZipSR/zipsr-adamw"
 Benchmarks = "https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks"
-Issues = "https://github.com/a2o-labs/zipsr-adamw/issues"
-Changelog = "https://github.com/a2o-labs/zipsr-adamw/releases"
+Issues = "https://github.com/ZipSR/zipsr-adamw/issues"
+Changelog = "https://github.com/ZipSR/zipsr-adamw/releases"
 
 [project.optional-dependencies]
 triton = [

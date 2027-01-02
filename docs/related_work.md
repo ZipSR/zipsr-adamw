@@ -18,6 +18,7 @@ All comparisons below are strictly clean-room, grounded in public arXiv preprint
 - **`ECO` (`arXiv:2601.22101v1`):** Feeds quantization error back into momentum for `0 B/p` masterless FP8/INT4 training, without `2D 32×32` co-located `s4` residuals or Blackwell `MXFP8` `440.0` `0x7F`-NaN guards.
 - **Standard pipelines (`TorchAO`, `TransformerEngine`, `Olmo-core` `arXiv:2611.18956v1`, `Quartet II` `arXiv:2601.22813v2`, `UE5M3 FP4` `arXiv:2609.02846v1`):** Standardize `FSDP2` unswizzled FP8/MXFP8 `AllGather` + Blackwell `tcgen05`/`cuBLASLt` 5D Swizzle, typically maintaining FP32 master weights and per-step FP8 weight shadow buffers.
 - **`MXFP4-BP211` (`arXiv:2612.50342`, Fonseca, 2026; repository `ebfio/mxfp4-bp211` `LOCKED_NO_READ`, no source read):** Addresses read-only unified-memory MoE inference serving by transposing pre-quantized OCP MXFP4 (`E2M1` with block-32 `UE8M0` scales) experts into progressive bit-planes (`[hi2 | mid1 | fine1]`) unpacked via SWAR operations into Blackwell FP4 Tensor Cores for per-request 2/3/4-bit precision scaling. By contrast, `ZipSR` `Split-MXFP8` (residual-mantissa layouts and writeback soft-capping) targets online masterless weight updates and optimizer writeback stability during training rather than frozen serving-time bit-plane streaming, making the two directions orthogonal and complementary.
+- **`MacroFit` (`arXiv:2612.40738`, Zhao et al., 2026; no independent code repository):** **MacroFit** (Zhao et al., 2026; `arXiv:2612.40738`) mitigates the power-of-two coarseness of `E8M0` block scales in W4A4 `MXFP4` post-training quantization (PTQ) by optimizing an offline per-row macro scaling factor—applied once in the GEMM epilogue—via the dense empirical Hessian of quantized calibration activations for inference serving. In contrast, our `ZipSR` framework targets online masterless training (`3.0625 B/p` `BF16-SR` and `2.5573 B/2D-p` `Split-MXFP8` with `32`-element `UE8M0` blocks, `s4_14 + w_rec`, causal-mask zeroing, and `knee_c1(k=3.5)` writeback stabilization) without calibration Hessians or frozen-weight PTQ assumptions, making MacroFit strictly orthogonal to our training-time weight-update and optimizer-state mechanisms.
 - **`ZipSR` `Split-MXFP8` position:** Stores persistent isotropic `2D 32×32` `E4M3 + UE8M0 + s4` (`1.5 B/p` weights total, zero FP32 master, zero FP8 forward shadow), derives `128×4` 5D swizzled metadata views on the fly (`3.125%`), caps at `440.0` to reject `0x7F` NaN, and applies right-shifted Philox-SR on exponent flips.
 
 ## 3. WSD Annealing & Warm-Tail Precision Escalation
@@ -65,6 +66,16 @@ All comparisons below are strictly clean-room, grounded in public arXiv preprint
   year          = {2026},
   eprint        = {2602.09006},
   archivePrefix = {arXiv}
+}
+
+@misc{zhao2026macrofithardwareefficientmacroscaling,
+      title={MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization},
+      author={Lin Zhao and Haoyang Li and Hang Yang and Wei Luo and Xinjun Niu and Ke Wang and Spandan Tiwari and Ashish Sirasao},
+      year={2026},
+      eprint={2612.40738},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2612.40738},
 }
 ```
 

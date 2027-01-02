@@ -14,7 +14,7 @@ concurrency:
 jobs:
   nightly-matrix:
     name: nightly-matrix (${{ matrix.backend }})
-    if: github.repository == 'a2o-labs/zipsr-adamw' && vars.ENABLE_GPU_RUNNER == 'true'
+    if: github.repository == 'ZipSR/zipsr-adamw' && vars.ENABLE_GPU_RUNNER == 'true'
     timeout-minutes: 60
     permissions:
       contents: read
@@ -80,7 +80,7 @@ jobs:
   report-regression:
     name: report-regression
     needs: nightly-matrix
-    if: always() && needs.nightly-matrix.result == 'failure' && github.repository == 'a2o-labs/zipsr-adamw'
+    if: always() && needs.nightly-matrix.result == 'failure' && github.repository == 'ZipSR/zipsr-adamw'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

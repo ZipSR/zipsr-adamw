@@ -4,9 +4,9 @@
 
 ## Links
 - Paper (arXiv:2612.32866, v3 live): https://arxiv.org/abs/2612.32866
-- GitHub: https://github.com/a2o-labs/zipsr-adamw
-- Docs: https://a2o-labs.github.io/zipsr-adamw/
-- Interactive Calculator: https://a2o-labs.github.io/zipsr-adamw/calculator/
+- GitHub: https://github.com/ZipSR/zipsr-adamw
+- Docs: https://zipsr.github.io/zipsr-adamw/
+- Interactive Calculator: https://zipsr.github.io/zipsr-adamw/calculator/
 - PyPI: https://pypi.org/project/zipsr-adamw/
 - Benchmarks (HF): https://huggingface.co/datasets/lngel/zipsr-adamw-benchmarks
 - License: Apache-2.0

@@ -19,7 +19,7 @@ jobs:
     name: fuzz-schema
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    if: github.repository == 'a2o-labs/zipsr-adamw' || github.event_name != 'schedule'
+    if: github.repository == 'ZipSR/zipsr-adamw' || github.event_name != 'schedule'
     permissions:
       contents: read
     env:

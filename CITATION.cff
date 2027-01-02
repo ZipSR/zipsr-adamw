@@ -4,13 +4,13 @@ title: "zipsr-adamw: Masterless BF16 + 4-bit Stochastic-Rounded AdamW, Muon, Dio
 version: "0.3.3"
 date-released: "2027-01-02"
 license: Apache-2.0
-repository-code: "https://github.com/a2o-labs/zipsr-adamw"
-url: "https://a2o-labs.github.io/zipsr-adamw/"
+repository-code: "https://github.com/ZipSR/zipsr-adamw"
+url: "https://zipsr.github.io/zipsr-adamw/"
 identifiers:
   - type: other
     value: "arXiv:2612.32866"
 authors:
-  - name: "ZipSR-AdamW Authors (A2O Labs)"
+  - name: "ZipSR-AdamW Authors (ZipSR)"
 preferred-citation:
   type: article
   title: "ZipSRAdamW: Masterless 4-Bit AdamW via Emb32/LN32 Protection, Zero-Division Preconditioner-Space Stochastic Rounding, and Single-Pass Fused Triton Kernels"

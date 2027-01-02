@@ -1,23 +1,23 @@
 <p align="center">
-  <img alt="ZipSR-AdamW v0.3.3 Banner" src="https://raw.githubusercontent.com/a2o-labs/zipsr-adamw/main/assets/banner.svg" width="780">
+  <img alt="ZipSR-AdamW v0.3.3 Banner" src="https://raw.githubusercontent.com/ZipSR/zipsr-adamw/main/assets/banner.svg" width="780">
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/zipsr-adamw/"><img alt="PyPI" src="https://img.shields.io/pypi/v/zipsr-adamw?color=2b6cb0"></a>
   <a href="https://pepy.tech/project/zipsr-adamw"><img alt="Downloads" src="https://img.shields.io/pepy/dt/zipsr-adamw?color=2f855a"></a>
-  <a href="https://github.com/a2o-labs/zipsr-adamw/actions/workflows/ci-cpu.yml"><img alt="CI" src="https://github.com/a2o-labs/zipsr-adamw/actions/workflows/ci-cpu.yml/badge.svg"></a>
-  <a href="https://github.com/a2o-labs/zipsr-adamw/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
+  <a href="https://github.com/ZipSR/zipsr-adamw/actions/workflows/ci-cpu.yml"><img alt="CI" src="https://github.com/ZipSR/zipsr-adamw/actions/workflows/ci-cpu.yml/badge.svg"></a>
+  <a href="https://github.com/ZipSR/zipsr-adamw/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <a href="https://arxiv.org/abs/2612.32866"><img alt="arXiv:2612.32866" src="https://img.shields.io/badge/arXiv-2612.32866-b31b1b.svg"></a>
-  <a href="https://colab.research.google.com/github/a2o-labs/zipsr-adamw/blob/main/examples/colab_zipsr_3b_16gb_quickstart.ipynb"><img alt="Open In Colab" src="https://colab.research.google.com/assets/colab-badge.svg"></a>
+  <a href="https://colab.research.google.com/github/ZipSR/zipsr-adamw/blob/main/examples/colab_zipsr_3b_16gb_quickstart.ipynb"><img alt="Open In Colab" src="https://colab.research.google.com/assets/colab-badge.svg"></a>
 </p>
 
 # ZipSR-AdamW
 
 **Masterless low-bit optimizers in pure Python + Triton (`torch>=2.4`, zero C++ build, zero `numpy`) across CUDA, Blackwell, ROCm, Intel XPU, and Apple Silicon.**
 Default `ZipSR-AdamW` cuts 2D persistent memory to **`3.0625 B/p`** (`3.06 B/p`, `4×` smaller than FP32 master AdamW) — from-scratch pretraining defaults to this `3.06 B/p` main path; explicit opt-in submodule entrypoints `enable_masterless_2p5bp_*` (`2.56 B/2D-p`, `PRETRAIN_QUALIFIED_WITH_WREC_EXPORT`, `auto_zipsr(preset="pretrain_2p5bp")`) pass `workload="pretrain"` directly under `forward_materialize="w_rec"` (while `e4m3` pretraining stays fail-closed citing `+0.003247 nats` regression, and `S1-s2-wrap4` remains `EXPERIMENTAL_SUB2BP_SFT_RLVR`). `v0.3.3` also locks `R4 knee_c1(k=3.5)` (`+5.04%..+5.64%` eager fallback, `tanh` `ABLATION_ONLY`), `R1-Pre bi_pre` opt-in (`0.50B` `not_checked`, `bi_post` `ABLATION_ONLY`), fail-closed `4-bit` Muon EMA (`0/256` audit), and sealed `K-2 r2`/`K-3 r2`/`Burst-1..4` results.
-Companions: [zipsr-mlx](https://github.com/a2o-labs/zipsr-mlx) (Apple Silicon Metal) · [zipsr-silicon](https://github.com/a2o-labs/zipsr-silicon) (FPGA / ASIC RTL).
+Companions: [zipsr-mlx](https://github.com/ZipSR/zipsr-mlx) (Apple Silicon Metal) · [zipsr-silicon](https://github.com/ZipSR/zipsr-silicon) (FPGA / ASIC RTL).
 
-[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Cloud Recipes](docs/cloud_recipes.md) · [Intel XPU](docs/intel_xpu.md) · [FAQ](docs/FAQ.md) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
+[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Cloud Recipes](docs/cloud_recipes.md) · [Intel XPU](docs/intel_xpu.md) · [FAQ](docs/FAQ.md) · [Ecosystem & Independent Verification](#ecosystem--independent-verification) · [Architecture](docs/architecture.md) · [VRAM Calculator](https://zipsr.github.io/zipsr-adamw/calculator/) · [Changelog](CHANGELOG.md)
 
 ### At a Glance (`v0.3.3`)
 
@@ -62,7 +62,7 @@ Common one-liners (all verified against [`docs/PUBLIC_ABI.json`](docs/PUBLIC_ABI
 
 ## Benchmarks
 
-All first-party figures below come strictly from validated native `a2o-labs/zipsr-adamw` PyTorch/Triton runs (`150` records across `26` suites in our `BM-DATA-CONTRACT-v1` registry, including the `4/4` ratified `038c10153aa3` cloud final sprint [`R1-recheck-2` `B200`, `R2 SECURE` `4×A100`, `R3` `RTX 5090`, `Hot Aisle H3` `MI300X` — `$2.7733` total], `Runpod R1` `B200`, `Vast` `3090 Ti` `2.0B` dual-arm `Pilot A Phase 2`, `Path F2` `3`-arm `RX 7800 XT` tail `ALG-1` [`ALG1_NO_REGRESSION_PASS`], `4/4` ratified `plus4a_124m_grpo_1024_coupled_sr_gfx1101` arms [original `3`-arm + `4069a7e7` re-verify], `18` `kaggle_wave2_t4x2` runs, `Colab` `T4` `FU-W1 sm_75` + `SmolLM3-3B` `60`-step dual-seed `128`-eval + `Phase 2B-3` smoke & `779003352d8c` `3/3` re-verify, `Hot Aisle` `H2a r3`, `H2b`, `H2c` `14.25B`/`32.76B`, and `H2d` `MI300X` runs, and companion `zipsr-mlx` M4 calibration). Third-party `Sleek` results appear separately under [Ecosystem & Independent Verification](#ecosystem--independent-verification) and are never pooled here.
+All first-party figures below come strictly from validated native `ZipSR/zipsr-adamw` PyTorch/Triton runs (`150` records across `26` suites in our `BM-DATA-CONTRACT-v1` registry, including the `4/4` ratified `038c10153aa3` cloud final sprint [`R1-recheck-2` `B200`, `R2 SECURE` `4×A100`, `R3` `RTX 5090`, `Hot Aisle H3` `MI300X` — `$2.7733` total], `Runpod R1` `B200`, `Vast` `3090 Ti` `2.0B` dual-arm `Pilot A Phase 2`, `Path F2` `3`-arm `RX 7800 XT` tail `ALG-1` [`ALG1_NO_REGRESSION_PASS`], `4/4` ratified `plus4a_124m_grpo_1024_coupled_sr_gfx1101` arms [original `3`-arm + `4069a7e7` re-verify], `18` `kaggle_wave2_t4x2` runs, `Colab` `T4` `FU-W1 sm_75` + `SmolLM3-3B` `60`-step dual-seed `128`-eval + `Phase 2B-3` smoke & `779003352d8c` `3/3` re-verify, `Hot Aisle` `H2a r3`, `H2b`, `H2c` `14.25B`/`32.76B`, and `H2d` `MI300X` runs, and companion `zipsr-mlx` M4 calibration). Third-party `Sleek` results appear separately under [Ecosystem & Independent Verification](#ecosystem--independent-verification) and are never pooled here.
 
 <p align="center">
   <img alt="Optimizer Family Quality, Efficiency and Honest Ablations" src="docs/assets/fig2_optimizer_family_quality.png" width="880">
@@ -146,7 +146,7 @@ All `21/21` tracked verification slots are **`FILLED`** (`pending=0`; Runpod `$1
 
 ## Ecosystem & Independent Verification
 
-> **Provenance & Stack Separation:** Every number in this section comes strictly from the public third-party repository [`ologan/sleek-experiments`](https://github.com/ologan/sleek-experiments) (`BSD-3-Clause` unchanged, zero-PyTorch `Sleek` runtime, commits `4f1dadedc1f3`, `5d238c144552`, and `ecbf7f6e`). These runs are **external replications** on a separate custom PTX stack and are **never** pooled into native `a2o-labs/zipsr-adamw` PyTorch/Triton benchmark tables. Trilogy numbers come from `ologan/sleek-experiments@ecbf7f6e` (`Sleek v0.2.3` stack); `Sleek v0.3.0` adaptation lives at `ologan/sleek-experiments@c2fa78e71d69` (`sleek.ptx.NativeKernel` path migration; zero `zipsr-adamw` plugin-bridge ABI changes). If installing the optional plugin backend, pin **`ologan-sleek>=0.2.3`** (skip yanked `0.2.2` / `apache-tvm-ffi==0.1.14.post1`; never install unrelated PyPI package `sleek==0.0.1`); note that `ologan-sleek==0.3.0` strictly pins `nvidia-cutlass-dsl[cu13]==4.9.1`, requiring a CUDA `13`-compatible environment or isolated venv.
+> **Provenance & Stack Separation:** Every number in this section comes strictly from the public third-party repository [`ologan/sleek-experiments`](https://github.com/ologan/sleek-experiments) (`BSD-3-Clause` unchanged, zero-PyTorch `Sleek` runtime, commits `4f1dadedc1f3`, `5d238c144552`, and `ecbf7f6e`). These runs are **external replications** on a separate custom PTX stack and are **never** pooled into native `ZipSR/zipsr-adamw` PyTorch/Triton benchmark tables. Trilogy numbers come from `ologan/sleek-experiments@ecbf7f6e` (`Sleek v0.2.3` stack); `Sleek v0.3.0` adaptation lives at `ologan/sleek-experiments@c2fa78e71d69` (`sleek.ptx.NativeKernel` path migration; zero `zipsr-adamw` plugin-bridge ABI changes). If installing the optional plugin backend, pin **`ologan-sleek>=0.2.3`** (skip yanked `0.2.2` / `apache-tvm-ffi==0.1.14.post1`; never install unrelated PyPI package `sleek==0.0.1`); note that `ologan-sleek==0.3.0` strictly pins `nvidia-cutlass-dsl[cu13]==4.9.1`, requiring a CUDA `13`-compatible environment or isolated venv.
 
 ### Ologan Trilogy (`Sleek v0.2.3`, commit `ecbf7f6e`)
 
@@ -175,7 +175,7 @@ See [`docs/FAQ.md`](docs/FAQ.md) for the full four-layer breakdown and Runpod SK
 
 - **Architecture & 6-Layer DAG:** [`docs/architecture.md`](docs/architecture.md) · **Cloud Recipes:** [`docs/cloud_recipes.md`](docs/cloud_recipes.md) · **Related Work & Landscape:** [`docs/related_work.md`](docs/related_work.md) · **FAQ (CPU Offload vs `16 B/p`):** [`docs/FAQ.md`](docs/FAQ.md)
 - **Machine-Readable Summary:** [`docs/llms.txt`](docs/llms.txt) · **Release History:** [`CHANGELOG.md`](CHANGELOG.md) · **Examples:** [`examples/`](examples/)
-- **Interactive Calculator & CLIs:** [VRAM & RL Fleet Calculator](https://a2o-labs.github.io/zipsr-adamw/calculator/) (`zipsr-calc`, `zipsr-convert`, `zipsr-export-delta`)
+- **Interactive Calculator & CLIs:** [VRAM & RL Fleet Calculator](https://zipsr.github.io/zipsr-adamw/calculator/) (`zipsr-calc`, `zipsr-convert`, `zipsr-export-delta`)
 
 ```bash
 CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" pytest tests/cpu/ -v
