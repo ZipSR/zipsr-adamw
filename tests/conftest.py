@@ -34,3 +34,22 @@ SRC_ROOT: Path = REPO_ROOT / "src" / "zipsr_adamw"
 TOOLS_CALC_ROOT: Path = REPO_ROOT / "tools" / "zipsr_calc"
 if str(TOOLS_CALC_ROOT) not in sys.path:
     sys.path[:0] = [str(TOOLS_CALC_ROOT)]
+
+
+def require_optional_module(mod_name: str, reason: str | None = None):
+    """Centralized optional dependency skip helper (single importorskip/skip seam)."""
+    import importlib
+    import pytest
+
+    try:
+        return importlib.import_module(mod_name)
+    except Exception:
+        pytest.skip(reason or f"{mod_name} unavailable")
+
+
+def require_triton_cond(ok: bool, reason: str) -> None:
+    """Centralized Triton availability / backend skip guard."""
+    import pytest
+
+    if not ok:
+        pytest.skip(reason)

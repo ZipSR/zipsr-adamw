@@ -33,13 +33,7 @@ from zipsr_adamw.losses import chunked_per_token_logps_and_entropy
 
 from zipsr_adamw.sync.bridges import _sr_cast_fp32_to_bf16_triton_kernel, sr_cast_fp32_to_bf16
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE),
-        reason="Requires CUDA/ROCm GPU and Triton",
-    ),
-]
+pytestmark = [pytest.mark.gpu]
 
 def _check_kernel_cache_spills(kern: object, label: str, assert_kernel_spills) -> None:
     assert_kernel_spills((kern,), label)

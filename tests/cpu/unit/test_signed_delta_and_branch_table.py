@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for ZDR2 Z/65536Z 0-ULP reversible delta, coalescing, branch table, and layout signatures."""
 from __future__ import annotations
+from tests.conftest import require_triton_cond
 from zipsr_adamw.sync.signed_delta_coalesce import triton_signed_coalesce_available
 from tests.conftest import REPO_ROOT
 import inspect
@@ -212,14 +213,11 @@ def test_mod1024_boundary_patterns_cpu_reference(n: int, pattern: str) -> None:
     assert torch.equal(got[1], exp_du)
     assert got[2:] == exp_tel
     _assert_matches_branch_table(idx, du)
-@pytest.mark.skipif(
-    not triton_signed_coalesce_available(),
-    reason="requires CUDA/ROCm GPU with Triton",
-)
 @pytest.mark.parametrize("hot_index_safe", (True, False))
 @pytest.mark.parametrize("n", _MOD1024_BOUNDARY_NS)
 @pytest.mark.parametrize("pattern", _MOD1024_PATTERNS)
 def test_mod1024_boundary_patterns_triton_gpu(n: int, pattern: str, hot_index_safe: bool) -> None:
+    require_triton_cond(triton_signed_coalesce_available(), "requires CUDA/ROCm GPU with Triton")
     idx_cpu, du_cpu, exp_idx, exp_du, exp_tel = _make_mod1024_case(n, pattern)
     ref = gpu_coalesce_signed_ulp_u16(idx_cpu, du_cpu)
     got = gpu_coalesce_signed_ulp_u16(
@@ -237,8 +235,7 @@ def test_mod1024_boundary_patterns_triton_gpu(n: int, pattern: str, hot_index_sa
     assert got[2:] == exp_tel
     assert got[2:] == ref[2:]
 def test_reduce_runs_kernel_guards_oob_mask_and_singleton_tail() -> None:
-    if not _sdc._HAS_TRITON:
-        pytest.skip("Triton not installed")
+    require_triton_cond(_sdc._HAS_TRITON, "Triton not installed")
     src = inspect.getsource(_sdc._reduce_runs_coalesced_int_kernel.fn)
     assert "m & (sid == sid_first)" in src
     assert "valid_cnt > 1" in src

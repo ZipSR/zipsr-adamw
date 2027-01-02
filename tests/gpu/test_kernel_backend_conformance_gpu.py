@@ -15,13 +15,7 @@ from zipsr_adamw.kernels.plugin_api import TritonZipSRKernelBackend, make_step_s
 from zipsr_adamw.kernels.triton_adamw.quant_helpers import EPILOGUE_DIRTY_XOR_DELTA, EPILOGUE_NONE
 from zipsr_adamw.sync.delta_math import SparseTensorDelta, apply_xor_delta_inplace
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE),
-        reason="Requires CUDA/ROCm GPU and Triton",
-    ),
-]
+pytestmark = [pytest.mark.gpu]
 
 def test_triton_backend_gpu_conformance_and_resolver() -> None:
     bk = resolve_kernel_backend(

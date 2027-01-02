@@ -14,6 +14,7 @@
 """Integration tests for real 2-rank gloo FSDP2 ZipSRFSDP2LMHead and zero-sync AGC."""
 
 from __future__ import annotations
+from tests.conftest import require_optional_module
 
 import os
 import socket
@@ -145,7 +146,7 @@ def _fsdp2_lm_head_gloo_worker(rank: int, world_size: int, port: int, done_dir: 
         dist.destroy_process_group()
 
 def test_fsdp2_lmhead_defects_abc_two_rank_gloo(tmp_path) -> None:
-    pytest.importorskip("torch.distributed.fsdp")
+    require_optional_module("torch.distributed.fsdp")
     mp.spawn(
         _fsdp2_lm_head_gloo_worker,
         args=(2, _find_free_tcp_port(), str(tmp_path)),

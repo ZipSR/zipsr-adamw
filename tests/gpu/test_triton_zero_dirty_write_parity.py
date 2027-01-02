@@ -21,10 +21,7 @@ from zipsr_adamw.quant import (
 )
 from zipsr_adamw.sync.delta_math import extract_dirty_block_ids_from_bitmap, reset_dirty_bitmap
 
-pytestmark = pytest.mark.skipif(
-    not (TRITON_ZIPSR_AVAILABLE and torch.cuda.is_available()),
-    reason="Triton GPU backend unavailable",
-)
+pytestmark = [pytest.mark.gpu]
 
 
 def _sha256(t: torch.Tensor) -> str:

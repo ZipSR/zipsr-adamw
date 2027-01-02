@@ -34,13 +34,7 @@ from zipsr_adamw.kernels.shells import zipsr_single_shell_kernel
 from zipsr_adamw.kernels.triton_adamw.quant_helpers import (
     _dequant_dynsigned_reg, _quant_dynsigned_rtn_reg_mul, _quant_dynsigned_sr_l1_mul, _quant_dynsigned_sr_reg_mul,
 )
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE),
-        reason="Requires CUDA/ROCm GPU and Triton",
-    ),
-]
+pytestmark = [pytest.mark.gpu]
 def test_dyn4_sr_0_mismatch_100098_gpu(gpu_device: torch.device) -> None:
     """Verify Triton v3 reg_nodiv vs l1_nodiv vs reference on 100,098 values on GPU."""
     import triton  # type: ignore[import-not-found]

@@ -41,10 +41,14 @@ def assert_kernels_compiled_zero_spills(kernels: Sequence[Any], label: str = "ke
     assert total > 0, f"{label}: expected >= 1 compiled Triton kernel in device_caches/cache, found 0"
     return total
 
-@pytest.fixture(scope="session")
-def gpu_device() -> torch.device:
+@pytest.fixture(scope="session", autouse=True)
+def _require_gpu_and_triton() -> None:
     if not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE):
         pytest.skip("Requires CUDA/ROCm GPU and Triton")
+
+@pytest.fixture(scope="session")
+def gpu_device(_require_gpu_and_triton: None) -> torch.device:
+    del _require_gpu_and_triton
     return torch.device("cuda", 0)
 
 @pytest.fixture(scope="session")

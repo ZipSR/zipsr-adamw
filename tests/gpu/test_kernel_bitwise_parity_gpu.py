@@ -36,13 +36,7 @@ from zipsr_adamw.quant import ADAMW4BIT_BLOCK_SIZE, GUARDED_ABSMAX_EPS
 
 FIXTURE_DIR = (REPO_ROOT / "tests") / "fixtures" / "kernel_parity"
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_ZIPSR_AVAILABLE),
-        reason="Requires CUDA/ROCm GPU and Triton",
-    ),
-]
+pytestmark = [pytest.mark.gpu]
 
 def _to_bits(t: torch.Tensor) -> torch.Tensor:
     tc = t.detach().cpu().contiguous()
