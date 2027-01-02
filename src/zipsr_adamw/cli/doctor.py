@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import traceback
 from collections.abc import Sequence
 from typing import Any
 
@@ -322,31 +323,51 @@ def _probe_devices(
     return [], []
 
 
+def _format_smoke_exc_location(exc: BaseException) -> str:
+    try:
+        frames = traceback.extract_tb(exc.__traceback__)
+        if not frames:
+            return ""
+        frame = frames[-1]
+        base = os.path.basename(frame.filename) or "unknown"
+        return f"{base}:{frame.lineno} ({frame.name})"
+    except Exception:
+        return ""
+
+
 def _run_cpu_smoke_step() -> tuple[bool, list[dict[str, str]]]:
     try:
         from ..optim import ZipSRAdamW
 
-        torch.manual_seed(0)
-        layer = torch.nn.Linear(10, 10, bias=False).to(dtype=torch.bfloat16)
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        weight = torch.nn.Parameter(
+            torch.randn((10, 10), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+        )
         opt = ZipSRAdamW(
-            layer.parameters(),
+            [weight],
             lr=1e-3,
             mode="bf16_sr_noeco",
             min_numel=64,
             use_triton=False,
             warn_untagged_params=False,
         )
-        layer.weight.grad = torch.ones_like(layer.weight) * 0.01
+        weight.grad = torch.full_like(weight, 0.01)
         opt.step()
-        if not bool(torch.isfinite(layer.weight).all()):
+        if not bool(torch.isfinite(weight).all()):
             raise RuntimeError("Non-finite weight after CPU smoke step.")
         return True, []
     except Exception as exc:
+        loc = _format_smoke_exc_location(exc)
+        detail = (
+            f"CPU ZipSRAdamW smoke step failed: {type(exc).__name__} at {loc}."
+            if loc
+            else f"CPU ZipSRAdamW smoke step failed: {type(exc).__name__}."
+        )
         return False, [
             _finding(
                 "SMOKE_STEP_FAIL",
                 "fail",
-                f"CPU ZipSRAdamW smoke step failed: {type(exc).__name__}.",
+                detail,
                 "Inspect installation integrity and PyTorch CPU compatibility.",
             )
         ]
