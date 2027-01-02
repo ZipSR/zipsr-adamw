@@ -45,36 +45,38 @@ def _run_ns5_ortho(mat: torch.Tensor, ns_steps: int, compute_dtype: torch.dtype 
         w_dt = compute_dtype if compute_dtype is not None else (torch.bfloat16 if mat.dtype == torch.bfloat16 else torch.float32)
         return batched_polar_express_3d(mat.unsqueeze(0), ortho_method="ns5", steps=ns_steps, work_dtype=w_dt, ortho_precond=ortho_precond).squeeze(0)
     return newton_schulz_5(mat, steps=ns_steps, compute_dtype=compute_dtype)
-def _all_gather_and_ortho(
+def _all_gather_shard_ortho(
     upd_local: torch.Tensor,
     p: torch.Tensor,
     ns_steps: int,
-    *,
-    compute_dtype: torch.dtype | None = None,
-    ortho_precond: str = "none",
-    rms_out: dict[int, float] | None = None,
+    compute_dtype: torch.dtype | None,
+    ortho_precond: str,
+    rms_out: dict[int, float] | None,
+) -> torch.Tensor:
+    from torch.distributed.tensor import DTensor, Replicate
+    mesh, placements = p.device_mesh, p.placements
+    g_shape = torch.Size(tuple(int(d) for d in p.shape))
+    g_stride = (max(1, int(g_shape[1])), 1)
+    upd_dt = DTensor.from_local(
+        upd_local.contiguous(), device_mesh=mesh, placements=placements,
+        run_check=False, shape=g_shape, stride=g_stride,
+    )
+    full_ortho = _run_ns5_ortho(upd_dt.full_tensor(), ns_steps, compute_dtype, ortho_precond)
+    if rms_out is not None:
+        rms_out[id(p)] = float(full_ortho.to(torch.float32).square().mean().sqrt().item())
+    rep = [Replicate() for _ in placements]
+    out_dt = DTensor.from_local(
+        full_ortho.contiguous(), device_mesh=mesh, placements=rep,
+        run_check=False, shape=g_shape, stride=g_stride,
+    )
+    return out_dt.redistribute(mesh, placements).to_local().contiguous()
+def _all_gather_and_ortho(
+    upd_local: torch.Tensor, p: torch.Tensor, ns_steps: int, *,
+    compute_dtype: torch.dtype | None = None, ortho_precond: str = "none", rms_out: dict[int, float] | None = None,
 ) -> torch.Tensor:
     """Compute global Newton-Schulz orthogonalization for plain or sharded `DTensor` params."""
-    if hasattr(p, "device_mesh") and hasattr(p, "placements"):
-        placements = p.placements
-        if any(type(pl).__name__ == "Shard" for pl in placements):
-            from torch.distributed.tensor import DTensor, Replicate
-            mesh = p.device_mesh
-            g_shape = torch.Size(tuple(int(d) for d in p.shape))
-            g_stride = (max(1, int(g_shape[1])), 1)
-            upd_dt = DTensor.from_local(
-                upd_local.contiguous(), device_mesh=mesh, placements=placements,
-                run_check=False, shape=g_shape, stride=g_stride,
-            )
-            full_ortho = _run_ns5_ortho(upd_dt.full_tensor(), ns_steps, compute_dtype, ortho_precond)
-            if rms_out is not None:
-                rms_out[id(p)] = float(full_ortho.to(torch.float32).square().mean().sqrt().item())
-            rep = [Replicate() for _ in placements]
-            ortho_dt = DTensor.from_local(
-                full_ortho.contiguous(), device_mesh=mesh, placements=rep,
-                run_check=False, shape=g_shape, stride=g_stride,
-            ).redistribute(mesh, placements)
-            return ortho_dt.to_local().contiguous()
+    if hasattr(p, "device_mesh") and hasattr(p, "placements") and any(type(pl).__name__ == "Shard" for pl in p.placements):
+        return _all_gather_shard_ortho(upd_local, p, ns_steps, compute_dtype, ortho_precond, rms_out)
     ortho = _run_ns5_ortho(upd_local, ns_steps, compute_dtype, ortho_precond)
     if rms_out is not None:
         rms_out[id(p)] = float(ortho.to(torch.float32).square().mean().sqrt().item())
@@ -107,25 +109,56 @@ def _is_muon_excluded_name(name: str, pats: Sequence[str]) -> bool:
     if _name_matches_exempt_cautious(name, pats):
         return True
     return _name_matches_patterns(name, _MUON_EXCLUDED_EXTRA_PATTERNS)
+def _warn_if_muon_promoted(model: nn.Module, before_dtypes: dict[int, torch.dtype]) -> None:
+    params = [p for p in model.parameters() if p.requires_grad and p.is_floating_point()]
+    if any(id(p) in before_dtypes and p.dtype == torch.float32 and before_dtypes[id(p)] != torch.float32 for p in params) and any(p.dtype != torch.float32 for p in params):
+        warnings.warn("MuonWithZipSRAux promoted embedding/norm parameters to FP32 while leaving other trainable weights in non-FP32 (e.g. BF16). Run forward passes under torch.amp.autocast(..., dtype=torch.bfloat16) or pass promote_dtypes=False.", UserWarning, stacklevel=3)
+def _select_muon_params(model: nn.Module, emb_ids: set[int], norm_ids: set[int], pats: tuple[str, ...]) -> tuple[list[nn.Parameter], list[str], set[int]]:
+    hard_ids = _collect_structural_muon_exclusions(model)
+    alias_names: dict[int, list[str]] = defaultdict(list)
+    param_by_id: dict[int, nn.Parameter] = {}
+    for name, p in model.named_parameters(remove_duplicate=False):
+        if p.requires_grad:
+            alias_names[id(p)].append(name)
+            param_by_id.setdefault(id(p), p)
+    picked = [
+        (p, alias_names[pid][0], pid)
+        for pid, p in param_by_id.items()
+        if p.is_floating_point()
+        and _unwrap_local(p).ndim == 2
+        and pid not in emb_ids
+        and pid not in norm_ids
+        and pid not in hard_ids
+        and not any(
+            _is_hard_muon_excluded_name(nm, p) or _is_muon_excluded_name(nm, pats)
+            for nm in alias_names[pid]
+        )
+    ]
+    return [x[0] for x in picked], [x[1] for x in picked], {x[2] for x in picked}
+def _filter_aux_groups(groups: list[dict[str, Any]], muon_ids: set[int]) -> list[dict[str, Any]]:
+    aux_groups: list[dict[str, Any]] = []
+    for grp in groups:
+        pairs = [
+            (p, n)
+            for p, n in zip(grp["params"], grp["param_names"], strict=True)
+            if id(p) not in muon_ids
+        ]
+        if pairs:
+            aux_groups.append({
+                **grp,
+                "params": [x[0] for x in pairs],
+                "param_names": [x[1] for x in pairs],
+                "is_muon": False,
+            })
+    return aux_groups
 def split_muon_and_zipsr_param_groups(
-    model: nn.Module,
-    *,
-    muon_lr: float = 0.02,
-    aux_lr: float = 3e-4,
-    weight_decay: float = 0.1,
-    aux_weight_decay: float | None = None,
-    betas: tuple[float, float] = (0.9, 0.95),
-    eps: float = 1e-8,
-    momentum: float = 0.95,
-    nesterov: bool = True,
-    ns_steps: int = 5,
-    promote_embeddings: bool = True,
-    promote_norms: bool = True,
-    promote_dtypes: bool = True,
+    model: nn.Module, *, muon_lr: float = 0.02, aux_lr: float = 3e-4, weight_decay: float = 0.1,
+    aux_weight_decay: float | None = None, betas: tuple[float, float] = (0.9, 0.95), eps: float = 1e-8,
+    momentum: float = 0.95, nesterov: bool = True, ns_steps: int = 5,
+    promote_embeddings: bool = True, promote_norms: bool = True, promote_dtypes: bool = True,
     exempt_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
     """Partition `model` into `(muon_groups, zipsr_aux_groups, emb_ids, norm_ids)`."""
-    eff_aux_wd = float(weight_decay if aux_weight_decay is None else aux_weight_decay)
     before_dtypes = {
         id(p): p.dtype for p in model.parameters() if p.requires_grad and p.is_floating_point()
     }
@@ -136,98 +169,31 @@ def split_muon_and_zipsr_param_groups(
         promote_dtypes=promote_dtypes,
     )
     if promote_dtypes:
-        promoted_any = any(
-            (
-                id(p) in before_dtypes
-                and p.dtype == torch.float32
-                and before_dtypes[id(p)] != torch.float32
-            )
-            for p in model.parameters()
-            if p.requires_grad and p.is_floating_point()
-        )
-        has_non_fp32 = any(
-            p.dtype != torch.float32
-            for p in model.parameters()
-            if p.requires_grad and p.is_floating_point()
-        )
-        if promoted_any and has_non_fp32:
-            warnings.warn(
-                "MuonWithZipSRAux promoted embedding/norm parameters to FP32 while leaving "
-                "other trainable weights in non-FP32 (e.g. BF16). Run forward passes under "
-                "torch.amp.autocast(..., dtype=torch.bfloat16) or pass promote_dtypes=False.",
-                UserWarning,
-                stacklevel=2,
-            )
-    pats = tuple(exempt_patterns)
-    hard_ids = _collect_structural_muon_exclusions(model)
-    alias_names: dict[int, list[str]] = defaultdict(list)
-    param_by_id: dict[int, nn.Parameter] = {}
-    for name, p in model.named_parameters(remove_duplicate=False):
-        if not p.requires_grad:
-            continue
-        pid = id(p)
-        alias_names[pid].append(name)
-        param_by_id.setdefault(pid, p)
-    muon_params: list[nn.Parameter] = []
-    muon_names: list[str] = []
-    muon_ids: set[int] = set()
-    for pid, p in param_by_id.items():
-        names_for_p = alias_names[pid]
-        if (
-            p.is_floating_point()
-            and _unwrap_local(p).ndim == 2
-            and pid not in emb_ids
-            and pid not in norm_ids
-            and pid not in hard_ids
-            and not any(
-                _is_hard_muon_excluded_name(nm, p) or _is_muon_excluded_name(nm, pats)
-                for nm in names_for_p
-            )
-        ):
-            muon_params.append(p)
-            muon_names.append(names_for_p[0])
-            muon_ids.add(pid)
+        _warn_if_muon_promoted(model, before_dtypes)
+    m_ps, m_ns, m_ids = _select_muon_params(model, emb_ids, norm_ids, tuple(exempt_patterns))
     # R-P1-1: preserve promote_embeddings/promote_norms safety tags in aux groups without recasting.
-    q_groups, f_groups, _, _ = split_zipsr_param_groups(
+    aux_raw = sum(split_zipsr_param_groups(
         model,
         lr=float(aux_lr),
-        weight_decay=eff_aux_wd,
+        weight_decay=float(weight_decay if aux_weight_decay is None else aux_weight_decay),
         betas=betas,
         eps=float(eps),
         promote_embeddings=promote_embeddings,
         promote_norms=promote_norms,
         promote_dtypes=False,
-        exempt_cautious_patterns=pats,
-    )
-    aux_groups: list[dict[str, Any]] = []
-    for grp in q_groups + f_groups:
-        kept_p: list[nn.Parameter] = []
-        kept_n: list[str] = []
-        for p, name in zip(grp["params"], grp["param_names"], strict=True):
-            if id(p) not in muon_ids:
-                kept_p.append(p)
-                kept_n.append(name)
-        if kept_p:
-            g_out = dict(grp)
-            g_out["params"] = kept_p
-            g_out["param_names"] = kept_n
-            g_out["is_muon"] = False
-            aux_groups.append(g_out)
-    muon_groups: list[dict[str, Any]] = []
-    if muon_params:
-        muon_groups.append(
-            {
-                "params": muon_params,
-                "param_names": muon_names,
-                "lr": float(muon_lr),
-                "weight_decay": float(weight_decay),
-                "momentum": float(momentum),
-                "nesterov": bool(nesterov),
-                "ns_steps": int(ns_steps),
-                "is_muon": True,
-            }
-        )
-    return muon_groups, aux_groups, emb_ids, norm_ids
+        exempt_cautious_patterns=tuple(exempt_patterns),
+    )[:2], [])
+    m_grps = [{
+        "params": m_ps,
+        "param_names": m_ns,
+        "lr": float(muon_lr),
+        "weight_decay": float(weight_decay),
+        "momentum": float(momentum),
+        "nesterov": bool(nesterov),
+        "ns_steps": int(ns_steps),
+        "is_muon": True,
+    }] if m_ps else []
+    return m_grps, _filter_aux_groups(aux_raw, m_ids), emb_ids, norm_ids
 def _place_state(t: torch.Tensor, p_live: nn.Parameter, *, is_scale: bool = False) -> torch.Tensor:
     cloned = t.to(device=p_live.device).clone()
     return cloned if hasattr(t, "device_mesh") else _wrap_row_state_dtensor(cloned, p_live, is_scale=is_scale)  # fmt: skip
@@ -239,22 +205,19 @@ def _attach_normuon(
         cloned = nv.to(device=p_live.device).clone()
         entry["normuon_v"] = cloned if hasattr(nv, "device_mesh") else wrap_normuon_v_dtensor(cloned, p_live)  # fmt: skip
     return entry
-def _quant_buf_to_int8(
-    buf_f32: torch.Tensor, scale_dtype: str
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _encode_int8_block_scales(amax: torch.Tensor, scale_dtype: str) -> tuple[torch.Tensor, torch.Tensor]:
+    is_zero = amax == 0.0
+    if scale_dtype == "e8m0":
+        e8_u8, s_eff = encode_f32_to_e8m0(torch.where(is_zero, torch.ones_like(amax), amax / 127.0))  # fmt: skip
+        return torch.where(is_zero, torch.ones_like(s_eff), s_eff), torch.where(is_zero, torch.full_like(e8_u8, 127), e8_u8)
+    s_eff = torch.where(is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30))
+    return s_eff, s_eff
+def _quant_buf_to_int8(buf_f32: torch.Tensor, scale_dtype: str) -> tuple[torch.Tensor, torch.Tensor]:
     rows, cols = buf_f32.shape
     n_blk = (cols + MUON_INT8_BLOCK_SIZE - 1) // MUON_INT8_BLOCK_SIZE
     pad = n_blk * MUON_INT8_BLOCK_SIZE - cols
     m_blk = (torch.nn.functional.pad(buf_f32, (0, pad)) if pad else buf_f32).view(rows, n_blk, MUON_INT8_BLOCK_SIZE)  # fmt: skip
-    amax = m_blk.abs().amax(dim=-1)
-    is_zero = amax == 0.0
-    if scale_dtype == "e8m0":
-        e8_u8, s_eff = encode_f32_to_e8m0(torch.where(is_zero, torch.ones_like(amax), amax / 127.0))  # fmt: skip
-        s_store = torch.where(is_zero, torch.full_like(e8_u8, 127), e8_u8)
-        s_eff = torch.where(is_zero, torch.ones_like(s_eff), s_eff)
-    else:
-        s_eff = torch.where(is_zero, torch.ones_like(amax), torch.clamp(amax / 127.0, min=1e-30))
-        s_store = s_eff
+    s_eff, s_store = _encode_int8_block_scales(m_blk.abs().amax(dim=-1), scale_dtype)
     q_blk = torch.clamp(torch.round(torch.clamp(m_blk / s_eff.view(rows, n_blk, 1), -127.0, 127.0)), -127.0, 127.0).to(dtype=torch.int8)  # fmt: skip
     return q_blk.reshape(rows, n_blk * MUON_INT8_BLOCK_SIZE)[:, :cols].contiguous(), s_store.contiguous()  # fmt: skip
 def _dequant_int8_to_f32(mq_loc: torch.Tensor, ms_raw: torch.Tensor) -> torch.Tensor:
@@ -264,47 +227,38 @@ def _dequant_int8_to_f32(mq_loc: torch.Tensor, ms_raw: torch.Tensor) -> torch.Te
     pad = n_blk * MUON_INT8_BLOCK_SIZE - cols
     mq_pad = torch.nn.functional.pad(mq_loc, (0, pad)) if pad else mq_loc
     return (mq_pad.view(rows, n_blk, MUON_INT8_BLOCK_SIZE) * s_f32.view(rows, n_blk, 1)).reshape(rows, n_blk * MUON_INT8_BLOCK_SIZE)[:, :cols].contiguous()  # fmt: skip
+def _convert_int8_scale_dtype(p_live: nn.Parameter, st_saved: dict[str, Any], want_u8: bool) -> dict[str, Any] | None:
+    ms_src = _unwrap_local(st_saved["m_scale"])
+    if want_u8 and ms_src.dtype != torch.uint8:
+        mq_out, s_store = _quant_buf_to_int8(_dequant_int8_to_f32(_unwrap_local(st_saved["m_q"]).to(device=p_live.device, dtype=torch.float32), ms_src.to(device=p_live.device)), "e8m0")
+        entry: dict[str, Any] = {"m_q": _place_state(mq_out, p_live), "m_scale": _place_state(s_store, p_live, is_scale=True)}
+        if "step" in st_saved:
+            entry["step"] = int(st_saved["step"])
+        return _attach_normuon(entry, st_saved, p_live)
+    if (not want_u8) and ms_src.dtype == torch.uint8:
+        s_dec = decode_e8m0_to_f32(ms_src.to(device=p_live.device)).contiguous()
+        out_dec = {k: (_place_state(s_dec, p_live, is_scale=True) if k == "m_scale" else (_place_state(v, p_live) if isinstance(v, torch.Tensor) else copy.deepcopy(v))) for k, v in st_saved.items() if k != "normuon_v"}
+        return _attach_normuon(out_dec, st_saved, p_live)
+    return None
 def convert_loaded_muon_entry(
-    p_live: nn.Parameter,
-    st_saved: dict[str, Any],
-    *,
-    momentum_mode: str,
-    scale_dtype: str,
+    p_live: nn.Parameter, st_saved: dict[str, Any], *, momentum_mode: str, scale_dtype: str,
 ) -> dict[str, Any]:
     """Convert legacy / mismatched Muon state entries & re-wrap DTensors (preserving normuon_v)."""
     if momentum_mode == "int8_block128" and "momentum_buffer" in st_saved and "m_q" not in st_saved:
-        buf_f32 = _unwrap_local(st_saved["momentum_buffer"]).to(device=p_live.device, dtype=torch.float32)  # fmt: skip
+        buf_f32 = _unwrap_local(st_saved["momentum_buffer"]).to(device=p_live.device, dtype=torch.float32)
         if buf_f32.ndim != 2:
             raise ValueError(f"Cannot convert non-2D momentum_buffer shape {tuple(buf_f32.shape)}")
         mq_loc, s_store = _quant_buf_to_int8(buf_f32, scale_dtype)
-        return _attach_normuon(
-            {"step": int(st_saved.get("step", 0)), "m_q": _place_state(mq_loc, p_live), "m_scale": _place_state(s_store, p_live, is_scale=True)},
-            st_saved, p_live,
-        )  # fmt: skip
+        return _attach_normuon({"step": int(st_saved.get("step", 0)), "m_q": _place_state(mq_loc, p_live), "m_scale": _place_state(s_store, p_live, is_scale=True)}, st_saved, p_live)
     if momentum_mode == "fp32" and "m_q" in st_saved and "momentum_buffer" not in st_saved:
-        mq_loc = _unwrap_local(st_saved["m_q"]).to(device=p_live.device, dtype=torch.float32)
-        buf_f32 = _dequant_int8_to_f32(mq_loc, _unwrap_local(st_saved["m_scale"]).to(device=p_live.device))  # fmt: skip
-        entry: dict[str, Any] = {"momentum_buffer": _place_state(buf_f32, p_live)}
+        entry: dict[str, Any] = {"momentum_buffer": _place_state(_dequant_int8_to_f32(_unwrap_local(st_saved["m_q"]).to(device=p_live.device, dtype=torch.float32), _unwrap_local(st_saved["m_scale"]).to(device=p_live.device)), p_live)}
         if "step" in st_saved:
             entry["step"] = int(st_saved["step"])
         return _attach_normuon(entry, st_saved, p_live)
     if momentum_mode == "int8_block128" and "m_q" in st_saved and "m_scale" in st_saved:
-        ms_src = _unwrap_local(st_saved["m_scale"])
-        want_u8 = scale_dtype == "e8m0"
-        if want_u8 and ms_src.dtype != torch.uint8:
-            mq_loc = _unwrap_local(st_saved["m_q"]).to(device=p_live.device, dtype=torch.float32)
-            buf = _dequant_int8_to_f32(mq_loc, ms_src.to(device=p_live.device))
-            mq_out, s_store = _quant_buf_to_int8(buf, "e8m0")
-            entry = {"m_q": _place_state(mq_out, p_live), "m_scale": _place_state(s_store, p_live, is_scale=True)}  # fmt: skip
-            if "step" in st_saved:
-                entry["step"] = int(st_saved["step"])
-            return _attach_normuon(entry, st_saved, p_live)
-        if (not want_u8) and ms_src.dtype == torch.uint8:
-            s_dec = decode_e8m0_to_f32(ms_src.to(device=p_live.device)).contiguous()
-            out_dec = {k: (_place_state(s_dec, p_live, is_scale=True) if k == "m_scale" else (_place_state(v, p_live) if isinstance(v, torch.Tensor) else copy.deepcopy(v))) for k, v in st_saved.items() if k != "normuon_v"}  # fmt: skip
-            return _attach_normuon(out_dec, st_saved, p_live)
-    out = {k: (_place_state(v, p_live, is_scale=(k == "m_scale")) if isinstance(v, torch.Tensor) else copy.deepcopy(v)) for k, v in st_saved.items() if k != "normuon_v"}  # fmt: skip
-    return _attach_normuon(out, st_saved, p_live)
+        if (conv := _convert_int8_scale_dtype(p_live, st_saved, scale_dtype == "e8m0")) is not None:
+            return conv
+    return _attach_normuon({k: (_place_state(v, p_live, is_scale=(k == "m_scale")) if isinstance(v, torch.Tensor) else copy.deepcopy(v)) for k, v in st_saved.items() if k != "normuon_v"}, st_saved, p_live)
 def _step_one_muon_moe3d_expert(
     p_e: torch.Tensor,
     g_e: torch.Tensor,

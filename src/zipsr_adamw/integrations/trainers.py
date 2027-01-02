@@ -429,43 +429,38 @@ class ZipSRTailSwitchCallback(_BaseTrainerCallback):
         )
         self._monitor_hits = (self._monitor_hits + 1) if (hit_sub or hit_flip) else 0
         return self._monitor_hits >= self.monitor_patience
-    def on_step_end(
-        self,
-        args: Any,
-        state: Any,
-        control: Any,
-        optimizer: Any = None,
-        lr_scheduler: Any = None,
-        **kwargs: Any,
-    ) -> Any:
+    def _maybe_tail_switch(self, opt: Any, progress: float | None, cur_lr: float | None, max_steps: int) -> None:
+        if opt is None or self._switched:
+            return
+        if opt.mode == self.target_mode:
+            self._switched = True
+            return
+        by_frac = self.switch_at_fraction is not None and progress is not None and progress >= self.switch_at_fraction
+        by_lr = self.switch_at_lr_ratio is not None and cur_lr is not None and self._peak_lr > 0.0 and cur_lr < self._peak_lr and cur_lr <= self._peak_lr * self.switch_at_lr_ratio
+        if by_frac or by_lr or self._check_monitor_trigger(opt, progress, max_steps):
+            self.last_switch_report = opt.switch_mode(self.target_mode)
+            self._switched = True
+    def _maybe_ema_update(self, step: int, progress: float | None, cur_lr: float | None) -> None:
+        if self.ema is None or step < 1:
+            return
+        if self.ema_start_fraction is not None and (progress is None or progress < self.ema_start_fraction):
+            return
+        lr_max, swa_mode = (self._peak_lr if self._peak_lr > 0.0 else None), getattr(self.ema, "swa_weight_mode", None)
+        if swa_mode in ("tail_uniform", "poly_suffix", "inv_lr") and progress is None:
+            return
+        if swa_mode == "inv_lr" and (cur_lr is None or lr_max is None):
+            return
+        self.ema.update(step=step, progress=progress, lr=cur_lr, lr_max=lr_max)
+    def on_step_end(self, args: Any, state: Any, control: Any, optimizer: Any = None, lr_scheduler: Any = None, **kwargs: Any) -> Any:
         del args, kwargs
-        step = int(getattr(state, "global_step", 0) or 0)
-        max_steps = int(getattr(state, "max_steps", 0) or 0)
+        step, max_steps = int(getattr(state, "global_step", 0) or 0), int(getattr(state, "max_steps", 0) or 0)
         progress = min(max(step / max_steps, 0.0), 1.0) if max_steps > 0 else None
         opt = _unwrap_zipsr_optimizer(optimizer)
         cur_lr = _read_current_lr(lr_scheduler, opt if opt is not None else optimizer)
         if cur_lr is not None and cur_lr > self._peak_lr:
             self._peak_lr = cur_lr
-        if opt is not None and not self._switched:
-            if opt.mode == self.target_mode:
-                self._switched = True
-            else:
-                by_frac = self.switch_at_fraction is not None and progress is not None and progress >= self.switch_at_fraction  # fmt: skip
-                by_lr = self.switch_at_lr_ratio is not None and cur_lr is not None and self._peak_lr > 0.0 and cur_lr < self._peak_lr and cur_lr <= self._peak_lr * self.switch_at_lr_ratio  # fmt: skip
-                by_monitor = self._check_monitor_trigger(opt, progress, max_steps)
-                if by_frac or by_lr or by_monitor:
-                    self.last_switch_report = opt.switch_mode(self.target_mode)
-                    self._switched = True
-        if self.ema is not None and step >= 1:
-            in_window = self.ema_start_fraction is None or (progress is not None and progress >= self.ema_start_fraction)  # fmt: skip
-            lr_max = self._peak_lr if self._peak_lr > 0.0 else None
-            swa_mode = getattr(self.ema, "swa_weight_mode", None)
-            needs_progress = swa_mode in ("tail_uniform", "poly_suffix", "inv_lr")
-            needs_lr = swa_mode == "inv_lr"
-            progress_ok = (not needs_progress) or (progress is not None)
-            lr_ok = (not needs_lr) or (cur_lr is not None and lr_max is not None)
-            if in_window and progress_ok and lr_ok:
-                self.ema.update(step=step, progress=progress, lr=cur_lr, lr_max=lr_max)
+        self._maybe_tail_switch(opt, progress, cur_lr, max_steps)
+        self._maybe_ema_update(step, progress, cur_lr)
         return control
 def attach_zipsr_fullft(
     trainer: Any, *, vram_budget_gb: float | None = None, preset: str = "sft_low_forget",

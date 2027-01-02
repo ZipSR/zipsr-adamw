@@ -7,7 +7,6 @@ from typing import Any
 
 import torch
 
-from ..core.primitives import unwrap_local as _unwrap_local
 from .muon_ortho import (
     POLAR_EXPRESS_COEFFS,
     validate_ortho_dtype,

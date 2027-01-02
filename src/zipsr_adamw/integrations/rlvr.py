@@ -264,36 +264,42 @@ def tag_verl_model_for_zipsr(module: nn.Module) -> int:
         stage_param_tags(p, _classify_verl_param(name, p, parent_name, mods.get(parent_name)))
         tagged += 1
     return tagged
+def _tag_and_cast_verl_param(p: torch.Tensor, tag: Any, sets: tuple[set[int], set[int], set[int], dict[int, bool], set[int]], exempt_names: set[str], cfg: tuple[str, bool, bool, bool]) -> tuple[bool, bool]:
+    if tag.is_emb and cfg[1]:
+        sets[0].add(id(p))
+    if tag.is_norm and cfg[2]:
+        sets[1].add(id(p))
+    if tag.is_conv:
+        sets[2].add(id(p))
+    sets[3][id(p)] = bool(tag.is_moe_grouped)
+    if tag.is_emb or tag.is_conv or tag.name in exempt_names:
+        sets[4].add(id(p))
+    promoted = False
+    if ((cfg[1] and tag.is_emb) or (cfg[2] and tag.is_norm)) and p.is_floating_point() and p.dtype != torch.float32:
+        p.data, promoted = p.data.to(dtype=torch.float32), True
+    elif cfg[0] != "fp32_master" and cfg[3] and p.ndim >= 2 and not tag.is_conv and not _name_matches_patterns(tag.name, ("lora_a", "lora_b")) and p.is_floating_point() and p.dtype == torch.float32:
+        p.data = p.data.to(dtype=torch.bfloat16)
+    return promoted, (p.is_floating_point() and p.dtype != torch.float32)
 def _build_verl_tagged_groups(p_list: list[torch.Tensor], tags_list: list[Any], *, exempt_ids: set[int], pats: tuple[str, ...], mode: str, promote_embeddings: bool, promote_norms: bool, cast_2d_to_bf16: bool, lr: float | torch.Tensor, weight_decay: float, betas: tuple[float, float], eps: float, eff_emb_fp32: bool, canon_emb_mode: str | None) -> list[dict[str, Any]]:
-    tags_by_pid = {id(p): t for p, t in zip(p_list, tags_list, strict=True)}
-    named_params = [(tags_by_pid[id(p)].name, p) for p in p_list]
+    named_params = [(t.name, p) for p, t in zip(p_list, tags_list, strict=True)]
     exempt_names = match_exempt_cautious_names([n for n, _ in named_params], patterns=pats)
-    emb_ids, norm_ids, conv_ids, moe_ids = set(), set(), set(), {}
-    promoted_any = has_non_fp32 = False
-    for name, p in named_params:
-        if not p.requires_grad:
-            continue
-        tag, pid = tags_by_pid[id(p)], id(p)
-        if tag.is_emb and promote_embeddings:
-            emb_ids.add(pid)
-        if tag.is_norm and promote_norms:
-            norm_ids.add(pid)
-        if tag.is_conv:
-            conv_ids.add(pid)
-        moe_ids[pid] = bool(tag.is_moe_grouped)
-        if tag.is_emb or tag.is_conv or name in exempt_names:
-            exempt_ids.add(pid)
-        if (promote_embeddings and tag.is_emb) or (promote_norms and tag.is_norm):
-            if p.is_floating_point() and p.dtype != torch.float32:
-                p.data = p.data.to(dtype=torch.float32)
-                promoted_any = True
-        elif mode != "fp32_master" and cast_2d_to_bf16 and p.ndim >= 2 and not tag.is_conv and not _name_matches_patterns(name, ("lora_a", "lora_b")) and p.is_floating_point() and p.dtype == torch.float32:
-            p.data = p.data.to(dtype=torch.bfloat16)
-        has_non_fp32 = has_non_fp32 or (p.is_floating_point() and p.dtype != torch.float32)
-    if promoted_any and has_non_fp32:
+    sets: tuple[set[int], set[int], set[int], dict[int, bool], set[int]] = (set(), set(), set(), {}, exempt_ids)
+    flags = [_tag_and_cast_verl_param(p, t, sets, exempt_names, (mode, promote_embeddings, promote_norms, cast_2d_to_bf16)) for p, t in zip(p_list, tags_list, strict=True) if p.requires_grad]
+    if any(f[0] for f in flags) and any(f[1] for f in flags):
         warnings.warn("ZipSRVerlAdamW promoted embedding/norm parameters to FP32 while leaving other trainable weights in non-FP32 (e.g. BF16). Run forward passes under torch.amp.autocast(..., dtype=torch.bfloat16) or pass promote_embeddings=False/promote_norms=False.", UserWarning, stacklevel=2)
-    qg, fg = _build_groups_from_named_params(named_params, emb_ids, norm_ids, exempt_ids, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, emb_state_fp32=eff_emb_fp32, emb_state_mode=canon_emb_mode, pats=pats, no_decay_1d=True, conv_ids=conv_ids, moe_grouped_ids=moe_ids)
-    return qg + fg
+    return sum(_build_groups_from_named_params(named_params, sets[0], sets[1], exempt_ids, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, emb_state_fp32=eff_emb_fp32, emb_state_mode=canon_emb_mode, pats=pats, no_decay_1d=True, conv_ids=sets[2], moe_grouped_ids=sets[3]), [])
+def _resolve_verl_params(raw_items: list[Any], eff_use_cautious: bool, require_names: bool, grp_kw: dict[str, Any]) -> tuple[Any, bool]:
+    if raw_items and isinstance(raw_items[0], dict):
+        return raw_items, eff_use_cautious
+    staged = [get_staged_param_tags(p) for p in raw_items]
+    if raw_items and all(isinstance(p, torch.Tensor) for p in raw_items) and all(t is not None for t in staged):
+        return _build_verl_tagged_groups([p for p in raw_items if isinstance(p, torch.Tensor)], staged, **grp_kw), eff_use_cautious
+    if eff_use_cautious and require_names:
+        raise ValueError("ZipSRVerlAdamW received untagged parameters with use_cautious=True. Call tag_verl_model_for_zipsr(model) before build_optimizer, or pass use_cautious=False (Tier-0) / require_param_names_for_cautious=False.")
+    if eff_use_cautious:
+        warnings.warn("ZipSRVerlAdamW received untagged parameters; disabling Cautious masking to protect MoE routers and untied lm_head.", UserWarning, stacklevel=3)
+        return raw_items, False
+    return raw_items, eff_use_cautious
 class ZipSRVerlAdamW(ZipSRAdamW):
     """`verl`-compatible `ZipSRAdamW` reconstructing parameter groups from tagged paramet..."""
     def __init__(self, params: Iterable[torch.Tensor] | Iterable[dict[str, Any]], lr: float | torch.Tensor = 1e-6, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8, weight_decay: float = 0.01, *, use_cautious: bool | None = None, cautious_2d_only: bool = True, exempt_cautious_patterns: Sequence[str] = DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, promote_embeddings: bool = True, promote_norms: bool = True, emb_state_fp32: bool = False, emb_state_mode: str | None = None, preset: str | None = None, cast_2d_to_bf16: bool = True, mode: str | None = None, state_format: str = "auto", require_param_names_for_cautious: bool = True, **kwargs: Any) -> None:
@@ -301,21 +307,9 @@ class ZipSRVerlAdamW(ZipSRAdamW):
         from ..kernels import emb_rowv as _emb_rowv_ops  # noqa: F401
         mode_res, use_cautious_res, emb_mode_raw = resolve_preset(preset, mode=mode, use_cautious=use_cautious, emb_state_mode=emb_state_mode)
         canon_emb_mode, eff_emb_fp32 = normalize_emb_state_mode(emb_mode_raw, emb_state_fp32=emb_state_fp32)
-        raw_items = list(params)
-        eff_use_cautious, exempt_ids = bool(use_cautious_res), set(kwargs.pop("exempt_cautious_param_ids", None) or ())
-        if raw_items and isinstance(raw_items[0], dict):
-            final_params: Any = raw_items
-        else:
-            staged = [get_staged_param_tags(p) for p in raw_items]
-            if raw_items and all(isinstance(p, torch.Tensor) for p in raw_items) and all(t is not None for t in staged):
-                final_params = _build_verl_tagged_groups([p for p in raw_items if isinstance(p, torch.Tensor)], staged, exempt_ids=exempt_ids, pats=tuple(exempt_cautious_patterns), mode=mode_res, promote_embeddings=promote_embeddings, promote_norms=promote_norms, cast_2d_to_bf16=cast_2d_to_bf16, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, eff_emb_fp32=eff_emb_fp32, canon_emb_mode=canon_emb_mode)
-            else:
-                if eff_use_cautious and require_param_names_for_cautious:
-                    raise ValueError("ZipSRVerlAdamW received untagged parameters with use_cautious=True. Call tag_verl_model_for_zipsr(model) before build_optimizer, or pass use_cautious=False (Tier-0) / require_param_names_for_cautious=False.")
-                if eff_use_cautious:
-                    warnings.warn("ZipSRVerlAdamW received untagged parameters; disabling Cautious masking to protect MoE routers and untied lm_head.", UserWarning, stacklevel=2)
-                    eff_use_cautious = False
-                final_params = raw_items
+        exempt_ids = set(kwargs.pop("exempt_cautious_param_ids", None) or ())
+        grp_kw = {"exempt_ids": exempt_ids, "pats": tuple(exempt_cautious_patterns), "mode": mode_res, "promote_embeddings": promote_embeddings, "promote_norms": promote_norms, "cast_2d_to_bf16": cast_2d_to_bf16, "lr": lr, "weight_decay": weight_decay, "betas": betas, "eps": eps, "eff_emb_fp32": eff_emb_fp32, "canon_emb_mode": canon_emb_mode}
+        final_params, eff_use_cautious = _resolve_verl_params(list(params), bool(use_cautious_res), require_param_names_for_cautious, grp_kw)
         super().__init__(final_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, mode=mode_res, emb_state_fp32=eff_emb_fp32, emb_state_mode=canon_emb_mode, use_cautious=eff_use_cautious, cautious_2d_only=cautious_2d_only, exempt_cautious_param_ids=exempt_ids, state_format=state_format, **kwargs)
 def verl_chunked_logps_entropy(
     hidden_states: torch.Tensor,

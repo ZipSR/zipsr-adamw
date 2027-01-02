@@ -437,18 +437,14 @@ def launch_muon_bf16_sr_writeback(
     )  # fmt: skip
 def _emit_mono_trit_ref(old_i32: torch.Tensor, new_i32: torch.Tensor, db: DeltaBuffers, block_size: int) -> None:
     assert db.cnt_b_u8 is not None
-    old_l, new_l, n_el = old_i32.tolist(), new_i32.tolist(), int(old_i32.numel())
-    idx_l: list[int] = []
-    val_l: list[int] = []
+    n_el, idx_l, val_l = int(old_i32.numel()), [], []
     for blk_id in range((n_el + block_size - 1) // block_size):
         s, e = blk_id * block_size, min((blk_id + 1) * block_size, n_el)
-        cnts = _pack_mono_trit_block(blk_id, old_l[s:e], new_l[s:e], int(db.e_base), idx_l, val_l)
+        cnts = _pack_mono_trit_block(blk_id, old_i32[s:e].tolist(), new_i32[s:e].tolist(), int(db.e_base), idx_l, val_l)
         db.cnt_b_u8[blk_id * 8 : blk_id * 8 + 8] = torch.tensor(cnts, dtype=torch.uint8, device=db.cnt_b_u8.device)
-    base = _reserve_delta_range(db, len(idx_l))
-    if base is not None:
-        dev = db.idx_i32.device
-        db.idx_i32[base : base + len(idx_l)].copy_(torch.tensor(idx_l, dtype=torch.int64, device=dev))
-        db.val_u16[base : base + len(val_l)].copy_(torch.tensor(val_l, dtype=torch.uint16, device=dev))
+    if (base := _reserve_delta_range(db, len(idx_l))) is not None:
+        db.idx_i32[base : base + len(idx_l)].copy_(torch.tensor(idx_l, dtype=torch.int64, device=db.idx_i32.device))
+        db.val_u16[base : base + len(val_l)].copy_(torch.tensor(val_l, dtype=torch.uint16, device=db.idx_i32.device))
 def _emit_muon_delta_ref(old_u16: torch.Tensor, new_u16: torch.Tensor, delta_buffers: DeltaBuffers, *, delta_mode: int, block_size: int = MUON_INT8_BLOCK_SIZE) -> None:
     """Bit-exact CPU reference for in-register Muon `EPILOGUE=4` delta modes 0/1/2/3."""
     if int(old_u16.numel()) == 0:

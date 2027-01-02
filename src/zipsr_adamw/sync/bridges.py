@@ -63,31 +63,43 @@ def _concat_patch_indices(group: list[SparseTensorDelta], dev: torch.device) -> 
         return None
     uniq_idx, all_inv = torch.unique(torch.cat(idx_parts, dim=0), sorted=True, return_inverse=True)
     return uniq_idx, all_inv, lengths
-def _coalesce_on_base(bw: torch.Tensor, group: list[SparseTensorDelta], name: str) -> tuple[torch.Tensor, torch.Tensor]:
-    _validate_target_bf16_contig(bw, name)
-    bw_i16 = bw.view(-1).view(torch.int16)
-    packed = _concat_patch_indices(group, bw_i16.device)
-    if packed is None:
-        return torch.empty(0, dtype=torch.int32, device=bw_i16.device), torch.empty(0, dtype=torch.bfloat16, device=bw_i16.device)
-    uniq_idx, all_inv, lengths = packed
-    cur, pos = bw_i16.index_select(0, uniq_idx).clone(), 0
+def _apply_coalesce_group(cur: torch.Tensor, dev: torch.device, group: list[SparseTensorDelta], all_inv: torch.Tensor, lengths: list[int]) -> None:
+    pos = 0
     for p, ln in zip(group, lengths, strict=True):
         if ln == 0:
             continue
         p_inv, pos = all_inv[pos : pos + ln], pos + ln
-        vals_i16 = p.values_u16.detach().to(device=bw_i16.device, dtype=torch.uint16).view(torch.int16)
+        vals_i16 = p.values_u16.detach().to(device=dev, dtype=torch.uint16).view(torch.int16)
         if p.delta_mode == DELTA_MODE_OVERWRITE_U16:
             cur.index_copy_(0, p_inv, vals_i16)
         elif p.delta_mode == DELTA_MODE_SIGNED_ULP_MOD16:
             _apply_signed_ulp_to_cur(cur, p_inv, vals_i16, ln)
         else:
             _apply_xor_to_cur(cur, p_inv, vals_i16, ln)
-    return uniq_idx.to(torch.int32), cur.view(torch.bfloat16)
+def _coalesce_on_base(bw: torch.Tensor, group: list[SparseTensorDelta], name: str) -> tuple[torch.Tensor, torch.Tensor]:
+    _validate_target_bf16_contig(bw, name)
+    bw_i16 = bw.view(-1).view(torch.int16)
+    packed = _concat_patch_indices(group, bw_i16.device)
+    if packed is None:
+        return torch.empty(0, dtype=torch.int32, device=bw_i16.device), torch.empty(0, dtype=torch.bfloat16, device=bw_i16.device)
+    cur = bw_i16.index_select(0, packed[0]).clone()
+    _apply_coalesce_group(cur, bw_i16.device, group, packed[1], packed[2])
+    return packed[0].to(torch.int32), cur.view(torch.bfloat16)
+def _coalesce_overwrite_no_base(group: list[SparseTensorDelta]) -> tuple[torch.Tensor, torch.Tensor]:
+    if len(group) == 1:
+        return group[0].indices_i32, group[0].values_u16.view(torch.bfloat16)
+    dev = group[-1].indices_i32.device
+    packed = _concat_patch_indices(group, dev)
+    if packed is None:
+        return torch.empty(0, dtype=torch.int32, device=dev), torch.empty(0, dtype=torch.bfloat16, device=dev)
+    cur, pos = torch.empty(packed[0].numel(), dtype=torch.int16, device=dev), 0
+    for p, ln in zip(group, packed[2], strict=True):
+        if ln > 0:
+            cur.index_copy_(0, packed[1][pos : pos + ln], p.values_u16.detach().to(device=dev, dtype=torch.uint16).view(torch.int16))
+            pos += ln
+    return packed[0].to(torch.int32), cur.view(torch.bfloat16)
 def _coalesce_name_patches(
-    name: str,
-    group: list[SparseTensorDelta],
-    *,
-    base_weights: Mapping[str, torch.Tensor] | None,
+    name: str, group: list[SparseTensorDelta], *, base_weights: Mapping[str, torch.Tensor] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     modes = {int(p.delta_mode) for p in group}
     has_base = base_weights is not None and name in base_weights
@@ -96,22 +108,9 @@ def _coalesce_name_patches(
     if has_base:
         assert base_weights is not None
         return _coalesce_on_base(base_weights[name], group, name)
-    mode = next(iter(modes))
-    if mode != DELTA_MODE_OVERWRITE_U16:
+    if (mode := next(iter(modes))) != DELTA_MODE_OVERWRITE_U16:
         raise ValueError(f"Relative delta patch {name!r} (mode={mode}) requires base_weights.")
-    if len(group) == 1:
-        return group[0].indices_i32, group[0].values_u16.view(torch.bfloat16)
-    dev = group[-1].indices_i32.device
-    packed = _concat_patch_indices(group, dev)
-    if packed is None:
-        return torch.empty(0, dtype=torch.int32, device=dev), torch.empty(0, dtype=torch.bfloat16, device=dev)
-    uniq_idx, all_inv, lengths = packed
-    cur, pos = torch.empty(uniq_idx.numel(), dtype=torch.int16, device=dev), 0
-    for p, ln in zip(group, lengths, strict=True):
-        if ln > 0:
-            cur.index_copy_(0, all_inv[pos : pos + ln], p.values_u16.detach().to(device=dev, dtype=torch.uint16).view(torch.int16))
-            pos += ln
-    return uniq_idx.to(torch.int32), cur.view(torch.bfloat16)
+    return _coalesce_overwrite_no_base(group)
 def build_vllm_sparse_patch_payload(
     patches: Iterable[SparseTensorDelta],
     *,
@@ -294,18 +293,23 @@ def _register_sglang_suffix(
                 pair_order.append(base)
             return True
     return False
+def _collect_sglang_plan(named_tensors: Iterable[tuple[str, Any]], targets: Mapping[str, torch.Tensor]) -> list[tuple[torch.Tensor, SparseTensorDelta | torch.Tensor]]:
+    plan: list[tuple[torch.Tensor, SparseTensorDelta | torch.Tensor]] = []
+    p_idx: dict[str, torch.Tensor] = {}
+    p_val: dict[str, tuple[torch.Tensor, int]] = {}
+    pair_order: list[str] = []
+    seen: set[str] = set()
+    for name, item in named_tensors:
+        if not _register_sglang_suffix(name, item, p_idx, p_val, pair_order, seen):
+            plan.append(_resolve_sglang_direct_item(name, item, targets))
+    _append_sglang_pairs(plan, pair_order, p_idx, p_val, targets)
+    return plan
 @torch.no_grad()
 def sglang_zipsr_sparse_weight_loader(
-    model: nn.Module,
-    named_tensors: Iterable[tuple[str, Any]],
-    *,
-    moe_backend: str | None = None,
-    is_moe: bool = False,
-    layout: str = CHECKPOINT_LAYOUT,
-    use_load_plan: bool = True,
-    header_sig: Mapping[str, Any] | None = None,
-    target_w13_layout_tag: str = "canonical_gate_up",
-    allow_repack_reload: bool = False,
+    model: nn.Module, named_tensors: Iterable[tuple[str, Any]], *,
+    moe_backend: str | None = None, is_moe: bool = False, layout: str = CHECKPOINT_LAYOUT,
+    use_load_plan: bool = True, header_sig: Mapping[str, Any] | None = None,
+    target_w13_layout_tag: str = "canonical_gate_up", allow_repack_reload: bool = False,
     weight_version: int | None = None,
     post_inplace_sync_hooks: Sequence[Callable[[int, Mapping[str, torch.Tensor]], None]] | None = None,
 ) -> int:
@@ -322,20 +326,9 @@ def sglang_zipsr_sparse_weight_loader(
         if bool(getattr(model, flag, False)):
             raise AnchorFullSyncRequired(f"model_{flag}")
     targets = {**dict(model.named_buffers()), **dict(model.named_parameters())}
-    plan: list[tuple[torch.Tensor, SparseTensorDelta | torch.Tensor]] = []
-    p_idx: dict[str, torch.Tensor] = {}
-    p_val: dict[str, tuple[torch.Tensor, int]] = {}
-    pair_order: list[str] = []
-    seen: set[str] = set()
-    for name, item in named_tensors:
-        if not _register_sglang_suffix(name, item, p_idx, p_val, pair_order, seen):
-            plan.append(_resolve_sglang_direct_item(name, item, targets))
-    _append_sglang_pairs(plan, pair_order, p_idx, p_val, targets)
+    plan = _collect_sglang_plan(named_tensors, targets)
     for tgt, payload in plan:
-        if isinstance(payload, SparseTensorDelta):
-            apply_xor_delta_inplace(tgt, payload)
-        else:
-            tgt.copy_(payload.to(device=tgt.device, dtype=tgt.dtype))
+        apply_xor_delta_inplace(tgt, payload) if isinstance(payload, SparseTensorDelta) else tgt.copy_(payload.to(device=tgt.device, dtype=tgt.dtype))
     notify_post_inplace_sync(post_inplace_sync_hooks, weight_version, targets)
     return len(plan)
 def _resolve_sglang_direct_item(name: str, item: Any, targets: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, SparseTensorDelta | torch.Tensor]:

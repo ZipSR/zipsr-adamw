@@ -53,6 +53,18 @@ def _pack_one_param_state(pid: Any, st: dict[str, Any]) -> tuple[dict[str, torch
         else:
             raise TypeError(f"Unsupported non-tensor state field {pid}[{k!r}]={type(v).__name__} for safetensors_compat serialization.")
     return st_out, tk, sk, fk
+def _pack_all_state_entries(src_state: dict[Any, Any], packed_meta: dict[str, Any]) -> dict[Any, Any]:
+    maps: dict[str, dict[str, list[str]]] = {_TUPLE_KEYS_KEY: {}, _SCALAR_KEYS_KEY: {}, _FLOAT_KEYS_KEY: {}}
+    new_state: dict[Any, Any] = {}
+    for pid, st in src_state.items():
+        if not isinstance(st, dict):
+            continue
+        new_state[pid], *ks = _pack_one_param_state(pid, st)
+        for idx, mk in enumerate((_TUPLE_KEYS_KEY, _SCALAR_KEYS_KEY, _FLOAT_KEYS_KEY)):
+            if ks[idx]:
+                maps[mk][str(pid)] = ks[idx]
+    packed_meta.update({k: v for k, v in maps.items() if v})
+    return new_state
 def _pack_state_dict_for_safetensors(sd: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of `sd` where every entry inside `state[pid]` is a pure `torch.Tensor`."""
     out, pgs = dict(sd), [copy.deepcopy(g) for g in sd.get("param_groups", [])]
@@ -60,23 +72,9 @@ def _pack_state_dict_for_safetensors(sd: dict[str, Any]) -> dict[str, Any]:
         return out
     meta = out.pop("zipsr_meta", None)
     packed_meta: dict[str, Any] = copy.deepcopy(meta) if isinstance(meta, dict) else {}
-    t_map, s_map, f_map, new_state = {}, {}, {}, {}
-    for pid, st in sd.get("state", {}).items():
-        if not isinstance(st, dict):
-            continue
-        st_out, tk, sk, fk = _pack_one_param_state(pid, st)
-        if tk:
-            t_map[str(pid)] = tk
-        if sk:
-            s_map[str(pid)] = sk
-        if fk:
-            f_map[str(pid)] = fk
-        new_state[pid] = st_out
-    for key, mp in ((_TUPLE_KEYS_KEY, t_map), (_SCALAR_KEYS_KEY, s_map), (_FLOAT_KEYS_KEY, f_map)):
-        if mp:
-            packed_meta[key] = mp
+    out["state"] = _pack_all_state_entries(sd.get("state", {}), packed_meta)
     pgs[0][_META_JSON_KEY] = json.dumps(packed_meta, sort_keys=True)
-    out["param_groups"], out["state"] = pgs, new_state
+    out["param_groups"] = pgs
     return out
 def _unpack_one_param_state(st: dict[str, Any], tk: set[str], sk: set[str], fk: set[str]) -> dict[str, Any]:
     st_out: dict[str, Any] = {}
@@ -92,24 +90,19 @@ def _unpack_one_param_state(st: dict[str, Any], tk: set[str], sk: set[str], fk: 
         else:
             st_out[k] = v
     return st_out
+def _pop_key_map(parsed: dict[str, Any], g0: dict[str, Any], key: str) -> dict[str, Any]:
+    return dict((parsed.pop(key, None) or g0.pop(key, None)) or {})
 def _unpack_state_dict_from_safetensors(sd: dict[str, Any]) -> dict[str, Any]:
     """Restore `zipsr_meta`, scalar Python ints/floats, and `param_shape` tuples from tensors."""
     out, pgs = dict(sd), [copy.deepcopy(g) for g in sd.get("param_groups", [])]
     if not pgs:
         return out
-    g0 = pgs[0]
-    raw_mj = g0.pop(_META_JSON_KEY, None)
-    parsed_raw = (json.loads(raw_mj) if isinstance(raw_mj, str) else raw_mj) if raw_mj is not None else None
-    parsed = dict(parsed_raw) if isinstance(parsed_raw, dict) else {}
-    t_map = dict((parsed.pop(_TUPLE_KEYS_KEY, None) or g0.pop(_TUPLE_KEYS_KEY, None)) or {})
-    s_map = dict((parsed.pop(_SCALAR_KEYS_KEY, None) or g0.pop(_SCALAR_KEYS_KEY, None)) or {})
-    f_map = dict((parsed.pop(_FLOAT_KEYS_KEY, None) or g0.pop(_FLOAT_KEYS_KEY, None)) or {})
+    raw_mj = pgs[0].pop(_META_JSON_KEY, None)
+    parsed = dict(json.loads(raw_mj) if isinstance(raw_mj, str) else raw_mj) if isinstance(raw_mj, (str, dict)) else {}
+    kmaps = tuple(_pop_key_map(parsed, pgs[0], k) for k in (_TUPLE_KEYS_KEY, _SCALAR_KEYS_KEY, _FLOAT_KEYS_KEY))
     if parsed:
         out["zipsr_meta"] = parsed
-    out["state"] = {
-        pid: _unpack_one_param_state(st, set(t_map.get(str(pid), ())), set(s_map.get(str(pid), ())), set(f_map.get(str(pid), ()))) if isinstance(st, dict) else st
-        for pid, st in sd.get("state", {}).items()
-    }
+    out["state"] = {pid: _unpack_one_param_state(st, *(set(m.get(str(pid), ())) for m in kmaps)) if isinstance(st, dict) else st for pid, st in sd.get("state", {}).items()}
     out["param_groups"] = pgs
     return out
 class ZipSRLeRobotOptimizer(ZipSRAdamW):
@@ -167,16 +160,14 @@ def _collect_staged_param_sets(params: list[torch.Tensor]) -> tuple[list[tuple[s
     return named, emb_ids, norm_ids, conv_ids, moe_ids
 def _groups_from_tagged_params(params: list[torch.Tensor], *, lr: float, weight_decay: float, betas: tuple[float, float], eps: float, conv_fp32_max_numel: int | None, lr_rules: dict[str, dict[str, float]] | None = None, emb_state_mode: str | None = None) -> list[dict[str, Any]]:
     named, emb_ids, norm_ids, conv_ids, moe_ids = _collect_staged_param_sets(params)
-    exempt_names = match_exempt_cautious_names([nm for nm, _ in named], DEFAULT_EXEMPT_CAUTIOUS_PATTERNS)
     from ..grouping import _coerce_override_rules
-    q_groups, f_groups = _build_groups_from_named_params(
-        named, emb_ids, norm_ids, {id(p) for nm, p in named if nm in exempt_names},
-        lr=lr, weight_decay=weight_decay, betas=betas, eps=eps, emb_state_fp32=False,
-        emb_state_mode=emb_state_mode, pats=DEFAULT_EXEMPT_CAUTIOUS_PATTERNS, no_decay_1d=True,
-        param_module_map={}, conv_ids=conv_ids, moe_grouped_ids=moe_ids or None,
+    exempt_ids = {id(p) for nm, p in named if nm in match_exempt_cautious_names([n for n, _ in named], DEFAULT_EXEMPT_CAUTIOUS_PATTERNS)}
+    return sum(_build_groups_from_named_params(
+        named, emb_ids, norm_ids, exempt_ids, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps,
+        emb_state_fp32=False, emb_state_mode=emb_state_mode, pats=DEFAULT_EXEMPT_CAUTIOUS_PATTERNS,
+        no_decay_1d=True, param_module_map={}, conv_ids=conv_ids, moe_grouped_ids=moe_ids or None,
         conv_fp32_max_numel=conv_fp32_max_numel, override_rules=_coerce_override_rules(lr_rules, None) if lr_rules else None,
-    )
-    return q_groups + f_groups
+    ), [])
 def _build_lerobot_optimizer_from_params(params: Any, *, lr: float = 1e-4, weight_decay: float = 1e-2, betas: tuple[float, float] = (0.9, 0.95), eps: float = 1e-8, mode: str = "bf16_int8_kahan", use_cautious: bool = True, conv_fp32_max_numel: int | None = 65536, vlm_lr_scale: float = 0.1, safetensors_compat: bool = True, model: nn.Module | None = None, **kwargs: Any) -> ZipSRLeRobotOptimizer:
     lr_rules = {k: {"lr_scale": float(vlm_lr_scale)} for k in ("vision_tower", "visual", "language_model", "vlm")}
     opt_kw: dict[str, Any] = dict(lr=float(lr), weight_decay=float(weight_decay), betas=betas, eps=float(eps), mode=mode, use_cautious=use_cautious, safetensors_compat=safetensors_compat, **kwargs)

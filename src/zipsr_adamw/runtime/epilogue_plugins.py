@@ -63,24 +63,29 @@ def pack_kahan_i8_sr(
     return torch.clamp(torch.where(u_f < (q_raw - q_fl), q_fl + 1.0, q_fl), -127.0, 127.0).to(
         dtype=torch.int8
     )
-def _apply_target_ema_bf16(t_flat: torch.Tensor, w_post: torch.Tensor, tau_t: torch.Tensor, do_tgt: torch.Tensor, *, target_mode: str, tgt_kahan: torch.Tensor | None, base_seed: int, step_ctr: int | torch.Tensor, philox_rounds: int, m_nf4_sr: bool) -> None:
-    n_el, dev = int(w_post.numel()), w_post.device
-    pair_offs = torch.arange((n_el + 1) // 2, device=dev, dtype=torch.int64)
-    r0, _r1, _r2, r3 = philox4x32(int(base_seed) ^ _TARGET_EMA_SEED_XOR if m_nf4_sr else int(base_seed), pair_offs ^ _TARGET_EMA_OFF_XOR if m_nf4_sr else pair_offs, step_counter=step_ctr, n_rounds=int(philox_rounds))
-    r_word = r0 if m_nf4_sr else r3
-    r16 = torch.stack((r_word & 0xFFFF, (r_word >> 16) & 0xFFFF), dim=1).reshape(-1)[:n_el]
+def _apply_target_ema_bf16(
+    t_flat: torch.Tensor, w_post: torch.Tensor, tau_t: torch.Tensor, do_tgt: torch.Tensor, *,
+    target_mode: str, tgt_kahan: torch.Tensor | None, base_seed: int,
+    step_ctr: int | torch.Tensor, philox_rounds: int, m_nf4_sr: bool,
+) -> None:
+    pair_offs = torch.arange((int(w_post.numel()) + 1) // 2, device=w_post.device, dtype=torch.int64)
+    r_tup = philox4x32(
+        int(base_seed) ^ _TARGET_EMA_SEED_XOR if m_nf4_sr else int(base_seed),
+        pair_offs ^ _TARGET_EMA_OFF_XOR if m_nf4_sr else pair_offs,
+        step_counter=step_ctr, n_rounds=int(philox_rounds),
+    )
+    r_word = r_tup[0] if m_nf4_sr else r_tup[3]
+    r16 = torch.stack((r_word & 0xFFFF, (r_word >> 16) & 0xFFFF), dim=1).reshape(-1)[: int(w_post.numel())]
     t_prev = t_flat.detach().to(dtype=torch.float32)
-    if target_mode == "bf16_kahan_sr":
-        assert tgt_kahan is not None
-        tk_flat = tgt_kahan.reshape(-1)
-        t_eff = t_prev + (tk_flat.detach().to(torch.float32) * (1.0 / 127.0)) * bf16_half_ulp_f32(t_prev)
-        t_ideal = tau_t * t_eff + (1.0 - tau_t) * w_post
-        t_new = t_ideal.to(dtype=torch.bfloat16)
-        t_new_f = t_new.to(dtype=torch.float32)
-        t_flat.copy_(torch.where(do_tgt, t_new, t_flat))
-        tk_flat.copy_(torch.where(do_tgt, pack_kahan_i8_sr(t_ideal - t_new_f, bf16_half_ulp_f32(t_new_f), r16), tk_flat))
-    else:
+    if target_mode != "bf16_kahan_sr":
         t_flat.copy_(torch.where(do_tgt, fp32_to_bf16_sr_u16(tau_t * t_prev + (1.0 - tau_t) * w_post, r16), t_flat))
+        return
+    assert tgt_kahan is not None
+    tk_flat = tgt_kahan.reshape(-1)
+    t_ideal = tau_t * (t_prev + (tk_flat.detach().to(torch.float32) * (1.0 / 127.0)) * bf16_half_ulp_f32(t_prev)) + (1.0 - tau_t) * w_post
+    t_new = t_ideal.to(dtype=torch.bfloat16)
+    t_flat.copy_(torch.where(do_tgt, t_new, t_flat))
+    tk_flat.copy_(torch.where(do_tgt, pack_kahan_i8_sr(t_ideal - t_new.to(torch.float32), bf16_half_ulp_f32(t_new.to(torch.float32)), r16), tk_flat))
 def step_target_ema_eager(
     p_local: torch.Tensor, g_local: torch.Tensor, tgt_local: torch.Tensor, st: dict[str, Any], *,
     tau: float | torch.Tensor = 0.996, target_mode: str = "bf16_sr", tgt_kahan: torch.Tensor | None = None,
@@ -96,27 +101,34 @@ def step_target_ema_eager(
         raise ValueError(f"Shape mismatch: {tuple(p_local.shape)} vs {tuple(tgt_local.shape)}")
     if p_local.data_ptr() == tgt_local.data_ptr() and p_local.numel() > 0:
         raise ValueError("Student and Target tensors must not alias the same storage.")
-    dev, step_ok = p_local.device, _step_valid_mask_cpu(lr, lr_scale, p_local.device)
+    step_ok = _step_valid_mask_cpu(lr, lr_scale, p_local.device)
     if not bool(step_ok.item()) and (not capturable or (not isinstance(lr, torch.Tensor) and lr_scale is None)):
         return tgt_kahan
     prev_step = st["step"]
     if target_mode == "bf16_kahan_sr" and tgt_kahan is None:
         tgt_kahan = torch.zeros_like(tgt_local, dtype=torch.int8)
-    eff_ls = torch.where(step_ok, torch.ones((), device=dev), torch.zeros((), device=dev)) if (capturable and lr_scale is None and isinstance(lr, torch.Tensor)) else lr_scale
+    eff_ls = torch.where(step_ok, torch.ones((), device=p_local.device), torch.zeros((), device=p_local.device)) if (capturable and lr_scale is None and isinstance(lr, torch.Tensor)) else lr_scale
     step_quant_cpu_or_eager(p_local, g_local, st, lr=lr, b1=float(beta1), b2=float(beta2), eps=float(eps), wd=float(weight_decay), base_seed=int(base_seed), capturable=bool(capturable), use_cautious=bool(use_cautious), eff_mode=int(weight_mode), state_format=str(state_format), block_size=int(block_size), philox_rounds=int(philox_rounds), m_nf4_sr=bool(m_nf4_sr), eco_ef_gain=float(eco_ef_gain), eco_ef_cap=float(eco_ef_cap), lr_scale=eff_ls, cautious_max_scale=cautious_max_scale)
-    tau_t = tau.to(device=dev, dtype=torch.float32).reshape(()) if isinstance(tau, torch.Tensor) else torch.tensor(float(tau), dtype=torch.float32, device=dev)
+    tau_t = tau.to(device=p_local.device, dtype=torch.float32).reshape(()) if isinstance(tau, torch.Tensor) else torch.tensor(float(tau), dtype=torch.float32, device=p_local.device)
     do_tgt = step_ok & torch.isfinite(tau_t) & (tau_t >= 0.0) & (tau_t <= 1.0)
     if not capturable and prev_step == st["step"]:
         return tgt_kahan
-    t_flat, w_post = tgt_local.reshape(-1), p_local.detach().reshape(-1).to(dtype=torch.float32)
     if tgt_local.dtype != torch.bfloat16:
-        t_out = (tau_t * t_flat.detach().to(torch.float32) + (1.0 - tau_t) * w_post).to(dtype=tgt_local.dtype)
-        t_flat.copy_(torch.where(do_tgt, t_out, t_flat))
+        t_out = (tau_t * tgt_local.reshape(-1).detach().to(torch.float32) + (1.0 - tau_t) * p_local.detach().reshape(-1).to(torch.float32)).to(dtype=tgt_local.dtype)
+        tgt_local.reshape(-1).copy_(torch.where(do_tgt, t_out, tgt_local.reshape(-1)))
         return tgt_kahan
-    step_ctr = st["step"].to(device=dev, dtype=torch.int64).reshape(()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
-    _apply_target_ema_bf16(t_flat, w_post, tau_t, do_tgt, target_mode=target_mode, tgt_kahan=tgt_kahan, base_seed=base_seed, step_ctr=step_ctr, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr)
+    step_ctr = st["step"].to(device=p_local.device, dtype=torch.int64).reshape(()) if isinstance(st["step"], torch.Tensor) else int(st["step"])
+    _apply_target_ema_bf16(tgt_local.reshape(-1), p_local.detach().reshape(-1).to(torch.float32), tau_t, do_tgt, target_mode=target_mode, tgt_kahan=tgt_kahan, base_seed=base_seed, step_ctr=step_ctr, philox_rounds=philox_rounds, m_nf4_sr=m_nf4_sr)
     return tgt_kahan
 register_target_ema_cpu_ref(step_target_ema_eager)
+def _register_all_fp8_targets(matched: list[Any], optimizer: Any, mode: str, scale_is_inv: bool, ao_base: Any, ao_sub: Any) -> tuple[list[Any], list[Any], list[Any]]:
+    reg, targets, hooks, on_detach = _bind_optimizer_fp8_registry(optimizer), [], [], []
+    for item in matched:
+        res = _register_fp8_module_target(*item, optimizer, reg, mode, scale_is_inv, ao_base, ao_sub)
+        targets.append(res[0])
+        hooks.extend(res[1])
+        on_detach.append(res[2])
+    return targets, hooks, on_detach
 def attach_torchao_fp8_epilogue(model: nn.Module, optimizer: Any, *, mode: str = "mxfp8_ue8m0_rowwise", scale_is_inv: bool = False, module_predicate: Callable[[nn.Module], bool] | None = None, allow_shadow_cache: bool = False, warn_small_dim: bool = True) -> FP8EpilogueHandle:
     """Attach zero-fork `torchao` FP8/MXFP8 epilogue cache targets to matching linear layers."""
     from ..core.config import validate_config_matrix
@@ -128,18 +140,12 @@ def attach_torchao_fp8_epilogue(model: nn.Module, optimizer: Any, *, mode: str =
         ao_base: type[Any] | None = WeightWithDynamicFloat8CastTensor
     except Exception:
         ao_base = None
-    ao_sub = make_precomputed_fp8_weight_cls(ao_base) if ao_base is not None else None
     matched = _collect_fp8_matches(model, module_predicate or _default_torchao_predicate, ao_base, mode, allow_shadow_cache)
     _maybe_warn_small_mxfp8_dim(mode, [tuple(int(d) for d in wl.shape) for _, _, wl, _ in matched], warn_small_dim=warn_small_dim)
     if any(not is_ao for _, _, _, is_ao in matched) and allow_shadow_cache:
         warnings.warn("attach_torchao_fp8_epilogue(..., allow_shadow_cache=True) attached shadow FP8 buffers.", UserWarning, stacklevel=2)
-    reg, targets, hooks, on_detach = _bind_optimizer_fp8_registry(optimizer), [], [], []
-    for mod, w, wl, is_ao in matched:
-        tgt, hs, fn = _register_fp8_module_target(mod, w, wl, is_ao, optimizer, reg, mode, scale_is_inv, ao_base, ao_sub)
-        targets.append(tgt)
-        hooks.extend(hs)
-        on_detach.append(fn)
-    return FP8EpilogueHandle(optimizer, targets, hooks, on_detach=on_detach)
+    ao_sub = make_precomputed_fp8_weight_cls(ao_base) if ao_base is not None else None
+    return FP8EpilogueHandle(optimizer, *_register_all_fp8_targets(matched, optimizer, mode, scale_is_inv, ao_base, ao_sub))
 @dataclass
 class TargetEMAEpilogueTarget:
     """Registered Student -> Target-Encoder EMA pair bound into `optimizer._target_ema_targets`."""
@@ -237,6 +243,19 @@ class TargetEMAEpilogueHandle:
             for t in self.targets:
                 if reg.get(id(t.student_param)) is t:
                     reg.pop(id(t.student_param), None)
+def _validate_ema_pair(name: str, ps: nn.Parameter, pt: nn.Parameter, opt_pids: set[int], strict_pairs: bool) -> bool:
+    if id(ps) not in opt_pids:
+        if strict_pairs:
+            raise ValueError(f"strict_pairs=True: student param {name!r} not in optimizer.")
+        return False
+    if pt.requires_grad:
+        raise ValueError(f"Target param {name!r} must have requires_grad=False.")
+    sl, tl = unwrap_local(ps), unwrap_local(pt)
+    if sl.shape != tl.shape or sl.device != tl.device or sl.dtype != tl.dtype:
+        raise ValueError(f"Student/Target mismatch for {name!r}: {tuple(sl.shape)}/{sl.device}/{sl.dtype} vs {tuple(tl.shape)}/{tl.device}/{tl.dtype}")
+    if sl.numel() > 0 and sl.data_ptr() == tl.data_ptr():
+        raise ValueError(f"Student and Target param {name!r} alias storage (same data_ptr).")
+    return True
 def _collect_validated_ema_pairs(student_encoder: nn.Module, target_encoder: nn.Module, optimizer: Any, strict_pairs: bool) -> tuple[list[tuple[str, nn.Parameter, nn.Parameter]], tuple[str, ...]]:
     opt_pids = {id(p) for g in getattr(optimizer, "param_groups", ()) for p in g.get("params", ())}
     stu_map = {_canonical_fqn(n): p for n, p in student_encoder.named_parameters()}
@@ -244,22 +263,7 @@ def _collect_validated_ema_pairs(student_encoder: nn.Module, target_encoder: nn.
     un_stu, un_tgt = tuple(sorted(set(stu_map) - set(tgt_map))), tuple(sorted(set(tgt_map) - set(stu_map)))
     if strict_pairs and (un_stu or un_tgt):
         raise ValueError(f"strict_pairs=True mismatch: student_only={list(un_stu)}, target_only={list(un_tgt)}")
-    validated: list[tuple[str, nn.Parameter, nn.Parameter]] = []
-    for name in sorted(set(stu_map) & set(tgt_map)):
-        ps, pt = stu_map[name], tgt_map[name]
-        if id(ps) not in opt_pids:
-            if strict_pairs:
-                raise ValueError(f"strict_pairs=True: student param {name!r} not in optimizer.")
-            continue
-        if pt.requires_grad:
-            raise ValueError(f"Target param {name!r} must have requires_grad=False.")
-        sl, tl = unwrap_local(ps), unwrap_local(pt)
-        if sl.shape != tl.shape or sl.device != tl.device or sl.dtype != tl.dtype:
-            raise ValueError(f"Student/Target mismatch for {name!r}: {tuple(sl.shape)}/{sl.device}/{sl.dtype} vs {tuple(tl.shape)}/{tl.device}/{tl.dtype}")
-        if sl.numel() > 0 and sl.data_ptr() == tl.data_ptr():
-            raise ValueError(f"Student and Target param {name!r} alias storage (same data_ptr).")
-        validated.append((name, ps, pt))
-    return validated, un_stu
+    return [(n, stu_map[n], tgt_map[n]) for n in sorted(set(stu_map) & set(tgt_map)) if _validate_ema_pair(n, stu_map[n], tgt_map[n], opt_pids, strict_pairs)], un_stu
 def _resolve_init_tau(tau: float | torch.Tensor) -> tuple[float | None, dict[torch.device, torch.Tensor], torch.Tensor | None]:
     if not isinstance(tau, torch.Tensor):
         return _validate_tau_scalar(tau), {}, None
@@ -270,14 +274,8 @@ def _resolve_init_tau(tau: float | torch.Tensor) -> tuple[float | None, dict[tor
         _validate_tau_scalar(init_tau)
     ref = tau if tau.dtype == torch.float32 else tau.to(dtype=torch.float32)
     return init_tau, {tau.device: ref}, ref
-def attach_target_encoder_ema_epilogue(student_encoder: nn.Module, target_encoder: nn.Module, optimizer: Any, *, tau: float | torch.Tensor = 0.996, target_mode: TargetEMAMode = "bf16_sr", strict_pairs: bool = False) -> TargetEMAEpilogueHandle:
-    """Pair `student_encoder` and `target_encoder` params for fused single-pass Target-EMA updates."""
-    from ..core.config import validate_config_matrix
-    validate_config_matrix(m_codebook=str(getattr(optimizer, "m_codebook", "nf4")), target_ema=True)
-    validate_target_ema_mode(target_mode)
-    init_tau, tau_bufs, init_ref = _resolve_init_tau(tau)
-    validated, un_stu = _collect_validated_ema_pairs(student_encoder, target_encoder, optimizer, strict_pairs)
-    primary_tau, reg, targets = init_ref, _bind_optimizer_target_ema_registry(optimizer), []
+def _bind_ema_targets(validated: list[tuple[str, nn.Parameter, nn.Parameter]], reg: dict[int, TargetEMAEpilogueTarget], tau_bufs: dict[torch.device, torch.Tensor], init_tau: float | None, init_ref: torch.Tensor | None, target_mode: TargetEMAMode) -> tuple[list[TargetEMAEpilogueTarget], torch.Tensor | None]:
+    primary_tau, targets = init_ref, []
     for name, ps, pt in validated:
         tl = unwrap_local(pt)
         if tl.device not in tau_bufs:
@@ -287,6 +285,15 @@ def attach_target_encoder_ema_epilogue(student_encoder: nn.Module, target_encode
         tgt = TargetEMAEpilogueTarget(ps, pt, tau_bufs[tl.device], target_mode=target_mode, tgt_kahan=tk, name=name)
         reg[id(ps)] = tgt
         targets.append(tgt)
+    return targets, primary_tau
+def attach_target_encoder_ema_epilogue(student_encoder: nn.Module, target_encoder: nn.Module, optimizer: Any, *, tau: float | torch.Tensor = 0.996, target_mode: TargetEMAMode = "bf16_sr", strict_pairs: bool = False) -> TargetEMAEpilogueHandle:
+    """Pair `student_encoder` and `target_encoder` params for fused single-pass Target-EMA updates."""
+    from ..core.config import validate_config_matrix
+    validate_config_matrix(m_codebook=str(getattr(optimizer, "m_codebook", "nf4")), target_ema=True)
+    validate_target_ema_mode(target_mode)
+    init_tau, tau_bufs, init_ref = _resolve_init_tau(tau)
+    validated, un_stu = _collect_validated_ema_pairs(student_encoder, target_encoder, optimizer, strict_pairs)
+    targets, primary_tau = _bind_ema_targets(validated, _bind_optimizer_target_ema_registry(optimizer), tau_bufs, init_tau, init_ref, target_mode)
     if primary_tau is None:
         primary_tau = tau if isinstance(tau, torch.Tensor) else torch.tensor(float(init_tau or 0.996), dtype=torch.float32)
         tau_bufs[primary_tau.device] = primary_tau

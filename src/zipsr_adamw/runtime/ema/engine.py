@@ -465,13 +465,9 @@ class HostPolyakEMA(DualRegimeTailMixin):
             self._aggregator.clear()
             self._staging_slabs.clear()
             self._d2h_streams.clear()
-def _apply_loaded_state(ema: HostPolyakEMA, sd: dict[str, Any], *, is_dcp: bool) -> None:
-    label = "HostPolyakEMA DCP" if is_dcp else "HostPolyakEMA"
-    ema.wait()
-    if "shadows" not in sd:
-        raise ValueError(f"{label} state_dict missing 'shadows' key.")
+def _validate_loaded_ema_hp(ema: HostPolyakEMA, sd: dict[str, Any]) -> tuple[Any, ...]:
     im = sd.get("mode", ema.mode)
-    hp = _validate_hparams(
+    return _validate_hparams(
         mode=im, decay=sd.get("decay", ema.decay), update_every=sd.get("update_every", ema.update_every),
         warmup_steps=sd.get("warmup_steps", ema.warmup_steps), window_size=sd.get("window_size", ema.window_size),
         sigma_rel=sd.get("sigma_rel", None), gamma=sd.get("gamma", None),
@@ -479,6 +475,12 @@ def _apply_loaded_state(ema: HostPolyakEMA, sd: dict[str, Any], *, is_dcp: bool)
         inv_gamma=sd.get("inv_gamma", 1.0), power=sd.get("power", 0.75), min_decay=sd.get("min_decay", 0.0),
         update_after_step=sd.get("update_after_step", 0), swa_weight_mode=sd.get("swa_weight_mode", "uniform"),
     )
+def _apply_loaded_state(ema: HostPolyakEMA, sd: dict[str, Any], *, is_dcp: bool) -> None:
+    label = "HostPolyakEMA DCP" if is_dcp else "HostPolyakEMA"
+    ema.wait()
+    if "shadows" not in sd:
+        raise ValueError(f"{label} state_dict missing 'shadows' key.")
+    hp = _validate_loaded_ema_hp(ema, sd)
     old_agg, new_sh = ema._aggregator, _load_ema_shadows(ema, sd["shadows"], label, is_dcp)
     n_upd = int(sd.get("num_updates", ema.num_updates if is_dcp else 0))
     rwb = build_validated_window_bufs(sd.get("window_bufs"), window_valid_len=sd.get("window_valid_len"), target_mode=hp[0], target_window_size=hp[4], expected_shadows=new_sh)

@@ -84,6 +84,28 @@ def _build_group_id_to_param(live_groups: list[dict[str, Any]], saved_groups: li
 register_muon_cpu_refs(_muon_int8_prepare_ref, _muon_bf16_sr_writeback_ref)
 class MuonWithZipSRAux(Optimizer):
     """Unified optimizer routing hidden 2D matrices to Muon and auxiliary params to `ZipS..."""
+    def _init_muon_aux_and_hooks(self, muon_groups: list[dict[str, Any]], muon_optimizer: Any | None, muon_optimizer_factory: Any | None, muon_lr: float, weight_decay: float, momentum: float, nesterov: bool, ns_steps: int) -> None:
+        self.muon_state: dict[torch.Tensor, dict[str, Any]] = {}
+        self.external_muon: Any | None = muon_optimizer if muon_optimizer is not None else (muon_optimizer_factory(muon_groups) if muon_optimizer_factory is not None else None)
+        self._state_override: defaultdict[torch.Tensor, Any] | None = None
+        self._live_state = _MuonLiveStateDict(self)
+        self._muon_groups = list(getattr(self.external_muon, "param_groups", [])) if self.external_muon is not None else muon_groups
+        for g in self._muon_groups if self.external_muon is not None else ():
+            g.setdefault("is_muon", True)
+        self.aux_optimizer: ZipSRAdamW | None = self._make_aux_optimizer(self._pending_aux_groups, self._aux_lr, self._betas, self._eps, self._aux_wd) if self._pending_aux_groups else None
+        del self._pending_aux_groups
+        for g in (self.aux_optimizer.param_groups if self.aux_optimizer is not None else ()):
+            g["is_muon"] = False
+        self.defaults = {"lr": float(muon_lr), "aux_lr": self._aux_lr, "weight_decay": float(weight_decay), "momentum": float(momentum), "nesterov": bool(nesterov), "ns_steps": int(ns_steps)}
+        self.param_groups = self._muon_groups + (self.aux_optimizer.param_groups if self.aux_optimizer is not None else [])
+        self._optimizer_step_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_step_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._optimizer_load_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
+        self._hook_for_profile = None
+        self._patch_step_function()
     def __init__(
         self, model: nn.Module, *, muon_lr: float = 0.02, aux_lr: float = 3e-4,
         weight_decay: float = 0.1, aux_weight_decay: float | None = None,
@@ -125,17 +147,10 @@ class MuonWithZipSRAux(Optimizer):
         self.use_normuon, self.normuon_beta2, self.normuon_eps = bool(use_normuon), float(normuon_beta2), float(normuon_eps)
         self.normuon_dtype = torch.float32 if normuon_dtype == "float32" else torch.bfloat16
         self.normuon_dtype_name, self.cwd_2d_only, self.ortho_work_dtype = str(normuon_dtype), bool(cwd_2d_only), eff_ortho_dt
-        self._max_ortho_bucket_req = max_ortho_bucket_bytes
+        self._max_ortho_bucket_req, self.max_ortho_batch, self._step_free_vram_bytes, self.ortho_precond = max_ortho_bucket_bytes, int(max_ortho_batch), None, str(ortho_precond)
         self.max_ortho_bucket_bytes = resolve_max_ortho_bucket_bytes(max_ortho_bucket_bytes, total_vram_bytes=probe_groups_total_vram_bytes(muon_groups), free_vram_bytes=probe_groups_free_vram_bytes(muon_groups))
-        self.max_ortho_batch = int(max_ortho_batch)
-        self._step_free_vram_bytes: int | float | None = None
-        self.ortho_precond = str(ortho_precond)
-        self.lazy_expert_step = False
-        self.lazy_muon_mode = "inactive_wd_only"
-        self._lazy_moe3d_entries: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
-        self._delta_attachments: dict[int, tuple[DeltaBuffers, int]] = {}
-        self._asm = AsmNormState()
-        self._r12 = MuonBiPreState(use_normuon=self.use_normuon)
+        self.lazy_expert_step, self.lazy_muon_mode = False, "inactive_wd_only"
+        self._lazy_moe3d_entries, self._delta_attachments, self._asm, self._r12 = {}, {}, AsmNormState(), MuonBiPreState(use_normuon=self.use_normuon)
         self._global_seed, self._philox_rounds = int(global_seed), int(philox_rounds)
         self._aux_lr, self._aux_wd = float(aux_lr), float(weight_decay if aux_weight_decay is None else aux_weight_decay)
         self._betas, self._eps, self._mode = (float(betas[0]), float(betas[1])), float(eps), mode
@@ -146,26 +161,8 @@ class MuonWithZipSRAux(Optimizer):
         if not isinstance(raw_free_grad, bool):
             raise TypeError(f"free_grad_in_step must be bool, got {type(raw_free_grad).__name__}")
         self.free_grad_in_step, self.use_main_grad = raw_free_grad, validate_use_main_grad(self._extra_aux_kwargs.get("use_main_grad", False))
-        self.muon_state: dict[torch.Tensor, dict[str, Any]] = {}
-        self.external_muon: Any | None = muon_optimizer if muon_optimizer is not None else (muon_optimizer_factory(muon_groups) if muon_optimizer_factory is not None else None)
-        self._state_override: defaultdict[torch.Tensor, Any] | None = None
-        self._live_state = _MuonLiveStateDict(self)
-        self._muon_groups = list(getattr(self.external_muon, "param_groups", [])) if self.external_muon is not None else muon_groups
-        for g in self._muon_groups if self.external_muon is not None else ():
-            g.setdefault("is_muon", True)
-        self.aux_optimizer: ZipSRAdamW | None = self._make_aux_optimizer(aux_groups, self._aux_lr, self._betas, self._eps, self._aux_wd) if aux_groups else None
-        for g in (self.aux_optimizer.param_groups if self.aux_optimizer is not None else ()):
-            g["is_muon"] = False
-        self.defaults = {"lr": float(muon_lr), "aux_lr": self._aux_lr, "weight_decay": float(weight_decay), "momentum": float(momentum), "nesterov": bool(nesterov), "ns_steps": int(ns_steps)}
-        self.param_groups = self._muon_groups + (self.aux_optimizer.param_groups if self.aux_optimizer is not None else [])
-        self._optimizer_step_pre_hooks: OrderedDict[int, Any] = OrderedDict()
-        self._optimizer_step_post_hooks: OrderedDict[int, Any] = OrderedDict()
-        self._optimizer_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
-        self._optimizer_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
-        self._optimizer_load_state_dict_pre_hooks: OrderedDict[int, Any] = OrderedDict()
-        self._optimizer_load_state_dict_post_hooks: OrderedDict[int, Any] = OrderedDict()
-        self._hook_for_profile = None
-        self._patch_step_function()
+        self._pending_aux_groups = aux_groups
+        self._init_muon_aux_and_hooks(muon_groups, muon_optimizer, muon_optimizer_factory, muon_lr, weight_decay, momentum, nesterov, ns_steps)
     def _make_aux_optimizer(self, groups: list[dict[str, Any]], lr: float, betas: tuple[float, float], eps: float, wd: float) -> ZipSRAdamW:
         aux_kw = dict(self._extra_aux_kwargs)
         aux_kw.setdefault("use_main_grad", self.use_main_grad)
@@ -499,14 +496,11 @@ class MuonWithZipSRAux(Optimizer):
     def _export_aux_state_part(self, param_to_uid: dict[int, int], unified_state: dict[int, dict[str, Any]]) -> dict[str, Any]:
         if self.aux_optimizer is None:
             return {"state": {}, "param_groups": []}
-        aux_sd = self.aux_optimizer.state_dict()
-        _, aux_id_map = _remap_groups_with_ids(self.aux_optimizer.param_groups)
+        aux_sd, aux_id_map = self.aux_optimizer.state_dict(), _remap_groups_with_ids(self.aux_optimizer.param_groups)[1]
         pid_to_param = {aid: p for g in self.aux_optimizer.param_groups for p in g["params"] if (aid := aux_id_map.get(id(p))) is not None}
         for a_pid, a_st in aux_sd.get("state", {}).items():
-            p_obj = pid_to_param.get(int(a_pid)) if str(a_pid).isdigit() else None
-            uid = param_to_uid.get(id(p_obj)) if p_obj is not None else None
-            if uid is not None:
-                unified_state[uid] = a_st
+            if str(a_pid).isdigit() and (p_obj := pid_to_param.get(int(a_pid))) is not None and id(p_obj) in param_to_uid:
+                unified_state[param_to_uid[id(p_obj)]] = a_st
         return aux_sd
     def enable_lazy_moe3d(self, enabled: bool = True, *, mode: str = "inactive_wd_only") -> None:
         """Enable 3D MoE `inactive_wd_only` lazy mode (preserves `PUBLIC_ABI.json` 0-Diff)."""

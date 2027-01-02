@@ -113,9 +113,8 @@ def _remap_single_group(grp: dict[str, Any], name_to_old: dict[str, Any], out_st
         next_pid += 1
     return {**{k: v for k, v in grp.items() if k != "params"}, "params": new_pids}, next_pid
 def _regroup_bucket_entries(hp_key: tuple[Any, ...], entries: list[tuple[Any, str, torch.Tensor]], out_state: dict[Any, dict[str, Any]], remapped: dict[int, dict[str, Any]], next_pid: int, args: argparse.Namespace) -> tuple[list[dict[str, Any]], int]:
-    q_g, f_g = _split_state_dict_named_params([(nm, t) for _, nm, t in entries], lr=hp_key[0], weight_decay=hp_key[1], betas=(hp_key[2][0], hp_key[2][1]), eps=hp_key[3], emb_state_fp32=bool(args.emb_state_fp32), block_size=int(args.block_size))
     name_to_old, groups = {nm: pid for pid, nm, _ in entries}, []
-    for grp in q_g + f_g:
+    for grp in sum(_split_state_dict_named_params([(nm, t) for _, nm, t in entries], lr=hp_key[0], weight_decay=hp_key[1], betas=(hp_key[2][0], hp_key[2][1]), eps=hp_key[3], emb_state_fp32=bool(args.emb_state_fp32), block_size=int(args.block_size)), []):
         entry, next_pid = _remap_single_group(grp, name_to_old, out_state, remapped, next_pid)
         groups.append(entry)
     return groups, next_pid
@@ -171,9 +170,10 @@ def _stamp_fallback_groups(src_groups: list[dict[str, Any]], pinfo: dict[Any, di
     return [_stamp_one_group_flags(g, pinfo, has_model) for g in src_groups]
 def _check_ckpt_state_finite(pid: Any, st: dict[str, Any]) -> None:
     for k, t in st.items():
-        if isinstance(t, ZipSRState4Bit) and not torch.isfinite(t.scale).all():
-            raise RuntimeError(f"Non-finite scale in state[{pid}][{k}]")
-        if isinstance(t, torch.Tensor) and t.is_floating_point() and not torch.isfinite(t).all():
+        if isinstance(t, ZipSRState4Bit):
+            if not torch.isfinite(t.scale).all():
+                raise RuntimeError(f"Non-finite scale in state[{pid}][{k}]")
+        elif isinstance(t, torch.Tensor) and t.is_floating_point() and not torch.isfinite(t).all():
             raise RuntimeError(f"Non-finite tensor in state[{pid}][{k}]")
 def _verify_zipsr_ckpt(out_path: str, fmt: str) -> None:
     chk = _load_obj(out_path, fmt=fmt)
@@ -182,15 +182,14 @@ def _verify_zipsr_ckpt(out_path: str, fmt: str) -> None:
     for pid, st in chk["state"].items():
         _check_ckpt_state_finite(pid, st)
 def _convert_all_adamw_states(src_state: dict[Any, Any], pinfo: dict[Any, dict[str, Any]], args: argparse.Namespace, source: str) -> tuple[dict[Any, dict[str, Any]], int, int, float, float]:
-    out_state, in_b, out_b, max_m, max_v = {}, 0, 0, 0.0, 0.0
+    out_state, acc = {}, [0, 0, 0.0, 0.0]
     for pid in list(src_state.keys()):
         st_in = src_state.pop(pid) if args.streaming else src_state[pid]
-        entry, ib, ob, mr, vr = _convert_one_adamw_entry(pid, st_in, pinfo.get(pid, {}), args, source)
-        out_state[pid] = entry
-        in_b, out_b, max_m, max_v = in_b + ib, out_b + ob, max(max_m, mr), max(max_v, vr)
+        out_state[pid], ib, ob, mr, vr = _convert_one_adamw_entry(pid, st_in, pinfo.get(pid, {}), args, source)
+        acc = [acc[0] + ib, acc[1] + ob, max(acc[2], mr), max(acc[3], vr)]
         if args.streaming:
             gc.collect()
-    return out_state, in_b, out_b, max_m, max_v
+    return out_state, int(acc[0]), int(acc[1]), float(acc[2]), float(acc[3])
 def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
     _ensure_torch()
     if args.mode not in SUPPORTED_MODES:
@@ -198,18 +197,16 @@ def _convert_to_zipsr_cmd(args: argparse.Namespace, source: str) -> int:
     if getattr(args, "regroup_zipsr", None) is True and bool(getattr(args, "preserve_groups", False)):
         raise ValueError("Cannot combine --regroup-zipsr and --preserve-groups.")
     _safe_path(args.out, "output")
-    allow_u = bool(getattr(args, "allow_unsafe_pickle", False))
-    src_sd = _load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_u)
+    src_sd = _load_obj(args.inp, fmt="auto", allow_unsafe_pickle=bool(getattr(args, "allow_unsafe_pickle", False)))
     if not isinstance(src_sd, dict) or "state" not in src_sd:
         raise ValueError(f"Expected optimizer state_dict with 'state' key at {args.inp}")
-    model_sd = _unwrap_model_dict(_load_obj(args.model_state, fmt="auto", allow_unsafe_pickle=allow_u)) if args.model_state else None
+    model_sd = _unwrap_model_dict(_load_obj(args.model_state, fmt="auto", allow_unsafe_pickle=bool(getattr(args, "allow_unsafe_pickle", False)))) if args.model_state else None
     pinfo = _infer_param_metadata(src_sd, model_sd, emb_state_fp32=bool(args.emb_state_fp32), block_size=int(args.block_size))
     out_state, in_b, out_b, max_m, max_v = _convert_all_adamw_states(src_sd["state"], pinfo, args, source)
     out_groups, out_state = _regroup_converted_state(pinfo, model_sd, out_state, args) if (model_sd is not None and not bool(getattr(args, "preserve_groups", False))) else ([], out_state)
-    out_groups = out_groups or _stamp_fallback_groups(src_sd.get("param_groups") or [], pinfo, bool(args.model_state))
     summary: dict[str, Any] = {"command": f"from-{source}", "n_states": len(out_state), "in_bytes": in_b, "out_bytes": out_b, "ratio": round(out_b / max(1, in_b), 4), "max_m_rel_err": round(max_m, 6), "max_v_rel_err": round(max_v, 6), "mode": args.mode, "state_format": args.state_format, "streaming": bool(args.streaming), "dry_run": bool(args.dry_run)}
     if not args.dry_run:
-        _save_obj({"state": out_state, "param_groups": out_groups, "zipsr_meta": _build_zipsr_meta(args)}, args.out, fmt=args.format)
+        _save_obj({"state": out_state, "param_groups": out_groups or _stamp_fallback_groups(src_sd.get("param_groups") or [], pinfo, bool(args.model_state)), "zipsr_meta": _build_zipsr_meta(args)}, args.out, fmt=args.format)
         if args.verify:
             _verify_zipsr_ckpt(args.out, args.format)
             summary["verified"] = True
@@ -257,15 +254,16 @@ def _verify_adamw_ckpt(out_path: str, fmt: str) -> None:
             raise RuntimeError(f"Non-finite dequantized AdamW state at pid={pid}")
         if (st["exp_avg_sq"] < 0).any():
             raise RuntimeError(f"Negative exp_avg_sq at pid={pid}")
+def _dequant_one_adamw_entry(pid: Any, st_in: dict[str, Any], cfg: tuple[int, str, dict[Any, Any]], fb_sh: tuple[int, ...] | None, out_dt: torch.dtype) -> tuple[dict[str, Any], torch.Tensor | None]:
+    raw_ms = cfg[2].get(str(pid), cfg[2].get(pid)) if isinstance(cfg[2], dict) else None
+    fb = fb_sh or (tuple(int(d) for d in raw_ms) if (raw_ms is not None and tuple(int(d) for d in raw_ms) not in ((), (0,))) else None)
+    m_f32, v_f32, step, k_i8 = _dequantize_zipsr_state_entry(st_in, block_size=cfg[0], fallback_shape=fb, m_codebook=cfg[1])
+    return {"step": torch.tensor(float(step), dtype=torch.float32), "exp_avg": m_f32.to(dtype=out_dt).contiguous(), "exp_avg_sq": torch.clamp(v_f32, min=0.0).to(dtype=out_dt).contiguous()}, k_i8
 def _dequantize_all_to_adamw(src_state: dict[Any, Any], zmeta: dict[str, Any], fb_shapes: dict[Any, tuple[int, ...]], args: argparse.Namespace, out_dt: torch.dtype) -> tuple[dict[Any, dict[str, Any]], dict[Any, torch.Tensor]]:
-    bs, m_cb, meta_sh = int(zmeta.get("block_size", args.block_size)), str(zmeta.get("m_codebook", "nf4")), (zmeta.get("param_shapes") or {})
+    cfg = (int(zmeta.get("block_size", args.block_size)), str(zmeta.get("m_codebook", "nf4")), zmeta.get("param_shapes") or {})
     out_state, kahan_map = {}, {}
     for pid in list(src_state.keys()):
-        st_in = src_state.pop(pid) if args.streaming else src_state[pid]
-        raw_ms = meta_sh.get(str(pid), meta_sh.get(pid)) if isinstance(meta_sh, dict) else None
-        fb_sh = fb_shapes.get(pid) or (tuple(int(d) for d in raw_ms) if (raw_ms is not None and tuple(int(d) for d in raw_ms) not in ((), (0,))) else None)
-        m_f32, v_f32, step, k_i8 = _dequantize_zipsr_state_entry(st_in, block_size=bs, fallback_shape=fb_sh, m_codebook=m_cb)
-        out_state[pid] = {"step": torch.tensor(float(step), dtype=torch.float32), "exp_avg": m_f32.to(dtype=out_dt).contiguous(), "exp_avg_sq": torch.clamp(v_f32, min=0.0).to(dtype=out_dt).contiguous()}
+        out_state[pid], k_i8 = _dequant_one_adamw_entry(pid, src_state.pop(pid) if args.streaming else src_state[pid], cfg, fb_shapes.get(pid), out_dt)
         if k_i8 is not None:
             kahan_map[pid] = k_i8
         if args.streaming:
@@ -431,18 +429,20 @@ def _write_hf_export_shards(out_dir: Path, shards: list[dict[str, torch.Tensor]]
     if export_fmt == "pt":
         return _write_pt_shards(out_dir, shards, total_size, verify)
     raise ValueError(f"Unsupported --export-format={export_fmt!r}")
+def _prepare_hf_export_tensors(raw: dict[str, Any], args: argparse.Namespace, allow_u: bool) -> tuple[dict[str, torch.Tensor], list[str], int, int]:
+    deduped, dropped_tied = _dedup_tied_weights({str(k): _unwrap_local(v).detach().cpu() for k, v in raw.items() if isinstance(v, torch.Tensor) and not any(sub in str(k).lower() for sub in FORBIDDEN_HF_KEY_SUBSTRINGS)}, args.tie_word_embeddings)
+    tied_map = dict(pair.split("==", 1) for pair in dropped_tied if "==" in pair)
+    ema_f = _fold_ema_into_hf(deduped, tied_map, args.ema, allow_u) if args.ema else 0
+    kahan_f = _fold_kahan_into_hf(deduped, tied_map, args.kahan_opt, allow_u, out_dtype=str(args.dtype)) if args.kahan_opt else 0
+    out_dt = torch.bfloat16 if args.dtype == "bf16" else torch.float32
+    return {k: v.to(dtype=out_dt).contiguous() for k, v in deduped.items()}, dropped_tied, ema_f, kahan_f
 def _export_hf_cmd(args: argparse.Namespace) -> int:
     _safe_path(args.out, "output")
     allow_u = bool(getattr(args, "allow_unsafe_pickle", False))
     raw = _unwrap_model_dict(_load_obj(args.inp, fmt="auto", allow_unsafe_pickle=allow_u))
     if raw is None:
         raise ValueError(f"Expected model state_dict dict at {args.inp}")
-    clean = {str(k): _unwrap_local(v).detach().cpu() for k, v in raw.items() if isinstance(v, torch.Tensor) and not any(sub in str(k).lower() for sub in FORBIDDEN_HF_KEY_SUBSTRINGS)}
-    deduped, dropped_tied = _dedup_tied_weights(clean, args.tie_word_embeddings)
-    tied_map = dict(pair.split("==", 1) for pair in dropped_tied if "==" in pair)
-    ema_f = _fold_ema_into_hf(deduped, tied_map, args.ema, allow_u) if args.ema else 0
-    kahan_f = _fold_kahan_into_hf(deduped, tied_map, args.kahan_opt, allow_u, out_dtype=str(args.dtype)) if args.kahan_opt else 0
-    casted = {k: v.to(dtype=torch.bfloat16 if args.dtype == "bf16" else torch.float32).contiguous() for k, v in deduped.items()}
+    casted, dropped_tied, ema_f, kahan_f = _prepare_hf_export_tensors(raw, args, allow_u)
     shards = _shard_tensors(casted, _parse_size_bytes(args.max_shard_size))
     total_size = sum(int(t.numel() * t.element_size()) for t in casted.values())
     summary: dict[str, Any] = {"command": "export-hf", "export_format": str(args.export_format), "n_tensors": len(casted), "n_shards": len(shards), "total_bytes": total_size, "dropped_tied": dropped_tied, "ema_folded": ema_f, "kahan_folded": kahan_f, "dtype": args.dtype, "dry_run": bool(args.dry_run)}

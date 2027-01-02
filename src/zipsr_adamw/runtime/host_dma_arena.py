@@ -233,109 +233,47 @@ class PinnedSlabArena:
             elem_sz = dtype_size(dtype)
             total = align_up(total, max(int(align), elem_sz)) + numel * elem_sz
         return align_up(total, SLAB_ALIGNMENT_BYTES)
-    def _ensure_ring(
-        self,
-        device: torch.device,
-        min_bytes: int,
-        *,
-        need_device: bool,
-        use_pin_memory: bool,
-        pinned_slots: set[int] | None = None,
-    ) -> tuple[tuple[str, int], list[tuple[SlabSlot, SlabSlot | None]]]:
-        key = self._dev_key(device)
-        req = align_up(max(int(min_bytes), self.align_bytes), self.align_bytes)
+    def _make_slot_pair(self, slot_id: int, req: int, device: torch.device, need_device: bool, use_pin_memory: bool) -> tuple[SlabSlot, SlabSlot | None]:
         pin_target = device if device.type != "cpu" else None
-        ring = self._rings.get(key)
-        if ring is None:
-            ring = [
-                (
-                    SlabSlot(
-                        req,
-                        torch.device("cpu"),
-                        slot_id=i,
-                        align_bytes=self.align_bytes,
-                        pin_memory=use_pin_memory,
-                        pin_target_device=pin_target,
-                        budget=self.budget,
-                        owner=self.owner,
-                    ),
-                    SlabSlot(req, device, slot_id=i, align_bytes=self.align_bytes)
-                    if (need_device and device.type != "cpu")
-                    else None,
-                )
-                for i in range(self.n_slots)
-            ]
-            self._rings[key] = ring
-            self._next_idx[key] = 0
-            self._in_use[key] = set()
+        h_s = SlabSlot(req, torch.device("cpu"), slot_id=slot_id, align_bytes=self.align_bytes, pin_memory=use_pin_memory, pin_target_device=pin_target, budget=self.budget, owner=self.owner)
+        d_s = SlabSlot(req, device, slot_id=slot_id, align_bytes=self.align_bytes) if (need_device and device.type != "cpu") else None
+        return h_s, d_s
+    def _ensure_ring(self, device: torch.device, min_bytes: int, *, need_device: bool, use_pin_memory: bool, pinned_slots: set[int] | None = None) -> tuple[tuple[str, int], list[tuple[SlabSlot, SlabSlot | None]]]:
+        key, req = self._dev_key(device), align_up(max(int(min_bytes), self.align_bytes), self.align_bytes)
+        if (ring := self._rings.get(key)) is None:
+            ring = [self._make_slot_pair(i, req, device, need_device, use_pin_memory) for i in range(self.n_slots)]
+            self._rings[key], self._next_idx[key], self._in_use[key] = ring, 0, set()
             return key, ring
         protected = (pinned_slots or set()) | self._in_use.get(key, set())
         for idx, (h_slot, d_slot) in enumerate(ring):
             if idx in protected:
                 continue
-            need_h = h_slot.cap_bytes < req
-            need_d = (
-                need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)
-            )
+            need_h, need_d = h_slot.cap_bytes < req, need_device and device.type != "cpu" and (d_slot is None or d_slot.cap_bytes < req)
             if need_h or need_d:
                 new_cap = max(req, h_slot.cap_bytes, d_slot.cap_bytes if d_slot is not None else 0)
                 if need_h:
                     h_slot.ensure_capacity(new_cap, device=device, use_pin=use_pin_memory)
-                if need_d:
-                    d_slot = SlabSlot(new_cap, device, slot_id=idx, align_bytes=self.align_bytes)
-                ring[idx] = (h_slot, d_slot)
+                ring[idx] = (h_slot, SlabSlot(new_cap, device, slot_id=idx, align_bytes=self.align_bytes) if need_d else d_slot)
         return key, ring
-    def acquire_slot(
-        self,
-        device: torch.device,
-        min_bytes: int,
-        *,
-        slot_idx: int | None = None,
-        need_device: bool = True,
-        use_pin_memory: bool = True,
-        pinned_slots: set[int] | None = None,
-    ) -> tuple[int, SlabSlot, SlabSlot | None]:
+    def _pick_or_grow_slot(self, key: tuple[str, int], ring: list[tuple[SlabSlot, SlabSlot | None]], protected: set[int], device: torch.device, min_bytes: int, slot_idx: int | None, need_device: bool, use_pin_memory: bool) -> int:
+        start = (self._next_idx[key] if slot_idx is None else int(slot_idx)) % len(ring)
+        for off in range(len(ring)):
+            cand = (start + off) % len(ring)
+            if cand not in protected:
+                self._next_idx[key] = (cand + 1) % len(ring)
+                return cand
+        req = align_up(max(int(min_bytes), self.align_bytes), self.align_bytes)
+        chosen = len(ring)
+        ring.append(self._make_slot_pair(chosen, req, device, need_device, use_pin_memory))
+        self._next_idx[key] = (chosen + 1) % len(ring)
+        return chosen
+    def acquire_slot(self, device: torch.device, min_bytes: int, *, slot_idx: int | None = None, need_device: bool = True, use_pin_memory: bool = True, pinned_slots: set[int] | None = None) -> tuple[int, SlabSlot, SlabSlot | None]:
         with self._lock:
             if self._closed:
                 raise RuntimeError("PinnedSlabArena is closed.")
             protected = (pinned_slots or set()) | self._in_use.get(self._dev_key(device), set())
-            key, ring = self._ensure_ring(
-                device,
-                min_bytes,
-                need_device=need_device,
-                use_pin_memory=use_pin_memory,
-                pinned_slots=protected,
-            )
-            n_ring = len(ring)
-            chosen: int | None = None
-            start = (self._next_idx[key] if slot_idx is None else int(slot_idx)) % n_ring
-            for off in range(n_ring):
-                cand = (start + off) % n_ring
-                if cand not in protected:
-                    chosen = cand
-                    self._next_idx[key] = (cand + 1) % n_ring
-                    break
-            if chosen is None:
-                req = align_up(max(int(min_bytes), self.align_bytes), self.align_bytes)
-                pin_target = device if device.type != "cpu" else None
-                h_new = SlabSlot(
-                    req,
-                    torch.device("cpu"),
-                    slot_id=n_ring,
-                    align_bytes=self.align_bytes,
-                    pin_memory=use_pin_memory,
-                    pin_target_device=pin_target,
-                    budget=self.budget,
-                    owner=self.owner,
-                )
-                d_new = (
-                    SlabSlot(req, device, slot_id=n_ring, align_bytes=self.align_bytes)
-                    if (need_device and device.type != "cpu")
-                    else None
-                )
-                chosen = n_ring
-                ring.append((h_new, d_new))
-                self._next_idx[key] = (chosen + 1) % len(ring)
+            key, ring = self._ensure_ring(device, min_bytes, need_device=need_device, use_pin_memory=use_pin_memory, pinned_slots=protected)
+            chosen = self._pick_or_grow_slot(key, ring, protected, device, min_bytes, slot_idx, need_device, use_pin_memory)
             h_slot, d_slot = ring[chosen]
             h_slot.wait_and_drain()
             if d_slot is not None:

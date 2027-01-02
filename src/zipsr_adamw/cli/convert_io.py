@@ -331,16 +331,14 @@ def _resolve_entry_shape(raw_ps: Any, fallback_shape: tuple[int, ...] | None) ->
     return None
 def _dequant_moe3d_entry(st: dict[str, Any], cbs: tuple[torch.Tensor, torch.Tensor], block_size: int, step: int, shape: tuple[int, ...] | None) -> tuple[torch.Tensor, torch.Tensor, int]:
     mq, ms = _unwrap_local(st["m_q"]).detach().cpu(), _unwrap_local(st["m_scale"]).detach().cpu()
-    vq, vs = _unwrap_local(st["v_q"]).detach().cpu(), _unwrap_local(st["v_scale"]).detach().cpu()
-    num_e, e_numel = int(mq.shape[0]), int(st.get("expert_numel") or (int(mq.shape[1]) * block_size))
+    e_numel = int(st.get("expert_numel") or (int(mq.shape[1]) * block_size))
     if "expert_steps" in st:
         es = _unwrap_local(st["expert_steps"]).detach().cpu()
         step = int(es.reshape(-1)[0].item()) if step == 0 and es.numel() > 0 else step
-    m_f32 = torch.stack([dequantize_table_block128(mq[e], ms[e], cbs[0], e_numel, block_size=block_size) for e in range(num_e)], dim=0)
-    v_f32 = torch.clamp(torch.stack([dequantize_table_block128(vq[e], vs[e], cbs[1], e_numel, block_size=block_size) for e in range(num_e)], dim=0), min=0.0)
-    if shape is not None and math.prod(shape) == m_f32.numel():
-        m_f32, v_f32 = m_f32.view(shape), v_f32.view(shape)
-    return m_f32, v_f32, step
+    m_f32 = torch.stack([dequantize_table_block128(mq[e], ms[e], cbs[0], e_numel, block_size=block_size) for e in range(int(mq.shape[0]))], dim=0)
+    vq, vs = _unwrap_local(st["v_q"]).detach().cpu(), _unwrap_local(st["v_scale"]).detach().cpu()
+    v_f32 = torch.clamp(torch.stack([dequantize_table_block128(vq[e], vs[e], cbs[1], e_numel, block_size=block_size) for e in range(int(mq.shape[0]))], dim=0), min=0.0)
+    return (m_f32.view(shape), v_f32.view(shape), step) if (shape is not None and math.prod(shape) == m_f32.numel()) else (m_f32, v_f32, step)
 def _dequantize_zipsr_state_entry(st: dict[str, Any], *, block_size: int = _CLI_DEFAULT_BLOCK_SIZE, fallback_shape: tuple[int, ...] | None = None, m_codebook: str = "nf4") -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor | None]:
     """Dequantize one ZipSR optimizer state dict entry to `(m_f32, v_f32, step, kahan_i8)`."""
     _ensure_torch()
@@ -424,6 +422,15 @@ def _flat_order_shapes_align(
         if (sh is not None and tuple(int(d) for d in mt.shape) != sh) or (sh is None and numel is not None and int(mt.numel()) != numel):
             return False
     return True
+def _greedy_match_flat_order(cand_params: list[tuple[str, torch.Tensor]], flat_order: list[tuple[Any, str]], opt_state: dict[Any, Any], meta_shapes: dict[Any, Any]) -> dict[Any, str]:
+    matched, used = {}, set()
+    for pid, _ in flat_order:
+        sh, numel = _state_entry_shape_hint(opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid)))
+        found = None if (sh is None and numel is None) else _find_matching_cand(cand_params, used, sh, numel)
+        if found is not None:
+            matched[pid] = cand_params[found][0]
+            used.add(found)
+    return matched
 def _match_model_names_to_flat_order(
     opt_sd: dict[str, Any], model_sd: dict[str, torch.Tensor], flat_order: list[tuple[Any, str]],
 ) -> dict[Any, str]:
@@ -434,15 +441,7 @@ def _match_model_names_to_flat_order(
         return {pid: nm for (pid, _), (nm, _t) in zip(flat_order, cand_params, strict=True)}
     if len(model_sd) == len(flat_order) and _flat_order_shapes_align(list(model_sd.items()), flat_order, opt_state, meta_shapes):
         return {pid: nm for (pid, _), (nm, _t) in zip(flat_order, model_sd.items(), strict=True)}
-    matched: dict[Any, str] = {}
-    used: set[int] = set()
-    for pid, _ in flat_order:
-        sh_hint, numel_hint = _state_entry_shape_hint(opt_state.get(pid), meta_shapes.get(str(pid), meta_shapes.get(pid)))
-        found = None if (sh_hint is None and numel_hint is None) else _find_matching_cand(cand_params, used, sh_hint, numel_hint)
-        if found is not None:
-            matched[pid] = cand_params[found][0]
-            used.add(found)
-    return matched
+    return _greedy_match_flat_order(cand_params, flat_order, opt_state, meta_shapes)
 def _seed_param_info(g: dict[str, Any], g_idx: int, name: str) -> dict[str, Any]:
     betas = tuple(float(b) for b in (g.get("betas") or (0.9, 0.999)))
     return {
@@ -479,40 +478,30 @@ def _split_state_dict_named_params(
         emb_state_fp32=emb_state_fp32, block_size=block_size, profile=prof,
     )
     return q_g, f_g
-def _infer_param_metadata(
-    opt_sd: dict[str, Any],
-    model_sd: dict[str, torch.Tensor] | None,
-    *,
-    emb_state_fp32: bool,
-    block_size: int,
-) -> dict[Any, dict[str, Any]]:
-    """Map optimizer state pid -> {name, fp32_state, is_moe_grouped, cautious_exempt, shape}."""
-    info: dict[Any, dict[str, Any]] = {}
-    flat_order: list[tuple[Any, str]] = []
+def _collect_flat_param_info(opt_sd: dict[str, Any]) -> tuple[dict[Any, dict[str, Any]], list[tuple[Any, str]]]:
+    info, flat_order = {}, []
     for g_idx, g in enumerate(opt_sd.get("param_groups") or []):
         names = g.get("param_names")
         for idx, pid in enumerate(g.get("params") or []):
             nm = str(names[idx]) if (isinstance(names, list) and idx < len(names)) else ""
             flat_order.append((pid, nm))
             info[pid] = _seed_param_info(g, g_idx, nm)
+    return info, flat_order
+def _infer_param_metadata(opt_sd: dict[str, Any], model_sd: dict[str, torch.Tensor] | None, *, emb_state_fp32: bool, block_size: int) -> dict[Any, dict[str, Any]]:
+    """Map optimizer state pid -> {name, fp32_state, is_moe_grouped, cautious_exempt, shape}."""
+    info, flat_order = _collect_flat_param_info(opt_sd)
     if not isinstance(model_sd, dict) or not model_sd:
         return info
     if not any(bool(n) for _, n in flat_order):
         for pid, mname in _match_model_names_to_flat_order(opt_sd, model_sd, flat_order).items():
             info[pid]["name"] = mname
-    named_split: list[tuple[str, torch.Tensor]] = []
-    pid_by_name: dict[str, list[Any]] = {}
+    named_split, pid_by_name = [], {}
     for pid, meta in info.items():
-        nm = meta["name"]
-        if nm and nm in model_sd:
-            t_raw = model_sd[nm]
-            named_split.append((nm, t_raw.detach().requires_grad_(True) if t_raw.is_floating_point() else t_raw))
+        if (nm := meta["name"]) and nm in model_sd:
+            named_split.append((nm, model_sd[nm].detach().requires_grad_(True) if model_sd[nm].is_floating_point() else model_sd[nm]))
             pid_by_name.setdefault(nm, []).append(pid)
     if named_split:
-        q_g, f_g = _split_state_dict_named_params(
-            named_split, lr=1e-3, emb_state_fp32=emb_state_fp32, block_size=block_size,
-        )
-        _apply_split_group_flags(info, pid_by_name, q_g + f_g)
+        _apply_split_group_flags(info, pid_by_name, sum(_split_state_dict_named_params(named_split, lr=1e-3, emb_state_fp32=emb_state_fp32, block_size=block_size), []))
     return info
 def _quantize_moe3d_rows(
     m_f32: torch.Tensor, v_f32: torch.Tensor, step: int, beta2: float, eps: float, block_size: int
@@ -545,29 +534,20 @@ def _build_moe3d_entry(
     if mode == "bf16_int8_kahan":
         entry["kahan_i8"] = torch.zeros((num_e, e_numel), dtype=torch.int8)
     return entry
-def _pack_quant_pair_entry(
-    m_cpu: torch.Tensor, v_cpu: torch.Tensor, step: int, beta2: float, eps: float,
-    state_format: str, block_size: int, mode: str,
-) -> tuple[dict[str, Any], float, float]:
-    numel = m_cpu.numel()
+def _dequant_rel_err(q: torch.Tensor, s: torch.Tensor, levels: tuple[float, ...], ref: torch.Tensor, block_size: int) -> float:
+    hat = dequantize_table_block128(q, s, make_codebook_tensor(levels, "cpu"), ref.numel(), block_size=block_size).view(ref.shape)
+    return float((hat - ref).norm().item() / max(float(ref.norm().item()), 1e-12))
+def _pack_quant_pair_entry(m_cpu: torch.Tensor, v_cpu: torch.Tensor, step: int, beta2: float, eps: float, state_format: str, block_size: int, mode: str) -> tuple[dict[str, Any], float, float]:
     shape = tuple(int(d) for d in m_cpu.shape)
     m_q, m_s = quantize_nf4_block128(m_cpu, u_rand=None, block_size=block_size)
     v_q, v_s = _quantize_dyn4_sqrt_rtn_block(v_cpu, step=step, beta2=beta2, eps=eps, block_size=block_size)
-    m_hat = dequantize_table_block128(m_q, m_s, make_codebook_tensor(NF4_LEVELS_TUPLE, "cpu"), numel, block_size=block_size).view(shape)
-    v_hat = dequantize_table_block128(v_q, v_s, make_codebook_tensor(DYN4_LEVELS_TUPLE, "cpu"), numel, block_size=block_size).view(shape)
-    m_rel = float((m_hat - m_cpu).norm().item() / max(float(m_cpu.norm().item()), 1e-12))
-    v_rel = float((v_hat - v_cpu).norm().item() / max(float(v_cpu.norm().item()), 1e-12))
     if state_format == "subclass":
-        entry: dict[str, Any] = {
-            "step": int(step),
-            "exp_avg": ZipSRState4Bit(m_q, m_s, kind="nf4", shape=shape, block_size=block_size, dtype=torch.float32),
-            "exp_avg_sq": ZipSRState4Bit(v_q, v_s, kind="dyn4", shape=shape, block_size=block_size, dtype=torch.float32),
-        }
+        entry: dict[str, Any] = {"step": int(step), "exp_avg": ZipSRState4Bit(m_q, m_s, kind="nf4", shape=shape, block_size=block_size, dtype=torch.float32), "exp_avg_sq": ZipSRState4Bit(v_q, v_s, kind="dyn4", shape=shape, block_size=block_size, dtype=torch.float32)}
     else:
         entry = {"step": int(step), "m_q": m_q, "m_scale": m_s, "v_q": v_q, "v_scale": v_s, "param_shape": shape}
     if mode == "bf16_int8_kahan":
-        entry["kahan_i8"] = torch.zeros(numel, dtype=torch.int8)
-    return entry, m_rel, v_rel
+        entry["kahan_i8"] = torch.zeros(m_cpu.numel(), dtype=torch.int8)
+    return entry, _dequant_rel_err(m_q, m_s, NF4_LEVELS_TUPLE, m_cpu, block_size), _dequant_rel_err(v_q, v_s, DYN4_LEVELS_TUPLE, v_cpu, block_size)
 def _convert_pair_to_zipsr(
     m_f32: torch.Tensor, v_f32: torch.Tensor, *, step: int, beta2: float, eps: float,
     mode: str, state_format: str, block_size: int, min_numel: int,

@@ -202,12 +202,10 @@ class ZeroSyncInBackwardClipper:
         opt_state["ema_world_size"] = int(world_size) if world_size is not None else (int(dist.get_world_size()) if (dist.is_available() and dist.is_initialized()) else 1)
         step_next = ema_step + is_fin.to(dtype=torch.int64)
         opt_state["ema_norm_step"].copy_(step_next.to(device=opt_state["ema_norm_step"].device, dtype=opt_state["ema_norm_step"].dtype))
-        in_warmup = step_next <= self.ema_warmup_steps
         thresh = self.ema_clip_mult * torch.clamp(ema_prev, min=self.ema_min_norm)
-        ema_tgt = torch.where(in_warmup, g_norm, torch.minimum(g_norm, thresh))
-        ema_cand = torch.where(is_fin & (step_next == 1), g_norm, self.ema_beta * ema_prev + (1.0 - self.ema_beta) * ema_tgt)
+        ema_cand = torch.where(is_fin & (step_next == 1), g_norm, self.ema_beta * ema_prev + (1.0 - self.ema_beta) * torch.where(step_next <= self.ema_warmup_steps, g_norm, torch.minimum(g_norm, thresh)))
         opt_state["ema_grad_norm"].copy_(torch.where(is_fin, ema_cand, ema_prev).to(device=opt_state["ema_grad_norm"].device, dtype=opt_state["ema_grad_norm"].dtype))
-        scale = torch.where(in_warmup, torch.ones_like(g_norm), torch.clamp(thresh / (g_norm + 1e-6), max=1.0))
+        scale = torch.where(step_next <= self.ema_warmup_steps, torch.ones_like(g_norm), torch.clamp(thresh / (g_norm + 1e-6), max=1.0))
         return torch.where(is_fin, (g_f32 * scale).to(dtype=g_local.dtype), torch.zeros_like(g_local)), is_fin
     def clip(
         self,

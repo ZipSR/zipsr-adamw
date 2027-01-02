@@ -37,6 +37,26 @@ from .runtime.telemetry.sinks import (
 
 class ZipSRMonitor:
     """Fixed-size GPU-resident ring buffer telemetry with zero per-step `.item()` sync."""
+    def _init_ring_buffers(self) -> None:
+        cap, dev = self.ring_capacity, self.device
+        # Fixed device-resident ring storage: [256, 16] FP32 == 16,384 bytes (1 cacheline/row).
+        self.ring = torch.zeros((cap, MONITOR_NUM_METRICS), dtype=torch.float32, device=dev)
+        self.counts = torch.zeros((cap, MONITOR_NUM_METRICS), dtype=torch.float32, device=dev)
+        self.step_ids = torch.full((cap,), -1, dtype=torch.int64, device=dev)
+        self.cursor = torch.zeros((1,), dtype=torch.int64, device=dev)
+        # Preallocated device constants avoid allocations inside CUDAGraph capture.
+        self._one_f32 = torch.ones((1,), dtype=torch.float32, device=dev)
+        self._one_i64 = torch.ones((1,), dtype=torch.int64, device=dev)
+        self._zero_f32 = torch.zeros((), dtype=torch.float32, device=dev)
+        self._zero_f32_1d = torch.zeros((1,), dtype=torch.float32, device=dev)
+        self._scratch_f32_1d = torch.zeros((1,), dtype=torch.float32, device=dev)
+        self._active_slot_idx_1d = torch.zeros((1,), dtype=torch.int64, device=dev)
+        self._active_slot_int: int | None = None
+        # Preallocated host staging mirror (pinned only on non-ROCm CUDA devices).
+        use_pin = (dev.type == "xpu" and pin_memory_supported(dev)) or (dev.type == "cuda" and not _is_rocm_build())
+        self._host_ring = safe_pin_memory(torch.zeros((cap, MONITOR_NUM_METRICS), dtype=torch.float32), device=dev, enabled=use_pin)
+        self._host_counts = safe_pin_memory(torch.zeros((cap, MONITOR_NUM_METRICS), dtype=torch.float32), device=dev, enabled=use_pin)
+        self._host_step_ids = safe_pin_memory(torch.full((cap,), -1, dtype=torch.int64), device=dev, enabled=use_pin)
     def __init__(
         self,
         device: torch.device | str = "cpu",
@@ -55,49 +75,7 @@ class ZipSRMonitor:
         self.flush_every = int(flush_every)
         self.enabled = bool(enabled)
         self.sinks: list[Any] = list(sinks) if sinks is not None else []
-        # Fixed device-resident ring storage: [256, 16] FP32 == 16,384 bytes (1 cacheline/row).
-        self.ring = torch.zeros(
-            (self.ring_capacity, MONITOR_NUM_METRICS),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.counts = torch.zeros(
-            (self.ring_capacity, MONITOR_NUM_METRICS),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.step_ids = torch.full(
-            (self.ring_capacity,),
-            -1,
-            dtype=torch.int64,
-            device=self.device,
-        )
-        self.cursor = torch.zeros((1,), dtype=torch.int64, device=self.device)
-        # Preallocated device constants avoid allocations inside CUDAGraph capture.
-        self._one_f32 = torch.ones((1,), dtype=torch.float32, device=self.device)
-        self._one_i64 = torch.ones((1,), dtype=torch.int64, device=self.device)
-        self._zero_f32 = torch.zeros((), dtype=torch.float32, device=self.device)
-        self._zero_f32_1d = torch.zeros((1,), dtype=torch.float32, device=self.device)
-        self._scratch_f32_1d = torch.zeros((1,), dtype=torch.float32, device=self.device)
-        self._active_slot_idx_1d = torch.zeros((1,), dtype=torch.int64, device=self.device)
-        self._active_slot_int: int | None = None
-        # Preallocated host staging mirror (pinned only on non-ROCm CUDA devices).
-        use_pin = (self.device.type == "xpu" and pin_memory_supported(self.device)) or (self.device.type == "cuda" and not _is_rocm_build())
-        self._host_ring = safe_pin_memory(
-            torch.zeros((self.ring_capacity, MONITOR_NUM_METRICS), dtype=torch.float32),
-            device=self.device,
-            enabled=use_pin,
-        )
-        self._host_counts = safe_pin_memory(
-            torch.zeros((self.ring_capacity, MONITOR_NUM_METRICS), dtype=torch.float32),
-            device=self.device,
-            enabled=use_pin,
-        )
-        self._host_step_ids = safe_pin_memory(
-            torch.full((self.ring_capacity,), -1, dtype=torch.int64),
-            device=self.device,
-            enabled=use_pin,
-        )
+        self._init_ring_buffers()
         self._pending_event: Any = None
         self._last_flushed_step: int = -1
         self.last_flushed_row: dict[str, float] | None = None
@@ -272,10 +250,20 @@ class ZipSRMonitor:
             self._scratch_f32_1d.fill_(fv)
             return self._scratch_f32_1d
         return torch.tensor([fv], dtype=torch.float32, device=self.device)
+    def _write_metric_updates(self, updates: dict[int, torch.Tensor | float], slot_int: int | None, slot_1d: torch.Tensor, weight: torch.Tensor | float | None) -> None:
+        w_is_t = isinstance(weight, torch.Tensor)
+        w_val_f = 1.0 if weight is None else (0.0 if w_is_t else float(weight))
+        w_1d = self._one_f32 if weight is None else self._to_1d_f32(weight, use_scratch=False)
+        for col, val in updates.items():
+            if slot_int is None:
+                self.ring.select(1, col).index_add_(0, slot_1d, self._to_1d_f32(val))
+                self.counts.select(1, col).index_add_(0, slot_1d, w_1d)
+                continue
+            val_t = val.detach().to(device=self.device, dtype=torch.float32).reshape(()) if isinstance(val, torch.Tensor) else float(val)
+            self.ring[slot_int, col].add_(val_t)
+            self.counts[slot_int, col].add_(w_1d.reshape(()) if w_is_t else w_val_f)
     def record_metrics(
-        self,
-        metrics: dict[str, torch.Tensor | float] | None = None,
-        *,
+        self, metrics: dict[str, torch.Tensor | float] | None = None, *,
         step: int | torch.Tensor | None = None,
         sub_ulp_update_ratio: torch.Tensor | float | None = None,
         cautious_active_rate: torch.Tensor | float | None = None,
@@ -298,58 +286,21 @@ class ZipSRMonitor:
         """Accumulate any subset of the 16 telemetry metrics purely on device (zero `.item()`)."""
         if not self.enabled:
             return
-        slot_int, slot_1d = self._resolve_slot_1d(step)
-        w_is_t = isinstance(weight, torch.Tensor)
-        w_val_f = 1.0 if weight is None else (0.0 if w_is_t else float(weight))
-        w_1d = self._one_f32 if weight is None else self._to_1d_f32(weight, use_scratch=False)
         updates: dict[int, torch.Tensor | float] = {}
-        if metrics:
-            for k, v in metrics.items():
-                col = _METRIC_NAME_TO_IDX.get(k)
-                if col is None:
-                    raise KeyError(
-                        f"Unknown ZipSRMonitor metric key {k!r}; expected one of {MONITOR_METRIC_KEYS}"
-                    )
-                updates[col] = v
-        named = (
-            (0, sub_ulp_update_ratio),
-            (1, cautious_active_rate),
-            (2, m_scale_log_mean),
-            (3, v_scale_log_mean),
-            (4, lagged_clip_triggered),
-            (5, hsdp_hash_drift_flag),
-            (6, cold_expert_skip_ratio),
-            (7, nonfinite_step_flag),
-            (8, step_weight_flip_ratio),
-            (9, delta_overflow_block_ratio),
-            (10, anchor_staleness_lambda),
-            (11, update_ulp_snr_rho),
-            (12, rlvr_policy_entropy),
-            (13, rlvr_ref_kl),
-            (14, rlvr_spec_accept_rate),
-            (15, sync_canary_logit_hash_drift),
+        for k, v in (metrics or {}).items():
+            if (col := _METRIC_NAME_TO_IDX.get(k)) is None:
+                raise KeyError(f"Unknown ZipSRMonitor metric key {k!r}; expected one of {MONITOR_METRIC_KEYS}")
+            updates[col] = v
+        named_vals = (
+            sub_ulp_update_ratio, cautious_active_rate, m_scale_log_mean, v_scale_log_mean,
+            lagged_clip_triggered, hsdp_hash_drift_flag, cold_expert_skip_ratio, nonfinite_step_flag,
+            step_weight_flip_ratio, delta_overflow_block_ratio, anchor_staleness_lambda, update_ulp_snr_rho,
+            rlvr_policy_entropy, rlvr_ref_kl, rlvr_spec_accept_rate, sync_canary_logit_hash_drift,
         )
-        for col, val in named:
-            if val is not None:
-                updates[col] = val
-        if not updates:
-            return
-        for col, val in updates.items():
-            if slot_int is not None:
-                if isinstance(val, torch.Tensor):
-                    self.ring[slot_int, col].add_(
-                        val.detach().to(device=self.device, dtype=torch.float32).reshape(())
-                    )
-                else:
-                    self.ring[slot_int, col].add_(float(val))
-                if w_is_t:
-                    self.counts[slot_int, col].add_(w_1d.reshape(()))
-                else:
-                    self.counts[slot_int, col].add_(w_val_f)
-            else:
-                v_1d = self._to_1d_f32(val)
-                self.ring.select(1, col).index_add_(0, slot_1d, v_1d)
-                self.counts.select(1, col).index_add_(0, slot_1d, w_1d)
+        updates.update({i: v for i, v in enumerate(named_vals) if v is not None})
+        if updates:
+            slot_int, slot_1d = self._resolve_slot_1d(step)
+            self._write_metric_updates(updates, slot_int, slot_1d, weight)
     def record_step_stats_from_tensors(
         self,
         *,
@@ -423,19 +374,18 @@ class ZipSRMonitor:
                     stacklevel=3,
                 )
     def _emit_from_host_mirror(self) -> list[dict[str, float]]:
-        step_ids_list = self._host_step_ids.tolist()
-        ring_cpu, cnt_cpu = self._host_ring, self._host_counts
-        candidates = sorted((int(sid), i) for i, sid in enumerate(step_ids_list) if sid >= 0 and sid > self._last_flushed_step)
+        candidates = sorted(
+            (int(sid), i)
+            for i, sid in enumerate(self._host_step_ids.tolist())
+            if sid >= 0 and sid > self._last_flushed_step
+        )
         rows: list[dict[str, float]] = []
         for sid, slot_i in candidates:
-            vals = (ring_cpu[slot_i] / torch.clamp(cnt_cpu[slot_i], min=1.0)).tolist()
-            cnts = cnt_cpu[slot_i].tolist()
-            row: dict[str, float] = {"step": float(sid)}
-            for col, key in enumerate(MONITOR_METRIC_KEYS):
-                row[key] = float(vals[col]) if cnts[col] > 0.0 else float("nan")
+            vals = (self._host_ring[slot_i] / torch.clamp(self._host_counts[slot_i], min=1.0)).tolist()
+            cnts = self._host_counts[slot_i].tolist()
+            row = {"step": float(sid), **{k: float(vals[c]) if cnts[c] > 0.0 else float("nan") for c, k in enumerate(MONITOR_METRIC_KEYS)}}
             rows.append(row)
-            self.last_flushed_row = row
-            self._last_flushed_step = sid
+            self.last_flushed_row, self._last_flushed_step = row, sid
             self._emit_row_to_sinks(row, sid)
         return rows
     def _copy_to_host(self, *, non_blocking: bool) -> list[dict[str, float]]:

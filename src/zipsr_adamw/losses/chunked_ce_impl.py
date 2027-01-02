@@ -288,31 +288,50 @@ def _ce_reduce_out(
     denom = torch.clamp(n_items.to(device=device, dtype=torch.float32).reshape(()), min=1.0) if n_items is not None else torch.clamp(valid_count, min=1.0)
     return denom, torch.where(valid_count > 0.0, loss_sum / denom, z)
 def _ce_chunk_dlogits(
-    logits_c: torch.Tensor, t_c: torch.Tensor, valid_mask: torch.Tensor, cfg: tuple[float, float | None, float, float, float, torch.Tensor, torch.dtype]
+    logits_c: torch.Tensor,
+    t_c: torch.Tensor,
+    valid_mask: torch.Tensor,
+    cfg: tuple[float, float | None, float, float, float, torch.Tensor, torch.dtype],
 ) -> torch.Tensor:
-    ls, softcap, eff_scale, z_loss, vocab_size, scale, compute_dtype = cfg
-    if eff_scale != 1.0:
-        logits_c.mul_(eff_scale)
-    tanh_c: torch.Tensor | None = None
-    if softcap is not None and softcap > 0.0:
-        cap = float(softcap)
-        tanh_c = torch.tanh(logits_c / cap)
-        logits_c = cap * tanh_c
+    if cfg[2] != 1.0:
+        logits_c.mul_(cfg[2])
+    tanh_c = torch.tanh(logits_c / float(cfg[1])) if (cfg[1] is not None and cfg[1] > 0.0) else None
+    if tanh_c is not None:
+        logits_c = float(cfg[1]) * tanh_c
     lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
     probs_c = torch.exp(logits_c - lse_c)
-    if z_loss > 0.0:
-        probs_c.mul_(1.0 + (2.0 * z_loss) * lse_c)
-    if ls > 0.0:
-        probs_c.sub_(ls / vocab_size)
+    if cfg[3] > 0.0:
+        probs_c.mul_(1.0 + (2.0 * cfg[3]) * lse_c)
+    if cfg[0] > 0.0:
+        probs_c.sub_(cfg[0] / cfg[4])
     safe_t = torch.where(valid_mask, t_c, torch.zeros_like(t_c))
-    probs_c.scatter_add_(1, safe_t.unsqueeze(1), -(1.0 - ls) * valid_mask.unsqueeze(-1).to(dtype=probs_c.dtype))
+    probs_c.scatter_add_(1, safe_t.unsqueeze(1), -(1.0 - cfg[0]) * valid_mask.unsqueeze(-1).to(dtype=probs_c.dtype))
     probs_c = torch.where(valid_mask.unsqueeze(-1), probs_c, torch.zeros_like(probs_c))
     if tanh_c is not None:
         probs_c.mul_(1.0 - tanh_c * tanh_c)
-    if eff_scale != 1.0:
-        probs_c.mul_(eff_scale)
-    probs_c.mul_(scale)
-    return probs_c if probs_c.dtype == compute_dtype else probs_c.to(dtype=compute_dtype)
+    if cfg[2] != 1.0:
+        probs_c.mul_(cfg[2])
+    probs_c.mul_(cfg[5])
+    return probs_c if probs_c.dtype == cfg[6] else probs_c.to(dtype=cfg[6])
+def _run_ce_fwd_loop(
+    hidden: torch.Tensor, targets: torch.Tensor, w_comp: torch.Tensor, b_comp: torch.Tensor | None,
+    chunk_size: int, ignore_index: int, compute_dtype: torch.dtype,
+    label_smoothing: float, logit_softcapping: float | None, eff_scale: float, z_loss: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
+    valid_count = torch.zeros((), dtype=torch.float32, device=hidden.device)
+    with torch.no_grad():
+        for start in range(0, hidden.shape[0], chunk_size):
+            t_c = targets[start : min(start + chunk_size, hidden.shape[0])]
+            hs = hidden[start : min(start + chunk_size, hidden.shape[0])]
+            hs = hs if hs.dtype == compute_dtype else hs.to(dtype=compute_dtype)
+            c_l, c_n = _chunk_loss_and_terms_branchless(
+                F.linear(torch.where((t_c != ignore_index).unsqueeze(-1), hs, torch.zeros_like(hs)), w_comp, b_comp).float(),
+                t_c, ignore_index=ignore_index, label_smoothing=label_smoothing,
+                logit_softcapping=logit_softcapping, eff_scale=eff_scale, z_loss=z_loss,
+            )
+            loss_sum, valid_count = loss_sum + c_l, valid_count + c_n
+    return loss_sum, valid_count
 class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
     """Exact zero-`.item()`, zero-graph-break chunked linear CE with in-place `addmm_` backward."""
     @staticmethod
@@ -323,22 +342,11 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         n_items: torch.Tensor | None, reduction: str,
     ) -> torch.Tensor:
         compute_dtype = _resolve_compute_dtype(hidden, weight)
-        w_comp = weight if weight.dtype == compute_dtype else weight.to(dtype=compute_dtype)
-        b_comp = _cast_opt(bias, compute_dtype)
-        loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
-        valid_count = torch.zeros((), dtype=torch.float32, device=hidden.device)
-        with torch.no_grad():
-            for start in range(0, hidden.shape[0], chunk_size):
-                end = min(start + chunk_size, hidden.shape[0])
-                t_c = targets[start:end]
-                h_c = hidden[start:end] if hidden.dtype == compute_dtype else hidden[start:end].to(dtype=compute_dtype)
-                h_c = torch.where((t_c != ignore_index).unsqueeze(-1), h_c, torch.zeros_like(h_c))
-                c_l, c_n = _chunk_loss_and_terms_branchless(
-                    F.linear(h_c, w_comp, b_comp).float(), t_c, ignore_index=ignore_index,
-                    label_smoothing=label_smoothing, logit_softcapping=logit_softcapping,
-                    eff_scale=eff_scale, z_loss=z_loss,
-                )
-                loss_sum, valid_count = loss_sum + c_l, valid_count + c_n
+        loss_sum, valid_count = _run_ce_fwd_loop(
+            hidden, targets, weight if weight.dtype == compute_dtype else weight.to(dtype=compute_dtype),
+            _cast_opt(bias, compute_dtype), chunk_size, ignore_index, compute_dtype,
+            label_smoothing, logit_softcapping, eff_scale, z_loss,
+        )
         denom, out = _ce_reduce_out(loss_sum, valid_count, n_items, reduction, hidden.device)
         ctx.save_for_backward(*((hidden, weight, bias, targets, valid_count, denom) if bias is not None else (hidden, weight, targets, valid_count, denom)))
         ctx.has_bias, ctx.compute_dtype, ctx.chunk_size = bias is not None, compute_dtype, chunk_size
@@ -347,59 +355,75 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         return out
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[Any, ...]:
-        if ctx.has_bias:
-            hidden, weight, bias, targets, valid_count, denom = ctx.saved_tensors
-        else:
-            hidden, weight, targets, valid_count, denom = ctx.saved_tensors
-            bias = None
-        grad_h = torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None
-        grad_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
-        grad_b = torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None
+        saved = ctx.saved_tensors
+        hidden, weight, targets, valid_count, denom = (saved[0], saved[1], saved[3], saved[4], saved[5]) if ctx.has_bias else saved
+        bias = saved[2] if ctx.has_bias else None
+        grads = (
+            torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None,
+            torch.zeros_like(weight) if ctx.needs_input_grad[1] else None,
+            torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None,
+        )
         scale = torch.where(valid_count > 0.0, grad_output.to(dtype=torch.float32) / denom, torch.zeros((), dtype=torch.float32, device=hidden.device))
-        w_comp = weight if weight.dtype == ctx.compute_dtype else weight.to(dtype=ctx.compute_dtype)
-        b_comp = _cast_opt(bias, ctx.compute_dtype)
-        cfg = (ctx.label_smoothing, ctx.logit_softcapping, ctx.eff_scale, ctx.z_loss, float(weight.shape[0]), scale, ctx.compute_dtype)
-        with torch.no_grad():
-            for start in range(0, hidden.shape[0], ctx.chunk_size):
-                end = min(start + ctx.chunk_size, hidden.shape[0])
-                t_c = targets[start:end]
-                vm = t_c != ctx.ignore_index
-                hs = hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype)
-                h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
-                d_l = _ce_chunk_dlogits(F.linear(h_c, w_comp, b_comp).float(), t_c, vm, cfg)
-                _accum_chunk_grads(d_l, h_c, w_comp, start, end, grad_h, grad_w, grad_b)
-        return grad_h, grad_w, grad_b, None, None, None, None, None, None, None, None, None
+        _run_ce_bwd_loop(
+            hidden, targets, weight if weight.dtype == ctx.compute_dtype else weight.to(dtype=ctx.compute_dtype),
+            _cast_opt(bias, ctx.compute_dtype), ctx.chunk_size, ctx.ignore_index, ctx.compute_dtype,
+            (ctx.label_smoothing, ctx.logit_softcapping, ctx.eff_scale, ctx.z_loss, float(weight.shape[0]), scale, ctx.compute_dtype),
+            grads,
+        )
+        return grads[0], grads[1], grads[2], None, None, None, None, None, None, None, None, None
+def _run_ce_bwd_loop(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    w_comp: torch.Tensor,
+    b_comp: torch.Tensor | None,
+    chunk_size: int,
+    ignore_index: int,
+    compute_dtype: torch.dtype,
+    cfg: tuple[Any, ...],
+    grads: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+) -> None:
+    with torch.no_grad():
+        for start in range(0, hidden.shape[0], chunk_size):
+            end = min(start + chunk_size, hidden.shape[0])
+            t_c = targets[start:end]
+            vm = t_c != ignore_index
+            hs = hidden[start:end] if hidden.dtype == compute_dtype else hidden[start:end].to(dtype=compute_dtype)
+            h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
+            d_l = _ce_chunk_dlogits(F.linear(h_c, w_comp, b_comp).float(), t_c, vm, cfg)
+            _accum_chunk_grads(d_l, h_c, w_comp, start, end, grads[0], grads[1], grads[2])
 def _first_fp_param_dtype(module: nn.Module) -> torch.dtype | None:
     return next((p.dtype for p in module.parameters(recurse=True) if p.is_floating_point()), None)
+def _module_loss_anchor(hidden_2d: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    anchor = hidden_2d.sum().float() * 0.0
+    for p in lm_head.parameters(recurse=True):
+        if p.is_floating_point() and p.requires_grad:
+            anchor = anchor + p.sum().float() * 0.0
+    return anchor
 def _chunked_module_fallback(
     hidden_2d: torch.Tensor, lm_head: nn.Module, targets_1d: torch.Tensor, *,
     chunk_size: int, ignore_index: int, label_smoothing: float, logit_softcapping: float | None,
     eff_scale: float, z_loss: float, n_items: torch.Tensor | None, reduction: str,
 ) -> torch.Tensor:
     """Branchless chunked forward/backward fallback for wrapped/quantized `lm_head` modules."""
-    device, head_dt = hidden_2d.device, _first_fp_param_dtype(lm_head)
-    tot_l = torch.zeros((), dtype=torch.float32, device=device)
-    tot_n = torch.zeros((), dtype=torch.float32, device=device)
+    head_dt = _first_fp_param_dtype(lm_head)
+    tot_l = torch.zeros((), dtype=torch.float32, device=hidden_2d.device)
+    tot_n = torch.zeros((), dtype=torch.float32, device=hidden_2d.device)
     for start in range(0, hidden_2d.shape[0], chunk_size):
-        end = min(start + chunk_size, hidden_2d.shape[0])
-        t_c = targets_1d[start:end]
-        h_c = hidden_2d[start:end] if (head_dt is None or hidden_2d.dtype == head_dt) else hidden_2d[start:end].to(dtype=head_dt)
-        h_c = torch.where((t_c != ignore_index).unsqueeze(-1), h_c, torch.zeros_like(h_c))
+        t_c = targets_1d[start : min(start + chunk_size, hidden_2d.shape[0])]
+        hs = hidden_2d[start : min(start + chunk_size, hidden_2d.shape[0])]
+        hs = hs if (head_dt is None or hidden_2d.dtype == head_dt) else hs.to(dtype=head_dt)
         c_l, c_n = _chunk_loss_and_terms_branchless(
-            lm_head(h_c).float(), t_c, ignore_index=ignore_index, label_smoothing=label_smoothing,
+            lm_head(torch.where((t_c != ignore_index).unsqueeze(-1), hs, torch.zeros_like(hs))).float(),
+            t_c, ignore_index=ignore_index, label_smoothing=label_smoothing,
             logit_softcapping=logit_softcapping, eff_scale=eff_scale, z_loss=z_loss,
         )
         tot_l, tot_n = tot_l + c_l, tot_n + c_n
-    anchor = hidden_2d.sum().float() * 0.0
-    for p in lm_head.parameters(recurse=True):
-        if p.is_floating_point() and p.requires_grad:
-            anchor = anchor + p.sum().float() * 0.0
-    tot_l = tot_l + anchor
+    tot_l = tot_l + _module_loss_anchor(hidden_2d, lm_head)
     if reduction == "sum":
         if n_items is not None:
             raise ValueError("n_items cannot be combined with reduction='sum'.")
         return tot_l
-    denom = n_items.to(device=device, dtype=torch.float32).reshape(()) if n_items is not None else tot_n
+    denom = n_items.to(device=hidden_2d.device, dtype=torch.float32).reshape(()) if n_items is not None else tot_n
     return tot_l / torch.clamp(denom, min=1.0)
 def _resolve_compute_dtype(hidden: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
     dev_type = hidden.device.type
@@ -451,6 +475,41 @@ def _logps_chunk_dlogits(
     if tanh_c is not None:
         d_z.mul_(1.0 - tanh_c * tanh_c)
     return d_z if d_z.dtype == compute_dtype else d_z.to(dtype=compute_dtype)
+def _run_logps_fwd_loop(
+    hidden: torch.Tensor, targets: torch.Tensor, w_comp: torch.Tensor, b_comp: torch.Tensor | None,
+    chunk_size: int, ignore_index: int, temp_f: float, sc_f: float | None,
+    compute_entropy: bool, compute_dt: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n_tok = hidden.shape[0]
+    logps_out = torch.empty(n_tok, dtype=torch.float32, device=hidden.device)
+    ent_out = torch.empty(n_tok if compute_entropy else 0, dtype=torch.float32, device=hidden.device)
+    with torch.no_grad():
+        for start in range(0, n_tok, chunk_size):
+            end = min(start + chunk_size, n_tok)
+            hs = hidden[start:end] if hidden.dtype == compute_dt else hidden[start:end].to(dtype=compute_dt)
+            lp, ent = _logps_chunk_fwd(hs, targets[start:end], w_comp, b_comp, ignore_index, temp_f, sc_f, compute_entropy)
+            logps_out[start:end] = lp
+            if compute_entropy and ent is not None:
+                ent_out[start:end] = ent
+    return logps_out, ent_out
+def _run_logps_bwd_loop(
+    ctx: Any, hidden: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, targets: torch.Tensor,
+    grad_logps: torch.Tensor | None, grad_ent: torch.Tensor | None,
+    grads: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+) -> None:
+    w_comp = weight if weight.dtype == ctx.compute_dtype else weight.to(dtype=ctx.compute_dtype)
+    b_comp = _cast_opt(bias, ctx.compute_dtype)
+    with torch.no_grad():
+        for start in range(0, hidden.shape[0], ctx.chunk_size):
+            end = min(start + ctx.chunk_size, hidden.shape[0])
+            t_c = targets[start:end]
+            vm = t_c != ctx.ignore_index
+            hs = hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype)
+            h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
+            gl_c = grad_logps[start:end].float().unsqueeze(-1) if grad_logps is not None else None
+            ge_c = grad_ent[start:end].float().unsqueeze(-1) if (ctx.compute_entropy and grad_ent is not None) else None
+            d_l = _logps_chunk_dlogits(F.linear(h_c, w_comp, b_comp).float(), torch.where(vm, t_c, torch.zeros_like(t_c)), vm, gl_c, ge_c, ctx.temperature, ctx.logit_softcapping, ctx.compute_dtype)
+            _accum_chunk_grads(d_l, h_c, w_comp, start, end, grads[0], grads[1], grads[2])
 class _ChunkedLogpsEntropyFn(torch.autograd.Function):
     """Exact zero-`.item()` chunked per-token log-probs and optional Shannon entropy."""
     @staticmethod
@@ -459,80 +518,56 @@ class _ChunkedLogpsEntropyFn(torch.autograd.Function):
         targets: torch.Tensor, chunk_size: int, temperature: float,
         compute_entropy: bool, ignore_index: int, logit_softcapping: float | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        n_tok, compute_dt = hidden.shape[0], _resolve_compute_dtype(hidden, weight)
+        compute_dt = _resolve_compute_dtype(hidden, weight)
         temp_f = float(temperature)
         sc_f = float(logit_softcapping) if (logit_softcapping is not None and float(logit_softcapping) > 0.0) else None
-        w_comp = weight if weight.dtype == compute_dt else weight.to(dtype=compute_dt)
-        b_comp = _cast_opt(bias, compute_dt)
-        logps_out = torch.empty(n_tok, dtype=torch.float32, device=hidden.device)
-        ent_out = torch.empty(n_tok if compute_entropy else 0, dtype=torch.float32, device=hidden.device)
-        with torch.no_grad():
-            for start in range(0, n_tok, chunk_size):
-                end = min(start + chunk_size, n_tok)
-                hs = hidden[start:end] if hidden.dtype == compute_dt else hidden[start:end].to(dtype=compute_dt)
-                lp, ent = _logps_chunk_fwd(hs, targets[start:end], w_comp, b_comp, ignore_index, temp_f, sc_f, compute_entropy)
-                logps_out[start:end] = lp
-                if compute_entropy and ent is not None:
-                    ent_out[start:end] = ent
+        logps_out, ent_out = _run_logps_fwd_loop(
+            hidden, targets, weight if weight.dtype == compute_dt else weight.to(dtype=compute_dt),
+            _cast_opt(bias, compute_dt), int(chunk_size), int(ignore_index), temp_f, sc_f, bool(compute_entropy), compute_dt,
+        )
         ctx.save_for_backward(*((hidden, weight, bias, targets) if bias is not None else (hidden, weight, targets)))
         ctx.has_bias, ctx.compute_dtype, ctx.chunk_size = bias is not None, compute_dt, int(chunk_size)
         ctx.temperature, ctx.compute_entropy, ctx.ignore_index, ctx.logit_softcapping = temp_f, bool(compute_entropy), int(ignore_index), sc_f
         return logps_out, ent_out
     @staticmethod
     def backward(ctx: Any, grad_logps: torch.Tensor | None, grad_ent: torch.Tensor | None) -> tuple[Any, ...]:
-        if ctx.has_bias:
-            hidden, weight, bias, targets = ctx.saved_tensors
-        else:
-            hidden, weight, targets = ctx.saved_tensors
-            bias = None
-        grad_h = torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None
-        grad_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
-        grad_b = torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None
-        if grad_logps is None and grad_ent is None:
-            return grad_h, grad_w, grad_b, None, None, None, None, None, None
-        w_comp = weight if weight.dtype == ctx.compute_dtype else weight.to(dtype=ctx.compute_dtype)
-        b_comp = _cast_opt(bias, ctx.compute_dtype)
-        with torch.no_grad():
-            for start in range(0, hidden.shape[0], ctx.chunk_size):
-                end = min(start + ctx.chunk_size, hidden.shape[0])
-                t_c = targets[start:end]
-                vm = t_c != ctx.ignore_index
-                safe_t = torch.where(vm, t_c, torch.zeros_like(t_c))
-                hs = hidden[start:end] if hidden.dtype == ctx.compute_dtype else hidden[start:end].to(dtype=ctx.compute_dtype)
-                h_c = torch.where(vm.unsqueeze(-1), hs, torch.zeros_like(hs))
-                z = F.linear(h_c, w_comp, b_comp).float()
-                gl_c = grad_logps[start:end].float().unsqueeze(-1) if grad_logps is not None else None
-                ge_c = grad_ent[start:end].float().unsqueeze(-1) if (ctx.compute_entropy and grad_ent is not None) else None
-                d_l = _logps_chunk_dlogits(z, safe_t, vm, gl_c, ge_c, ctx.temperature, ctx.logit_softcapping, ctx.compute_dtype)
-                _accum_chunk_grads(d_l, h_c, w_comp, start, end, grad_h, grad_w, grad_b)
-        return grad_h, grad_w, grad_b, None, None, None, None, None, None
+        saved = ctx.saved_tensors
+        hidden, weight, targets = (saved[0], saved[1], saved[3]) if ctx.has_bias else saved
+        bias = saved[2] if ctx.has_bias else None
+        grads = (
+            torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None,
+            torch.zeros_like(weight) if ctx.needs_input_grad[1] else None,
+            torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None,
+        )
+        if grad_logps is not None or grad_ent is not None:
+            _run_logps_bwd_loop(ctx, hidden, weight, bias, targets, grad_logps, grad_ent, grads)
+        return grads[0], grads[1], grads[2], None, None, None, None, None, None
+def _logps_mod_chunk(lm_head: nn.Module, h_c: torch.Tensor, t_c: torch.Tensor, bias: torch.Tensor | None, ignore_index: int, sc_f: float | None, temp_f: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    vm = t_c != ignore_index
+    z = lm_head(torch.where(vm.unsqueeze(-1), h_c, torch.zeros_like(h_c))).float()
+    if bias is not None:
+        z = z + bias.float()
+    if sc_f is not None:
+        z = sc_f * torch.tanh(z / sc_f)
+    if temp_f != 1.0:
+        z = z / temp_f
+    log_p = z - torch.logsumexp(z, dim=-1, keepdim=True)
+    return vm, log_p, log_p.gather(1, torch.where(vm, t_c, torch.zeros_like(t_c)).unsqueeze(1)).squeeze(1)
 def _chunked_logps_module_fallback(
     hidden_2d: torch.Tensor, lm_head: nn.Module, targets_1d: torch.Tensor, *,
     lm_head_bias: torch.Tensor | None, chunk_size: int, temperature: float,
     compute_entropy: bool, ignore_index: int, logit_softcapping: float | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Chunked module-call fallback for wrapped/quantized `lm_head` lacking raw `.weight` (`RT021-07`)."""
-    head_dt, mod_has_bias = _first_fp_param_dtype(lm_head), getattr(lm_head, "bias", None) is not None
-    temp_f = float(temperature)
+    head_dt = _first_fp_param_dtype(lm_head)
+    ext_bias = None if getattr(lm_head, "bias", None) is not None else lm_head_bias
     sc_f = float(logit_softcapping) if logit_softcapping is not None else None
-    lp_chunks: list[torch.Tensor] = []
-    ent_chunks: list[torch.Tensor] = []
+    lp_chunks, ent_chunks = [], []
     for start in range(0, hidden_2d.shape[0], chunk_size):
-        end = min(start + chunk_size, hidden_2d.shape[0])
-        t_c = targets_1d[start:end]
-        vm = t_c != ignore_index
-        h_c = hidden_2d[start:end] if (head_dt is None or hidden_2d.dtype == head_dt) else hidden_2d[start:end].to(dtype=head_dt)
-        z = lm_head(torch.where(vm.unsqueeze(-1), h_c, torch.zeros_like(h_c))).float()
-        if lm_head_bias is not None and not mod_has_bias:
-            z = z + lm_head_bias.float()
-        if sc_f is not None:
-            z = sc_f * torch.tanh(z / sc_f)
-        if temp_f != 1.0:
-            z = z / temp_f
-        log_p = z - torch.logsumexp(z, dim=-1, keepdim=True)
-        lp_c = log_p.gather(1, torch.where(vm, t_c, torch.zeros_like(t_c)).unsqueeze(1)).squeeze(1)
+        hs = hidden_2d[start : min(start + chunk_size, hidden_2d.shape[0])]
+        vm, log_p, lp_c = _logps_mod_chunk(lm_head, hs if (head_dt is None or hs.dtype == head_dt) else hs.to(dtype=head_dt), targets_1d[start : min(start + chunk_size, hidden_2d.shape[0])], ext_bias, ignore_index, sc_f, float(temperature))
         lp_chunks.append(torch.where(vm, lp_c, torch.zeros_like(lp_c)))
         if compute_entropy:
             ent_chunks.append(torch.where(vm, -(torch.exp(log_p) * log_p).sum(dim=-1), torch.zeros_like(lp_c)))
     z_fb = hidden_2d[:, 0].float() * 0.0
-    return (torch.cat(lp_chunks, dim=0) if lp_chunks else z_fb), ((torch.cat(ent_chunks, dim=0) if ent_chunks else z_fb) if compute_entropy else None)
+    return (torch.cat(lp_chunks, dim=0) if lp_chunks else z_fb, (torch.cat(ent_chunks, dim=0) if ent_chunks else z_fb) if compute_entropy else None)
