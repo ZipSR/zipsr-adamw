@@ -589,7 +589,7 @@ def launch_emb_rowv_int8_m_step(
     if sc is None:
         return f"triton_{tag}"
     v_dim, d_dim = int(p_local.shape[0]), p_local.numel() // int(p_local.shape[0])
-    lk = triton_launch_kwargs(dev, num_warps=(1 if _emb_rowv_is_w64(dev) else 4), num_stages=1, kernel_fn=_emb_row_v_fp32_m_int8_kernel)
+    lk = triton_launch_kwargs(dev, num_warps=(1 if _emb_rowv_is_w64(dev) else 4), num_stages=1, kernel_fn=_emb_row_v_fp32_m_int8_kernel, disable_hip_fp_fusion=True)
     _emb_row_v_fp32_m_int8_kernel[(v_dim,)](
         p_local, g_local, st["v_row"], st["v_row"] if rvo else st["m_q_i8"],
         st["v_row"] if rvo else st["m_scale_i8"], v_dim, d_dim, (d_dim + block_c - 1) // block_c,
