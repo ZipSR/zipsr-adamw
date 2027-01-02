@@ -157,3 +157,99 @@ def test_mt_collector_folds_high_bit_usm_pointers_without_overflow() -> None:
         if raw is not None:
             assert (vals[idx] & ((1 << 64) - 1)) == raw
     sync_device(torch.device("cpu"))
+_XPU_CORE_BOUNDS: dict[tuple[str, str], tuple[int, float]] = {
+    ("triton_v3_single", "kahan_i8"): (0, 0.0),
+    ("triton_v3_single", "m_scale"): (2, 1e-7),
+    ("triton_v3_single", "v_scale"): (1, 1e-7),
+    ("triton_v3_single", "p_f32"): (1, 1e-8),
+    ("triton_v3_multitensor", "kahan_i8"): (0, 0.0),
+    ("triton_v3_multitensor", "m_scale"): (2, 1e-7),
+    ("triton_v3_multitensor", "v_scale"): (1, 1e-7),
+    ("triton_v3_multitensor", "p_f32"): (4, 4e-8),
+    ("triton_moe3d", "kahan_i8"): (1, 1.0),
+    ("triton_moe3d", "m_scale"): (1, 1e-7),
+    ("triton_moe3d", "v_scale"): (1, 1e-7),
+    ("triton_moe3d", "monitor_row"): (1, 4e-6),
+    ("triton_moe3d", "p_f32"): (17, 1e-8),
+    ("triton_target_ema", "kahan_i8"): (0, 0.0),
+    ("triton_target_ema", "tgt_kahan"): (1, 1.0),
+    ("triton_target_ema", "m_scale"): (2, 1e-7),
+    ("triton_target_ema", "v_scale"): (1, 1e-7),
+}
+def _check_xpu_emb_rowv(tx: torch.Tensor, tp: torch.Tensor, tname: str, label: str) -> None:
+    if tname == "m_q_i8" or (tname == "p" and tx.dtype == torch.int16):
+        assert torch.equal(tx, tp), f"{label}: expected XPU emb_rowv 0-ULP equality"
+        return
+    # Intel IGC SPIR-V -> GenISA mad/fma FP contraction differs slightly in FP32 while XPU same-card is 0-ULP;
+    # near-zero FP32 p exhibits ULP amplification (3072 ULP @ ~4.4e-7) with max_abs <= 1.490e-8.
+    ulp = int((tx.to(torch.int64) - tp.to(torch.int64)).abs().max().item())
+    mabs = float((tx.view(torch.float32) - tp.view(torch.float32)).abs().max().item())
+    if tname == "v_row":
+        assert ulp <= 2 and mabs <= 1e-9, f"{label}: v_row ulp={ulp} abs={mabs}"
+    elif tname == "m_scale_i8":
+        assert torch.equal(tx == 0, tp == 0), f"{label}: m_scale_i8 zero-mask mismatch"
+        nz = tx != 0
+        if nz.any():
+            _assert_pos_normal_fp32_bits(tx[nz], f"{label} (xpu)")
+        assert ulp <= 5 and mabs <= 4e-9, f"{label}: m_scale_i8 ulp={ulp} abs={mabs:.3e}"
+    elif tname == "p" and tx.dtype == torch.int32:
+        assert torch.isfinite(tx.view(torch.float32)).all() and mabs <= 2e-8, f"{label}: fp32 p abs={mabs}"
+    else:
+        raise AssertionError(f"{label}: unclassified emb_rowv key (dtype={tx.dtype})")
+def _check_xpu_core_tensor(
+    suite_name: str, case_name: str, tname: str, tx: torch.Tensor, tp: torch.Tensor, peer: str,
+) -> None:
+    label = f"{suite_name}/{case_name}/{tname} (xpu vs {peer})"
+    if (
+        _is_suffix_key(tname, "m_q") or _is_suffix_key(tname, "v_q")
+        or (_is_suffix_key(tname, "p") and tx.dtype == torch.int16)
+        or tname in ("tgt", "expert_steps", "monitor_cnt")
+        or (tname == "monitor_row" and "single_expert" in case_name)
+    ):
+        assert torch.equal(tx, tp), f"{label}: expected 0-ULP equality"
+        return
+    bucket = "p_f32" if (_is_suffix_key(tname, "p") and tx.dtype == torch.int32) else next(
+        (s for s in ("m_scale", "v_scale", "kahan_i8", "tgt_kahan", "monitor_row") if _is_suffix_key(tname, s)), ""
+    )
+    assert (suite_name, bucket) in _XPU_CORE_BOUNDS, f"{label}: unclassified key"
+    ulp_cap, abs_cap = _XPU_CORE_BOUNDS[(suite_name, bucket)]
+    ulp = int((tx.to(torch.int64) - tp.to(torch.int64)).abs().max().item())
+    if bucket in ("kahan_i8", "tgt_kahan"):
+        assert tx.dtype == torch.int8 and ulp <= ulp_cap, f"{label}: max_lsb={ulp} > {ulp_cap}"
+        return
+    if bucket in ("m_scale", "v_scale"):
+        _assert_pos_normal_fp32_bits(tx, label)
+    mabs = float((tx.view(torch.float32) - tp.view(torch.float32)).abs().max().item())
+    assert torch.isfinite(tx.view(torch.float32)).all() and ulp <= ulp_cap and mabs <= abs_cap, (
+        f"{label}: ulp={ulp} (cap {ulp_cap}) abs={mabs:.3e} (cap {abs_cap:.3e})"
+    )
+def test_xpu_fixture_bijection_and_cross_vendor_contract() -> None:
+    """Verify r15 6/6 xpu/*.pt bijection, triple 0-ULP fp8, tight core bounds, and XPU routing."""
+    xpu_dir, cuda_dir, rocm_dir = FIXTURE_DIR / "xpu", FIXTURE_DIR / "cuda", FIXTURE_DIR / "rocm"
+    assert sorted(p.stem for p in xpu_dir.glob("*.pt")) == sorted(EXPECTED_SUITES)
+    mod = _load_parity_helpers()
+    assert mod._resolve_fixture_path("triton_v3_single", vendor="xpu", fixture_dir=FIXTURE_DIR) == (  # type: ignore[attr-defined]
+        xpu_dir / "triton_v3_single.pt"
+    )
+    for suite_name in EXPECTED_SUITES:
+        rx = torch.load(xpu_dir / f"{suite_name}.pt", map_location="cpu", weights_only=True)
+        peers = {
+            "cuda": torch.load(cuda_dir / f"{suite_name}.pt", map_location="cpu", weights_only=True),
+            "rocm": torch.load(rocm_dir / f"{suite_name}.pt", map_location="cpu", weights_only=True),
+        }
+        assert set(rx) == set(peers["cuda"]) == set(peers["rocm"]), f"{suite_name}: case key mismatch"
+        for case_name in sorted(rx):
+            for peer_name, peer_ref in peers.items():
+                assert set(rx[case_name]) == set(peer_ref[case_name]), f"{suite_name}/{case_name}: keys mismatch"
+                for tname in sorted(rx[case_name]):
+                    tx, tp = rx[case_name][tname], peer_ref[case_name][tname]
+                    assert tx.dtype == tp.dtype, f"{suite_name}/{case_name}/{tname}: dtype mismatch"
+                    if tname in ("monitor_row", "monitor_cnt") and tx.ndim == tp.ndim == 1 and {tx.shape[0], tp.shape[0]} == {4, 16}:
+                        tx, tp = tx[:4], tp[:4]
+                    assert tx.shape == tp.shape, f"{suite_name}/{case_name}/{tname}: shape mismatch"
+                    if suite_name == "triton_fp8_epilogue":
+                        assert torch.equal(tx, tp), f"{suite_name}/{case_name}/{tname}: XPU != {peer_name}"
+                    elif suite_name == "emb_rowv":
+                        _check_xpu_emb_rowv(tx, tp, tname, f"{suite_name}/{case_name}/{tname} (xpu vs {peer_name})")
+                    else:
+                        _check_xpu_core_tensor(suite_name, case_name, tname, tx, tp, peer_name)
