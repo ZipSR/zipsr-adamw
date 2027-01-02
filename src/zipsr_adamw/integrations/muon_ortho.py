@@ -346,31 +346,6 @@ def apply_normuon_post_ortho_local(
     hat_norm = torch.sqrt(torch.clamp((v_mean * (row_s * row_s)).sum() * cols, min=0.0))
     o_out = (o32 * (row_s * (v_norm / (hat_norm + float(eps))))).to(dtype=ortho.dtype)
     return o_out, v_new.to(dtype=v_dtype)
-def apply_bi_normuon_post_ortho_local(
-    ortho: torch.Tensor,
-    v_row_prev: torch.Tensor | None,
-    v_col_prev: torch.Tensor | None,
-    *,
-    beta2: float = 0.95,
-    eps: float = 1e-10,
-    rel_floor: float = 0.01,
-    v_dtype: torch.dtype = torch.float32,
-    v_row_mean_override: torch.Tensor | None = None,
-    v_col_mean_override: torch.Tensor | None = None,
-    orig_sq_override: torch.Tensor | None = None,
-    tilde_sq_override: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Post-ortho bidirectional row/col EMA normalization with exact `||O_out||_F == ||O||_F`."""
-    o32 = ortho.to(dtype=torch.float32)
-    vr_m = o32.square().mean(dim=-1, keepdim=True) if v_row_mean_override is None else v_row_mean_override.to(device=o32.device, dtype=torch.float32)  # fmt: skip
-    vc_m = o32.square().mean(dim=-2, keepdim=True) if v_col_mean_override is None else v_col_mean_override.to(device=o32.device, dtype=torch.float32)  # fmt: skip
-    vr = (1.0 - float(beta2)) * vr_m if v_row_prev is None else (float(beta2) * v_row_prev.to(device=o32.device, dtype=torch.float32) + (1.0 - float(beta2)) * vr_m)  # fmt: skip
-    vc = (1.0 - float(beta2)) * vc_m if v_col_prev is None else (float(beta2) * v_col_prev.to(device=o32.device, dtype=torch.float32) + (1.0 - float(beta2)) * vc_m)  # fmt: skip
-    floor = torch.clamp(float(rel_floor) * vc.mean(), min=float(eps))
-    o_tilde = o32 * torch.clamp(vr, min=floor).rsqrt().sqrt() * torch.clamp(vc, min=floor).rsqrt().sqrt()
-    orig_sq = o32.square().sum() if orig_sq_override is None else orig_sq_override.to(device=o32.device, dtype=torch.float32)
-    tilde_sq = o_tilde.square().sum() if tilde_sq_override is None else tilde_sq_override.to(device=o32.device, dtype=torch.float32)
-    return (o_tilde * (torch.sqrt(torch.clamp(orig_sq, min=0.0)) / (torch.sqrt(torch.clamp(tilde_sq, min=0.0)) + float(eps)))).to(dtype=ortho.dtype), vr.to(dtype=v_dtype), vc.to(dtype=v_dtype)  # fmt: skip
 def wrap_normuon_v_col_dtensor(v_col: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     """Wrap Bi-NorMuon column EMA `v_col [1, g_cols]` as `Replicate()` DTensor on sharded params."""
     if not (hasattr(p, "device_mesh") and hasattr(p, "placements")):
