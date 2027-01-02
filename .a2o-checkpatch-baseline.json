@@ -188,14 +188,13 @@
     "A2O-W03|sync/delta_math.py|fn_locals_soft:_coalesce_one_signed_group": 1,
     "A2O-W03|sync/delta_math.py|fn_locals_soft:coalesce_signed_delta_patches": 1,
     "A2O-W03|sync/ring_slice_table.py|fn_loc_soft:release_guard": 1,
-    "A2O-W03|sync/rlvr.py|fn_loc_soft:__init__": 1,
     "A2O-W03|sync/rlvr.py|fn_locals_hard:push_weights": 1,
     "A2O-W03|sync/rlvr.py|fn_locals_soft:_send_colocate_sglang": 1
   },
   "rule_counts": {
     "A2O-W02": 25,
-    "A2O-W03": 168
+    "A2O-W03": 167
   },
   "schema_version": 1,
-  "total_findings": 193
+  "total_findings": 192
 }
